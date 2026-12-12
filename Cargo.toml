@@ -12,7 +12,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -29,7 +29,9 @@ catalog-mcp = { path = "crates/catalog-mcp" }
 catalog-model = { path = "crates/catalog-model" }
 
 # Cangling shared GDAL capability layer (Git dependency)
-cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.git", rev = "d5db6c0718970a5d3a90e0f5c62eff12b5051903" }
+cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.git", rev = "9b368216580234f1848b91d0b81ddfb3053f0233" }
+# Match cangling-gdal-core's exact georust/gdal rev to share one native GDAL link target
+gdal = { git = "https://github.com/georust/gdal.git", rev = "c0a6266b987a2c2d44aea9956c2cae1ed71445cf" }
 
 # Async runtime & HTTP / Web
 anyhow = "1"

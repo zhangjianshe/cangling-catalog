@@ -3,7 +3,7 @@
 //! - 完全独立于 `cangling-map`，直接调用 Git 依赖 `cangling-gdal-core` 在进程内 `/vsimem` 渲染瓦片；
 //! - 当配置了 `CanglingTileCacheConfig` 时，自动对 `cangling-tile` 执行 Read-Through / Write-Back 缓存。
 
-use std::{io::Cursor, path::PathBuf, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use cangling_gdal_core::{
@@ -12,7 +12,6 @@ use cangling_gdal_core::{
 };
 use catalog_core::{CatalogError, hex_encode};
 use catalog_geo::xyz_tile_bounds_3857;
-use image::ImageFormat as RustImageFormat;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
@@ -206,8 +205,9 @@ pub fn render_window_in_process(
     format: OutputTileFormat,
 ) -> Result<Vec<u8>, CatalogError> {
     let gdal_fmt = match format {
+        OutputTileFormat::Png => GdalImageFormat::Png,
         OutputTileFormat::Jpeg => GdalImageFormat::Jpeg,
-        OutputTileFormat::Png | OutputTileFormat::Webp => GdalImageFormat::Png,
+        OutputTileFormat::Webp => GdalImageFormat::Webp,
     };
 
     let req = RasterRenderRequest {
@@ -233,18 +233,7 @@ pub fn render_window_in_process(
     let out = GdalEngine
         .render(&req)
         .map_err(|e| CatalogError::Internal(format!("GDAL 进程内渲染失败: {e}")))?;
-
-    if format == OutputTileFormat::Webp {
-        let decoded = image::load_from_memory_with_format(&out.bytes, RustImageFormat::Png)
-            .map_err(|e| CatalogError::Internal(format!("解码中间 PNG 图像失败: {e}")))?;
-        let mut cursor = Cursor::new(Vec::new());
-        decoded
-            .write_to(&mut cursor, RustImageFormat::WebP)
-            .map_err(|e| CatalogError::Internal(format!("编码 WebP 瓦片失败: {e}")))?;
-        Ok(cursor.into_inner())
-    } else {
-        Ok(out.bytes)
-    }
+    Ok(out.bytes)
 }
 
 pub fn build_cache_item_key(item_prefix: &str, style_signature: &str) -> String {

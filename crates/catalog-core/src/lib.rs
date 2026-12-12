@@ -127,6 +127,59 @@ impl StorageBackendKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum IngestJobStatus {
+    Uploading,
+    Verifying,
+    Normalizing,
+    Completed,
+    Failed,
+}
+
+impl IngestJobStatus {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Uploading => "UPLOADING",
+            Self::Verifying => "VERIFYING",
+            Self::Normalizing => "NORMALIZING",
+            Self::Completed => "COMPLETED",
+            Self::Failed => "FAILED",
+        }
+    }
+
+    pub fn parse_db(value: &str) -> Result<Self, CatalogError> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "UPLOADING" => Ok(Self::Uploading),
+            "VERIFYING" => Ok(Self::Verifying),
+            "NORMALIZING" => Ok(Self::Normalizing),
+            "COMPLETED" => Ok(Self::Completed),
+            "FAILED" => Ok(Self::Failed),
+            other => Err(CatalogError::InvalidInput(format!(
+                "未知的入库任务状态: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestJob {
+    pub job_id: Uuid,
+    pub source_kind: String,
+    pub source_ref: Option<String>,
+    pub file_name: String,
+    pub expected_bytes: Option<i64>,
+    pub received_bytes: i64,
+    pub expected_sha256: Option<String>,
+    pub staging_path: Option<String>,
+    pub status: IngestJobStatus,
+    pub target_item_id: Option<Uuid>,
+    pub error_message: Option<String>,
+    pub lease_expires_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
 /// 缓存由 cangling-gdal-core 实测的栅格几何参数，严禁猜测像素尺寸或 CRS。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RasterMeta {

@@ -97,3 +97,41 @@
   4. **升级内置地图可视化管理 WebUI**：引入管理员 Cookie 登录鉴权（对齐 `cangling-tile`/`cangling-broker`）与离线地图预览（叠加 MVT 景框、快视图与动态栅格瓦片）。
   5. **首批实用数据接入器（Connectors）**：优先实现“内网 NFS/Samba 共享目录存量影像批量扫描入库器”与“开源 Sentinel-2 STAC 增量采集连接器”。
   6. **`cangling-keeper` 联动与容器化交付**：补齐双架构 `Dockerfile` 推送 `hub.cangling.cn`，并在 `cangling-keeper` 中接入 Catalog MCP 与本地大文件上传/导出面板。
+
+### #012 — 发布 v0.1.2 并打通真实栅格入库转 COG、快视图、动态瓦片缓存与模型切片全闭环
+- **日期**：2026-12-12
+- **议题**：发布 `v0.1.2` Phase 1 基线，随后落地真实 GeoTIFF 分片上传 → PostGIS `ingest_jobs` 持久化 → 进程内转 COG / WebP 快视图 → 动态栅格瓦片与 `cangling-tile` 缓存 → 在线模型 Patch 全链路
+- **结论与产出**：
+  - 执行 `./release.sh` 将 Phase 1 工程基线发布打标为 **`v0.1.2`**。
+  - 在 `catalog-storage` 中落地 `ingest_jobs` 表持久化、同 SHA-256 资产秒传查重与多资产原子入库。
+  - 在 `catalog-ingest` 中实现真实栅格进程内 GDAL 元数据实测（强制 `TraditionalGisOrder` 防经纬度轴翻转）、四边采样重投影至 WGS84、实测中心像元米制 GSD、GDAL `COG` 驱动转码以及 `/vsimem` WebP 快视图生成。
+  - 在 `catalog-server` 中上线数据库驱动的断点续传、秒传查重、自动入库以及 `/api/v1/items/{id}/quicklook.webp` 接口，并在 `test/smoke-test.sh` 中用真实 `EPSG:32649` GeoTIFF 端到端实测通过快视图、动态瓦片回写 `cangling-tile` 缓存命中、`DaemonRasterSource` 与在线模型 PNG Patch 裁切全流程。
+
+### #013 — 图像与瓦片输出格式权衡：WebP vs PNG
+- **日期**：2026-12-12
+- **议题**：评估编目中心在快视图、动态地图瓦片与 AI 模型供数场景下使用 WebP 还是 PNG 更优
+- **结论与规范建议**：
+  - **不做一刀切，采用“按消费端分级双轨制”**：
+    1. **可视化预览层（快视图、地图/地球动态瓦片、VLM 视觉 MCP）默认首选 `WebP`**（保留 `.png` URL 后缀按需兼容老旧 GIS 软件）：兼具 **Alpha 透明通道**（可彻底消除卫星倾斜条带边缘的 NoData 黑三角，这是 JPEG 做不到的）与 **高压缩率**（相比 PNG 缩减 50%~80% 体积，大幅节省网络带宽及 `cangling-tile` SQLite 分片与内存 LRU 容量），且 `cangling-desktop`、`cangling-tile`、`cangling-keeper` 均已原生支持 WebP。
+    2. **AI 模型训练/推理层（模型 Patch 切片、分割分类掩膜 Mask）强制默认 `PNG`（8-bit 无损 RGB/标签掩膜）或 `GeoTIFF`（多波段/16-bit 原始定量值）**：严禁对模型输入和类别标签使用有损 WebP，避免色度下采样与边缘伪影破坏光谱特征或篡改类别 ID。
+  - **后续性能优化点**：可在 `cangling-gdal-core` 中直接开放 GDAL 3.13 原生 `WEBP` 驱动（或直传 RGBA 缓冲编码），省去“GDAL 编 PNG 再转 WebP”的二次编解码开销。
+
+### #014 — 在 `cangling-gdal` 与 `cangling-catalog` 中落地原生 GDAL WebP 直出与透明边界支持
+- **日期**：2026-12-12
+- **议题**：按“预览默认 WebP + 模型默认无损 PNG”双轨策略，消除二次 PNG→WebP 编解码开销并支持单波段/多光谱透明黑边
+- **结论与产出**：
+  - 在 `cangling-gdal` (`cangling-gdal-core` / `cangling-gdal-cli`) 中新增 `ImageFormat::Webp`，通过进程内 GDAL `WEBP` 驱动（`QUALITY=82` + `-dstalpha`）一步直出带透明通道的 WebP（自动兼容 1 波段 SAR/全色、3 波段 RGB、4+ 波段多光谱及非 8-bit 拉伸），推送至 `origin/main`（commit `9b368216580234f1848b91d0b81ddfb3053f0233`）。
+  - 升级 `cangling-catalog` 锁定最新 `cangling-gdal-core` 提交，移除 `catalog-tile` 中冗余的 PNG 解码转 WebP 流程，实现快视图与动态预览瓦片的原生一步直出，并同步更新 `design/03-protocols-and-ecosystem-integration.md`。
+
+### #015 — 核心栅格与原生 WebP 闭环完成后的下一阶段推进建议
+- **日期**：2026-12-12
+- **议题**：确定核心栅格数据面跑通后的下一步研发重点
+- **建议推进路线**：
+  1. **先执行 `./release.sh` 发布 `v0.1.3`**：固化“真实 GeoTIFF 入库转 COG + 原生透明 WebP + `cangling-tile` 缓存协同”里程碑。
+  2. **阶段 A（推荐优先：补齐后端数据接入与 AI/MCP 完整闭环）**：
+     - 实现 **共享目录递归批量扫描入库（`SHARED_DIR_SCAN` API + CLI 子命令）**，直接纳管内网 NFS/Samba 存量影像；
+     - 补齐 `catalog-mcp` 中的 **`inspect_item_quicklook`**（返回多模态 `image/webp` 块供 VLM 看图判云）与 **`create_model_dataset`**；
+     - 落地 `model_datasets` 版本固化、Manifest 导出及 `cangling-daemon` 推理掩膜回流挂载接口（`derived-assets`）。
+  3. **阶段 B（紧随其后：升级离线 OpenLayers 地图可视化管理 WebUI + 管理员登录鉴权）**：
+     - 复用团队离线 OpenLayers 资源与 `argon2` Cookie 会话鉴权，在内置控制台实现地图框选检索、景框渲染、快视图/动态实景瓦片在线叠加预览、目录扫描触发与数据集管理。
+  4. **阶段 C（生态交付）**：外部卫星 STAC Connector、多架构 `Dockerfile` 以及 `cangling-keeper` 桌面端导入/导出与三维地球联动集成。

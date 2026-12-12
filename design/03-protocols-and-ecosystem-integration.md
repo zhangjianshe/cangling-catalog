@@ -24,12 +24,15 @@ cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.gi
 
 `cangling-catalog` **完全独立于 `cangling-map`**，自带栅格预览瓦片与景框矢量瓦片服务，并支持可选配置 `cangling-tile` 作为持久化瓦片缓存。
 
-### 2.1 对外瓦片与预览路由
+### 2.1 对外瓦片与预览路由及双轨图像格式准则
+
+- **可视化预览层默认 `WebP`**：快视图与地图/三维地球动态浏览瓦片默认通过 `cangling-gdal-core` 进程内原生 `WEBP` 驱动（`QUALITY=82` + `-dstalpha` 透明通道）一步直出，自动消除卫星倾斜条带边缘的 `NoData` 黑三角并大幅节省网络带宽与 `cangling-tile` 缓存空间；同时保留 `.png` / `.jpg` 后缀按需兼容传统桌面 GIS 客户端。
+- **AI 模型供数层强制无损 `PNG` / `GeoTIFF`**：面向模型训练切片（`/api/v1/model/items/{id}/patch`）与分类掩膜（Mask）默认使用 `PNG`（无损像素级保真），严禁默认使用有损 WebP 污染光谱特征或分类标签。
 
 | 路由 | 用途 | 输出格式 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 同时适用 `REMOTE_CATALOG` 与 `LOCAL_ARCHIVE` |
-| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` / `png` / `jpg` | 支持查询参数 `bands=4,3,2`、`stretch=auto\|minmax:0,3000`、`resampling=bilinear` |
+| `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 同时适用 `REMOTE_CATALOG` 与 `LOCAL_ARCHIVE`（原生带透明边界） |
+| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持查询参数 `bands=4,3,2`、`stretch=auto\|minmax:0,3000`、`resampling=bilinear` |
 | `GET /tiles/dataset/{dataset_id}/{z}/{x}/{y}.{ext}` | 数据集镶嵌预览瓦片 | `webp` / `png` | 按采集时间或云量优先级动态合成数据集内命中影像 |
 | `GET /tiles/footprints/{z}/{x}/{y}.pbf` | 全球/区域景框覆盖网 | `application/vnd.mapbox-vector-tile` | PostGIS `ST_AsMVT` 直出，支持按时间段/传感器过滤参数 |
 

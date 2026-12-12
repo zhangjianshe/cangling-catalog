@@ -117,6 +117,43 @@ impl PosixStorage {
         Ok((href, size, actual_sha256))
     }
 
+    /// 原子写入派生受管文件（如自动生成的 `quicklook.webp`），返回 `(posix://..., size, sha256)`。
+    pub async fn write_managed_bytes(
+        &self,
+        target_rel_path: &str,
+        bytes: &[u8],
+    ) -> Result<(String, u64, String), CatalogError> {
+        let clean_rel = sanitize_relative_path(target_rel_path)?;
+        let final_path = self.root.join(&clean_rel);
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("创建派生资产目录失败: {e}")))?;
+        }
+        let tmp_path = self
+            .root
+            .join("staging")
+            .join(format!("{}.tmp", Uuid::new_v4()));
+        fs::write(&tmp_path, bytes)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入临时派生文件失败: {e}")))?;
+        fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("原子切换派生文件失败: {e}")))?;
+
+        let sha256 = hex_encode(&Sha256::digest(bytes));
+        let href = format!("posix://{}", clean_rel.to_string_lossy().replace('\\', "/"));
+        Ok((href, bytes.len() as u64, sha256))
+    }
+
+    /// 读取受管文件完整字节（用于快视图等有界资产直出）。
+    pub async fn read_all(&self, href: &str) -> Result<Vec<u8>, CatalogError> {
+        let path = self.resolve_href(href)?;
+        fs::read(&path)
+            .await
+            .map_err(|_| CatalogError::NotFound(format!("物理资产文件不存在: {href}")))
+    }
+
     /// 读取指定字节区间（支撑 Keeper 断点续传导出与远程 Range 读取）。
     pub async fn read_range(
         &self,

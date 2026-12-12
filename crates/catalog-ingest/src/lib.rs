@@ -1,17 +1,24 @@
-//! `catalog-ingest` — 本地归档影像探查、空间红线清洗、快视图提取与厂商编目接入适配层
+//! `catalog-ingest` — 本地归档影像探查、空间红线清洗、自动转 COG、快视图提取与厂商编目接入适配层
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cangling_gdal_core::{DataSource, DatasetInfo, DatasetKind, GdalEngine};
 use catalog_core::{
-    AvailabilityStatus, CatalogError, GeometryGranularity, ImageryItem, SensorType,
-    compute_canonical_hash,
+    AvailabilityStatus, CatalogError, GeometryGranularity, ImageryAsset, ImageryItem, RasterMeta,
+    SensorType, StorageBackendKind, compute_canonical_hash,
 };
 use catalog_geo::NormalizedFootprint;
+use catalog_storage::{PosixStorage, posix::compute_file_sha256};
 use catalog_tile::{OutputTileFormat, render_window_in_process};
 use chrono::{DateTime, Utc};
+use gdal::{
+    Dataset, DriverManager, GeoTransformEx as _,
+    raster::RasterCreationOptions,
+    spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::fs;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -29,6 +36,34 @@ pub struct IngestSceneMetadata {
     pub footprint_geojson: Value,
     pub properties: Value,
     pub availability_status: AvailabilityStatus,
+}
+
+/// 本地实景栅格文件（如通过 Keeper 断点续传或共享目录扫描得到）入库时的可选业务覆盖属性。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LocalRasterIngestOptions {
+    pub stac_id: Option<String>,
+    pub satellite_id: Option<String>,
+    pub constellation: Option<String>,
+    pub sensor_type: Option<SensorType>,
+    pub acquisition_time: Option<DateTime<Utc>>,
+    pub cloud_cover: Option<f64>,
+    pub off_nadir: Option<f64>,
+    pub product_level: Option<String>,
+    pub properties: Option<Value>,
+}
+
+/// 真实栅格文件标准化处理后的完整归档产物包（物理影像条目 + 原始归档/COG/快视图三项资产）。
+#[derive(Debug, Clone)]
+pub struct PreparedArchiveBundle {
+    pub item: ImageryItem,
+    pub assets: Vec<ImageryAsset>,
+}
+
+struct BlockingNormalizedOutput {
+    raster_meta: RasterMeta,
+    footprint: NormalizedFootprint,
+    measured_gsd_m: f64,
+    quicklook_webp: Vec<u8>,
 }
 
 /// 使用 `cangling-gdal-core` 进程内探查本地栅格数据集的原生坐标系与包络框。
@@ -55,17 +90,7 @@ pub async fn generate_webp_quicklook(
     wgs84_bbox: [f64; 4],
     max_side_px: u32,
 ) -> Result<Vec<u8>, CatalogError> {
-    let span_x = (wgs84_bbox[2] - wgs84_bbox[0]).abs().max(1e-6);
-    let span_y = (wgs84_bbox[3] - wgs84_bbox[1]).abs().max(1e-6);
-    let max_side = max_side_px.clamp(128, 2048);
-    let (width, height) = if span_x >= span_y {
-        let h = ((max_side as f64) * (span_y / span_x)).round() as u32;
-        (max_side, h.max(64))
-    } else {
-        let w = ((max_side as f64) * (span_x / span_y)).round() as u32;
-        (w.max(64), max_side)
-    };
-
+    let (width, height) = compute_quicklook_dimensions(wgs84_bbox, max_side_px);
     tokio::task::spawn_blocking(move || {
         render_window_in_process(
             raster_path,
@@ -78,6 +103,364 @@ pub async fn generate_webp_quicklook(
     })
     .await
     .map_err(|e| CatalogError::Internal(format!("生成快视图线程异常退出: {e}")))?
+}
+
+/// 对已落盘的真实栅格文件执行全链路标准化：
+/// 1. 进程内 GDAL 实测宽高、波段、CRS 与仿射变换，拒绝无空间参考数据；
+/// 2. 沿影像四边采样重投影至 `EPSG:4326` `[lon, lat]`，执行反子午线切分与真实椭球面积计算，并实测中心像元米制 GSD；
+/// 3. 进程内通过 GDAL `COG` 驱动转码为带内部金字塔与分块压缩的 Cloud Optimized GeoTIFF；
+/// 4. 通过 `cangling-gdal-core` `/vsimem` 生成标准化 WebP 快视图；
+/// 5. 原子切换至 `cog/` 与 `quicklooks/` 受管目录并组装 `ImageryItem` + 三项 `ImageryAsset`。
+pub async fn prepare_local_raster_archive(
+    storage: &PosixStorage,
+    raw_href: &str,
+    raw_size_bytes: u64,
+    raw_sha256: &str,
+    file_name: &str,
+    opts: LocalRasterIngestOptions,
+) -> Result<PreparedArchiveBundle, CatalogError> {
+    let raw_path = storage.resolve_href(raw_href)?;
+    let item_id = Uuid::new_v4();
+    let acq_time = opts.acquisition_time.unwrap_or_else(Utc::now);
+    let date_prefix = acq_time.format("%Y/%m").to_string();
+
+    let cog_staging_path = storage
+        .root()
+        .join("staging")
+        .join(format!("{item_id}_cog.tif"));
+    let cog_staging_for_worker = cog_staging_path.clone();
+
+    let norm_out = tokio::task::spawn_blocking(move || {
+        inspect_convert_cog_and_quicklook(&raw_path, &cog_staging_for_worker)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("栅格标准化工作线程异常退出: {e}")))??;
+
+    // 计算新生成 COG 的精确字节大小与 SHA-256，并原子移入 cog/YYYY/MM/
+    let (cog_size, cog_sha256) = compute_file_sha256(&cog_staging_path).await?;
+    let cog_rel = format!("cog/{date_prefix}/{item_id}.tif");
+    let cog_final_path = storage.root().join(&cog_rel);
+    if let Some(parent) = cog_final_path.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("创建 COG 归档目录失败: {e}")))?;
+    }
+    fs::rename(&cog_staging_path, &cog_final_path)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("原子切换 COG 归档文件失败: {e}")))?;
+    let cog_href = format!("posix://{cog_rel}");
+
+    // 原子写入 WebP 快视图至 quicklooks/YYYY/MM/
+    let ql_rel = format!("quicklooks/{date_prefix}/{item_id}.webp");
+    let (ql_href, ql_size, ql_sha256) = storage
+        .write_managed_bytes(&ql_rel, &norm_out.quicklook_webp)
+        .await?;
+
+    let sensor_type = opts.sensor_type.unwrap_or(SensorType::Optical);
+    let satellite_id = opts
+        .satellite_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("JL1GF02A")
+        .to_ascii_uppercase();
+    let constellation = opts
+        .constellation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("JILIN-1")
+        .to_ascii_uppercase();
+
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("SCENE")
+        .replace(
+            |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-',
+            "_",
+        );
+    let stac_id = opts
+        .stac_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            format!(
+                "{}_{}_{}_{}",
+                satellite_id,
+                stem.to_ascii_uppercase(),
+                acq_time.format("%Y%m%dT%H%M%SZ"),
+                &item_id.simple().to_string()[..8]
+            )
+        });
+
+    let [center_lon, center_lat] = norm_out.footprint.center_lon_lat();
+    let canonical_hash = compute_canonical_hash(&satellite_id, acq_time, center_lon, center_lat);
+
+    let mut props = match opts.properties {
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    props.insert(
+        "cangling:native_crs".into(),
+        Value::String(norm_out.raster_meta.crs.clone()),
+    );
+    props.insert(
+        "cangling:raster_size".into(),
+        json!([norm_out.raster_meta.width, norm_out.raster_meta.height]),
+    );
+    props.insert(
+        "cangling:band_count".into(),
+        json!(norm_out.raster_meta.bands),
+    );
+
+    let now = Utc::now();
+    let item = ImageryItem {
+        id: item_id,
+        stac_id,
+        canonical_hash: Some(canonical_hash),
+        satellite_id,
+        constellation,
+        sensor_type,
+        parent_strip_id: None,
+        geometry_granularity: GeometryGranularity::Scene,
+        product_level: opts.product_level.or_else(|| Some("L2A_COG".into())),
+        acquisition_time: acq_time,
+        start_datetime: None,
+        end_datetime: None,
+        footprint_geojson: norm_out.footprint.to_geojson(),
+        bbox: norm_out.footprint.bbox,
+        area_km2: norm_out.footprint.area_km2,
+        gsd: norm_out.measured_gsd_m,
+        cloud_cover: if sensor_type == SensorType::Sar {
+            None
+        } else {
+            opts.cloud_cover
+        },
+        off_nadir: opts.off_nadir,
+        sun_elevation: None,
+        incidence_angle: None,
+        properties: Value::Object(props),
+        availability_status: AvailabilityStatus::LocalArchive,
+        has_quicklook: true,
+        is_visible: true,
+        created_at: now,
+        updated_at: now,
+    };
+
+    let assets = vec![
+        ImageryAsset {
+            asset_id: Uuid::new_v4(),
+            item_id,
+            item_acq_time: acq_time,
+            asset_key: "raw_archive".into(),
+            asset_role: "archive".into(),
+            storage_backend: StorageBackendKind::PosixShared,
+            href: raw_href.to_string(),
+            mime_type: "image/tiff; application=geotiff".into(),
+            file_size_bytes: Some(raw_size_bytes as i64),
+            checksum_sha256: Some(raw_sha256.to_string()),
+            raster_meta: None,
+            extra_metadata: json!({"original_file_name": file_name}),
+        },
+        ImageryAsset {
+            asset_id: Uuid::new_v4(),
+            item_id,
+            item_acq_time: acq_time,
+            asset_key: "visual_cog".into(),
+            asset_role: "data".into(),
+            storage_backend: StorageBackendKind::PosixShared,
+            href: cog_href,
+            mime_type: "image/tiff; application=geotiff; profile=cloud-optimized".into(),
+            file_size_bytes: Some(cog_size as i64),
+            checksum_sha256: Some(cog_sha256),
+            raster_meta: Some(norm_out.raster_meta),
+            extra_metadata: json!({"profile": "COG", "compress": "DEFLATE", "blocksize": 512}),
+        },
+        ImageryAsset {
+            asset_id: Uuid::new_v4(),
+            item_id,
+            item_acq_time: acq_time,
+            asset_key: "quicklook".into(),
+            asset_role: "overview".into(),
+            storage_backend: StorageBackendKind::PosixShared,
+            href: ql_href,
+            mime_type: "image/webp".into(),
+            file_size_bytes: Some(ql_size as i64),
+            checksum_sha256: Some(ql_sha256),
+            raster_meta: None,
+            extra_metadata: json!({"bbox": norm_out.footprint.bbox}),
+        },
+    ];
+
+    Ok(PreparedArchiveBundle { item, assets })
+}
+
+fn inspect_convert_cog_and_quicklook(
+    raw_path: &Path,
+    cog_dest_path: &Path,
+) -> Result<BlockingNormalizedOutput, CatalogError> {
+    let src_ds = Dataset::open(raw_path)
+        .map_err(|e| CatalogError::InvalidInput(format!("无法作为有效 GDAL 栅格打开: {e}")))?;
+    let (width, height) = src_ds.raster_size();
+    let bands = src_ds.raster_count();
+    if width == 0 || height == 0 || bands == 0 {
+        return Err(CatalogError::InvalidInput(format!(
+            "栅格尺寸或波段数非法: {width}x{height}, bands={bands}"
+        )));
+    }
+
+    let gt = src_ds.geo_transform().map_err(|e| {
+        CatalogError::InvalidInput(format!("栅格缺少仿射地理变换 GeoTransform: {e}"))
+    })?;
+
+    let mut src_srs = src_ds
+        .spatial_ref()
+        .map_err(|e| CatalogError::InvalidInput(format!("栅格缺少空间参考系 CRS: {e}")))?;
+    // 强制传统 GIS 轴序 [X/Lon, Y/Lat]，避免 GDAL 3 在 EPSG:4326/4490 等坐标系下将经纬度翻转
+    src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+
+    let mut wgs84_srs = SpatialRef::from_epsg(4326)
+        .map_err(|e| CatalogError::Internal(format!("初始化 EPSG:4326 失败: {e}")))?;
+    wgs84_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+
+    let ct = CoordTransform::new(&src_srs, &wgs84_srs)
+        .map_err(|e| CatalogError::InvalidInput(format!("构建至 WGS84 坐标转换器失败: {e}")))?;
+
+    // 沿影像四条边界各采样 4 段（共 16 个有序边界点）重投影至 WGS84 [lon, lat]
+    let wf = width as f64;
+    let hf = height as f64;
+    let steps = 4_usize;
+    let mut pixel_pts = Vec::with_capacity(steps * 4);
+    for i in 0..steps {
+        let t = (i as f64) / (steps as f64);
+        pixel_pts.push((t * wf, 0.0));
+    }
+    for i in 0..steps {
+        let t = (i as f64) / (steps as f64);
+        pixel_pts.push((wf, t * hf));
+    }
+    for i in 0..steps {
+        let t = (i as f64) / (steps as f64);
+        pixel_pts.push((wf * (1.0 - t), hf));
+    }
+    for i in 0..steps {
+        let t = (i as f64) / (steps as f64);
+        pixel_pts.push((0.0, hf * (1.0 - t)));
+    }
+
+    let mut xs: Vec<f64> = Vec::with_capacity(pixel_pts.len() + 3);
+    let mut ys: Vec<f64> = Vec::with_capacity(pixel_pts.len() + 3);
+    for &(col, row) in &pixel_pts {
+        let (gx, gy) = gt.apply(col, row);
+        xs.push(gx);
+        ys.push(gy);
+    }
+
+    // 追加影像中心点及相邻右、下像元用于实测真实地面分辨率 GSD（米）
+    let cx = wf * 0.5;
+    let cy = hf * 0.5;
+    for &(col, row) in &[(cx, cy), (cx + 1.0, cy), (cx, cy + 1.0)] {
+        let (gx, gy) = gt.apply(col, row);
+        xs.push(gx);
+        ys.push(gy);
+    }
+
+    let mut zs = vec![0.0_f64; xs.len()];
+    ct.transform_coords(&mut xs, &mut ys, &mut zs)
+        .map_err(|e| CatalogError::InvalidInput(format!("重投影边界坐标至 WGS84 失败: {e}")))?;
+
+    let perim_count = pixel_pts.len();
+    let ring: Vec<[f64; 2]> = (0..perim_count).map(|i| [xs[i], ys[i]]).collect();
+    let footprint = NormalizedFootprint::from_exterior_ring(ring)?;
+
+    let c0 = [xs[perim_count], ys[perim_count]];
+    let cx1 = [xs[perim_count + 1], ys[perim_count + 1]];
+    let cy1 = [xs[perim_count + 2], ys[perim_count + 2]];
+    let dx_m = haversine_distance_m(c0, cx1);
+    let dy_m = haversine_distance_m(c0, cy1);
+    let measured_gsd_m = (((dx_m + dy_m) * 0.5).max(0.01) * 1000.0).round() / 1000.0;
+
+    // 进程内调用 GDAL COG 驱动生成含内部块与金字塔的 Cloud Optimized GeoTIFF
+    let cog_driver = DriverManager::get_driver_by_name("COG")
+        .map_err(|e| CatalogError::Internal(format!("当前 GDAL 未启用 COG 驱动: {e}")))?;
+    let cog_opts = RasterCreationOptions::from_iter([
+        "COMPRESS=DEFLATE",
+        "BLOCKSIZE=512",
+        "OVERVIEWS=IGNORE_EXISTING",
+        "RESAMPLING=BILINEAR",
+    ]);
+    let cog_ds = src_ds
+        .create_copy(&cog_driver, cog_dest_path, &cog_opts)
+        .map_err(|e| CatalogError::Internal(format!("进程内转码 COG 失败: {e}")))?;
+
+    let (cog_w, cog_h) = cog_ds.raster_size();
+    let cog_bands = cog_ds.raster_count();
+    let cog_gt = cog_ds
+        .geo_transform()
+        .map_err(|e| CatalogError::Internal(format!("读取生成 COG 的 GeoTransform 失败: {e}")))?;
+    let cog_srs = cog_ds
+        .spatial_ref()
+        .map_err(|e| CatalogError::Internal(format!("读取生成 COG 的 CRS 失败: {e}")))?;
+    let cog_crs_str = cog_srs
+        .authority()
+        .or_else(|_| cog_srs.to_wkt())
+        .map_err(|e| CatalogError::Internal(format!("序列化 COG CRS 失败: {e}")))?;
+
+    let raster_meta = RasterMeta {
+        width: cog_w as u32,
+        height: cog_h as u32,
+        bands: cog_bands as u32,
+        crs: cog_crs_str,
+        geotransform: cog_gt,
+    };
+    drop(cog_ds);
+    drop(src_ds);
+
+    // 基于新生成的 COG 在进程内 `/vsimem` 渲染标准化 WebP 快视图
+    let (ql_w, ql_h) = compute_quicklook_dimensions(footprint.bbox, 512);
+    let quicklook_webp = render_window_in_process(
+        cog_dest_path.to_path_buf(),
+        "EPSG:4326",
+        footprint.bbox,
+        ql_w,
+        ql_h,
+        OutputTileFormat::Webp,
+    )?;
+
+    Ok(BlockingNormalizedOutput {
+        raster_meta,
+        footprint,
+        measured_gsd_m,
+        quicklook_webp,
+    })
+}
+
+fn compute_quicklook_dimensions(wgs84_bbox: [f64; 4], max_side_px: u32) -> (u32, u32) {
+    let span_x = (wgs84_bbox[2] - wgs84_bbox[0]).abs().max(1e-6);
+    let span_y = (wgs84_bbox[3] - wgs84_bbox[1]).abs().max(1e-6);
+    let max_side = max_side_px.clamp(128, 2048);
+    if span_x >= span_y {
+        let h = ((max_side as f64) * (span_y / span_x)).round() as u32;
+        (max_side, h.max(64))
+    } else {
+        let w = ((max_side as f64) * (span_x / span_y)).round() as u32;
+        (w.max(64), max_side)
+    }
+}
+
+fn haversine_distance_m(a_lon_lat: [f64; 2], b_lon_lat: [f64; 2]) -> f64 {
+    const R_EARTH_M: f64 = 6_371_008.8;
+    let lon1 = a_lon_lat[0].to_radians();
+    let lat1 = a_lon_lat[1].to_radians();
+    let lon2 = b_lon_lat[0].to_radians();
+    let lat2 = b_lon_lat[1].to_radians();
+    let dlon = lon2 - lon1;
+    let dlat = lat2 - lat1;
+    let h = (dlat * 0.5).sin().powi(2) + lat1.cos() * lat2.cos() * (dlon * 0.5).sin().powi(2);
+    2.0 * R_EARTH_M * h.sqrt().asin()
 }
 
 /// 对输入元数据进行空间红线清洗（反子午线切分、坐标校验、椭球面积计算、同景指纹生成）并构造标准 `ImageryItem`。
@@ -149,6 +532,7 @@ pub fn normalize_scene_to_item(meta: IngestSceneMetadata) -> Result<ImageryItem,
 #[cfg(test)]
 mod tests {
     use chrono::TimeZone;
+    use gdal::raster::Buffer;
 
     use super::*;
 
@@ -183,5 +567,88 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn converts_utm_geotiff_to_cog_extracts_wgs84_footprint_and_webp_quicklook() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PosixStorage::init(tmp.path()).await.unwrap();
+
+        // 在 staging 中生成一张真实 UTM Zone 49N (EPSG:32649，郑州附近) 3 波段 128x128 10米分辨率 GeoTIFF
+        let job_id = Uuid::new_v4();
+        let raw_staging = store.staging_path(job_id);
+        {
+            let driver = DriverManager::get_driver_by_name("GTiff").unwrap();
+            let mut ds = driver
+                .create_with_band_type::<u8, _>(&raw_staging, 128, 128, 3)
+                .unwrap();
+            // 郑州附近 UTM 49N 坐标: Easting ~ 750_000m, Northing ~ 3_850_000m, 10m GSD
+            ds.set_geo_transform(&[750_000.0, 10.0, 0.0, 3_850_000.0, 0.0, -10.0])
+                .unwrap();
+            let srs = SpatialRef::from_epsg(32649).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+
+            for b in 1..=3 {
+                let mut band = ds.rasterband(b).unwrap();
+                let pixels: Vec<u8> = (0..(128 * 128))
+                    .map(|idx| ((idx + b * 40) % 255) as u8)
+                    .collect();
+                let mut buf = Buffer::new((128, 128), pixels);
+                band.write((0, 0), (128, 128), &mut buf).unwrap();
+            }
+            ds.flush_cache().unwrap();
+        }
+
+        let (raw_href, raw_size, raw_sha) = store
+            .finalize_staging(job_id, None, "raw/2026/12/zhengzhou_utm.tif")
+            .await
+            .unwrap();
+
+        let bundle = prepare_local_raster_archive(
+            &store,
+            &raw_href,
+            raw_size,
+            &raw_sha,
+            "zhengzhou_utm.tif",
+            LocalRasterIngestOptions {
+                satellite_id: Some("S2A".into()),
+                constellation: Some("SENTINEL-2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            bundle.item.availability_status,
+            AvailabilityStatus::LocalArchive
+        );
+        assert!(bundle.item.has_quicklook);
+        // 10m UTM 像元实测 GSD 应非常接近 10.0m
+        assert!(
+            (bundle.item.gsd - 10.0).abs() < 0.2,
+            "unexpected measured GSD: {}",
+            bundle.item.gsd
+        );
+        // 转换后的 WGS84 经纬度应落在河南郑州附近 (约 113.7°E, 34.7°N)
+        assert!(bundle.item.bbox[0] > 113.0 && bundle.item.bbox[2] < 114.5);
+        assert!(bundle.item.bbox[1] > 34.0 && bundle.item.bbox[3] < 35.5);
+
+        assert_eq!(bundle.assets.len(), 3);
+        let cog_asset = bundle
+            .assets
+            .iter()
+            .find(|a| a.asset_key == "visual_cog")
+            .unwrap();
+        let rm = cog_asset.raster_meta.as_ref().unwrap();
+        assert_eq!((rm.width, rm.height, rm.bands), (128, 128, 3));
+
+        let ql_asset = bundle
+            .assets
+            .iter()
+            .find(|a| a.asset_key == "quicklook")
+            .unwrap();
+        let ql_bytes = store.read_all(&ql_asset.href).await.unwrap();
+        assert!(ql_bytes.starts_with(b"RIFF") && &ql_bytes[8..12] == b"WEBP");
     }
 }

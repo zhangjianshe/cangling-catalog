@@ -14,12 +14,16 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, patch, post},
+    routing::{get, post},
 };
 use catalog_core::{
-    CatalogError, CatalogSearchFilter, ImageryAsset, LeaseSigner, StorageBackendKind, hex_encode,
+    CatalogError, CatalogSearchFilter, ImageryAsset, IngestJob, IngestJobStatus, LeaseSigner,
+    StorageBackendKind, hex_encode,
 };
-use catalog_ingest::{IngestSceneMetadata, normalize_scene_to_item};
+use catalog_ingest::{
+    IngestSceneMetadata, LocalRasterIngestOptions, normalize_scene_to_item,
+    prepare_local_raster_archive,
+};
 use catalog_mcp::{
     DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
     handle_mcp_request,
@@ -27,7 +31,7 @@ use catalog_mcp::{
 use catalog_model::{ModelPatchQuery, export_daemon_raster_source, extract_model_patch};
 use catalog_storage::{CatalogRepository, PosixStorage};
 use catalog_tile::{CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, XyzTileCoord};
-use chrono::Utc;
+use chrono::{TimeZone as _, Utc};
 use clap::{Parser, Subcommand};
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -238,7 +242,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/ingest/sessions", post(create_upload_session))
         .route(
             "/api/v1/ingest/sessions/{job_id}",
-            patch(upload_session_chunk),
+            get(get_upload_session).patch(upload_session_chunk),
         )
         .route(
             "/api/v1/ingest/sessions/{job_id}/complete",
@@ -260,6 +264,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/satellites", get(list_satellites))
         .route("/api/v1/items/search", post(api_search_items))
         .route("/api/v1/items/{id}", get(api_get_item))
+        .route(
+            "/api/v1/items/{id}/quicklook.webp",
+            get(api_item_quicklook_webp),
+        )
         .route(
             "/api/v1/items/{id}/footprint.geojson",
             get(api_item_footprint_geojson),
@@ -442,6 +450,57 @@ async fn api_get_item(
     Ok(Json(json!({"item": item, "assets": assets})))
 }
 
+async fn api_item_quicklook_webp(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let ql_asset = assets
+        .iter()
+        .find(|a| {
+            a.asset_key == "quicklook" && a.storage_backend == StorageBackendKind::PosixShared
+        })
+        .ok_or_else(|| CatalogError::NotFound(format!("影像 {id} 暂无本地快视图资产")))?;
+
+    if let Some(ref sha) = ql_asset.checksum_sha256 {
+        let etag = format!("\"{sha}\"");
+        if let Some(inm) = headers
+            .get(header::IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            && inm.trim() == etag
+        {
+            return Ok(StatusCode::NOT_MODIFIED.into_response());
+        }
+    }
+
+    let bytes = state.storage.read_all(&ql_asset.href).await?;
+    let etag_val = ql_asset
+        .checksum_sha256
+        .clone()
+        .unwrap_or_else(|| hex_encode(&Sha256::digest(&bytes)));
+    let etag_hdr = format!("\"{etag_val}\"");
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, HeaderValue::from_static("image/webp")),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&etag_hdr)
+                    .unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 async fn api_item_footprint_geojson(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -536,7 +595,7 @@ async fn create_upload_session(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<CreateUploadRequest>,
-) -> Result<impl IntoResponse, ApiError> {
+) -> Result<Response, ApiError> {
     verify_machine_bearer(&headers, &state.auth_token)?;
     if req.file_name.trim().is_empty()
         || req.file_name.contains('/')
@@ -544,19 +603,60 @@ async fn create_upload_session(
     {
         return Err(CatalogError::InvalidInput("file_name 必须为单层合法文件名".into()).into());
     }
+
+    // 秒传去重：若已配置数据库且存在相同 SHA-256 的归档资产，直接返回既有影像 ID
+    if let (Some(repo), Some(sha)) = (state.repo.as_ref(), req.expected_sha256.as_deref())
+        && let Some(existing_item_id) = repo.find_item_by_asset_sha256(sha).await?
+    {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "deduplicated": true,
+                "item_id": existing_item_id
+            })),
+        )
+            .into_response());
+    }
+
     let job_id = Uuid::new_v4();
-    let expires_at = Utc::now().timestamp() + 3600;
+    let now = Utc::now();
+    let expires_at = now.timestamp() + 3600;
     let lease = state.lease_signer.issue(job_id, "upload", expires_at)?;
 
-    state.upload_sessions.write().await.insert(
-        job_id,
-        UploadSessionMem {
+    if let Some(ref repo) = state.repo {
+        let staging_path = state
+            .storage
+            .staging_path(job_id)
+            .to_string_lossy()
+            .into_owned();
+        let job = IngestJob {
+            job_id,
+            source_kind: "KEEPER_UPLOAD".into(),
+            source_ref: None,
             file_name: req.file_name,
-            expected_bytes: req.expected_bytes,
-            expected_sha256: req.expected_sha256,
+            expected_bytes: req.expected_bytes.map(|v| v as i64),
             received_bytes: 0,
-        },
-    );
+            expected_sha256: req.expected_sha256,
+            staging_path: Some(staging_path),
+            status: IngestJobStatus::Uploading,
+            target_item_id: None,
+            error_message: None,
+            lease_expires_at: Utc.timestamp_opt(expires_at, 0).single(),
+            created_at: now,
+            updated_at: now,
+        };
+        repo.create_ingest_job(&job).await?;
+    } else {
+        state.upload_sessions.write().await.insert(
+            job_id,
+            UploadSessionMem {
+                file_name: req.file_name,
+                expected_bytes: req.expected_bytes,
+                expected_sha256: req.expected_sha256,
+                received_bytes: 0,
+            },
+        );
+    }
 
     Ok((
         StatusCode::CREATED,
@@ -566,7 +666,32 @@ async fn create_upload_session(
             received_offset: 0,
             lease_expires_at: expires_at,
         }),
-    ))
+    )
+        .into_response())
+}
+
+async fn get_upload_session(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    if let Some(ref repo) = state.repo {
+        let job = repo
+            .get_ingest_job(job_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
+        return Ok(Json(json!(job)));
+    }
+    let guard = state.upload_sessions.read().await;
+    let sess = guard
+        .get(&job_id)
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
+    Ok(Json(json!({
+        "job_id": job_id,
+        "file_name": sess.file_name,
+        "expected_bytes": sess.expected_bytes,
+        "received_bytes": sess.received_bytes,
+        "status": "UPLOADING"
+    })))
 }
 
 async fn upload_session_chunk(
@@ -595,7 +720,10 @@ async fn upload_session_chunk(
         .write_staging_chunk(job_id, offset, &chunk)
         .await?;
 
-    if let Some(sess) = state.upload_sessions.write().await.get_mut(&job_id) {
+    if let Some(ref repo) = state.repo {
+        repo.update_ingest_job_offset(job_id, new_offset as i64)
+            .await?;
+    } else if let Some(sess) = state.upload_sessions.write().await.get_mut(&job_id) {
         sess.received_bytes = new_offset;
     }
 
@@ -610,7 +738,8 @@ async fn complete_upload_session(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
     headers: HeaderMap,
-) -> Result<impl IntoResponse, ApiError> {
+    body: Bytes,
+) -> Result<Response, ApiError> {
     let lease = headers
         .get("x-upload-lease")
         .and_then(|v| v.to_str().ok())
@@ -619,6 +748,108 @@ async fn complete_upload_session(
         .lease_signer
         .verify(lease, job_id, "upload", Utc::now().timestamp())?;
 
+    let opts: LocalRasterIngestOptions = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        LocalRasterIngestOptions::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| CatalogError::InvalidInput(format!("解析入库附加选项 JSON 失败: {e}")))?
+    };
+
+    if let Some(ref repo) = state.repo {
+        let job = repo
+            .get_ingest_job(job_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("上传会话不存在: {job_id}")))?;
+        if job.status != IngestJobStatus::Uploading {
+            return Err(CatalogError::Conflict(format!(
+                "任务当前状态为 {:?}，无法重复提交",
+                job.status
+            ))
+            .into());
+        }
+        if let Some(exp_len) = job.expected_bytes
+            && job.received_bytes != exp_len
+        {
+            return Err(CatalogError::InvalidInput(format!(
+                "上传总字节数不完整：期望 {exp_len}，实际已收 {}",
+                job.received_bytes
+            ))
+            .into());
+        }
+
+        repo.update_ingest_job_status(job_id, IngestJobStatus::Verifying, None, None)
+            .await?;
+
+        let date_prefix = Utc::now().format("%Y/%m");
+        let target_rel = format!("raw/{date_prefix}/{job_id}_{}", job.file_name);
+        let (raw_href, raw_size, raw_sha256) = match state
+            .storage
+            .finalize_staging(job_id, job.expected_sha256.as_deref(), &target_rel)
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = repo
+                    .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                    .await;
+                return Err(err.into());
+            }
+        };
+
+        repo.update_ingest_job_status(job_id, IngestJobStatus::Normalizing, None, None)
+            .await?;
+
+        let bundle = match prepare_local_raster_archive(
+            &state.storage,
+            &raw_href,
+            raw_size,
+            &raw_sha256,
+            &job.file_name,
+            opts,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = repo
+                    .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                    .await;
+                return Err(err.into());
+            }
+        };
+
+        let final_item_id = repo
+            .upsert_item_and_assets(&bundle.item, &bundle.assets)
+            .await?;
+        repo.update_ingest_job_status(
+            job_id,
+            IngestJobStatus::Completed,
+            Some(final_item_id),
+            None,
+        )
+        .await?;
+
+        let base = state.public_base_url.trim_end_matches('/');
+        return Ok((
+            StatusCode::CREATED,
+            Json(json!({
+                "jobId": job_id,
+                "status": "COMPLETED",
+                "itemId": final_item_id,
+                "stacId": bundle.item.stac_id,
+                "areaKm2": bundle.item.area_km2,
+                "gsdMeters": bundle.item.gsd,
+                "bbox": bundle.item.bbox,
+                "quicklookUrl": format!("{base}/api/v1/items/{final_item_id}/quicklook.webp"),
+                "rasterTileUrlTemplate": format!("{base}/tiles/raster/{final_item_id}/{{z}}/{{x}}/{{y}}.webp")
+            })),
+        )
+            .into_response());
+    }
+
+    // 无数据库降级模式（仅供离线分片协议单元测试验证）
     let sess = state
         .upload_sessions
         .write()
@@ -652,7 +883,8 @@ async fn complete_upload_session(
             "fileSizeBytes": size,
             "checksumSha256": sha256
         })),
-    ))
+    )
+        .into_response())
 }
 
 // ---------------- 自有动态瓦片与 MVT 景框服务 ----------------
@@ -685,11 +917,13 @@ async fn tile_raster_xyz(
     let raster_asset = select_primary_raster_asset(&assets)?;
     let raster_path = state.storage.resolve_href(&raster_asset.href)?;
 
-    let style_sig = format!(
-        "bands={}&stretch={}",
-        style.bands.unwrap_or_default(),
-        style.stretch.unwrap_or_default()
-    );
+    let bands_str = style.bands.as_deref().map(str::trim).unwrap_or_default();
+    let stretch_str = style.stretch.as_deref().map(str::trim).unwrap_or_default();
+    let style_sig = if bands_str.is_empty() && stretch_str.is_empty() {
+        "default".to_string()
+    } else {
+        format!("bands={bands_str}&stretch={stretch_str}")
+    };
     let bytes = state
         .tiles
         .get_or_render_xyz_tile(
@@ -830,16 +1064,16 @@ fn require_repo(state: &AppState) -> Result<&CatalogRepository, CatalogError> {
 }
 
 fn select_primary_raster_asset(assets: &[ImageryAsset]) -> Result<&ImageryAsset, CatalogError> {
-    assets
-        .iter()
-        .find(|a| {
-            a.storage_backend == StorageBackendKind::PosixShared
-                && matches!(
-                    a.asset_key.as_str(),
-                    "visual_cog" | "analytic_cog" | "raw_archive"
-                )
-        })
-        .ok_or_else(|| CatalogError::NotFound("该影像暂无已归档本地栅格资产".into()))
+    for preferred_key in ["visual_cog", "analytic_cog", "raw_archive"] {
+        if let Some(found) = assets.iter().find(|a| {
+            a.storage_backend == StorageBackendKind::PosixShared && a.asset_key == preferred_key
+        }) {
+            return Ok(found);
+        }
+    }
+    Err(CatalogError::NotFound(
+        "该影像暂无已归档本地栅格资产".into(),
+    ))
 }
 
 fn verify_machine_bearer(headers: &HeaderMap, expected_token: &str) -> Result<(), CatalogError> {

@@ -1,7 +1,7 @@
 use catalog_core::{
     AvailabilityStatus, CatalogError, CatalogSearchFilter, CatalogSearchHit, Constellation,
-    GeometryGranularity, ImageryAsset, ImageryItem, RasterMeta, Satellite, SensorType,
-    StorageBackendKind,
+    GeometryGranularity, ImageryAsset, ImageryItem, IngestJob, IngestJobStatus, RasterMeta,
+    Satellite, SensorType, StorageBackendKind,
 };
 use catalog_geo::NormalizedFootprint;
 use chrono::{DateTime, Utc};
@@ -329,11 +329,26 @@ impl CatalogRepository {
             .collect()
     }
 
-    /// 幂等写入物理影像与资产记录（若 `canonical_hash` 已存在则复用物理景 ID 并平滑升级资产状态）。
+    /// 幂等写入物理影像与单个资产记录。
     pub async fn upsert_item_and_asset(
         &self,
         item: &ImageryItem,
         asset: Option<&ImageryAsset>,
+    ) -> Result<Uuid, CatalogError> {
+        match asset {
+            Some(a) => {
+                self.upsert_item_and_assets(item, std::slice::from_ref(a))
+                    .await
+            }
+            None => self.upsert_item_and_assets(item, &[]).await,
+        }
+    }
+
+    /// 幂等写入物理影像与多个关联资产记录（例如同事务写入 `raw_archive`、`visual_cog` 与 `quicklook`）。
+    pub async fn upsert_item_and_assets(
+        &self,
+        item: &ImageryItem,
+        assets: &[ImageryAsset],
     ) -> Result<Uuid, CatalogError> {
         let mut tx = self
             .pool
@@ -355,16 +370,20 @@ impl CatalogRepository {
             };
 
         let (final_id, final_acq_time) = if let Some((eid, eacq)) = existing_id {
-            if item.availability_status == AvailabilityStatus::LocalArchive {
+            if item.availability_status == AvailabilityStatus::LocalArchive || item.has_quicklook {
                 sqlx::query(
                     "UPDATE imagery_items
-                     SET availability_status = 'LOCAL_ARCHIVE',
-                         has_quicklook = (has_quicklook OR $3),
+                     SET availability_status = CASE
+                             WHEN $3 = 'LOCAL_ARCHIVE' THEN 'LOCAL_ARCHIVE'
+                             ELSE availability_status
+                         END,
+                         has_quicklook = (has_quicklook OR $4),
                          updated_at = NOW()
                      WHERE id = $1 AND acquisition_time = $2",
                 )
                 .bind(eid)
                 .bind(eacq)
+                .bind(item.availability_status.as_db_str())
                 .bind(item.has_quicklook)
                 .execute(&mut *tx)
                 .await
@@ -422,7 +441,7 @@ impl CatalogRepository {
             (item.id, item.acquisition_time)
         };
 
-        if let Some(a) = asset {
+        for a in assets {
             let rm_json = a
                 .raster_meta
                 .as_ref()
@@ -465,6 +484,128 @@ impl CatalogRepository {
             .map_err(|e| CatalogError::Internal(format!("提交入库事务失败: {e}")))?;
 
         Ok(final_id)
+    }
+
+    /// 按 SHA-256 查询是否已存在相同物理文件的归档影像（支撑 Keeper 秒传去重）。
+    pub async fn find_item_by_asset_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<Uuid>, CatalogError> {
+        let normalized = sha256.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT item_id FROM imagery_assets WHERE LOWER(checksum_sha256) = $1 LIMIT 1",
+        )
+        .bind(normalized)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("按 SHA-256 查重失败: {e}")))
+    }
+
+    pub async fn create_ingest_job(&self, job: &IngestJob) -> Result<(), CatalogError> {
+        sqlx::query(
+            "INSERT INTO ingest_jobs (
+                job_id, source_kind, source_ref, file_name, expected_bytes,
+                received_bytes, expected_sha256, staging_path, status,
+                target_item_id, error_message, lease_expires_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+        )
+        .bind(job.job_id)
+        .bind(&job.source_kind)
+        .bind(&job.source_ref)
+        .bind(&job.file_name)
+        .bind(job.expected_bytes)
+        .bind(job.received_bytes)
+        .bind(&job.expected_sha256)
+        .bind(&job.staging_path)
+        .bind(job.status.as_db_str())
+        .bind(job.target_item_id)
+        .bind(&job.error_message)
+        .bind(job.lease_expires_at)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| CatalogError::Internal(format!("创建 ingest_jobs 记录失败: {e}")))
+    }
+
+    pub async fn get_ingest_job(&self, job_id: Uuid) -> Result<Option<IngestJob>, CatalogError> {
+        let row = sqlx::query(
+            "SELECT job_id, source_kind, source_ref, file_name, expected_bytes,
+                    received_bytes, expected_sha256, staging_path, status,
+                    target_item_id, error_message, lease_expires_at, created_at, updated_at
+             FROM ingest_jobs
+             WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询 ingest_jobs 失败: {e}")))?;
+
+        row.map(|r| {
+            let status_str: String = r.get("status");
+            Ok(IngestJob {
+                job_id: r.get("job_id"),
+                source_kind: r.get("source_kind"),
+                source_ref: r.get("source_ref"),
+                file_name: r.get("file_name"),
+                expected_bytes: r.get("expected_bytes"),
+                received_bytes: r.get("received_bytes"),
+                expected_sha256: r.get("expected_sha256"),
+                staging_path: r.get("staging_path"),
+                status: IngestJobStatus::parse_db(&status_str)?,
+                target_item_id: r.get("target_item_id"),
+                error_message: r.get("error_message"),
+                lease_expires_at: r.get("lease_expires_at"),
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn update_ingest_job_offset(
+        &self,
+        job_id: Uuid,
+        received_bytes: i64,
+    ) -> Result<(), CatalogError> {
+        sqlx::query(
+            "UPDATE ingest_jobs
+             SET received_bytes = $2, updated_at = NOW()
+             WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .bind(received_bytes)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| CatalogError::Internal(format!("更新入库分片偏移失败: {e}")))
+    }
+
+    pub async fn update_ingest_job_status(
+        &self,
+        job_id: Uuid,
+        status: IngestJobStatus,
+        target_item_id: Option<Uuid>,
+        error_message: Option<&str>,
+    ) -> Result<(), CatalogError> {
+        sqlx::query(
+            "UPDATE ingest_jobs
+             SET status = $2,
+                 target_item_id = COALESCE($3, target_item_id),
+                 error_message = $4,
+                 updated_at = NOW()
+             WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .bind(status.as_db_str())
+        .bind(target_item_id)
+        .bind(error_message)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| CatalogError::Internal(format!("更新入库任务状态失败: {e}")))
     }
 
     /// PostGIS 直出景框覆盖网 MVT 矢量瓦片（支撑百万级景边界实时预览）。

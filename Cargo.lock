@@ -407,7 +407,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 [[package]]
 name = "cangling-gdal-core"
 version = "0.1.0"
-source = "git+ssh://git@github.com/zhangjianshe/cangling-gdal.git?rev=d5db6c0718970a5d3a90e0f5c62eff12b5051903#d5db6c0718970a5d3a90e0f5c62eff12b5051903"
+source = "git+ssh://git@github.com/zhangjianshe/cangling-gdal.git?rev=9b368216580234f1848b91d0b81ddfb3053f0233#9b368216580234f1848b91d0b81ddfb3053f0233"
 dependencies = [
  "gdal",
  "gdal-sys",
@@ -424,7 +424,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-core"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -438,7 +438,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-geo"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "catalog-core",
  "serde",
@@ -447,22 +447,25 @@ dependencies = [
 
 [[package]]
 name = "catalog-ingest"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "cangling-gdal-core",
  "catalog-core",
  "catalog-geo",
+ "catalog-storage",
  "catalog-tile",
  "chrono",
+ "gdal",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
 ]
 
 [[package]]
 name = "catalog-mcp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "catalog-core",
  "catalog-storage",
@@ -475,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-model"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "catalog-core",
  "catalog-storage",
@@ -486,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-server"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -516,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-storage"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "catalog-core",
  "catalog-geo",
@@ -533,13 +536,12 @@ dependencies = [
 
 [[package]]
 name = "catalog-tile"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "base64 0.22.1",
  "cangling-gdal-core",
  "catalog-core",
  "catalog-geo",
- "image",
  "reqwest",
  "serde",
  "serde_json",
