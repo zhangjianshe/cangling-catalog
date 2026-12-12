@@ -17,6 +17,7 @@ logs/
 tmp/
 temp/
 data/
+test/runtime-data/
 
 # Python
 __pycache__/

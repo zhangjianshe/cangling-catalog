@@ -37,16 +37,38 @@
 
 ---
 
-## 仓库目录规划
+## 仓库目录结构
 
 ```text
 cangling-catalog/
-├── Cargo.toml              # (规划中) Rust Workspace 根配置
+├── Cargo.toml              # Rust Workspace 根配置 (Edition 2024, unsafe_code = "deny")
 ├── design/                 # 架构设计、数据模型规范、生态契约与讨论记录 (talks.md)
-├── migrations/             # (规划中) 数据库版本化迁移脚本 (PostgreSQL + PostGIS)
-├── crates/                 # (规划中) 核心领域、空间清洗、存储、自有瓦片、入库、MCP、模型供数与主服务
+├── migrations/             # PostgreSQL 17 + PostGIS 版本化迁移与全球星座字典初始化脚本
+├── crates/
+│   ├── catalog-core/       # 核心领域模型、STAC 1.0+ 契约、物理景指纹与 HMAC 传输租约
+│   ├── catalog-geo/        # 空间红线引擎（WGS84 校验、±180°反子午线切分、椭球等积面积、XYZ 换算）
+│   ├── catalog-storage/    # PostGIS 时空检索与 MVT 仓储层 + 防路径穿越 POSIX 分片存储层
+│   ├── catalog-tile/       # 基于 cangling-gdal-core (/vsimem) 自有栅格瓦片引擎 + cangling-tile 缓存协同
+│   ├── catalog-ingest/     # 本地影像 GDAL 探查、快视图提取与元数据清洗流水线
+│   ├── catalog-mcp/        # 无状态 Streamable HTTP MCP 服务 (兼容 2025-06-18 / Cangling Keeper)
+│   ├── catalog-model/      # 在线训练 Patch 切片采样与 cangling-daemon RasterSource 对接
+│   └── catalog-server/     # Axum 0.8 主服务二进制（含 rust-embed 内置管理控制台 WebUI）
+├── test/                   # 本地隔离集成测试环境 (Docker Compose: PostGIS 17 + Tile + Broker & 冒烟脚本)
 ├── AGENTS.md               # AI 智能体与开发者协作工程契约
 ├── README.md               # 项目总览说明
 ├── VERSION                 # 当前语义化版本号 (SemVer)
-└── release.sh              # 一键修订版本号、打标签并发布至远端脚本
+└── release.sh              # 同步递增版本号、执行测试预检、打标签并发布至远端脚本
+```
+
+## 快速构建与启动
+
+```bash
+# 1. 编译并运行全量单元与协议集成测试
+cargo test --workspace
+
+# 2. 启动服务（连接 PostGIS 自动执行建表与星座字典迁移，默认监听 0.0.0.0:7605）
+DATABASE_URL="postgres://postgres:password@127.0.0.1:5432/cangling_catalog" \
+CATALOG_DATA_DIR="./data" \
+CATALOG_AUTH_TOKEN="change-me" \
+cargo run -p catalog-server
 ```

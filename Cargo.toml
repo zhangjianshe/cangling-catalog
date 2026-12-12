@@ -1,0 +1,70 @@
+[workspace]
+members = [
+    "crates/catalog-core",
+    "crates/catalog-geo",
+    "crates/catalog-storage",
+    "crates/catalog-tile",
+    "crates/catalog-ingest",
+    "crates/catalog-mcp",
+    "crates/catalog-model",
+    "crates/catalog-server",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.2"
+edition = "2024"
+rust-version = "1.88"
+license = "Apache-2.0"
+authors = ["satway"]
+
+[workspace.dependencies]
+# Internal workspace crates
+catalog-core = { path = "crates/catalog-core" }
+catalog-geo = { path = "crates/catalog-geo" }
+catalog-storage = { path = "crates/catalog-storage" }
+catalog-tile = { path = "crates/catalog-tile" }
+catalog-ingest = { path = "crates/catalog-ingest" }
+catalog-mcp = { path = "crates/catalog-mcp" }
+catalog-model = { path = "crates/catalog-model" }
+
+# Cangling shared GDAL capability layer (Git dependency)
+cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.git", rev = "d5db6c0718970a5d3a90e0f5c62eff12b5051903" }
+
+# Async runtime & HTTP / Web
+anyhow = "1"
+argon2 = { version = "0.5", features = ["std"] }
+axum = { version = "0.8", features = ["macros", "multipart"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["clock", "serde", "std"] }
+clap = { version = "4.5", features = ["derive", "env"] }
+futures-util = "0.3"
+hmac = "0.12"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+mime_guess = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rust-embed = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "migrate", "macros", "chrono", "uuid", "json"] }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "limit", "request-id", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["serde", "v4"] }
+
+# Test helpers
+tempfile = "3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

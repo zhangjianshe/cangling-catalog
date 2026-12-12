@@ -1,0 +1,517 @@
+use std::collections::BTreeMap;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use uuid::Uuid;
+
+type HmacSha256 = Hmac<Sha256>;
+
+#[derive(Debug, Error)]
+pub enum CatalogError {
+    #[error("参数校验失败: {0}")]
+    InvalidInput(String),
+    #[error("资源不存在: {0}")]
+    NotFound(String),
+    #[error("资源状态冲突: {0}")]
+    Conflict(String),
+    #[error("鉴权失败或租约已失效: {0}")]
+    Unauthorized(String),
+    #[error("存储或内部服务异常: {0}")]
+    Internal(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SensorType {
+    Optical,
+    Sar,
+    Hyperspectral,
+    Video,
+    Thermal,
+}
+
+impl SensorType {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Optical => "OPTICAL",
+            Self::Sar => "SAR",
+            Self::Hyperspectral => "HYPERSPECTRAL",
+            Self::Video => "VIDEO",
+            Self::Thermal => "THERMAL",
+        }
+    }
+
+    pub fn parse_db(value: &str) -> Result<Self, CatalogError> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "OPTICAL" => Ok(Self::Optical),
+            "SAR" => Ok(Self::Sar),
+            "HYPERSPECTRAL" => Ok(Self::Hyperspectral),
+            "VIDEO" => Ok(Self::Video),
+            "THERMAL" => Ok(Self::Thermal),
+            other => Err(CatalogError::InvalidInput(format!(
+                "不支持的传感器类型: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum GeometryGranularity {
+    Scene,
+    Strip,
+    Tile,
+}
+
+impl GeometryGranularity {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::Scene => "SCENE",
+            Self::Strip => "STRIP",
+            Self::Tile => "TILE",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AvailabilityStatus {
+    LocalArchive,
+    RemoteCatalog,
+    OfflineTape,
+}
+
+impl AvailabilityStatus {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::LocalArchive => "LOCAL_ARCHIVE",
+            Self::RemoteCatalog => "REMOTE_CATALOG",
+            Self::OfflineTape => "OFFLINE_TAPE",
+        }
+    }
+
+    pub fn parse_db(value: &str) -> Result<Self, CatalogError> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "LOCAL_ARCHIVE" => Ok(Self::LocalArchive),
+            "REMOTE_CATALOG" => Ok(Self::RemoteCatalog),
+            "OFFLINE_TAPE" => Ok(Self::OfflineTape),
+            other => Err(CatalogError::InvalidInput(format!(
+                "不支持的可用状态: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum StorageBackendKind {
+    PosixShared,
+    S3Internal,
+    VendorProxy,
+    OssPublic,
+}
+
+impl StorageBackendKind {
+    pub fn as_db_str(self) -> &'static str {
+        match self {
+            Self::PosixShared => "POSIX_SHARED",
+            Self::S3Internal => "S3_INTERNAL",
+            Self::VendorProxy => "VENDOR_PROXY",
+            Self::OssPublic => "OSS_PUBLIC",
+        }
+    }
+}
+
+/// 缓存由 cangling-gdal-core 实测的栅格几何参数，严禁猜测像素尺寸或 CRS。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RasterMeta {
+    pub width: u32,
+    pub height: u32,
+    pub bands: u32,
+    pub crs: String,
+    pub geotransform: [f64; 6],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Constellation {
+    pub code: String,
+    pub name: String,
+    pub operator: String,
+    pub is_commercial: bool,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Satellite {
+    pub satellite_id: String,
+    pub constellation: String,
+    pub norad_id: Option<i32>,
+    pub sensor_type: SensorType,
+    pub native_gsd_m: Option<f64>,
+    pub swath_width_km: Option<f64>,
+    pub bands_spec: Value,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageryItem {
+    pub id: Uuid,
+    pub stac_id: String,
+    pub canonical_hash: Option<String>,
+    pub satellite_id: String,
+    pub constellation: String,
+    pub sensor_type: SensorType,
+    pub parent_strip_id: Option<String>,
+    pub geometry_granularity: GeometryGranularity,
+    pub product_level: Option<String>,
+    pub acquisition_time: DateTime<Utc>,
+    pub start_datetime: Option<DateTime<Utc>>,
+    pub end_datetime: Option<DateTime<Utc>>,
+    /// GeoJSON MultiPolygon 对象（EPSG:4326，坐标顺序 [lon, lat]）
+    pub footprint_geojson: Value,
+    /// [min_lon, min_lat, max_lon, max_lat]
+    pub bbox: [f64; 4],
+    pub area_km2: f64,
+    pub gsd: f64,
+    pub cloud_cover: Option<f64>,
+    pub off_nadir: Option<f64>,
+    pub sun_elevation: Option<f64>,
+    pub incidence_angle: Option<f64>,
+    pub properties: Value,
+    pub availability_status: AvailabilityStatus,
+    pub has_quicklook: bool,
+    pub is_visible: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageryAsset {
+    pub asset_id: Uuid,
+    pub item_id: Uuid,
+    pub item_acq_time: DateTime<Utc>,
+    pub asset_key: String,
+    pub asset_role: String,
+    pub storage_backend: StorageBackendKind,
+    pub href: String,
+    pub mime_type: String,
+    pub file_size_bytes: Option<i64>,
+    pub checksum_sha256: Option<String>,
+    pub raster_meta: Option<RasterMeta>,
+    pub extra_metadata: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImageryOffering {
+    pub offering_id: Uuid,
+    pub item_id: Uuid,
+    pub vendor_code: String,
+    pub vendor_scene_id: String,
+    pub min_order_area_km2: Option<f64>,
+    pub min_order_width_km: Option<f64>,
+    pub unit_price_per_km2: Option<f64>,
+    pub currency: String,
+    pub delivery_sla_hours: Option<i32>,
+    pub is_orderable: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogSearchFilter {
+    /// [west, south, east, north] in EPSG:4326
+    pub bbox: Option<[f64; 4]>,
+    /// GeoJSON Polygon or MultiPolygon in EPSG:4326
+    pub intersects: Option<Value>,
+    pub start_datetime: Option<DateTime<Utc>>,
+    pub end_datetime: Option<DateTime<Utc>>,
+    pub sensor_type: Option<SensorType>,
+    pub constellation: Option<String>,
+    pub satellite_id: Option<String>,
+    pub max_gsd: Option<f64>,
+    pub max_cloud_cover: Option<f64>,
+    pub availability_status: Option<AvailabilityStatus>,
+    pub limit: Option<u32>,
+}
+
+impl CatalogSearchFilter {
+    pub fn clamped_limit(&self) -> u32 {
+        self.limit.unwrap_or(25).clamp(1, 100)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogSearchHit {
+    pub item: ImageryItem,
+    pub overlap_area_km2: Option<f64>,
+    pub aoi_coverage_pct: Option<f64>,
+}
+
+/// STAC 1.0.0 标准条目表达
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StacItem {
+    pub stac_version: &'static str,
+    pub stac_extensions: Vec<String>,
+    #[serde(rename = "type")]
+    pub feature_type: &'static str,
+    pub id: String,
+    pub collection: String,
+    pub geometry: Value,
+    pub bbox: [f64; 4],
+    pub properties: Value,
+    pub links: Vec<StacLink>,
+    pub assets: BTreeMap<String, StacAsset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StacLink {
+    pub rel: String,
+    pub href: String,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub media_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StacAsset {
+    pub href: String,
+    #[serde(rename = "type")]
+    pub media_type: String,
+    pub roles: Vec<String>,
+    #[serde(rename = "file:size", skip_serializing_if = "Option::is_none")]
+    pub file_size: Option<i64>,
+    #[serde(rename = "file:checksum", skip_serializing_if = "Option::is_none")]
+    pub checksum: Option<String>,
+}
+
+impl ImageryItem {
+    pub fn to_stac_item(&self, public_base_url: &str, assets: &[ImageryAsset]) -> StacItem {
+        let base = public_base_url.trim_end_matches('/');
+        let mut props = match &self.properties {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        props.insert(
+            "datetime".into(),
+            Value::String(self.acquisition_time.to_rfc3339()),
+        );
+        if let Some(start) = self.start_datetime {
+            props.insert("start_datetime".into(), Value::String(start.to_rfc3339()));
+        }
+        if let Some(end) = self.end_datetime {
+            props.insert("end_datetime".into(), Value::String(end.to_rfc3339()));
+        }
+        props.insert("platform".into(), Value::String(self.satellite_id.clone()));
+        props.insert(
+            "constellation".into(),
+            Value::String(self.constellation.to_ascii_lowercase()),
+        );
+        props.insert("gsd".into(), json!(self.gsd));
+        if let Some(cc) = self.cloud_cover {
+            props.insert("eo:cloud_cover".into(), json!(cc));
+        }
+        if let Some(off_nadir) = self.off_nadir {
+            props.insert("view:off_nadir".into(), json!(off_nadir));
+        }
+        if let Some(sun_el) = self.sun_elevation {
+            props.insert("view:sun_elevation".into(), json!(sun_el));
+        }
+        if let Some(inc) = self.incidence_angle {
+            props.insert("view:incidence_angle".into(), json!(inc));
+        }
+        props.insert(
+            "cangling:item_uuid".into(),
+            Value::String(self.id.to_string()),
+        );
+        props.insert("cangling:area_km2".into(), json!(self.area_km2));
+        props.insert(
+            "cangling:availability_status".into(),
+            Value::String(self.availability_status.as_db_str().into()),
+        );
+
+        let mut extensions =
+            vec!["https://stac-extensions.github.io/view/v1.0.0/schema.json".to_string()];
+        if self.sensor_type == SensorType::Optical {
+            extensions.push("https://stac-extensions.github.io/eo/v1.1.0/schema.json".to_string());
+        } else if self.sensor_type == SensorType::Sar {
+            extensions.push("https://stac-extensions.github.io/sar/v1.0.0/schema.json".to_string());
+        }
+
+        let mut stac_assets = BTreeMap::new();
+        for asset in assets {
+            stac_assets.insert(
+                asset.asset_key.clone(),
+                StacAsset {
+                    href: asset.href.clone(),
+                    media_type: asset.mime_type.clone(),
+                    roles: vec![asset.asset_role.clone()],
+                    file_size: asset.file_size_bytes,
+                    checksum: asset.checksum_sha256.clone(),
+                },
+            );
+        }
+
+        let links = vec![
+            StacLink {
+                rel: "self".into(),
+                href: format!(
+                    "{base}/stac/v1/collections/{}/items/{}",
+                    self.constellation, self.stac_id
+                ),
+                media_type: Some("application/geo+json".into()),
+            },
+            StacLink {
+                rel: "collection".into(),
+                href: format!("{base}/stac/v1/collections/{}", self.constellation),
+                media_type: Some("application/json".into()),
+            },
+        ];
+
+        StacItem {
+            stac_version: "1.0.0",
+            stac_extensions: extensions,
+            feature_type: "Feature",
+            id: self.stac_id.clone(),
+            collection: self.constellation.clone(),
+            geometry: self.footprint_geojson.clone(),
+            bbox: self.bbox,
+            properties: Value::Object(props),
+            links,
+            assets: stac_assets,
+        }
+    }
+}
+
+/// 计算物理成像事件跨渠道去重指纹（卫星标识 + 秒级 UTC 时间 + 0.01 度中心点量化格网）。
+pub fn compute_canonical_hash(
+    satellite_id: &str,
+    acquisition_time: DateTime<Utc>,
+    center_lon: f64,
+    center_lat: f64,
+) -> String {
+    let lon_bucket = (center_lon * 100.0).round() as i64;
+    let lat_bucket = (center_lat * 100.0).round() as i64;
+    let payload = format!(
+        "cangling:scene:v1:{}:{}:{}:{}",
+        satellite_id.trim().to_ascii_uppercase(),
+        acquisition_time.timestamp(),
+        lon_bucket,
+        lat_bucket
+    );
+    let digest = Sha256::digest(payload.as_bytes());
+    hex_encode(&digest)
+}
+
+/// 面向 cangling-keeper 大文件断点续传与导出的短期 HMAC-SHA256 租约签名器。
+#[derive(Clone)]
+pub struct LeaseSigner {
+    secret: Vec<u8>,
+}
+
+impl LeaseSigner {
+    pub fn new(secret: impl AsRef<[u8]>) -> Self {
+        Self {
+            secret: secret.as_ref().to_vec(),
+        }
+    }
+
+    pub fn issue(
+        &self,
+        job_id: Uuid,
+        scope: &str,
+        expires_at_unix: i64,
+    ) -> Result<String, CatalogError> {
+        let payload = format!("{job_id}:{scope}:{expires_at_unix}");
+        let mut mac = HmacSha256::new_from_slice(&self.secret)
+            .map_err(|err| CatalogError::Internal(format!("HMAC 密钥初始化失败: {err}")))?;
+        mac.update(payload.as_bytes());
+        let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+        Ok(format!(
+            "{}.{}",
+            URL_SAFE_NO_PAD.encode(payload.as_bytes()),
+            sig
+        ))
+    }
+
+    pub fn verify(
+        &self,
+        token: &str,
+        expected_job_id: Uuid,
+        expected_scope: &str,
+        now_unix: i64,
+    ) -> Result<(), CatalogError> {
+        let (encoded_payload, encoded_sig) = token
+            .split_once('.')
+            .ok_or_else(|| CatalogError::Unauthorized("租约令牌格式非法".into()))?;
+        let payload_bytes = URL_SAFE_NO_PAD
+            .decode(encoded_payload)
+            .map_err(|_| CatalogError::Unauthorized("租约负载解码失败".into()))?;
+        let sig_bytes = URL_SAFE_NO_PAD
+            .decode(encoded_sig)
+            .map_err(|_| CatalogError::Unauthorized("租约签名解码失败".into()))?;
+
+        let mut mac = HmacSha256::new_from_slice(&self.secret)
+            .map_err(|err| CatalogError::Internal(format!("HMAC 密钥初始化失败: {err}")))?;
+        mac.update(&payload_bytes);
+        mac.verify_slice(&sig_bytes)
+            .map_err(|_| CatalogError::Unauthorized("租约签名校验不匹配".into()))?;
+
+        let payload_str = std::str::from_utf8(&payload_bytes)
+            .map_err(|_| CatalogError::Unauthorized("租约编码非法".into()))?;
+        let mut parts = payload_str.splitn(3, ':');
+        let job_str = parts.next().unwrap_or_default();
+        let scope = parts.next().unwrap_or_default();
+        let exp_str = parts.next().unwrap_or_default();
+
+        let job_id = Uuid::parse_str(job_str)
+            .map_err(|_| CatalogError::Unauthorized("租约任务 ID 非法".into()))?;
+        let expires_at: i64 = exp_str
+            .parse()
+            .map_err(|_| CatalogError::Unauthorized("租约过期时间戳非法".into()))?;
+
+        if job_id != expected_job_id || scope != expected_scope {
+            return Err(CatalogError::Unauthorized("租约任务或权限域不匹配".into()));
+        }
+        if now_unix > expires_at {
+            return Err(CatalogError::Unauthorized("传输租约已过期".into()));
+        }
+        Ok(())
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    #[test]
+    fn canonical_hash_is_deterministic_across_channels() {
+        let ts = Utc.with_ymd_and_hms(2026, 5, 18, 3, 25, 10).unwrap();
+        let h1 = compute_canonical_hash("wv03", ts, 116.3912, 39.9071);
+        let h2 = compute_canonical_hash("WV03", ts, 116.3928, 39.9064);
+        assert_eq!(h1, h2);
+    }
+
+    #[test]
+    fn lease_signer_validates_scope_and_expiry() {
+        let signer = LeaseSigner::new("test-secret-key");
+        let job_id = Uuid::new_v4();
+        let token = signer.issue(job_id, "upload", 2_000).unwrap();
+
+        assert!(signer.verify(&token, job_id, "upload", 1_500).is_ok());
+        assert!(signer.verify(&token, job_id, "export", 1_500).is_err());
+        assert!(signer.verify(&token, job_id, "upload", 2_001).is_err());
+    }
+}

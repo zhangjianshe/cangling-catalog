@@ -15,7 +15,8 @@ usage() {
 用法: ./release.sh [patch|minor|major] [-m "发布说明" | "发布说明"]
 
 功能:
-  每次执行自动递增版本号（默认递增修订号 patch），提交当前变更、打 Git Tag 并推送到远端仓库。
+  每次执行自动递增版本号（默认递增修订号 patch），同步更新 VERSION 与 Cargo.toml，
+  执行 Rust 编译与测试预检，提交当前变更、打 Git Tag 并推送到远端仓库。
 
 参数:
   patch          递增修订版本号 x.y.Z (默认)
@@ -26,8 +27,8 @@ usage() {
 
 示例:
   ./release.sh
-  ./release.sh "更新元数据表结构文档"
-  ./release.sh minor -m "新增多源 Connector 规范"
+  ./release.sh "初始化 Phase 1 工程骨架"
+  ./release.sh minor -m "新增多源 Connector 采集模块"
 EOF
 }
 
@@ -77,17 +78,14 @@ if ! git remote get-url "$REMOTE" >/dev/null 2>&1; then
   exit 1
 fi
 
-# 读取当前版本号（优先读取 VERSION 文件，否则尝试从最近 tag 初始化）
+# 读取当前版本号
 if [[ -f "$VERSION_FILE" ]]; then
   CURRENT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
   CURRENT_VERSION="${CURRENT_VERSION#v}"
+elif [[ -f "Cargo.toml" ]]; then
+  CURRENT_VERSION="$(sed -n 's/^version = "\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"/\1/p' Cargo.toml | head -n 1)"
 else
-  LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
-  if [[ -n "$LATEST_TAG" ]]; then
-    CURRENT_VERSION="${LATEST_TAG#v}"
-  else
-    CURRENT_VERSION="0.1.0"
-  fi
+  CURRENT_VERSION="0.1.0"
 fi
 
 if [[ ! "$CURRENT_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
@@ -123,10 +121,16 @@ if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
 fi
 
 echo "==> 当前版本: v${CURRENT_VERSION}"
-echo "==> 发布版本: ${TAG_NAME} (分支: ${BRANCH} -> 远端: ${REMOTE})"
+echo "==> 目标版本: ${TAG_NAME} (分支: ${BRANCH} -> 远端: ${REMOTE})"
 
-# 写入新版本号
+# 同步写入 VERSION 与 Cargo.toml [workspace.package] version
 printf '%s\n' "$NEW_VERSION" > "$VERSION_FILE"
+if [[ -f "Cargo.toml" ]]; then
+  sed -i "0,/^version = \"[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\"/s//version = \"${NEW_VERSION}\"/" Cargo.toml
+  echo "==> 执行 Cargo 编译与单元测试预检..."
+  cargo check --workspace
+  cargo test --workspace --locked
+fi
 
 # 暂存变更并生成发布提交
 git add -A
@@ -143,7 +147,6 @@ git commit -m "$COMMIT_MSG"
 git tag -a "$TAG_NAME" -m "$COMMIT_MSG"
 
 echo "==> 正在推送到远端 ${REMOTE}..."
-git push "$REMOTE" "$BRANCH"
-git push "$REMOTE" "$TAG_NAME"
+git push "$REMOTE" "$BRANCH" "$TAG_NAME"
 
 echo "==> 发布完成: ${TAG_NAME}"

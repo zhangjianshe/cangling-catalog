@@ -1,0 +1,63 @@
+name: cangling-catalog-test
+
+services:
+  postgis:
+    image: ${POSTGIS_IMAGE:-hub.cangling.cn/cangling/postgis:17}
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cangling_catalog_test}
+      POSTGRES_USER: ${POSTGRES_USER:-cangling}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cangling_test_pwd}
+      TZ: UTC
+    ports:
+      - "127.0.0.1:${TEST_PG_PORT:-15432}:5432"
+    volumes:
+      - catalog_test_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U ${POSTGRES_USER:-cangling} -d ${POSTGRES_DB:-cangling_catalog_test}",
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  cangling-tile:
+    image: ${TILE_IMAGE:-hub.cangling.cn/cangling/cangling-tile:latest}
+    restart: unless-stopped
+    environment:
+      CANGLING_TILE_ADDR: 0.0.0.0:7601
+      CANGLING_TILE_AUTH_TOKEN: ${CANGLING_TILE_AUTH_TOKEN:-catalog-test-tile-token}
+      CANGLING_TILE_ADMIN_PASSWORD: ${CANGLING_TILE_ADMIN_PASSWORD:-CanglingTest2026!}
+    ports:
+      - "127.0.0.1:${TEST_TILE_PORT:-17601}:7601"
+    volumes:
+      - catalog_test_tiledata:/app/tiledata
+      - catalog_test_tileconfig:/app/config
+    healthcheck:
+      test: ["CMD", "cangling-tile", "healthcheck"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  cangling-broker:
+    image: ${BROKER_IMAGE:-hub.cangling.cn/cangling/cangling-broker:latest}
+    restart: unless-stopped
+    environment:
+      CL_BROKER_PORT: "7500"
+      CL_BROKER_WEBPORT: "7501"
+      CL_BROKER_AUTH_TOKEN: ${CL_BROKER_AUTH_TOKEN:-catalog-test-broker-token}
+      CL_BROKER_ADMIN_PASSWORD: ${CL_BROKER_ADMIN_PASSWORD:-CanglingTest2026!}
+      CL_BROKER_DATA: /data
+    ports:
+      - "127.0.0.1:${TEST_BROKER_GRPC_PORT:-17500}:7500"
+      - "127.0.0.1:${TEST_BROKER_WEB_PORT:-17501}:7501"
+    volumes:
+      - catalog_test_brokerdata:/data
+
+volumes:
+  catalog_test_pgdata:
+  catalog_test_tiledata:
+  catalog_test_tileconfig:
+  catalog_test_brokerdata:

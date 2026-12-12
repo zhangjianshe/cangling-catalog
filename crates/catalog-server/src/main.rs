@@ -1,0 +1,1073 @@
+use std::{
+    collections::HashMap,
+    io::{Read as _, Write as _},
+    net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
+
+use anyhow::{Result, bail};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::{get, patch, post},
+};
+use catalog_core::{
+    CatalogError, CatalogSearchFilter, ImageryAsset, LeaseSigner, StorageBackendKind, hex_encode,
+};
+use catalog_ingest::{IngestSceneMetadata, normalize_scene_to_item};
+use catalog_mcp::{
+    DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
+    handle_mcp_request,
+};
+use catalog_model::{ModelPatchQuery, export_daemon_raster_source, extract_model_patch};
+use catalog_storage::{CatalogRepository, PosixStorage};
+use catalog_tile::{CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, XyzTileCoord};
+use chrono::Utc;
+use clap::{Parser, Subcommand};
+use rust_embed::Embed;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::RwLock;
+use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
+use tracing_subscriber::EnvFilter;
+use uuid::Uuid;
+
+#[derive(Embed)]
+#[folder = "web/"]
+struct EmbeddedWebAssets;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "cangling-catalog",
+    version,
+    about = "苍灵全局空间数据管理与编目中心"
+)]
+struct Cli {
+    /// HTTP 服务监听地址
+    #[arg(long, env = "CATALOG_LISTEN_ADDR", default_value = "0.0.0.0:7605")]
+    addr: SocketAddr,
+
+    /// PostgreSQL + PostGIS 数据库连接串（未设置时仅以无库降级模式启动协议与静态自检）
+    #[arg(long, env = "DATABASE_URL")]
+    database_url: Option<String>,
+
+    /// 数据库连接池上限
+    #[arg(long, env = "CATALOG_DB_MAX_CONNECTIONS", default_value_t = 16)]
+    db_max_connections: u32,
+
+    /// 启动时跳过自动执行 migrations/
+    #[arg(long, env = "CATALOG_SKIP_MIGRATE", default_value_t = false)]
+    skip_migrate: bool,
+
+    /// 本地 / NFS / Samba 共享物理存储根目录
+    #[arg(long, env = "CATALOG_DATA_DIR", default_value = "./data")]
+    data_dir: PathBuf,
+
+    /// 对外公开根 URL（用于构造 STAC links 与 MCP 资源绝对 URL，不信任请求 Host 头）
+    #[arg(long, env = "CATALOG_PUBLIC_BASE_URL")]
+    public_base_url: Option<String>,
+
+    /// 机器写入与入库管理 Bearer Token
+    #[arg(long, env = "CATALOG_AUTH_TOKEN", default_value = "")]
+    auth_token: String,
+
+    /// HMAC 传输租约签名密钥（面向 cangling-keeper 分片上传/导出）
+    #[arg(
+        long,
+        env = "CATALOG_LEASE_SECRET",
+        default_value = "cangling-catalog-dev-lease-secret"
+    )]
+    lease_secret: String,
+
+    /// 允许调用 POST /mcp 的浏览器 Origin 白名单（逗号分隔；默认空即拒绝所有浏览器跨域 Origin）
+    #[arg(long, env = "CATALOG_MCP_ALLOWED_ORIGINS", default_value = "")]
+    mcp_allowed_origins: String,
+
+    /// 可选：对接 cangling-tile 作为持久化瓦片缓存的服务地址（如 http://127.0.0.1:7601）
+    #[arg(long, env = "CANGLING_TILE_URL")]
+    cangling_tile_url: Option<String>,
+
+    /// 可选：写入 cangling-tile 所需的 Bearer Token
+    #[arg(long, env = "CANGLING_TILE_AUTH_TOKEN")]
+    cangling_tile_auth_token: Option<String>,
+
+    /// cangling-tile 中用于本编目预览缓存的数据库名
+    #[arg(long, env = "CANGLING_TILE_DATABASE", default_value = "catalog")]
+    cangling_tile_database: String,
+
+    #[command(subcommand)]
+    command: Option<Commands>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// 容器探针健康检查
+    Healthcheck,
+}
+
+#[derive(Debug, Clone)]
+struct UploadSessionMem {
+    file_name: String,
+    expected_bytes: Option<u64>,
+    expected_sha256: Option<String>,
+    received_bytes: u64,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub repo: Option<CatalogRepository>,
+    pub storage: PosixStorage,
+    pub tiles: CatalogTileService,
+    pub mcp_cfg: McpConfig,
+    pub public_base_url: String,
+    pub auth_token: Arc<str>,
+    pub lease_signer: LeaseSigner,
+    upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if matches!(cli.command, Some(Commands::Healthcheck)) {
+        return run_healthcheck(cli.addr);
+    }
+
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "catalog_server=info,catalog_tile=info,tower_http=info".into());
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::new(filter))
+        .init();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async_main(cli))
+}
+
+async fn async_main(cli: Cli) -> Result<()> {
+    let storage = PosixStorage::init(&cli.data_dir)
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    let repo = if let Some(db_url) = cli.database_url.as_ref().filter(|s| !s.trim().is_empty()) {
+        let r = CatalogRepository::connect(db_url, cli.db_max_connections)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if !cli.skip_migrate {
+            r.migrate()
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            tracing::info!("PostgreSQL + PostGIS 数据库迁移与星座字典初始化已完成");
+        }
+        Some(r)
+    } else {
+        tracing::warn!(
+            "未配置 DATABASE_URL：以无数据库模式启动（可用于健康检查、静态控制台、MCP 握手及分片存储验证）"
+        );
+        None
+    };
+
+    let remote_cache = cli
+        .cangling_tile_url
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|url| CanglingTileCacheConfig {
+            base_url: url.to_string(),
+            database: cli.cangling_tile_database.clone(),
+            auth_token: cli.cangling_tile_auth_token.clone(),
+        });
+
+    let public_base_url = cli
+        .public_base_url
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", cli.addr.port()));
+
+    let allowed_origins: Vec<String> = cli
+        .mcp_allowed_origins
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+
+    let state = AppState {
+        repo,
+        storage,
+        tiles: CatalogTileService::new(remote_cache),
+        mcp_cfg: McpConfig {
+            public_base_url: public_base_url.clone(),
+            allowed_origins,
+        },
+        public_base_url,
+        auth_token: Arc::from(cli.auth_token),
+        lease_signer: LeaseSigner::new(cli.lease_secret),
+        upload_sessions: Arc::new(RwLock::new(HashMap::new())),
+    };
+
+    tracing::info!(
+        addr = %cli.addr,
+        data_dir = %cli.data_dir.display(),
+        db_connected = state.repo.is_some(),
+        remote_tile_cache = state.tiles.remote_cache_enabled(),
+        "cangling-catalog 启动就绪"
+    );
+
+    let app = build_router(state);
+    let listener = tokio::net::TcpListener::bind(cli.addr).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    Ok(())
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let mcp_routes = Router::new()
+        .route("/mcp", post(mcp_post_handler).get(mcp_method_not_allowed))
+        .layer(RequestBodyLimitLayer::new(32 * 1024));
+
+    let upload_routes = Router::new()
+        .route("/api/v1/ingest/sessions", post(create_upload_session))
+        .route(
+            "/api/v1/ingest/sessions/{job_id}",
+            patch(upload_session_chunk),
+        )
+        .route(
+            "/api/v1/ingest/sessions/{job_id}/complete",
+            post(complete_upload_session),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024));
+
+    Router::new()
+        .route("/", get(ui_index))
+        .route("/ui/{*path}", get(ui_asset))
+        .route("/health", get(health_handler))
+        // 标准 STAC API v1 端点
+        .route("/stac/v1", get(stac_landing))
+        .route("/stac/v1/collections", get(stac_collections))
+        .route("/stac/v1/search", post(stac_search))
+        .route("/stac/v1/items/{id}", get(stac_get_item))
+        // 编目管理与检索 API
+        .route("/api/v1/constellations", get(list_constellations))
+        .route("/api/v1/satellites", get(list_satellites))
+        .route("/api/v1/items/search", post(api_search_items))
+        .route("/api/v1/items/{id}", get(api_get_item))
+        .route(
+            "/api/v1/items/{id}/footprint.geojson",
+            get(api_item_footprint_geojson),
+        )
+        .route("/api/v1/ingest/items", post(api_ingest_scene_metadata))
+        // 自有动态栅格瓦片与 PostGIS MVT 景框瓦片
+        .route(
+            "/tiles/raster/{item_id}/{z}/{x}/{y_ext}",
+            get(tile_raster_xyz),
+        )
+        .route(
+            "/tiles/footprints/{z}/{x}/{y_pbf}",
+            get(tile_footprints_mvt),
+        )
+        // 面向 AI 模型与 cangling-daemon 的供数接口
+        .route(
+            "/api/v1/model/items/{item_id}/raster-source",
+            get(model_raster_source),
+        )
+        .route(
+            "/api/v1/model/items/{item_id}/patch",
+            get(model_extract_patch),
+        )
+        .merge(mcp_routes)
+        .merge(upload_routes)
+        .layer(TraceLayer::new_for_http())
+        .with_state(state)
+}
+
+async fn ui_index() -> Response {
+    serve_embedded_file("index.html")
+}
+
+async fn ui_asset(Path(path): Path<String>) -> Response {
+    serve_embedded_file(&path)
+}
+
+fn serve_embedded_file(path: &str) -> Response {
+    match EmbeddedWebAssets::get(path) {
+        Some(file) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, mime.as_ref())],
+                file.data.into_owned(),
+            )
+                .into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}
+
+async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
+    let db_ok = match &state.repo {
+        Some(repo) => repo.ping().await.is_ok(),
+        None => false,
+    };
+    Json(json!({
+        "status": "ok",
+        "service": "cangling-catalog",
+        "version": env!("CARGO_PKG_VERSION"),
+        "database_connected": db_ok,
+        "remote_tile_cache": state.tiles.remote_cache_enabled(),
+    }))
+}
+
+// ---------------- STAC API v1 ----------------
+
+async fn stac_landing(State(state): State<AppState>) -> impl IntoResponse {
+    let base = state.public_base_url.trim_end_matches('/');
+    Json(json!({
+        "type": "Catalog",
+        "stac_version": "1.0.0",
+        "id": "cangling-catalog",
+        "title": "Cangling Global Geospatial Asset Catalog",
+        "description": "全局多源商业与开源遥感空间数据管理与编目中心",
+        "conformsTo": [
+            "https://api.stacspec.org/v1.0.0/core",
+            "https://api.stacspec.org/v1.0.0/item-search"
+        ],
+        "links": [
+            {"rel": "self", "type": "application/json", "href": format!("{base}/stac/v1")},
+            {"rel": "root", "type": "application/json", "href": format!("{base}/stac/v1")},
+            {"rel": "data", "type": "application/json", "href": format!("{base}/stac/v1/collections")},
+            {"rel": "search", "type": "application/geo+json", "href": format!("{base}/stac/v1/search")}
+        ]
+    }))
+}
+
+async fn stac_collections(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let list = repo.list_constellations().await?;
+    let base = state.public_base_url.trim_end_matches('/');
+    let collections: Vec<Value> = list
+        .into_iter()
+        .map(|c| {
+            json!({
+                "type": "Collection",
+                "stac_version": "1.0.0",
+                "id": c.code,
+                "title": c.name,
+                "description": c.description.unwrap_or_default(),
+                "license": if c.is_commercial { "proprietary" } else { "open" },
+                "extent": {
+                    "spatial": {"bbox": [[-180.0, -90.0, 180.0, 90.0]]},
+                    "temporal": {"interval": [[null, null]]}
+                },
+                "links": [
+                    {"rel": "self", "href": format!("{base}/stac/v1/collections/{}", c.code)}
+                ]
+            })
+        })
+        .collect();
+    Ok(Json(json!({"collections": collections, "links": []})))
+}
+
+async fn stac_search(
+    State(state): State<AppState>,
+    Json(filter): Json<CatalogSearchFilter>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let hits = repo.search_items(&filter).await?;
+    let features: Vec<Value> = hits
+        .into_iter()
+        .map(|h| {
+            serde_json::to_value(h.item.to_stac_item(&state.public_base_url, &[]))
+                .unwrap_or(Value::Null)
+        })
+        .collect();
+    Ok(Json(json!({
+        "type": "FeatureCollection",
+        "features": features,
+        "numberReturned": features.len()
+    })))
+}
+
+async fn stac_get_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到 STAC Item: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    Ok(Json(item.to_stac_item(&state.public_base_url, &assets)))
+}
+
+// ---------------- 核心 REST API ----------------
+
+async fn list_constellations(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    Ok(Json(repo.list_constellations().await?))
+}
+
+async fn list_satellites(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    Ok(Json(repo.list_satellites().await?))
+}
+
+async fn api_search_items(
+    State(state): State<AppState>,
+    Json(filter): Json<CatalogSearchFilter>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    Ok(Json(repo.search_items(&filter).await?))
+}
+
+async fn api_get_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    Ok(Json(json!({"item": item, "assets": assets})))
+}
+
+async fn api_item_footprint_geojson(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+
+    let fc = json!({
+        "type": "FeatureCollection",
+        "features": [{
+            "type": "Feature",
+            "id": item.stac_id,
+            "geometry": item.footprint_geojson,
+            "properties": {
+                "itemId": item.id,
+                "satelliteId": item.satellite_id,
+                "acquisitionTime": item.acquisition_time.to_rfc3339(),
+                "gsd": item.gsd
+            }
+        }]
+    });
+    let body = serde_json::to_vec(&fc).unwrap_or_default();
+    let etag = format!("\"{}\"", hex_encode(&Sha256::digest(&body)));
+
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && inm.trim() == etag
+    {
+        return Ok(StatusCode::NOT_MODIFIED.into_response());
+    }
+
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/geo+json"),
+            ),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+async fn api_ingest_scene_metadata(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(meta): Json<IngestSceneMetadata>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_bearer(&headers, &state.auth_token)?;
+    let repo = require_repo(&state)?;
+    let item = normalize_scene_to_item(meta)?;
+    let item_id = repo.upsert_item_and_asset(&item, None).await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "itemId": item_id,
+            "stacId": item.stac_id,
+            "canonicalHash": item.canonical_hash,
+            "areaKm2": item.area_km2
+        })),
+    ))
+}
+
+// ---------------- Keeper 断点续传分片上传协议 ----------------
+
+#[derive(Debug, Deserialize)]
+struct CreateUploadRequest {
+    file_name: String,
+    expected_bytes: Option<u64>,
+    expected_sha256: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct CreateUploadResponse {
+    job_id: Uuid,
+    upload_lease: String,
+    received_offset: u64,
+    lease_expires_at: i64,
+}
+
+async fn create_upload_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateUploadRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_bearer(&headers, &state.auth_token)?;
+    if req.file_name.trim().is_empty()
+        || req.file_name.contains('/')
+        || req.file_name.contains('\\')
+    {
+        return Err(CatalogError::InvalidInput("file_name 必须为单层合法文件名".into()).into());
+    }
+    let job_id = Uuid::new_v4();
+    let expires_at = Utc::now().timestamp() + 3600;
+    let lease = state.lease_signer.issue(job_id, "upload", expires_at)?;
+
+    state.upload_sessions.write().await.insert(
+        job_id,
+        UploadSessionMem {
+            file_name: req.file_name,
+            expected_bytes: req.expected_bytes,
+            expected_sha256: req.expected_sha256,
+            received_bytes: 0,
+        },
+    );
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateUploadResponse {
+            job_id,
+            upload_lease: lease,
+            received_offset: 0,
+            lease_expires_at: expires_at,
+        }),
+    ))
+}
+
+async fn upload_session_chunk(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    headers: HeaderMap,
+    chunk: Bytes,
+) -> Result<Response, ApiError> {
+    let lease = headers
+        .get("x-upload-lease")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| CatalogError::Unauthorized("缺少 X-Upload-Lease 请求头".into()))?;
+    state
+        .lease_signer
+        .verify(lease, job_id, "upload", Utc::now().timestamp())?;
+
+    let offset: u64 = headers
+        .get("x-upload-offset")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("0")
+        .parse()
+        .map_err(|_| CatalogError::InvalidInput("X-Upload-Offset 非法整数".into()))?;
+
+    let new_offset = state
+        .storage
+        .write_staging_chunk(job_id, offset, &chunk)
+        .await?;
+
+    if let Some(sess) = state.upload_sessions.write().await.get_mut(&job_id) {
+        sess.received_bytes = new_offset;
+    }
+
+    Ok((
+        StatusCode::NO_CONTENT,
+        [("x-upload-offset", new_offset.to_string())],
+    )
+        .into_response())
+}
+
+async fn complete_upload_session(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let lease = headers
+        .get("x-upload-lease")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| CatalogError::Unauthorized("缺少 X-Upload-Lease 请求头".into()))?;
+    state
+        .lease_signer
+        .verify(lease, job_id, "upload", Utc::now().timestamp())?;
+
+    let sess = state
+        .upload_sessions
+        .write()
+        .await
+        .remove(&job_id)
+        .ok_or_else(|| CatalogError::NotFound(format!("上传会话不存在或已提交: {job_id}")))?;
+
+    if let Some(exp_len) = sess.expected_bytes
+        && sess.received_bytes != exp_len
+    {
+        return Err(CatalogError::InvalidInput(format!(
+            "上传总字节数不完整：期望 {exp_len}，实际已收 {}",
+            sess.received_bytes
+        ))
+        .into());
+    }
+
+    let date_prefix = Utc::now().format("%Y/%m");
+    let target_rel = format!("raw/{date_prefix}/{job_id}_{}", sess.file_name);
+    let (href, size, sha256) = state
+        .storage
+        .finalize_staging(job_id, sess.expected_sha256.as_deref(), &target_rel)
+        .await?;
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "jobId": job_id,
+            "status": "COMPLETED",
+            "href": href,
+            "fileSizeBytes": size,
+            "checksumSha256": sha256
+        })),
+    ))
+}
+
+// ---------------- 自有动态瓦片与 MVT 景框服务 ----------------
+
+#[derive(Debug, Deserialize, Default)]
+struct RasterTileStyleQuery {
+    bands: Option<String>,
+    stretch: Option<String>,
+}
+
+async fn tile_raster_xyz(
+    State(state): State<AppState>,
+    Path((item_id, z, x, y_ext)): Path<(String, u32, u32, String)>,
+    Query(style): Query<RasterTileStyleQuery>,
+) -> Result<Response, ApiError> {
+    let (y_str, ext) = y_ext.rsplit_once('.').ok_or_else(|| {
+        CatalogError::InvalidInput("瓦片路径须包含扩展名 (.webp/.png/.jpg)".into())
+    })?;
+    let y: u32 = y_str
+        .parse()
+        .map_err(|_| CatalogError::InvalidInput(format!("非法瓦片 Y 坐标: {y_str}")))?;
+    let fmt = OutputTileFormat::parse_ext(ext)?;
+
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&item_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let raster_asset = select_primary_raster_asset(&assets)?;
+    let raster_path = state.storage.resolve_href(&raster_asset.href)?;
+
+    let style_sig = format!(
+        "bands={}&stretch={}",
+        style.bands.unwrap_or_default(),
+        style.stretch.unwrap_or_default()
+    );
+    let bytes = state
+        .tiles
+        .get_or_render_xyz_tile(
+            &item.id.to_string(),
+            raster_path,
+            XyzTileCoord { z, x, y },
+            fmt,
+            &style_sig,
+        )
+        .await?;
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, fmt.content_type())],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn tile_footprints_mvt(
+    State(state): State<AppState>,
+    Path((z, x, y_pbf)): Path<(u32, u32, String)>,
+) -> Result<Response, ApiError> {
+    let y_str = y_pbf.strip_suffix(".pbf").unwrap_or(&y_pbf);
+    let y: u32 = y_str
+        .parse()
+        .map_err(|_| CatalogError::InvalidInput(format!("非法 MVT Y 坐标: {y_str}")))?;
+    let repo = require_repo(&state)?;
+    let mvt = repo.render_footprints_mvt(z, x, y).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/vnd.mapbox-vector-tile")],
+        mvt,
+    )
+        .into_response())
+}
+
+// ---------------- AI 模型供数与 cangling-daemon 接口 ----------------
+
+async fn model_raster_source(
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&item_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let raster_asset = select_primary_raster_asset(&assets)?;
+    let src = export_daemon_raster_source(raster_asset, &state.storage)?;
+    Ok(Json(src))
+}
+
+async fn model_extract_patch(
+    State(state): State<AppState>,
+    Path(item_id): Path<String>,
+    Query(query): Query<ModelPatchQuery>,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&item_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let raster_asset = select_primary_raster_asset(&assets)?;
+    let (bytes, fmt) =
+        extract_model_patch(&state.tiles, &state.storage, raster_asset, &query).await?;
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, fmt.content_type())],
+        bytes,
+    )
+        .into_response())
+}
+
+// ---------------- Streamable HTTP MCP ----------------
+
+async fn mcp_method_not_allowed() -> impl IntoResponse {
+    (
+        StatusCode::METHOD_NOT_ALLOWED,
+        [(header::ALLOW, "POST")],
+        "MCP endpoint only accepts POST application/json",
+    )
+}
+
+async fn mcp_post_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+    if !check_origin_allowed(origin, &state.mcp_cfg.allowed_origins) {
+        return (StatusCode::FORBIDDEN, "Untrusted browser Origin denied").into_response();
+    }
+
+    let proto_ver = headers
+        .get("mcp-protocol-version")
+        .and_then(|v| v.to_str().ok());
+    if !check_protocol_version_header(proto_ver) {
+        return (
+            StatusCode::BAD_REQUEST,
+            "Unsupported MCP-Protocol-Version header",
+        )
+            .into_response();
+    }
+
+    let ct_ok = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    if !ct_ok {
+        return (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "Content-Type must be application/json",
+        )
+            .into_response();
+    }
+
+    match handle_mcp_request(&body, &state.mcp_cfg, state.repo.as_ref()).await {
+        Ok(Some(resp)) => (
+            StatusCode::OK,
+            [("mcp-protocol-version", DEFAULT_PROTOCOL_VERSION)],
+            Json(resp),
+        )
+            .into_response(),
+        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Err(err_resp) => (StatusCode::OK, Json(err_resp)).into_response(),
+    }
+}
+
+// ---------------- 辅助工具与统一错误映射 ----------------
+
+fn require_repo(state: &AppState) -> Result<&CatalogRepository, CatalogError> {
+    state.repo.as_ref().ok_or_else(|| {
+        CatalogError::Internal("服务当前未配置 DATABASE_URL 连接 PostGIS 数据库".into())
+    })
+}
+
+fn select_primary_raster_asset(assets: &[ImageryAsset]) -> Result<&ImageryAsset, CatalogError> {
+    assets
+        .iter()
+        .find(|a| {
+            a.storage_backend == StorageBackendKind::PosixShared
+                && matches!(
+                    a.asset_key.as_str(),
+                    "visual_cog" | "analytic_cog" | "raw_archive"
+                )
+        })
+        .ok_or_else(|| CatalogError::NotFound("该影像暂无已归档本地栅格资产".into()))
+}
+
+fn verify_machine_bearer(headers: &HeaderMap, expected_token: &str) -> Result<(), CatalogError> {
+    let expected = expected_token.trim();
+    if expected.is_empty() {
+        return Ok(());
+    }
+    let auth_hdr = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    match auth_hdr.strip_prefix("Bearer ") {
+        Some(provided) if provided.trim() == expected => Ok(()),
+        _ => Err(CatalogError::Unauthorized("缺少有效 Bearer Token".into())),
+    }
+}
+
+struct ApiError(CatalogError);
+
+impl From<CatalogError> for ApiError {
+    fn from(value: CatalogError) -> Self {
+        Self(value)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let status = match self.0 {
+            CatalogError::InvalidInput(_) => StatusCode::BAD_REQUEST,
+            CatalogError::NotFound(_) => StatusCode::NOT_FOUND,
+            CatalogError::Conflict(_) => StatusCode::CONFLICT,
+            CatalogError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            CatalogError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status, Json(json!({ "error": self.0.to_string() }))).into_response()
+    }
+}
+
+fn run_healthcheck(addr: SocketAddr) -> Result<()> {
+    let target_ip = if addr.ip().is_unspecified() {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        addr.ip()
+    };
+    let target = SocketAddr::new(target_ip, addr.port());
+    let mut stream = TcpStream::connect_timeout(&target, Duration::from_secs(2))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    stream.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut buf = [0_u8; 64];
+    let n = stream.read(&mut buf)?;
+    let head = std::str::from_utf8(&buf[..n]).unwrap_or_default();
+    if !head.starts_with("HTTP/1.1 200") && !head.starts_with("HTTP/1.0 200") {
+        bail!("健康检查返回非 200 响应: {head}");
+    }
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("收到终止信号，cangling-catalog 正在优雅退出...");
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt as _;
+
+    use super::*;
+
+    async fn test_app() -> (Router, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = PosixStorage::init(tmp.path()).await.unwrap();
+        let state = AppState {
+            repo: None,
+            storage,
+            tiles: CatalogTileService::new(None),
+            mcp_cfg: McpConfig {
+                public_base_url: "http://127.0.0.1:7605".into(),
+                allowed_origins: vec![],
+            },
+            public_base_url: "http://127.0.0.1:7605".into(),
+            auth_token: Arc::from("secret-token"),
+            lease_signer: LeaseSigner::new("unit-test-lease-key"),
+            upload_sessions: Arc::new(RwLock::new(HashMap::new())),
+        };
+        (build_router(state), tmp)
+    }
+
+    #[tokio::test]
+    async fn serves_health_ui_stac_and_mcp_endpoints() {
+        let (app, _tmp) = test_app().await;
+
+        let health_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(health_resp.status(), StatusCode::OK);
+
+        let ui_resp = app
+            .clone()
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ui_resp.status(), StatusCode::OK);
+
+        let get_mcp = app
+            .clone()
+            .oneshot(Request::builder().uri("/mcp").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(get_mcp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        let post_mcp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/mcp")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_mcp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn end_to_end_keeper_chunked_upload_with_hmac_lease_and_sha256() {
+        let (app, _tmp) = test_app().await;
+        let payload = b"cangling-geotiff-binary-stream-simulation";
+        let expected_sha = hex_encode(&Sha256::digest(payload));
+
+        // 1. 无 Bearer Token 应拒绝创建会话
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/ingest/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"file_name":"scene.tif"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. 携带 Bearer Token 创建断点续传会话并领取 HMAC Lease
+        let create_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/ingest/sessions")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer secret-token")
+                    .body(Body::from(
+                        json!({
+                            "file_name": "scene.tif",
+                            "expected_bytes": payload.len(),
+                            "expected_sha256": expected_sha
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let body_bytes = axum::body::to_bytes(create_resp.into_body(), 4096)
+            .await
+            .unwrap();
+        let created: Value = serde_json::from_slice(&body_bytes).unwrap();
+        let job_id = created["job_id"].as_str().unwrap();
+        let lease = created["upload_lease"].as_str().unwrap();
+
+        // 3. 分两片断点续传写入（仅需 Lease，无需暴露内部管理 Token）
+        let patch1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/ingest/sessions/{job_id}"))
+                    .header("x-upload-lease", lease)
+                    .header("x-upload-offset", "0")
+                    .body(Body::from(&payload[..16]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch1.status(), StatusCode::NO_CONTENT);
+
+        let patch2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PATCH")
+                    .uri(format!("/api/v1/ingest/sessions/{job_id}"))
+                    .header("x-upload-lease", lease)
+                    .header("x-upload-offset", "16")
+                    .body(Body::from(&payload[16..]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(patch2.status(), StatusCode::NO_CONTENT);
+
+        // 4. 完成并触发服务端 SHA-256 全量校验与原子归档
+        let complete = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/v1/ingest/sessions/{job_id}/complete"))
+                    .header("x-upload-lease", lease)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(complete.status(), StatusCode::ACCEPTED);
+    }
+}
