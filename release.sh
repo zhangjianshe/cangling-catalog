@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 切换到仓库根目录
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$ROOT_DIR"
+
+VERSION_FILE="VERSION"
+REMOTE="${REMOTE:-origin}"
+BUMP_TYPE="patch"
+CUSTOM_MSG=""
+
+usage() {
+  cat <<EOF
+用法: ./release.sh [patch|minor|major] [-m "发布说明" | "发布说明"]
+
+功能:
+  每次执行自动递增版本号（默认递增修订号 patch），提交当前变更、打 Git Tag 并推送到远端仓库。
+
+参数:
+  patch          递增修订版本号 x.y.Z (默认)
+  minor          递增次版本号   x.Y.0
+  major          递增主版本号   X.0.0
+  -m, --message  附加自定义提交/发布说明
+  -h, --help     显示帮助信息
+
+示例:
+  ./release.sh
+  ./release.sh "更新元数据表结构文档"
+  ./release.sh minor -m "新增多源 Connector 规范"
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    patch|minor|major|--patch|--minor|--major)
+      BUMP_TYPE="${1#--}"
+      shift
+      ;;
+    -m|--message)
+      if [[ $# -lt 2 ]]; then
+        echo "错误: $1 需要提供说明内容" >&2
+        exit 1
+      fi
+      CUSTOM_MSG="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      if [[ -z "$CUSTOM_MSG" ]]; then
+        CUSTOM_MSG="$1"
+      else
+        CUSTOM_MSG="${CUSTOM_MSG} $1"
+      fi
+      shift
+      ;;
+  esac
+done
+
+# 校验 Git 环境与分支
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  echo "错误: 当前目录不是有效的 Git 仓库" >&2
+  exit 1
+fi
+
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+if [[ "$BRANCH" == "HEAD" ]]; then
+  echo "错误: 当前处于游离 HEAD 状态 (detached HEAD)，请先切换到具体分支后再发布" >&2
+  exit 1
+fi
+
+if ! git remote get-url "$REMOTE" >/dev/null 2>&1; then
+  echo "错误: 未找到远端仓库 '$REMOTE'" >&2
+  exit 1
+fi
+
+# 读取当前版本号（优先读取 VERSION 文件，否则尝试从最近 tag 初始化）
+if [[ -f "$VERSION_FILE" ]]; then
+  CURRENT_VERSION="$(tr -d '[:space:]' < "$VERSION_FILE")"
+  CURRENT_VERSION="${CURRENT_VERSION#v}"
+else
+  LATEST_TAG="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1 || true)"
+  if [[ -n "$LATEST_TAG" ]]; then
+    CURRENT_VERSION="${LATEST_TAG#v}"
+  else
+    CURRENT_VERSION="0.1.0"
+  fi
+fi
+
+if [[ ! "$CURRENT_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+  echo "错误: 当前版本号 '$CURRENT_VERSION' 不符合语义化版本格式 (MAJOR.MINOR.PATCH)" >&2
+  exit 1
+fi
+
+MAJOR="${BASH_REMATCH[1]}"
+MINOR="${BASH_REMATCH[2]}"
+PATCH="${BASH_REMATCH[3]}"
+
+case "$BUMP_TYPE" in
+  major)
+    MAJOR=$((MAJOR + 1))
+    MINOR=0
+    PATCH=0
+    ;;
+  minor)
+    MINOR=$((MINOR + 1))
+    PATCH=0
+    ;;
+  patch)
+    PATCH=$((PATCH + 1))
+    ;;
+esac
+
+NEW_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+TAG_NAME="v${NEW_VERSION}"
+
+if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+  echo "错误: 本地已存在标签 '$TAG_NAME'，请检查 $VERSION_FILE 与 Git 标签是否一致" >&2
+  exit 1
+fi
+
+echo "==> 当前版本: v${CURRENT_VERSION}"
+echo "==> 发布版本: ${TAG_NAME} (分支: ${BRANCH} -> 远端: ${REMOTE})"
+
+# 写入新版本号
+printf '%s\n' "$NEW_VERSION" > "$VERSION_FILE"
+
+# 暂存变更并生成发布提交
+git add -A
+echo "==> 本次提交包含的变更:"
+git status --short
+
+if [[ -n "$CUSTOM_MSG" ]]; then
+  COMMIT_MSG="chore(release): ${TAG_NAME} - ${CUSTOM_MSG}"
+else
+  COMMIT_MSG="chore(release): ${TAG_NAME}"
+fi
+
+git commit -m "$COMMIT_MSG"
+git tag -a "$TAG_NAME" -m "$COMMIT_MSG"
+
+echo "==> 正在推送到远端 ${REMOTE}..."
+git push "$REMOTE" "$BRANCH"
+git push "$REMOTE" "$TAG_NAME"
+
+echo "==> 发布完成: ${TAG_NAME}"

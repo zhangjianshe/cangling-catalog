@@ -17,10 +17,11 @@
 
 ## 技术架构概览
 
-- **核心元数据与空间引擎**：PostgreSQL 15+ & PostGIS（按采集时间声明式分区 + GiST 空间索引 + `JSONB` GIN 模态扩展索引）
-- **元数据交换标准**：兼容 OGC API - Features / STAC 1.0+（含 `eo`、`sar`、`view`、`sat` 标准扩展）
-- **对象存储层**：S3 兼容存储（MinIO / 云厂商 OSS），承载标准化快视图（WebP / Georeferenced Quicklook）、原始元数据备份及本地 COG 影像
-- **可选扩展加速**：Redis（热点区域检索缓存）、OpenSearch / Elasticsearch（亿级以上全库多维聚合加速）、TiTiler（COG 动态瓦片渲染）
+- **核心服务栈**：Rust (`Axum 0.8` + `Tokio` + `sqlx` + Git 依赖 `cangling-gdal-core`)，编译为自包含二进制并内置原生模块化管理 WebUI（`rust-embed` + 离线 OpenLayers）
+- **核心元数据与空间引擎**：PostgreSQL 17+ & PostGIS（按采集时间声明式分区 + GiST 空间索引 + `JSONB` GIN 模态扩展索引）
+- **物理存储后端**：`StorageBackend` 统一抽象，优先支持内网共享文件系统（本地 `/data`、NFS、Samba）及可选 S3/OSS 对象存储
+- **自有预览与瓦片缓存**：独立于 `cangling-map`，基于 `cangling-gdal-core` 进程内 `/vsimem` 实时输出动态栅格瓦片（XYZ WebP/PNG）与 PostGIS MVT 景框瓦片，可按需配置对接 `cangling-tile` 作为持久化瓦片缓存
+- **智能体、桌面端与模型协同**：内置 Streamable HTTP `POST /mcp` 服务；桌面端大文件断点续传导入导出与三维地球预览集成至 `cangling-keeper`；面向 AI 训练与 `cangling-daemon` 多算力推理提供在线 Patch 切片与版本化数据集快照
 
 ---
 
@@ -31,6 +32,8 @@
 - [设计文档索引与演进路线图](./design/README.md)
 - [01. 全局数据管理中心总体架构设计](./design/01-system-architecture.md)
 - [02. 全球卫星影像元数据模型与数据库设计](./design/02-metadata-schema-and-storage.md)
+- [03. 跨系统协议契约与苍灵生态集成规范](./design/03-protocols-and-ecosystem-integration.md)
+- [架构讨论与决策记录](./design/talks.md)
 
 ---
 
@@ -38,11 +41,12 @@
 
 ```text
 cangling-catalog/
-├── design/                 # 架构设计、数据模型规范与演进方案 (ADR)
+├── Cargo.toml              # (规划中) Rust Workspace 根配置
+├── design/                 # 架构设计、数据模型规范、生态契约与讨论记录 (talks.md)
 ├── migrations/             # (规划中) 数据库版本化迁移脚本 (PostgreSQL + PostGIS)
-├── connectors/             # (规划中) 多源卫星厂商与本地归档编目接入适配器
-├── internal/ or src/       # (规划中) 核心检索服务、资产分发网关与空间清洗引擎
-├── scripts/                # (规划中) 运维工具、字典初始化与批量数据校验脚本
+├── crates/                 # (规划中) 核心领域、空间清洗、存储、自有瓦片、入库、MCP、模型供数与主服务
 ├── AGENTS.md               # AI 智能体与开发者协作工程契约
-└── README.md               # 项目总览说明
+├── README.md               # 项目总览说明
+├── VERSION                 # 当前语义化版本号 (SemVer)
+└── release.sh              # 一键修订版本号、打标签并发布至远端脚本
 ```

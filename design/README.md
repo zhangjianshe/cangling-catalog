@@ -5,15 +5,23 @@
 ## 文档索引
 
 1. [01-system-architecture.md](./01-system-architecture.md) — **总体架构与核心定位**
-   - 全局数据管理中心的边界与职责
-   - 多源异构卫星编目接入（Harvester / Connector 架构）
-   - “本地归档资产 + 远端商业编目”混合管理模型
-   - 对外统一查询、快视图分发与按需数据访问服务
+   - 苍灵 Rust 单二进制/Workspace 架构与核心生态边界
+   - `cangling-gdal-core`（Git 依赖）标准化入库与空间红线清洗
+   - 自有瓦片预览引擎（独立于 `cangling-map`，支持可选 `cangling-tile` 持久化缓存）
+   - 内置管理 WebUI、`cangling-keeper` 桌面端协同、MCP 服务与模型供数网关
 2. [02-metadata-schema-and-storage.md](./02-metadata-schema-and-storage.md) — **全球卫星影像元数据模型与数据库设计**
-   - STAC (SpatioTemporal Asset Catalog) 规范对齐与多模态扩展（光学 / SAR / 高光谱 / 视频）
-   - PostgreSQL + PostGIS 核心表结构设计（字典表、时空检索主表、多角色资产表、商业渠道与计价表）
+   - STAC 1.0+ 规范对齐与多模态扩展（光学 / SAR / 高光谱 / 视频）
+   - PostgreSQL 17+ & PostGIS 核心表结构（字典表、时空检索分区主表、多角色资产表、商业渠道表、导入任务表 `ingest_jobs`、模型数据集快照表 `model_datasets`）
    - 亿级影像分区策略、空间与 JSONB 复合索引设计
    - 关键空间工程问题：跨 `±180°` 反子午线切分、长条带（Strip）与分景（Scene）兼容、AOI 有效覆盖率计算
+3. [03-protocols-and-ecosystem-integration.md](./03-protocols-and-ecosystem-integration.md) — **跨系统协议契约与苍灵生态集成规范**
+   - `cangling-gdal-core` Git 依赖规范与进程内 `/vsimem` 约束
+   - 自有动态栅格/景框矢量瓦片路由及 `cangling-tile` Read-Through / Write-Back 缓存协议
+   - Streamable HTTP `POST /mcp` 规范（对齐 `2025-06-18` 与 `cangling-keeper` 上下文防爆策略）
+   - `cangling-keeper` 桌面端分片断点续传导入/批量导出协议与三维地球联动
+   - 面向 AI 训练的在线 ROI/Patch 窗口直出与 `cangling-daemon` `RasterSource` 对接
+4. [talks.md](./talks.md) — **讨论与决策记录**
+   - 按顺序编号精简记录每次架构、需求与工程讨论的核心结论
 
 ## 演进路线规划（Roadmap）
 

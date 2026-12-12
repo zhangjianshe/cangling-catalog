@@ -1,0 +1,132 @@
+# 03. 跨系统协议契约与苍灵生态集成规范
+
+本文档定义 `cangling-catalog` 与苍灵既有基础设施（`cangling-gdal`、`cangling-tile`、`cangling-keeper`、`cangling-broker`、`cangling-daemon`）对接的精确接口契约与工程约束。
+
+---
+
+## 1. `cangling-gdal-core` Git 依赖规范
+
+`cangling-catalog` 不在仓库内复制或修改 GDAL 底层绑定源码，统一在根 `Cargo.toml` 的 `[workspace.dependencies]` 中通过 **Git 依赖**固定提交哈希（`rev`）或版本标签（`tag`）引入 `cangling-gdal-core`：
+
+```toml
+[workspace.dependencies]
+cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.git", rev = "<pinned-commit-sha>" }
+# 若上层 Crate 需直接共享 GDAL 原生类型，须与 cangling-gdal-core 保持完全相同的 georust/gdal rev，避免链接冲突
+```
+
+> **构建前置提醒**：
+> 1. 确保 `cangling-gdal` 仓库已推送至团队统一的 Git 远端（GitHub `zhangjianshe/cangling-gdal` 或内网 `git.cangling.cn`），每次升级显式更新 `rev` 并纳入 `Cargo.lock`。
+> 2. 编译与运行环境对齐 `cangling-base` 中的 `gdal-base`（GDAL ≥ 3.8 / 推荐 3.13，`pkg-config` + `libclang`），所有重投影、窗口裁切与图像编码均走进程内 `/vsimem`，**严禁 `Command::new("gdalwarp")` 拉起外部子进程**。
+
+---
+
+## 2. 自有瓦片输出与 `cangling-tile` 缓存协同契约
+
+`cangling-catalog` **完全独立于 `cangling-map`**，自带栅格预览瓦片与景框矢量瓦片服务，并支持可选配置 `cangling-tile` 作为持久化瓦片缓存。
+
+### 2.1 对外瓦片与预览路由
+
+| 路由 | 用途 | 输出格式 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 同时适用 `REMOTE_CATALOG` 与 `LOCAL_ARCHIVE` |
+| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` / `png` / `jpg` | 支持查询参数 `bands=4,3,2`、`stretch=auto\|minmax:0,3000`、`resampling=bilinear` |
+| `GET /tiles/dataset/{dataset_id}/{z}/{x}/{y}.{ext}` | 数据集镶嵌预览瓦片 | `webp` / `png` | 按采集时间或云量优先级动态合成数据集内命中影像 |
+| `GET /tiles/footprints/{z}/{x}/{y}.pbf` | 全球/区域景框覆盖网 | `application/vnd.mapbox-vector-tile` | PostGIS `ST_AsMVT` 直出，支持按时间段/传感器过滤参数 |
+
+### 2.2 对接 `cangling-tile` 缓存读写协议（可选配置）
+
+通过环境变量控制：
+- `CANGLING_TILE_URL`：例如 `http://127.0.0.1:7601`（为空时不启用远程瓦片缓存，仅使用进程内字节级 LRU）。
+- `CANGLING_TILE_AUTH_TOKEN`：对应 `cangling-tile` 写入所需的 Bearer Token。
+- `CANGLING_TILE_DATABASE`：默认 `catalog`。
+
+**缓存键映射与交互时序**：
+1. **样式确定性命名**：将 `(item_id, bands, stretch, resampling)` 规范化计算短哈希，构造 `cangling-tile` 的图层标识 `item_key = "{item_id}_{style_hash8}"`（默认真彩色为 `{item_id}_default`）。
+2. **Read-Through（读穿透）**：
+   - 收到栅格瓦片请求时，先请求 `GET {CANGLING_TILE_URL}/tiles/{database}/{item_key}/{z}/{x}/{y}.{ext}`；
+   - 若返回 `200 OK`，直接零拷贝流式透传字节流给客户端；
+   - 若返回 `404` 或连接超时（快速熔断，不阻塞预览），回退本地 `cangling-gdal-core` 实时从 COG 渲染瓦片。
+3. **Write-Back（异步写回）**：
+   - 实时渲染出的瓦片立即返回前端，同时投递至后台有界异步通道，调用 `cangling-tile` 的批量写入接口 `POST {CANGLING_TILE_URL}/api/v1/tiles/batch`（携带 `Authorization: Bearer <TOKEN>`）持久化缓存。
+
+---
+
+## 3. Agent MCP 接口规范（对接 `cangling-keeper`）
+
+严格遵循与 `cangling-map` 及 `cangling-keeper` 相同的 **无状态 Streamable HTTP MCP** 实现规范：
+
+- **端点**：`POST /mcp`（`Content-Type: application/json`，校验 `MCP-Protocol-Version` 支持 `2025-03-26`、`2025-06-18`、`2025-11-25`）。
+- **安全边界**：默认拒绝未知浏览器 `Origin`（通过 `CATALOG_MCP_ALLOWED_ORIGINS` 配置白名单）；支持配置可选 Bearer Token 以访问受控私有资产；请求体上限 `32 KiB`。
+- **绝对 URL 构造**：通过环境变量 `CATALOG_PUBLIC_BASE_URL` 构造返回给 Agent 的资源绝对地址，不信任请求头中的 `Host` / `X-Forwarded-Host`。
+
+### 3.1 核心 MCP Tools 清单
+
+1. **`search_catalog_items`**
+   - **输入**：`bbox` (`[west, south, east, north]`) 或简化 `aoi_geojson`、`start_datetime`、`end_datetime`、`sensor_type` (`OPTICAL` / `SAR` / ...)、`max_gsd`、`max_cloud_cover`、`availability_status`、`limit` (`1..=50`)。
+   - **输出**（文本 JSON + `structuredContent`）：命中总数、每景核心元数据摘要、椭球交集覆盖面积 `overlap_area_km2` 与 `aoi_coverage_pct`、快视图 URL、动态瓦片模板 URL。**不包含复杂原始多边形顶点数组**。
+2. **`get_catalog_item`**
+   - **输入**：`item_id` 或 `stac_id`。
+   - **输出**：完整 STAC 属性、挂载资产清单（`assets`）、各商业渠道报价（`offerings`），以及完整原始景边界的独立下载端点 `footprintGeojsonUrl` + `bytes` + `sha256`（供 `cangling-keeper` 下载校验后调用 `earth_add_geojson_layer` 上球渲染，防止大模型手抄坐标失真）。
+3. **`inspect_item_quicklook`**
+   - **输入**：`item_id`。
+   - **输出**：返回 MCP 标准图像内容块（`type: "image"`, `mimeType: "image/webp"`，尺寸有界压缩）及拍摄参数摘要，供 Keeper 挂载的多模态视觉模型（VLM）直接验云和判读目标区域清晰度。
+4. **`create_model_dataset`**
+   - **输入**：`code`、`name`、`task_type`、`item_ids`（或检索筛选条件）、`patch_spec`、`freeze` (`bool`)。
+   - **输出**：固化后的 `dataset_id`、`item_count`、`manifestUrl` 与 `manifestSha256`。
+
+---
+
+## 4. `cangling-keeper` 桌面端集成契约（数据输入、输出与地球预览）
+
+重型数据本地输入输出统一集成至 **`cangling-keeper`** 工作站中，复用 Keeper 现有的本地文件系统访问能力、后台同步任务管理器与内嵌三维地球（`@cangling/earth`）：
+
+### 4.1 重型数据输入（本地扫描 -> 断点续传导入）
+
+```mermaid
+sequenceDiagram
+    participant K as Cangling Keeper (本地桌面端)
+    participant C as cangling-catalog (控制与I/O接口)
+    participant S as StorageBackend & Ingest Worker
+
+    K->>K: 扫描本地影像文件/目录，计算文件大小与 SHA-256
+    K->>C: POST /api/v1/ingest/sessions (文件名, 字节数, sha256)
+    alt 库内已存在相同 SHA-256 资产
+        C-->>K: 200 OK (秒传命中 existing item_id)
+    else 需要上传
+        C-->>K: 201 Created (job_id, upload_lease_token, received_offset)
+        loop 分块流式断点续传 (如 16 MiB/chunk)
+            K->>C: PATCH /api/v1/ingest/sessions/{job_id} (Content-Range + Lease)
+            C->>S: 顺序写入 staging 临时文件并推进 offset
+            C-->>K: 204 No Content (最新 offset)
+        end
+        K->>C: POST /api/v1/ingest/sessions/{job_id}/complete
+        C->>S: 核对全量 SHA-256 -> 触发异步清洗/转COG/提快视图 -> 写入 PostGIS
+        C-->>K: 202 Accepted (跟踪入库转换进度)
+    end
+```
+
+### 4.2 重型数据输出（批量高速导出至本地磁盘）
+1. 用户在 Keeper（通过界面勾选或通过 Agent 对话筛选）选定目标影像集或数据集，调用 `POST /api/v1/export/manifests` 获取带短期签名的导出清单（每项含 `download_url`、`file_size_bytes`、`checksum_sha256`、推荐相对保存路径）。
+2. Keeper 复用内置的 **HTTP `Range` 断点续传下载器**：先写入 `.part` 临时文件，下载完成后核对 `SHA-256` 无误再原子重命名为正式 GeoTIFF/元数据文件，支持网络中断恢复与本地已存在同哈希文件自动跳过。
+
+### 4.3 Keeper 三维地球联动预览
+- Keeper 在检索列表或 Agent 回复卡片中点击某景影像时：
+  - 加载 `footprintGeojsonUrl` 渲染精确景边界框；
+  - 若为 `REMOTE_CATALOG`，使用 `quicklook.webp` + 四角坐标通过 `image-overlay` 贴地预览；
+  - 若为 `LOCAL_ARCHIVE`，直接将 `/tiles/raster/{item_id}/{z}/{x}/{y}.webp` 挂载为地球动态影像图层（`tiles-overlay`），实现无损缩放查看。
+
+---
+
+## 5. 模型数据供给与 `cangling-daemon` 协同接口
+
+### 5.1 在线 ROI / Patch 窗口直出（免整景下载训练/验证）
+- **端点**：`GET /api/v1/model/items/{item_id}/patch`
+- **参数**：
+  - 空间窗口：`bbox=minx,miny,maxx,maxy&crs=EPSG:4326` **或** 像素窗口：`px=x,y,w,h`
+  - 输出规格：`width=512&height=512&bands=1,2,3&format=gtiff|png|raw_f32`
+- **实现**：服务端通过 `cangling-gdal-core` 直接按 COG 内部块索引定位读取对应窗口并在 `/vsimem` 编码返回，单次请求仅读取几十 KB ~ 数 MB 字节，支撑远程 GPU 训练节点高并发流式采样。
+
+### 5.2 对接 `cangling-daemon` 推理流水线与成果回流
+1. **标准 `RasterSource` 导出**：`GET /api/v1/model/items/{item_id}/raster-source` 直接返回与 `cangling-protocol::RasterSource` 字段严格一致的 JSON（`path`、`width`、`height`、`bands`、`crs`、`geotransform: [f64; 6]`），元数据来自入库时 `cangling-gdal-core` 实测结果，绝不猜测像素尺寸或投影。
+2. **版本化数据集清单**：`GET /api/v1/model/datasets/{code}/manifest` 返回不可变的样本条目与标注资产列表（含 `SHA-256` 指纹），保障模型迭代评估前后一致。
+3. **推理掩膜/解译成果回流**：`cangling-daemon` 完成建筑物、道路、耕地等推理后，可通过 `POST /api/v1/items/{item_id}/derived-assets` 将生成的掩膜栅格（Mask COG）或解译矢量挂载回原影像条目，立即复用同一套瓦片引擎在 WebUI 与 Keeper 地球上叠加审阅。

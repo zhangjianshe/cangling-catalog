@@ -19,7 +19,7 @@
 
 ## 2. 数据库选型与扩展依赖
 
-- **主数据库**：PostgreSQL 15+
+- **主数据库**：PostgreSQL 17+（兼容 15+，对齐现有集群 `cis-postgis`）
 - **必需扩展**：
   - `postgis`：提供 `GEOMETRY` / `GEOGRAPHY` 空间数据类型、GIST 空间索引及空间交集/面积运算函数。
   - `pgcrypto` 或原生 `gen_random_uuid()`：生成全局 UUIDv7 / UUIDv4 主键。
@@ -134,14 +134,15 @@ CREATE TABLE imagery_assets (
     asset_id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     item_id             UUID NOT NULL,
     item_acq_time       TIMESTAMPTZ NOT NULL,           -- 配合分区主表关联检索
-    asset_key           VARCHAR(32) NOT NULL,           -- 'thumbnail', 'quicklook', 'visual_cog', 'analytic_cog', 'rpc', 'metadata_xml'
-    asset_role          VARCHAR(32) NOT NULL,           -- STAC roles: 'thumbnail', 'overview', 'data', 'metadata'
-    storage_backend     VARCHAR(32) NOT NULL,           -- 'S3_INTERNAL', 'VENDOR_PROXY', 'OSS_PUBLIC'
-    href                TEXT NOT NULL,                  -- 内部对象存储路径 (s3://...) 或外部URI
+    asset_key           VARCHAR(32) NOT NULL,           -- 'thumbnail', 'quicklook', 'visual_cog', 'analytic_cog', 'raw_archive', 'rpc', 'metadata_xml', 'derived_mask'
+    asset_role          VARCHAR(32) NOT NULL,           -- STAC roles: 'thumbnail', 'overview', 'data', 'metadata', 'labels'
+    storage_backend     VARCHAR(32) NOT NULL,           -- 'POSIX_SHARED' (本地/NFS/Samba), 'S3_INTERNAL', 'VENDOR_PROXY', 'OSS_PUBLIC'
+    href                TEXT NOT NULL,                  -- 受管相对路径 (posix://cog/2026/...)、内部S3路径 (s3://...) 或外部URI
     mime_type           VARCHAR(64) NOT NULL,           -- 'image/webp', 'image/tiff; application=geotiff; profile=cloud-optimized'
     file_size_bytes     BIGINT,
     checksum_sha256     VARCHAR(64),
-    extra_metadata      JSONB NOT NULL DEFAULT '{}',    -- 如快视图四角贴图坐标、COG波段映射信息
+    raster_meta         JSONB NOT NULL DEFAULT '{}',    -- 缓存精确 CRS、width、height、bands、geotransform[6]，直供预览瓦片与 cangling-daemon
+    extra_metadata      JSONB NOT NULL DEFAULT '{}',    -- 如快视图四角贴图坐标、COG波段映射与拉伸统计值
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (item_id, asset_key)
 );
@@ -166,6 +167,62 @@ CREATE TABLE imagery_offerings (
     is_orderable        BOOLEAN NOT NULL DEFAULT TRUE,
     last_synced_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     UNIQUE (vendor_code, vendor_scene_id)
+);
+```
+
+### 3.5 数据导入与分片传输任务表 (`ingest_jobs`)
+
+支撑 `cangling-keeper` 桌面工作站大文件断点续传导入、本地共享目录扫描入库及异步转 COG 流水线状态追踪：
+
+```sql
+CREATE TABLE ingest_jobs (
+    job_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    source_kind         VARCHAR(32) NOT NULL,           -- 'KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST'
+    source_ref          VARCHAR(256),                   -- 客户端会话标识、目录路径或连接器批次号
+    file_name           VARCHAR(256) NOT NULL,
+    expected_bytes      BIGINT,
+    received_bytes      BIGINT NOT NULL DEFAULT 0,
+    expected_sha256     VARCHAR(64),
+    staging_path        TEXT,                           -- 临时分片落盘路径（完整校验 SHA-256 后再原子转入正式存储）
+    status              VARCHAR(24) NOT NULL DEFAULT 'UPLOADING',
+    -- 'UPLOADING' -> 'VERIFYING' -> 'NORMALIZING' (空间清洗/转COG/提快视图) -> 'COMPLETED' | 'FAILED'
+    target_item_id      UUID,                           -- 入库成功后关联的 imagery_items.id
+    error_message       TEXT,
+    lease_expires_at    TIMESTAMPTZ,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_ingest_jobs_status ON ingest_jobs (status, created_at DESC);
+```
+
+### 3.6 模型数据集快照与关联表 (`model_datasets` & `model_dataset_items`)
+
+支撑 AI 模型训练样本集版本固化、在线 Patch 流式拉取以及向 `cangling-daemon` 批量下发推理任务：
+
+```sql
+CREATE TABLE model_datasets (
+    dataset_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code                VARCHAR(64) NOT NULL UNIQUE,    -- 如 'henan-farmland-2026q3-v1'
+    name                VARCHAR(128) NOT NULL,
+    task_type           VARCHAR(32) NOT NULL,           -- 对齐 cangling-protocol: 'buildings', 'roads', 'farmland', 'crop_classification', 'custom'
+    aoi_geom            GEOMETRY(MultiPolygon, 4326),   -- 数据集目标空间范围（可选）
+    filter_criteria     JSONB NOT NULL DEFAULT '{}',    -- 冻结创建该数据集时的时空/分辨率/云量筛选条件
+    patch_spec          JSONB NOT NULL DEFAULT '{}',    -- 默认切片规格，如 {"tile_size": 512, "overlap": 64, "bands": [1,2,3], "target_gsd": 0.5}
+    item_count          INTEGER NOT NULL DEFAULT 0,
+    is_frozen           BOOLEAN NOT NULL DEFAULT FALSE, -- 冻结后禁止增删条目，保证训练实验可复现
+    manifest_sha256     VARCHAR(64),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE model_dataset_items (
+    dataset_id          UUID NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+    item_id             UUID NOT NULL,
+    item_acq_time       TIMESTAMPTZ NOT NULL,
+    role                VARCHAR(24) NOT NULL DEFAULT 'train', -- 'train' | 'val' | 'test' | 'inference'
+    label_asset_id      UUID,                           -- 可选关联标注或已回流的解译掩膜 asset_id
+    added_at            TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (dataset_id, item_id)
 );
 ```
 
