@@ -1,0 +1,234 @@
+# 02. 全球卫星影像元数据模型与数据库设计
+
+## 1. 建模设计原则
+
+1. **对齐 STAC 国际规范**：核心字段命名及语义遵循 STAC 1.0+ 标准及其官方扩展：
+   - `eo`（Electro-Optical）：云量 `eo:cloud_cover`、波段信息。
+   - `view`（View Geometry）：侧摆角 `view:off_nadir`、入射角 `view:incidence_angle`、太阳方位角/高度角。
+   - `sar`（SAR）：频段 `sar:frequency_band`、极化方式 `sar:polarizations`、成像模式 `sar:instrument_mode`。
+   - `sat`（Satellite）：升降轨状态 `sat:orbit_state`、相对轨道号。
+2. **高频检索强类型列 + 模态专有 JSONB 扩展**：
+   - 所有影像共有的时空与核心质量指标（采集时间、空间边界、分辨率 GSD、云量、侧摆角、卫星标识、传感器大类）抽取为数据库**原生强类型列**，构建高效复合索引。
+   - 特定载荷独有属性（如 SAR 极化组合、高光谱通道列表、厂商特殊质量评分）统一存入 `properties JSONB` 字段，兼顾查询性能与未来新星种接入的零表结构变更。
+3. **物理影像、文件资产与商业渠道三层解耦**：
+   - `imagery_items` 描述客观物理成像事件；
+   - `imagery_assets` 描述挂载在该影像下的各类文件（快视图、元数据 XML、本地 COG 原图）；
+   - `imagery_offerings` 描述不同供应商渠道对该影像的售卖标识、库存状态与计价规则。
+
+---
+
+## 2. 数据库选型与扩展依赖
+
+- **主数据库**：PostgreSQL 15+
+- **必需扩展**：
+  - `postgis`：提供 `GEOMETRY` / `GEOGRAPHY` 空间数据类型、GIST 空间索引及空间交集/面积运算函数。
+  - `pgcrypto` 或原生 `gen_random_uuid()`：生成全局 UUIDv7 / UUIDv4 主键。
+  - `btree_gist`（可选）：支持将时间范围与空间几何组合成单棵 GiST 复合索引。
+
+---
+
+## 3. 核心表结构设计（PostgreSQL + PostGIS DDL 草案）
+
+### 3.1 星座、卫星与传感器字典表
+
+```sql
+CREATE EXTENSION IF NOT EXISTS postgis;
+
+-- 1. 星座与运营商字典表
+CREATE TABLE constellations (
+    code            VARCHAR(32) PRIMARY KEY,            -- 如 'WORLDVIEW', 'PLEIADES', 'JILIN-1', 'SENTINEL-2'
+    name            VARCHAR(128) NOT NULL,
+    operator        VARCHAR(128) NOT NULL,              -- 运营商: Maxar, Airbus, CGSTL, ESA...
+    is_commercial   BOOLEAN NOT NULL DEFAULT TRUE,      -- 商业售卖 vs 免费开源
+    description     TEXT,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 2. 卫星与主载荷参数表
+CREATE TABLE satellites (
+    satellite_id    VARCHAR(32) PRIMARY KEY,            -- 标准卫星代码，如 'WV03', 'PHR1A', 'JL1GF03D01', 'ICEYE-X2'
+    constellation   VARCHAR(32) NOT NULL REFERENCES constellations(code),
+    norad_id        INTEGER,                            -- NORAD 卫星编目号
+    sensor_type     VARCHAR(16) NOT NULL,               -- 'OPTICAL', 'SAR', 'HYPERSPECTRAL', 'VIDEO', 'THERMAL'
+    native_gsd_m    NUMERIC(6,3),                       -- 最高原生分辨率(米)
+    swath_width_km  NUMERIC(8,2),                       -- 幅宽(公里)
+    bands_spec      JSONB NOT NULL DEFAULT '[]',        -- 波段规格明细(名称、波长范围、各波段GSD)
+    launch_date     DATE,
+    status          VARCHAR(16) NOT NULL DEFAULT 'ACTIVE',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+### 3.2 影像核心元数据分区主表 (`imagery_items`)
+
+```sql
+CREATE TABLE imagery_items (
+    id                  UUID NOT NULL DEFAULT gen_random_uuid(),
+    stac_id             VARCHAR(160) NOT NULL,          -- 全局唯一可读标识，如 'MAXAR_WV03_104001008A...'
+    canonical_hash      VARCHAR(64),                    -- 基于(卫星+采集起止时间+中心点格网)计算的物理指纹，用于跨渠道同景识别
+    
+    -- 平台与产品层级
+    satellite_id        VARCHAR(32) NOT NULL,           -- 关联 satellites.satellite_id
+    constellation       VARCHAR(32) NOT NULL,
+    sensor_type         VARCHAR(16) NOT NULL,           -- 'OPTICAL' | 'SAR' | 'HYPERSPECTRAL' | 'VIDEO'
+    parent_strip_id     VARCHAR(128),                   -- 所属长条带ID（条带级数据或分景归属条带）
+    geometry_granularity VARCHAR(16) NOT NULL DEFAULT 'SCENE', -- 'SCENE'(标准分景) | 'STRIP'(连续条带) | 'TILE'(标准切片)
+    product_level       VARCHAR(32),                    -- 'L1A', 'L1B', 'L2A', 'ORTHO_READY', 'GRD', 'SLC'
+    
+    -- 时空核心检索列（UTC标准时间 + WGS84几何）
+    acquisition_time    TIMESTAMPTZ NOT NULL,           -- 采集中心时间（分区键）
+    start_datetime      TIMESTAMPTZ,                    -- 条带/景起始采集时间
+    end_datetime        TIMESTAMPTZ,                    -- 条带/景结束采集时间
+    footprint           GEOMETRY(MultiPolygon, 4326) NOT NULL, -- 有效覆盖多边形（跨±180°经线已切分为MultiPolygon）
+    bbox                DOUBLE PRECISION[4] NOT NULL,   -- [min_lon, min_lat, max_lon, max_lat]
+    area_km2            NUMERIC(12,2) NOT NULL,         -- 真实椭球面积 ST_Area(footprint::geography)/1e6
+    h3_res5_cells       BIGINT[],                       -- 可选：覆盖的 H3 (Resolution 5) 格网ID数组，用于热力统计与极速初筛
+    
+    -- 通用高频质量与观测几何指标
+    gsd                 NUMERIC(6,3) NOT NULL,          -- 主产品地面分辨率(米)
+    cloud_cover         NUMERIC(5,2),                   -- 云量百分比 (0.00 - 100.00；SAR 置为 NULL)
+    off_nadir           NUMERIC(5,2),                   -- 侧摆角/离轴角 (度，0 - 90)
+    sun_elevation       NUMERIC(5,2),                   -- 太阳高度角 (度，光学适用)
+    incidence_angle     NUMERIC(5,2),                   -- 雷达入射角/观测入射角 (度)
+    
+    -- 多模态扩展属性 (严格对齐 STAC Item properties)
+    properties          JSONB NOT NULL DEFAULT '{}',
+    /*
+       示例 (SAR):
+       {
+         "sar:frequency_band": "X",
+         "sar:polarizations": ["VV", "VH"],
+         "sar:instrument_mode": "Spotlight",
+         "sat:orbit_state": "ascending"
+       }
+       示例 (光学):
+       {
+         "view:sun_azimuth": 148.2,
+         "eo:snow_cover": 0.0,
+         "cangling:pan_gsd": 0.31,
+         "cangling:ms_gsd": 1.24
+       }
+    */
+    
+    -- 全局资产可用状态
+    availability_status VARCHAR(20) NOT NULL DEFAULT 'REMOTE_CATALOG',
+    -- 'LOCAL_ARCHIVE' (本地已有原图可直接分发)
+    -- 'REMOTE_CATALOG' (外部厂商编目，需采购拉取)
+    -- 'OFFLINE_TAPE' (本地冷备磁带/归档存储，需解冻)
+    
+    has_quicklook       BOOLEAN NOT NULL DEFAULT FALSE,
+    is_visible          BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    
+    PRIMARY KEY (id, acquisition_time)
+) PARTITION BY RANGE (acquisition_time);
+```
+
+> **分区建议**：由于 90% 以上的遥感检索均带有时间区间过滤，按 `acquisition_time` 进行声明式范围分区（历史年份可**按年分区**，近 3 年高频增长期可**按月或按季度分区**），可将单分区行数控制在百万至千万级以内，保证空间索引常驻内存。
+
+### 3.3 影像资产明细表 (`imagery_assets`)
+
+```sql
+CREATE TABLE imagery_assets (
+    asset_id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    item_id             UUID NOT NULL,
+    item_acq_time       TIMESTAMPTZ NOT NULL,           -- 配合分区主表关联检索
+    asset_key           VARCHAR(32) NOT NULL,           -- 'thumbnail', 'quicklook', 'visual_cog', 'analytic_cog', 'rpc', 'metadata_xml'
+    asset_role          VARCHAR(32) NOT NULL,           -- STAC roles: 'thumbnail', 'overview', 'data', 'metadata'
+    storage_backend     VARCHAR(32) NOT NULL,           -- 'S3_INTERNAL', 'VENDOR_PROXY', 'OSS_PUBLIC'
+    href                TEXT NOT NULL,                  -- 内部对象存储路径 (s3://...) 或外部URI
+    mime_type           VARCHAR(64) NOT NULL,           -- 'image/webp', 'image/tiff; application=geotiff; profile=cloud-optimized'
+    file_size_bytes     BIGINT,
+    checksum_sha256     VARCHAR(64),
+    extra_metadata      JSONB NOT NULL DEFAULT '{}',    -- 如快视图四角贴图坐标、COG波段映射信息
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (item_id, asset_key)
+);
+```
+
+### 3.4 商业渠道编目映射与计价规则表 (`imagery_offerings` & `pricing_policies`)
+
+解决“同一物理景在多代理商重复出现”及“按面积裁切询价”问题：
+
+```sql
+CREATE TABLE imagery_offerings (
+    offering_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    item_id             UUID NOT NULL,
+    vendor_code         VARCHAR(32) NOT NULL,           -- 渠道/供应商代码，如 'MAXAR_DIRECT', 'AIRBUS_ONEATLAS', 'AGENT_A'
+    vendor_scene_id     VARCHAR(128) NOT NULL,          -- 该渠道内部景ID（下单时传递给渠道API的参数）
+    vendor_catalog_raw  JSONB,                          -- 保留渠道原始关键字段备查
+    min_order_area_km2  NUMERIC(8,2) DEFAULT 25.0,      -- 该渠道最小起订面积 (km²)
+    min_order_width_km  NUMERIC(6,2) DEFAULT 2.0,       -- 裁切订单最小边长要求 (km)
+    unit_price_per_km2  NUMERIC(10,2),                  -- 基准参考单价
+    currency            VARCHAR(8) DEFAULT 'CNY',       -- 币种 ('CNY' / 'USD')
+    delivery_sla_hours  INTEGER,                        -- 预计交付时效(小时)
+    is_orderable        BOOLEAN NOT NULL DEFAULT TRUE,
+    last_synced_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (vendor_code, vendor_scene_id)
+);
+```
+
+---
+
+## 4. 索引策略（面向亿级规模）
+
+在 `imagery_items` 主表（自动级联到所有时间分区）上建立以下核心索引：
+
+```sql
+-- 1. 空间 GIST 索引（支撑框选、多边形相交 ST_Intersects）
+CREATE INDEX idx_imagery_items_footprint ON imagery_items USING GIST (footprint);
+
+-- 2. 高频属性复合 B-Tree 索引（时间倒序 + 传感器类型 + 分辨率 + 云量）
+CREATE INDEX idx_imagery_items_core_filter
+    ON imagery_items (acquisition_time DESC, sensor_type, gsd, cloud_cover)
+    WHERE is_visible = TRUE;
+
+-- 3. 卫星与条带溯源索引
+CREATE INDEX idx_imagery_items_sat_acq ON imagery_items (satellite_id, acquisition_time DESC);
+CREATE INDEX idx_imagery_items_strip ON imagery_items (parent_strip_id) WHERE parent_strip_id IS NOT NULL;
+CREATE INDEX idx_imagery_items_stac_id ON imagery_items (stac_id);
+
+-- 4. JSONB GIN 索引（支撑 SAR 极化方式、成像模式等动态键值查询）
+CREATE INDEX idx_imagery_items_props_gin ON imagery_items USING GIN (properties jsonb_path_ops);
+```
+
+---
+
+## 5. 关键空间工程规范
+
+### 5.1 反子午线（`±180°` 经线）与几何合法性
+- 全球极轨卫星经过太平洋反子午线时，原始四角经度可能出现 `[179.5, -179.6]`。若直接构造 `Polygon`，PostGIS 平面几何会将其视为横跨整个地球（`-179.6` 到 `+179.5`）的错误多边形。
+- **强制规范**：所有 Connector 入库前必须检测经度跨度是否超过 `180°`，使用反子午线切分算法（如 GDAL / Shapely / PostGIS `ST_Split` 或 `ST_WrapX`）将其切分为沿 `180°` 与 `-180°` 闭合的 `MultiPolygon`，并执行 `ST_MakeValid` 确保无自相交环。
+
+### 5.2 AOI 检索与有效覆盖率实时计算示例
+当用户传入目标区域多边形 `:user_aoi`（WGS84）检索分辨率优于 1 米、云量低于 15% 的光学影像，并希望按覆盖率排序时：
+
+```sql
+WITH target AS (
+    SELECT
+        ST_GeomFromGeoJSON(:user_aoi_geojson)::geometry(Geometry, 4326) AS geom,
+        ST_Area(ST_GeomFromGeoJSON(:user_aoi_geojson)::geography) / 1e6 AS aoi_area_km2
+)
+SELECT
+    i.id,
+    i.stac_id,
+    i.satellite_id,
+    i.acquisition_time,
+    i.gsd,
+    i.cloud_cover,
+    i.availability_status,
+    ROUND((ST_Area(ST_Intersection(i.footprint, t.geom)::geography) / 1e6)::numeric, 2) AS overlap_area_km2,
+    ROUND(((ST_Area(ST_Intersection(i.footprint, t.geom)::geography) / 1e6) / NULLIF(t.aoi_area_km2, 0) * 100)::numeric, 2) AS aoi_coverage_pct
+FROM imagery_items i
+CROSS JOIN target t
+WHERE i.is_visible = TRUE
+  AND i.acquisition_time >= :start_time
+  AND i.acquisition_time <= :end_time
+  AND i.sensor_type = 'OPTICAL'
+  AND i.gsd <= 1.0
+  AND i.cloud_cover <= 15.0
+  AND ST_Intersects(i.footprint, t.geom)
+ORDER BY aoi_coverage_pct DESC, i.acquisition_time DESC
+LIMIT 100;
+```
