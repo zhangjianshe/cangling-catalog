@@ -18,7 +18,7 @@ pub struct PosixStorage {
 impl PosixStorage {
     pub async fn init(root: impl Into<PathBuf>) -> Result<Self, CatalogError> {
         let root = root.into();
-        for sub in ["raw", "cog", "quicklooks", "datasets", "staging"] {
+        for sub in ["raw", "cog", "quicklooks", "datasets", "derived", "staging"] {
             fs::create_dir_all(root.join(sub))
                 .await
                 .map_err(|e| CatalogError::Internal(format!("创建存储子目录 {sub} 失败: {e}")))?;
@@ -144,6 +144,65 @@ impl PosixStorage {
         let sha256 = hex_encode(&Sha256::digest(bytes));
         let href = format!("posix://{}", clean_rel.to_string_lossy().replace('\\', "/"));
         Ok((href, bytes.len() as u64, sha256))
+    }
+
+    /// 将外部共享目录中的存量文件流式拷贝并校验 SHA-256 后原子归入受管存储，不破坏原目录文件。
+    pub async fn copy_external_file_to_managed(
+        &self,
+        external_path: &Path,
+        target_rel_path: &str,
+    ) -> Result<(String, u64, String), CatalogError> {
+        let clean_rel = sanitize_relative_path(target_rel_path)?;
+        let final_path = self.root.join(&clean_rel);
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("创建受管归档目录失败: {e}")))?;
+        }
+
+        let tmp_path = self
+            .root
+            .join("staging")
+            .join(format!("{}.copy.tmp", Uuid::new_v4()));
+        let mut src = fs::File::open(external_path).await.map_err(|e| {
+            CatalogError::NotFound(format!(
+                "打开外部源文件失败 {}: {e}",
+                external_path.display()
+            ))
+        })?;
+        let mut dst = fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("创建临时拷贝文件失败: {e}")))?;
+
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let mut buf = vec![0_u8; 128 * 1024];
+        loop {
+            let n = src
+                .read(&mut buf)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("读取外部源文件失败: {e}")))?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n])
+                .await
+                .map_err(|e| CatalogError::Internal(format!("写入临时拷贝文件失败: {e}")))?;
+            total += n as u64;
+        }
+        dst.flush()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("刷新临时拷贝缓冲失败: {e}")))?;
+        drop(dst);
+
+        fs::rename(&tmp_path, &final_path)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("原子切换拷贝归档文件失败: {e}")))?;
+
+        let sha256 = hex_encode(&hasher.finalize());
+        let href = format!("posix://{}", clean_rel.to_string_lossy().replace('\\', "/"));
+        Ok((href, total, sha256))
     }
 
     /// 读取受管文件完整字节（用于快视图等有界资产直出）。

@@ -29,7 +29,9 @@ cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p catalog-server
 
 mkdir -p "${DATA_DIR}"
 SERVER_PID=""
+SCAN_SHARE_DIR="$(mktemp -d)"
 cleanup() {
+  rm -rf "${SCAN_SHARE_DIR}" 2>/dev/null || true
   if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
     kill "${SERVER_PID}" >/dev/null 2>&1 || true
     wait "${SERVER_PID}" 2>/dev/null || true
@@ -43,6 +45,7 @@ CATALOG_LISTEN_ADDR="127.0.0.1:${CATALOG_PORT}" \
 CATALOG_PUBLIC_BASE_URL="http://127.0.0.1:${CATALOG_PORT}" \
 CATALOG_DATA_DIR="${DATA_DIR}" \
 CATALOG_AUTH_TOKEN="${CATALOG_TOKEN}" \
+CATALOG_SCAN_ALLOWED_ROOTS="${SCAN_SHARE_DIR}" \
 CANGLING_TILE_URL="http://127.0.0.1:${TILE_PORT}" \
 CANGLING_TILE_AUTH_TOKEN="${TILE_TOKEN}" \
 CANGLING_TILE_DATABASE="catalog_test" \
@@ -294,5 +297,129 @@ assert len(b) > 64 and b[:8] == b"\x89PNG\r\n\x1a\n", b[:16]
 print(f"AI 模型在线 ROI/Patch 切片采样验证通过 (128x128 PNG, {len(b)} bytes)")
 ' "${TMP_OUT}"
 rm -f "${TMP_OUT}"
+
+echo "==> 8. 校验共享目录批量扫描幂等性、视觉看图 MCP、推理掩膜回流与版本固化数据集..."
+python3 - "${SCAN_SHARE_DIR}" <<'PY'
+import os, sys, time, warnings
+warnings.filterwarnings("ignore")
+from osgeo import gdal, osr
+
+base = sys.argv[1]
+os.makedirs(os.path.join(base, "sub"), exist_ok=True)
+drv = gdal.GetDriverByName("GTiff")
+srs = osr.SpatialReference()
+srs.ImportFromEPSG(4326)
+wkt = srs.ExportToWkt()
+seed = int(time.time() * 1000) % 180
+
+for idx, rel in enumerate(["batch_a.tif", "sub/batch_b.tif"]):
+    p = os.path.join(base, rel)
+    ds = drv.Create(p, 96, 96, 3, gdal.GDT_Byte)
+    ds.SetGeoTransform([114.0 + idx * 0.2, 0.001, 0.0, 35.0, 0.0, -0.001])
+    ds.SetProjection(wkt)
+    for b in (1, 2, 3):
+        band = ds.GetRasterBand(b)
+        band.WriteRaster(0, 0, 96, 96, bytes(((i + seed + idx * 29 + b * 17) % 240) + 5 for i in range(96 * 96)))
+    ds.FlushCache()
+    ds = None
+PY
+
+SCAN1_JSON="$(curl -fsS -X POST "${BASE_URL}/api/v1/ingest/scan-directory" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"directory\":\"${SCAN_SHARE_DIR}\",\"options\":{\"satellite_id\":\"GF02\",\"constellation\":\"GAOFEN\"}}")"
+SCAN2_JSON="$(curl -fsS -X POST "${BASE_URL}/api/v1/ingest/scan-directory" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"directory\":\"${SCAN_SHARE_DIR}\",\"options\":{\"satellite_id\":\"GF02\",\"constellation\":\"GAOFEN\"}}")"
+
+python3 -c '
+import json, sys
+r1 = json.loads(sys.argv[1])
+r2 = json.loads(sys.argv[2])
+assert r1["scanned_files"] == 2 and r1["ingested_count"] == 2 and r1["failed_count"] == 0, r1
+assert r2["scanned_files"] == 2 and r2["ingested_count"] == 0 and r2["deduplicated_count"] == 2, r2
+ing1 = r1["ingested_count"]
+ded2 = r2["deduplicated_count"]
+print(f"共享目录递归扫描与二次 SHA-256 幂等跳过验证通过: 首次入库={ing1}, 二次跳过={ded2}")
+' "${SCAN1_JSON}" "${SCAN2_JSON}"
+
+# 校验多模态视觉看图 MCP 工具 inspect_item_quicklook
+VLM_MCP="$(curl -fsS -X POST "${BASE_URL}/mcp" \
+  -H "Content-Type: application/json" \
+  -H "MCP-Protocol-Version: 2025-06-18" \
+  -d "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": 20,
+    \"method\": \"tools/call\",
+    \"params\": {
+      \"name\": \"inspect_item_quicklook\",
+      \"arguments\": { \"itemId\": \"${ARCHIVE_ITEM_ID}\" }
+    }
+  }")"
+python3 -c '
+import base64, json, sys
+resp = json.loads(sys.argv[1])
+content = resp["result"]["content"]
+img_blk = next(c for c in content if c["type"] == "image")
+assert img_blk["mimeType"] == "image/webp", img_blk
+raw = base64.b64decode(img_blk["data"])
+assert raw[:4] == b"RIFF" and raw[8:12] == b"WEBP", raw[:16]
+print(f"MCP 多模态看图工具 inspect_item_quicklook 校验通过 (WebP {len(raw)} bytes)")
+' "${VLM_MCP}"
+
+# 模拟 cangling-daemon 回流挂载无损 PNG 分割掩膜资产 (derived_mask)
+MASK_B64="$(python3 -c '
+import base64, io
+from PIL import Image
+im = Image.new("L", (64, 64), 1)
+buf = io.BytesIO()
+im.save(buf, format="PNG")
+print(base64.b64encode(buf.getvalue()).decode())
+' 2>/dev/null || printf 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=')"
+
+DERIVED_RESP="$(curl -fsS -X POST "${BASE_URL}/api/v1/items/${ARCHIVE_ITEM_ID}/derived-assets" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"asset_key\":\"derived_mask\",\"asset_role\":\"labels\",\"mime_type\":\"image/png\",\"data_base64\":\"${MASK_B64}\",\"extra_metadata\":{\"task\":\"farmland\",\"classes\":[0,1]}}")"
+
+# 通过 MCP create_model_dataset 固化冻结版本化数据集并核验不可变 Manifest
+DS_CODE="zhengzhou-farmland-$(date +%s)"
+DS_MCP="$(curl -fsS -X POST "${BASE_URL}/mcp" \
+  -H "Content-Type: application/json" \
+  -H "MCP-Protocol-Version: 2025-06-18" \
+  -d "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": 21,
+    \"method\": \"tools/call\",
+    \"params\": {
+      \"name\": \"create_model_dataset\",
+      \"arguments\": {
+        \"code\": \"${DS_CODE}\",
+        \"name\": \"郑州耕地测试样本集\",
+        \"taskType\": \"farmland\",
+        \"itemIds\": [\"${ARCHIVE_ITEM_ID}\"],
+        \"tileSize\": 512,
+        \"overlap\": 64,
+        \"freeze\": true
+      }
+    }
+  }")"
+
+MANIFEST_JSON="$(curl -fsS "${BASE_URL}/api/v1/model/datasets/${DS_CODE}/manifest")"
+python3 -c '
+import json, sys
+mcp_sc = json.loads(sys.argv[1])["result"]["structuredContent"]
+mf = json.loads(sys.argv[2])
+assert mcp_sc["isFrozen"] is True, mcp_sc
+assert mf["is_frozen"] is True and mf["item_count"] == 1, mf
+assert mf["manifest_sha256"] == mcp_sc["manifestSha256"], (mf["manifest_sha256"], mcp_sc["manifestSha256"])
+entry = mf["items"][0]
+assert entry["data_asset_href"].startswith("posix://cog/"), entry
+assert entry["label_asset_href"].startswith("posix://derived/"), entry
+code = mf["code"]
+sha = mf["manifest_sha256"][:12]
+print(f"模型数据集版本固化与推理掩膜关联 Manifest 验证通过: code={code}, sha256={sha}...")
+' "${DS_MCP}" "${MANIFEST_JSON}"
 
 echo "==> 端到端冒烟测试全部通过！"

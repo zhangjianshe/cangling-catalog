@@ -303,6 +303,101 @@ pub struct CatalogSearchHit {
     pub aoi_coverage_pct: Option<f64>,
 }
 
+/// 面向 AI 模型训练与 `cangling-daemon` 批量推理的数据集快照实体
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelDataset {
+    pub dataset_id: Uuid,
+    pub code: String,
+    pub name: String,
+    pub task_type: String,
+    pub aoi_geojson: Option<Value>,
+    pub filter_criteria: Value,
+    pub patch_spec: Value,
+    pub item_count: i32,
+    pub is_frozen: bool,
+    pub manifest_sha256: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateModelDatasetRequest {
+    pub code: String,
+    pub name: String,
+    pub task_type: String,
+    #[serde(default)]
+    pub aoi_geojson: Option<Value>,
+    /// 显式指定的影像 UUID 或 STAC ID 列表；若为空则按 `filter_criteria` 动态检索填充
+    #[serde(default)]
+    pub item_ids: Vec<String>,
+    #[serde(default)]
+    pub filter_criteria: Option<CatalogSearchFilter>,
+    #[serde(default)]
+    pub patch_spec: Option<Value>,
+    #[serde(default = "default_dataset_item_role")]
+    pub default_role: String,
+    #[serde(default)]
+    pub freeze: bool,
+}
+
+fn default_dataset_item_role() -> String {
+    "train".into()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelDatasetManifestItem {
+    pub item_id: Uuid,
+    pub stac_id: String,
+    pub satellite_id: String,
+    pub acquisition_time: DateTime<Utc>,
+    pub role: String,
+    pub gsd: f64,
+    pub bbox: [f64; 4],
+    pub data_asset_href: Option<String>,
+    pub data_asset_sha256: Option<String>,
+    pub raster_meta: Option<RasterMeta>,
+    pub label_asset_href: Option<String>,
+    pub label_asset_sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelDatasetManifest {
+    pub dataset_id: Uuid,
+    pub code: String,
+    pub name: String,
+    pub task_type: String,
+    pub is_frozen: bool,
+    pub patch_spec: Value,
+    pub item_count: usize,
+    pub manifest_sha256: String,
+    pub items: Vec<ModelDatasetManifestItem>,
+}
+
+/// 共享目录批量递归扫描入库汇总报告
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectoryScanReport {
+    pub directory: String,
+    pub scanned_files: usize,
+    pub ingested_count: usize,
+    pub deduplicated_count: usize,
+    pub failed_count: usize,
+    pub items: Vec<ScannedSceneEntry>,
+    pub errors: Vec<ScanFileFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScannedSceneEntry {
+    pub source_file: String,
+    pub item_id: Uuid,
+    pub stac_id: Option<String>,
+    pub deduplicated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScanFileFailure {
+    pub source_file: String,
+    pub error: String,
+}
+
 /// STAC 1.0.0 标准条目表达
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StacItem {

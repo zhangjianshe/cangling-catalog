@@ -5,8 +5,12 @@
 //! - 默认拒绝未知浏览器 `Origin`，不应用通配符 CORS；
 //! - 严格防爆上下文：返回结构化摘要、`quicklookUrl` 及带 `SHA-256` 校验的 `footprintGeojsonUrl`，不向模型直接倾倒长篇坐标串。
 
-use catalog_core::{AvailabilityStatus, CatalogError, CatalogSearchFilter, SensorType, hex_encode};
-use catalog_storage::CatalogRepository;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use catalog_core::{
+    AvailabilityStatus, CatalogError, CatalogSearchFilter, CreateModelDatasetRequest, SensorType,
+    StorageBackendKind, hex_encode,
+};
+use catalog_storage::{CatalogRepository, PosixStorage};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -93,6 +97,7 @@ pub async fn handle_mcp_request(
     raw_body: &[u8],
     cfg: &McpConfig,
     repo: Option<&CatalogRepository>,
+    storage: Option<&PosixStorage>,
 ) -> Result<Option<JsonRpcResponse>, JsonRpcResponse> {
     let req: JsonRpcRequest = serde_json::from_slice(raw_body)
         .map_err(|e| JsonRpcResponse::err(Value::Null, -32700, format!("Parse error: {e}")))?;
@@ -169,14 +174,25 @@ pub async fn handle_mcp_request(
                 )));
             };
 
-            match dispatch_tool_call(tool_name, args, cfg, repo).await {
-                Ok(structured) => {
-                    let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".into());
+            match dispatch_tool_call(tool_name, args, cfg, repo, storage).await {
+                Ok(out) => {
+                    let text =
+                        serde_json::to_string(&out.structured).unwrap_or_else(|_| "{}".into());
+                    let mut content = Vec::with_capacity(2);
+                    if let Some((mime_type, b64_data)) = out.image_block {
+                        content.push(json!({
+                            "type": "image",
+                            "data": b64_data,
+                            "mimeType": mime_type
+                        }));
+                    }
+                    content.push(json!({"type": "text", "text": text}));
+
                     Ok(Some(JsonRpcResponse::ok(
                         id,
                         json!({
-                            "content": [{"type": "text", "text": text}],
-                            "structuredContent": structured,
+                            "content": content,
+                            "structuredContent": out.structured,
                             "isError": false
                         }),
                     )))
@@ -205,23 +221,38 @@ fn tool_result_error(id: Value, message: &str) -> JsonRpcResponse {
     )
 }
 
+struct ToolCallPayload {
+    structured: Value,
+    image_block: Option<(&'static str, String)>,
+}
+
+impl ToolCallPayload {
+    fn json_only(structured: Value) -> Self {
+        Self {
+            structured,
+            image_block: None,
+        }
+    }
+}
+
 async fn dispatch_tool_call(
     tool_name: &str,
     args: Value,
     cfg: &McpConfig,
     repo: &CatalogRepository,
-) -> Result<Value, CatalogError> {
+    storage: Option<&PosixStorage>,
+) -> Result<ToolCallPayload, CatalogError> {
     let base = cfg.public_base_url.trim_end_matches('/');
     match tool_name {
         "list_constellations_and_satellites" => {
             let constellations = repo.list_constellations().await?;
             let satellites = repo.list_satellites().await?;
-            Ok(json!({
+            Ok(ToolCallPayload::json_only(json!({
                 "constellationCount": constellations.len(),
                 "satelliteCount": satellites.len(),
                 "constellations": constellations,
                 "satellites": satellites,
-            }))
+            })))
         }
         "search_catalog_items" => {
             let filter = parse_mcp_search_args(&args)?;
@@ -258,10 +289,10 @@ async fn dispatch_tool_call(
                 })
                 .collect();
 
-            Ok(json!({
+            Ok(ToolCallPayload::json_only(json!({
                 "returnedCount": items.len(),
                 "items": items
-            }))
+            })))
         }
         "get_catalog_item" => {
             let item_id = args
@@ -296,7 +327,7 @@ async fn dispatch_tool_call(
             let geojson_bytes = serde_json::to_vec(&feature).unwrap_or_default();
             let sha256 = hex_encode(&Sha256::digest(&geojson_bytes));
 
-            Ok(json!({
+            Ok(ToolCallPayload::json_only(json!({
                 "itemId": item.id,
                 "stacId": item.stac_id,
                 "satelliteId": item.satellite_id,
@@ -320,7 +351,132 @@ async fn dispatch_tool_call(
                     "fileSizeBytes": a.file_size_bytes,
                     "checksumSha256": a.checksum_sha256,
                 })).collect::<Vec<_>>()
-            }))
+            })))
+        }
+        "inspect_item_quicklook" => {
+            let item_id = args
+                .get("itemId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CatalogError::InvalidInput("inspect_item_quicklook 需要提供 itemId".into())
+                })?;
+            let storage = storage.ok_or_else(|| {
+                CatalogError::Internal("未挂载物理存储引擎，无法读取快视图".into())
+            })?;
+
+            let item = repo
+                .get_item(item_id)
+                .await?
+                .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
+            let assets = repo.list_assets(item.id).await?;
+            let ql_asset = assets
+                .iter()
+                .find(|a| {
+                    a.asset_key == "quicklook"
+                        && a.storage_backend == StorageBackendKind::PosixShared
+                })
+                .ok_or_else(|| {
+                    CatalogError::NotFound(format!("影像 {} 尚无本地 WebP 快视图", item.stac_id))
+                })?;
+
+            let bytes = storage.read_all(&ql_asset.href).await?;
+            if bytes.len() > 4 * 1024 * 1024 {
+                return Err(CatalogError::Conflict(format!(
+                    "快视图体积 ({} bytes) 超出多模态单图预算上限 (4 MiB)",
+                    bytes.len()
+                )));
+            }
+            let b64 = BASE64.encode(&bytes);
+            let structured = json!({
+                "itemId": item.id,
+                "stacId": item.stac_id,
+                "satelliteId": item.satellite_id,
+                "sensorType": item.sensor_type.as_db_str(),
+                "acquisitionTime": item.acquisition_time.to_rfc3339(),
+                "gsdMeters": item.gsd,
+                "reportedCloudCoverPct": item.cloud_cover,
+                "bbox": item.bbox,
+                "quicklookBytes": bytes.len(),
+                "quicklookUrl": format!("{base}/api/v1/items/{}/quicklook.webp", item.id),
+            });
+
+            Ok(ToolCallPayload {
+                structured,
+                image_block: Some(("image/webp", b64)),
+            })
+        }
+        "create_model_dataset" => {
+            let code = args
+                .get("code")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CatalogError::InvalidInput("需要提供数据集标识 code".into()))?;
+            let name = args
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| CatalogError::InvalidInput("需要提供数据集名称 name".into()))?;
+            let task_type = args
+                .get("taskType")
+                .and_then(Value::as_str)
+                .unwrap_or("custom");
+            let item_ids: Vec<String> = args
+                .get("itemIds")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if item_ids.is_empty() {
+                return Err(CatalogError::InvalidInput(
+                    "create_model_dataset 至少需要在 itemIds 中指定一景影像".into(),
+                ));
+            }
+            let tile_size = args
+                .get("tileSize")
+                .and_then(Value::as_u64)
+                .unwrap_or(512)
+                .clamp(64, 4096);
+            let overlap = args
+                .get("overlap")
+                .and_then(Value::as_u64)
+                .unwrap_or(64)
+                .clamp(0, 1024);
+            let freeze = args.get("freeze").and_then(Value::as_bool).unwrap_or(true);
+
+            let req = CreateModelDatasetRequest {
+                code: code.to_string(),
+                name: name.to_string(),
+                task_type: task_type.to_string(),
+                aoi_geojson: None,
+                item_ids,
+                filter_criteria: None,
+                patch_spec: Some(json!({
+                    "tile_size": tile_size,
+                    "overlap": overlap,
+                    "format": "png"
+                })),
+                default_role: args
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .unwrap_or("train")
+                    .to_string(),
+                freeze,
+            };
+
+            let ds = repo.create_model_dataset(&req).await?;
+            Ok(ToolCallPayload::json_only(json!({
+                "datasetId": ds.dataset_id,
+                "code": ds.code,
+                "name": ds.name,
+                "taskType": ds.task_type,
+                "itemCount": ds.item_count,
+                "isFrozen": ds.is_frozen,
+                "manifestSha256": ds.manifest_sha256,
+                "manifestUrl": format!("{base}/api/v1/model/datasets/{}/manifest", ds.code),
+            })))
         }
         other => Err(CatalogError::InvalidInput(format!(
             "未知的 MCP 工具: {other}"
@@ -451,6 +607,37 @@ fn tool_definitions() -> Value {
                 "required": ["itemId"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "inspect_item_quicklook",
+            "description": "返回单景影像的有界尺寸 WebP 快视图图像内容块 (image/webp)，供多模态视觉大模型直接看图验云与判读目标清晰度。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string", "description": "影像 UUID 或 STAC ID" }
+                },
+                "required": ["itemId"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "create_model_dataset",
+            "description": "将选定的一组影像创建并固化为不可变的 AI 模型训练/推理数据集版本快照（默认无损 PNG 切片配置）。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "code": { "type": "string", "description": "唯一数据集代码，如 henan-farmland-v1" },
+                    "name": { "type": "string", "description": "数据集可读名称" },
+                    "taskType": { "type": "string", "enum": ["buildings", "roads", "farmland", "crop_classification", "custom"] },
+                    "itemIds": { "type": "array", "items": { "type": "string" }, "minItems": 1 },
+                    "role": { "type": "string", "enum": ["train", "val", "test", "inference"] },
+                    "tileSize": { "type": "integer", "minimum": 64, "maximum": 4096 },
+                    "overlap": { "type": "integer", "minimum": 0, "maximum": 1024 },
+                    "freeze": { "type": "boolean" }
+                },
+                "required": ["code", "name", "itemIds"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -467,7 +654,7 @@ mod tests {
         };
 
         let init_req = br#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
-        let resp = handle_mcp_request(init_req, &cfg, None)
+        let resp = handle_mcp_request(init_req, &cfg, None, None)
             .await
             .unwrap()
             .unwrap();
@@ -475,19 +662,19 @@ mod tests {
 
         let notif = br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
         assert!(
-            handle_mcp_request(notif, &cfg, None)
+            handle_mcp_request(notif, &cfg, None, None)
                 .await
                 .unwrap()
                 .is_none()
         );
 
         let list_req = br#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
-        let list_resp = handle_mcp_request(list_req, &cfg, None)
+        let list_resp = handle_mcp_request(list_req, &cfg, None, None)
             .await
             .unwrap()
             .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 3);
+        assert_eq!(tools, 5);
     }
 
     #[test]

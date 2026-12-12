@@ -1,11 +1,13 @@
 use catalog_core::{
     AvailabilityStatus, CatalogError, CatalogSearchFilter, CatalogSearchHit, Constellation,
-    GeometryGranularity, ImageryAsset, ImageryItem, IngestJob, IngestJobStatus, RasterMeta,
-    Satellite, SensorType, StorageBackendKind,
+    CreateModelDatasetRequest, GeometryGranularity, ImageryAsset, ImageryItem, IngestJob,
+    IngestJobStatus, ModelDataset, ModelDatasetManifest, ModelDatasetManifestItem, RasterMeta,
+    Satellite, SensorType, StorageBackendKind, hex_encode,
 };
 use catalog_geo::NormalizedFootprint;
 use chrono::{DateTime, Utc};
-use serde_json::Value;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, postgres::PgPoolOptions};
 use uuid::Uuid;
 
@@ -608,6 +610,418 @@ impl CatalogRepository {
         .map_err(|e| CatalogError::Internal(format!("更新入库任务状态失败: {e}")))
     }
 
+    pub async fn list_recent_ingest_jobs(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<IngestJob>, CatalogError> {
+        let clamped = i64::from(limit.clamp(1, 200));
+        let rows = sqlx::query(
+            "SELECT job_id, source_kind, source_ref, file_name, expected_bytes,
+                    received_bytes, expected_sha256, staging_path, status,
+                    target_item_id, error_message, lease_expires_at, created_at, updated_at
+             FROM ingest_jobs
+             ORDER BY created_at DESC
+             LIMIT $1",
+        )
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询最近入库任务列表失败: {e}")))?;
+
+        rows.into_iter()
+            .map(|r| {
+                let status_str: String = r.get("status");
+                Ok(IngestJob {
+                    job_id: r.get("job_id"),
+                    source_kind: r.get("source_kind"),
+                    source_ref: r.get("source_ref"),
+                    file_name: r.get("file_name"),
+                    expected_bytes: r.get("expected_bytes"),
+                    received_bytes: r.get("received_bytes"),
+                    expected_sha256: r.get("expected_sha256"),
+                    staging_path: r.get("staging_path"),
+                    status: IngestJobStatus::parse_db(&status_str)?,
+                    target_item_id: r.get("target_item_id"),
+                    error_message: r.get("error_message"),
+                    lease_expires_at: r.get("lease_expires_at"),
+                    created_at: r.get("created_at"),
+                    updated_at: r.get("updated_at"),
+                })
+            })
+            .collect()
+    }
+
+    /// 挂载或更新单景影像的衍生解译资产（如 `cangling-daemon` 推理产出的建筑物/耕地无损 PNG 掩膜或矢量成果）。
+    pub async fn upsert_derived_asset(&self, asset: &ImageryAsset) -> Result<(), CatalogError> {
+        let rm_json = asset
+            .raster_meta
+            .as_ref()
+            .and_then(|rm| serde_json::to_value(rm).ok())
+            .unwrap_or_else(|| json!({}));
+        sqlx::query(
+            "INSERT INTO imagery_assets (
+                asset_id, item_id, item_acq_time, asset_key, asset_role,
+                storage_backend, href, mime_type, file_size_bytes,
+                checksum_sha256, raster_meta, extra_metadata
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (item_id, asset_key) DO UPDATE SET
+                asset_role = EXCLUDED.asset_role,
+                storage_backend = EXCLUDED.storage_backend,
+                href = EXCLUDED.href,
+                mime_type = EXCLUDED.mime_type,
+                file_size_bytes = EXCLUDED.file_size_bytes,
+                checksum_sha256 = EXCLUDED.checksum_sha256,
+                raster_meta = EXCLUDED.raster_meta,
+                extra_metadata = EXCLUDED.extra_metadata",
+        )
+        .bind(asset.asset_id)
+        .bind(asset.item_id)
+        .bind(asset.item_acq_time)
+        .bind(&asset.asset_key)
+        .bind(&asset.asset_role)
+        .bind(asset.storage_backend.as_db_str())
+        .bind(&asset.href)
+        .bind(&asset.mime_type)
+        .bind(asset.file_size_bytes)
+        .bind(&asset.checksum_sha256)
+        .bind(rm_json)
+        .bind(&asset.extra_metadata)
+        .execute(&self.pool)
+        .await
+        .map(|_| ())
+        .map_err(|e| CatalogError::Internal(format!("挂载衍生资产失败: {e}")))
+    }
+
+    /// 创建模型训练/推理数据集（支持按显式 `item_ids` 或 `filter_criteria` 组装，并可一键版本冻结）。
+    pub async fn create_model_dataset(
+        &self,
+        req: &CreateModelDatasetRequest,
+    ) -> Result<ModelDataset, CatalogError> {
+        let code = req.code.trim();
+        if code.is_empty()
+            || !code
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err(CatalogError::InvalidInput(
+                "数据集 code 仅允许字母、数字、连字符与下划线".into(),
+            ));
+        }
+        if req.name.trim().is_empty() {
+            return Err(CatalogError::InvalidInput("数据集 name 不能为空".into()));
+        }
+        let role = match req.default_role.trim() {
+            "train" | "val" | "test" | "inference" => req.default_role.trim(),
+            other => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "不支持的数据集样本角色: {other}"
+                )));
+            }
+        };
+
+        let aoi_norm_str = if let Some(ref raw_aoi) = req.aoi_geojson {
+            Some(
+                NormalizedFootprint::from_geojson(raw_aoi)?
+                    .to_geojson()
+                    .to_string(),
+            )
+        } else {
+            None
+        };
+
+        // 解析成员影像列表
+        let mut resolved_items: Vec<(Uuid, DateTime<Utc>)> = Vec::new();
+        if !req.item_ids.is_empty() {
+            for raw_id in &req.item_ids {
+                let item = self.get_item(raw_id.trim()).await?.ok_or_else(|| {
+                    CatalogError::NotFound(format!("数据集中引用的影像不存在: {raw_id}"))
+                })?;
+                if !resolved_items.iter().any(|(id, _)| *id == item.id) {
+                    resolved_items.push((item.id, item.acquisition_time));
+                }
+            }
+        } else if let Some(ref filter) = req.filter_criteria {
+            for hit in self.search_items(filter).await? {
+                resolved_items.push((hit.item.id, hit.item.acquisition_time));
+            }
+        }
+
+        let dataset_id = Uuid::new_v4();
+        let filter_json = req
+            .filter_criteria
+            .as_ref()
+            .and_then(|f| serde_json::to_value(f).ok())
+            .unwrap_or_else(|| json!({}));
+        let patch_json = req
+            .patch_spec
+            .clone()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({"tile_size": 512, "overlap": 64, "format": "png"}));
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启创建数据集事务失败: {e}")))?;
+
+        let exists: Option<Uuid> =
+            sqlx::query_scalar("SELECT dataset_id FROM model_datasets WHERE code = $1")
+                .bind(code)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("检查数据集 code 唯一性失败: {e}")))?;
+        if exists.is_some() {
+            return Err(CatalogError::Conflict(format!(
+                "数据集标识 '{code}' 已存在"
+            )));
+        }
+
+        if let Some(ref aoi_str) = aoi_norm_str {
+            sqlx::query(
+                "INSERT INTO model_datasets (
+                    dataset_id, code, name, task_type, aoi_geom,
+                    filter_criteria, patch_spec, item_count, is_frozen
+                ) VALUES (
+                    $1, $2, $3, $4,
+                    ST_Multi(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5), 4326))),
+                    $6, $7, $8, FALSE
+                )",
+            )
+            .bind(dataset_id)
+            .bind(code)
+            .bind(req.name.trim())
+            .bind(req.task_type.trim())
+            .bind(aoi_str)
+            .bind(&filter_json)
+            .bind(&patch_json)
+            .bind(resolved_items.len() as i32)
+            .execute(&mut *tx)
+            .await
+        } else {
+            sqlx::query(
+                "INSERT INTO model_datasets (
+                    dataset_id, code, name, task_type, aoi_geom,
+                    filter_criteria, patch_spec, item_count, is_frozen
+                ) VALUES ($1, $2, $3, $4, NULL, $5, $6, $7, FALSE)",
+            )
+            .bind(dataset_id)
+            .bind(code)
+            .bind(req.name.trim())
+            .bind(req.task_type.trim())
+            .bind(&filter_json)
+            .bind(&patch_json)
+            .bind(resolved_items.len() as i32)
+            .execute(&mut *tx)
+            .await
+        }
+        .map_err(|e| CatalogError::Internal(format!("写入 model_datasets 失败: {e}")))?;
+
+        for (item_id, acq_time) in &resolved_items {
+            // 若该景下已有 derived_mask / labels 资产，自动关联为 label_asset_id
+            let label_asset_id: Option<Uuid> = sqlx::query_scalar(
+                "SELECT asset_id FROM imagery_assets
+                 WHERE item_id = $1 AND (asset_role = 'labels' OR asset_key = 'derived_mask')
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(item_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("查询关联标注资产失败: {e}")))?;
+
+            sqlx::query(
+                "INSERT INTO model_dataset_items (
+                    dataset_id, item_id, item_acq_time, role, label_asset_id
+                ) VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(dataset_id)
+            .bind(item_id)
+            .bind(acq_time)
+            .bind(role)
+            .bind(label_asset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入 model_dataset_items 失败: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交数据集事务失败: {e}")))?;
+
+        if req.freeze {
+            self.freeze_model_dataset(code).await
+        } else {
+            self.get_model_dataset(code)
+                .await?
+                .ok_or_else(|| CatalogError::Internal("创建后未能读取数据集".into()))
+        }
+    }
+
+    pub async fn list_model_datasets(&self) -> Result<Vec<ModelDataset>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT dataset_id, code, name, task_type,
+                    CASE WHEN aoi_geom IS NOT NULL THEN ST_AsGeoJSON(aoi_geom)::jsonb ELSE NULL END AS aoi_geojson,
+                    filter_criteria, patch_spec, item_count, is_frozen, manifest_sha256, created_at
+             FROM model_datasets
+             ORDER BY created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询模型数据集列表失败: {e}")))?;
+
+        Ok(rows.into_iter().map(map_model_dataset_row).collect())
+    }
+
+    pub async fn get_model_dataset(
+        &self,
+        code_or_id: &str,
+    ) -> Result<Option<ModelDataset>, CatalogError> {
+        let row = if let Ok(uuid) = Uuid::parse_str(code_or_id) {
+            sqlx::query(
+                "SELECT dataset_id, code, name, task_type,
+                        CASE WHEN aoi_geom IS NOT NULL THEN ST_AsGeoJSON(aoi_geom)::jsonb ELSE NULL END AS aoi_geojson,
+                        filter_criteria, patch_spec, item_count, is_frozen, manifest_sha256, created_at
+                 FROM model_datasets
+                 WHERE dataset_id = $1",
+            )
+            .bind(uuid)
+            .fetch_optional(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT dataset_id, code, name, task_type,
+                        CASE WHEN aoi_geom IS NOT NULL THEN ST_AsGeoJSON(aoi_geom)::jsonb ELSE NULL END AS aoi_geojson,
+                        filter_criteria, patch_spec, item_count, is_frozen, manifest_sha256, created_at
+                 FROM model_datasets
+                 WHERE code = $1",
+            )
+            .bind(code_or_id.trim())
+            .fetch_optional(&self.pool)
+            .await
+        }
+        .map_err(|e| CatalogError::Internal(format!("查询模型数据集详情失败: {e}")))?;
+
+        Ok(row.map(map_model_dataset_row))
+    }
+
+    /// 冻结模型数据集并计算确定性 `manifest_sha256` 指纹，保障训练与评测 100% 可复现。
+    pub async fn freeze_model_dataset(
+        &self,
+        code_or_id: &str,
+    ) -> Result<ModelDataset, CatalogError> {
+        let manifest = self.get_model_dataset_manifest(code_or_id).await?;
+        sqlx::query(
+            "UPDATE model_datasets
+             SET is_frozen = TRUE, manifest_sha256 = $2
+             WHERE dataset_id = $1",
+        )
+        .bind(manifest.dataset_id)
+        .bind(&manifest.manifest_sha256)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("冻结模型数据集失败: {e}")))?;
+
+        self.get_model_dataset(&manifest.dataset_id.to_string())
+            .await?
+            .ok_or_else(|| CatalogError::NotFound("冻结后未找到数据集".into()))
+    }
+
+    pub async fn get_model_dataset_manifest(
+        &self,
+        code_or_id: &str,
+    ) -> Result<ModelDatasetManifest, CatalogError> {
+        let ds = self
+            .get_model_dataset(code_or_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到模型数据集: {code_or_id}")))?;
+
+        let rows = sqlx::query(
+            "SELECT
+                di.item_id, di.role,
+                i.stac_id, i.satellite_id, i.acquisition_time,
+                i.gsd::float8 AS gsd, i.bbox
+             FROM model_dataset_items di
+             JOIN imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+             WHERE di.dataset_id = $1
+             ORDER BY i.acquisition_time ASC, di.item_id ASC",
+        )
+        .bind(ds.dataset_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集关联影像条目失败: {e}")))?;
+
+        let mut items = Vec::with_capacity(rows.len());
+        let mut digest_hasher = Sha256::new();
+        digest_hasher.update(ds.code.as_bytes());
+        digest_hasher.update(b"|");
+        digest_hasher.update(ds.patch_spec.to_string().as_bytes());
+
+        for r in rows {
+            let item_id: Uuid = r.get("item_id");
+            let assets = self.list_assets(item_id).await?;
+            let data_asset = assets
+                .iter()
+                .find(|a| a.asset_key == "visual_cog")
+                .or_else(|| assets.iter().find(|a| a.asset_key == "analytic_cog"))
+                .or_else(|| assets.iter().find(|a| a.asset_key == "raw_archive"));
+            let label_asset = assets
+                .iter()
+                .find(|a| a.asset_role == "labels" || a.asset_key == "derived_mask");
+
+            let bbox_vec: Vec<f64> = r.get("bbox");
+            let bbox = if bbox_vec.len() >= 4 {
+                [bbox_vec[0], bbox_vec[1], bbox_vec[2], bbox_vec[3]]
+            } else {
+                [-180.0, -90.0, 180.0, 90.0]
+            };
+            let stac_id: String = r.get("stac_id");
+            let role: String = r.get("role");
+            let data_sha = data_asset.and_then(|a| a.checksum_sha256.clone());
+            let label_sha = label_asset.and_then(|a| a.checksum_sha256.clone());
+
+            digest_hasher.update(b"\n");
+            digest_hasher.update(item_id.as_bytes());
+            digest_hasher.update(role.as_bytes());
+            if let Some(ref s) = data_sha {
+                digest_hasher.update(s.as_bytes());
+            }
+            if let Some(ref ls) = label_sha {
+                digest_hasher.update(ls.as_bytes());
+            }
+
+            items.push(ModelDatasetManifestItem {
+                item_id,
+                stac_id,
+                satellite_id: r.get("satellite_id"),
+                acquisition_time: r.get("acquisition_time"),
+                role,
+                gsd: r.get("gsd"),
+                bbox,
+                data_asset_href: data_asset.map(|a| a.href.clone()),
+                data_asset_sha256: data_sha,
+                raster_meta: data_asset.and_then(|a| a.raster_meta.clone()),
+                label_asset_href: label_asset.map(|a| a.href.clone()),
+                label_asset_sha256: label_sha,
+            });
+        }
+
+        let computed_sha = ds
+            .manifest_sha256
+            .clone()
+            .unwrap_or_else(|| hex_encode(&digest_hasher.finalize()));
+
+        Ok(ModelDatasetManifest {
+            dataset_id: ds.dataset_id,
+            code: ds.code,
+            name: ds.name,
+            task_type: ds.task_type,
+            is_frozen: ds.is_frozen,
+            patch_spec: ds.patch_spec,
+            item_count: items.len(),
+            manifest_sha256: computed_sha,
+            items,
+        })
+    }
+
     /// PostGIS 直出景框覆盖网 MVT 矢量瓦片（支撑百万级景边界实时预览）。
     pub async fn render_footprints_mvt(
         &self,
@@ -708,4 +1122,20 @@ fn map_imagery_item_row(row: sqlx::postgres::PgRow) -> Result<ImageryItem, Catal
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     })
+}
+
+fn map_model_dataset_row(row: sqlx::postgres::PgRow) -> ModelDataset {
+    ModelDataset {
+        dataset_id: row.get("dataset_id"),
+        code: row.get("code"),
+        name: row.get("name"),
+        task_type: row.get("task_type"),
+        aoi_geojson: row.get("aoi_geojson"),
+        filter_criteria: row.get("filter_criteria"),
+        patch_spec: row.get("patch_spec"),
+        item_count: row.get("item_count"),
+        is_frozen: row.get("is_frozen"),
+        manifest_sha256: row.get("manifest_sha256"),
+        created_at: row.get("created_at"),
+    }
 }

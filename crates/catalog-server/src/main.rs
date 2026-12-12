@@ -16,13 +16,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use catalog_core::{
-    CatalogError, CatalogSearchFilter, ImageryAsset, IngestJob, IngestJobStatus, LeaseSigner,
-    StorageBackendKind, hex_encode,
+    CatalogError, CatalogSearchFilter, CreateModelDatasetRequest, ImageryAsset, IngestJob,
+    IngestJobStatus, LeaseSigner, StorageBackendKind, hex_encode,
 };
 use catalog_ingest::{
     IngestSceneMetadata, LocalRasterIngestOptions, normalize_scene_to_item,
-    prepare_local_raster_archive,
+    prepare_local_raster_archive, scan_shared_directory_and_ingest,
 };
 use catalog_mcp::{
     DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
@@ -105,6 +106,10 @@ struct Cli {
     #[arg(long, env = "CANGLING_TILE_DATABASE", default_value = "catalog")]
     cangling_tile_database: String,
 
+    /// 允许通过 HTTP 接口触发批量扫描的共享目录根路径白名单（逗号分隔）
+    #[arg(long, env = "CATALOG_SCAN_ALLOWED_ROOTS", default_value = "")]
+    scan_allowed_roots: String,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -113,6 +118,17 @@ struct Cli {
 enum Commands {
     /// 容器探针健康检查
     Healthcheck,
+    /// 递归扫描本地或内网 NFS/Samba 共享目录中的存量 GeoTIFF 并幂等入库
+    Scan {
+        /// 待扫描的影像目录路径
+        directory: PathBuf,
+        #[arg(long)]
+        satellite_id: Option<String>,
+        #[arg(long)]
+        constellation: Option<String>,
+        #[arg(long, default_value_t = 500)]
+        max_files: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +148,7 @@ pub struct AppState {
     pub public_base_url: String,
     pub auth_token: Arc<str>,
     pub lease_signer: LeaseSigner,
+    pub scan_allowed_roots: Arc<[PathBuf]>,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
 }
 
@@ -178,6 +195,32 @@ async fn async_main(cli: Cli) -> Result<()> {
         None
     };
 
+    if let Some(Commands::Scan {
+        directory,
+        satellite_id,
+        constellation,
+        max_files,
+    }) = cli.command
+    {
+        let repo = repo.ok_or_else(|| anyhow::anyhow!("执行 scan 子命令必须配置 DATABASE_URL"))?;
+        let report = scan_shared_directory_and_ingest(
+            &repo,
+            &storage,
+            &directory,
+            None,
+            LocalRasterIngestOptions {
+                satellite_id,
+                constellation,
+                ..Default::default()
+            },
+            max_files,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     let remote_cache = cli
         .cangling_tile_url
         .as_ref()
@@ -203,6 +246,14 @@ async fn async_main(cli: Cli) -> Result<()> {
         .map(ToOwned::to_owned)
         .collect();
 
+    let scan_allowed_roots: Vec<PathBuf> = cli
+        .scan_allowed_roots
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+
     let state = AppState {
         repo,
         storage,
@@ -214,6 +265,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         public_base_url,
         auth_token: Arc::from(cli.auth_token),
         lease_signer: LeaseSigner::new(cli.lease_secret),
+        scan_allowed_roots: Arc::from(scan_allowed_roots),
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
 
@@ -272,7 +324,20 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/items/{id}/footprint.geojson",
             get(api_item_footprint_geojson),
         )
+        .route(
+            "/api/v1/items/{id}/derived-assets",
+            post(api_register_derived_asset),
+        )
+        .route(
+            "/api/v1/items/{id}/assets/{asset_key}",
+            get(api_download_item_asset),
+        )
         .route("/api/v1/ingest/items", post(api_ingest_scene_metadata))
+        .route("/api/v1/ingest/jobs", get(api_list_ingest_jobs))
+        .route(
+            "/api/v1/ingest/scan-directory",
+            post(api_scan_shared_directory),
+        )
         // 自有动态栅格瓦片与 PostGIS MVT 景框瓦片
         .route(
             "/tiles/raster/{item_id}/{z}/{x}/{y_ext}",
@@ -290,6 +355,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/model/items/{item_id}/patch",
             get(model_extract_patch),
+        )
+        .route(
+            "/api/v1/model/datasets",
+            get(api_list_model_datasets).post(api_create_model_dataset),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/freeze",
+            post(api_freeze_model_dataset),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/manifest",
+            get(api_get_model_dataset_manifest),
         )
         .merge(mcp_routes)
         .merge(upload_routes)
@@ -1000,6 +1077,250 @@ async fn model_extract_patch(
         .into_response())
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct JobsListQuery {
+    limit: Option<u32>,
+}
+
+async fn api_list_ingest_jobs(
+    State(state): State<AppState>,
+    Query(q): Query<JobsListQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let jobs = repo.list_recent_ingest_jobs(q.limit.unwrap_or(50)).await?;
+    Ok(Json(jobs))
+}
+
+#[derive(Debug, Deserialize)]
+struct ScanDirectoryRequest {
+    directory: String,
+    #[serde(default)]
+    options: LocalRasterIngestOptions,
+    #[serde(default = "default_scan_max_files")]
+    max_files: usize,
+}
+
+fn default_scan_max_files() -> usize {
+    200
+}
+
+async fn api_scan_shared_directory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ScanDirectoryRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_bearer(&headers, &state.auth_token)?;
+    let repo = require_repo(&state)?;
+    let report = scan_shared_directory_and_ingest(
+        repo,
+        &state.storage,
+        std::path::Path::new(req.directory.trim()),
+        Some(&state.scan_allowed_roots),
+        req.options,
+        req.max_files,
+    )
+    .await?;
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+struct RegisterDerivedAssetRequest {
+    /// 资产键名，如 `derived_mask`、`buildings_mask`、`farmland_geojson`
+    asset_key: String,
+    /// STAC role，默认 `labels`
+    #[serde(default = "default_derived_role")]
+    asset_role: String,
+    /// 如 `image/png`（推荐无损分类掩膜）或 `application/geo+json`
+    #[serde(default = "default_derived_mime")]
+    mime_type: String,
+    /// Base64 编码的衍生资产内容（适用于中小型掩膜 PNG / GeoJSON）
+    #[serde(default)]
+    data_base64: Option<String>,
+    /// 或位于受允许共享目录下的源文件路径（适用于大型 Mask COG）
+    #[serde(default)]
+    source_file_path: Option<String>,
+    #[serde(default)]
+    extra_metadata: Option<Value>,
+}
+
+fn default_derived_role() -> String {
+    "labels".into()
+}
+
+fn default_derived_mime() -> String {
+    "image/png".into()
+}
+
+async fn api_register_derived_asset(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<RegisterDerivedAssetRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_bearer(&headers, &state.auth_token)?;
+    let key = req.asset_key.trim();
+    if key.is_empty()
+        || !key
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(CatalogError::InvalidInput(
+            "asset_key 仅允许字母、数字、下划线与连字符".into(),
+        )
+        .into());
+    }
+    if req.mime_type.to_ascii_lowercase().contains("webp") && req.asset_role == "labels" {
+        return Err(CatalogError::InvalidInput(
+            "分类标签与解译掩膜 (role=labels) 严禁使用有损 WebP，请使用无损 image/png 或 COG"
+                .into(),
+        )
+        .into());
+    }
+
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到目标影像条目: {id}")))?;
+
+    let ext = if req.mime_type.contains("png") {
+        "png"
+    } else if req.mime_type.contains("tiff") {
+        "tif"
+    } else if req.mime_type.contains("json") {
+        "geojson"
+    } else {
+        "bin"
+    };
+    let date_prefix = item.acquisition_time.format("%Y/%m");
+    let target_rel = format!("derived/{date_prefix}/{}_{key}.{ext}", item.id);
+
+    let (href, size, sha256) = if let Some(ref b64) = req.data_base64 {
+        let bytes = BASE64
+            .decode(b64.trim())
+            .map_err(|_| CatalogError::InvalidInput("data_base64 解码失败".into()))?;
+        state
+            .storage
+            .write_managed_bytes(&target_rel, &bytes)
+            .await?
+    } else if let Some(ref src_path_str) = req.source_file_path {
+        let src_path = std::path::Path::new(src_path_str.trim());
+        if let Some(parent) = src_path.parent() {
+            let _ =
+                catalog_ingest::validate_scan_directory(parent, Some(&state.scan_allowed_roots))?;
+        }
+        state
+            .storage
+            .copy_external_file_to_managed(src_path, &target_rel)
+            .await?
+    } else {
+        return Err(CatalogError::InvalidInput(
+            "请提供 data_base64 或 source_file_path 之一".into(),
+        )
+        .into());
+    };
+
+    let asset = ImageryAsset {
+        asset_id: Uuid::new_v4(),
+        item_id: item.id,
+        item_acq_time: item.acquisition_time,
+        asset_key: key.to_string(),
+        asset_role: req.asset_role,
+        storage_backend: StorageBackendKind::PosixShared,
+        href,
+        mime_type: req.mime_type,
+        file_size_bytes: Some(size as i64),
+        checksum_sha256: Some(sha256),
+        raster_meta: None,
+        extra_metadata: req.extra_metadata.unwrap_or_else(|| json!({})),
+    };
+    repo.upsert_derived_asset(&asset).await?;
+
+    Ok((StatusCode::CREATED, Json(asset)))
+}
+
+async fn api_download_item_asset(
+    State(state): State<AppState>,
+    Path((id, asset_key)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let asset = assets
+        .iter()
+        .find(|a| a.asset_key == asset_key && a.storage_backend == StorageBackendKind::PosixShared)
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到本地资产: {asset_key}")))?;
+    let bytes = state.storage.read_all(&asset.href).await?;
+    let ct = HeaderValue::from_str(&asset.mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response())
+}
+
+async fn api_list_model_datasets(
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    Ok(Json(repo.list_model_datasets().await?))
+}
+
+async fn api_create_model_dataset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateModelDatasetRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_bearer(&headers, &state.auth_token)?;
+    let repo = require_repo(&state)?;
+    let ds = repo.create_model_dataset(&req).await?;
+    Ok((StatusCode::CREATED, Json(ds)))
+}
+
+async fn api_freeze_model_dataset(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_bearer(&headers, &state.auth_token)?;
+    let repo = require_repo(&state)?;
+    let ds = repo.freeze_model_dataset(&code_or_id).await?;
+    Ok(Json(ds))
+}
+
+async fn api_get_model_dataset_manifest(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let manifest = repo.get_model_dataset_manifest(&code_or_id).await?;
+    let etag = format!("\"{}\"", manifest.manifest_sha256);
+    if let Some(inm) = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && inm.trim() == etag
+    {
+        return Ok(StatusCode::NOT_MODIFIED.into_response());
+    }
+    let body = serde_json::to_vec(&manifest).unwrap_or_default();
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/json"),
+            ),
+            (
+                header::ETAG,
+                HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"0\"")),
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
 // ---------------- Streamable HTTP MCP ----------------
 
 async fn mcp_method_not_allowed() -> impl IntoResponse {
@@ -1043,7 +1364,14 @@ async fn mcp_post_handler(
             .into_response();
     }
 
-    match handle_mcp_request(&body, &state.mcp_cfg, state.repo.as_ref()).await {
+    match handle_mcp_request(
+        &body,
+        &state.mcp_cfg,
+        state.repo.as_ref(),
+        Some(&state.storage),
+    )
+    .await
+    {
         Ok(Some(resp)) => (
             StatusCode::OK,
             [("mcp-protocol-version", DEFAULT_PROTOCOL_VERSION)],
@@ -1158,6 +1486,7 @@ mod tests {
             public_base_url: "http://127.0.0.1:7605".into(),
             auth_token: Arc::from("secret-token"),
             lease_signer: LeaseSigner::new("unit-test-lease-key"),
+            scan_allowed_roots: Arc::from(Vec::new()),
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
         };
         (build_router(state), tmp)

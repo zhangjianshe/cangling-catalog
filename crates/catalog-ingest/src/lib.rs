@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use cangling_gdal_core::{DataSource, DatasetInfo, DatasetKind, GdalEngine};
 use catalog_core::{
-    AvailabilityStatus, CatalogError, GeometryGranularity, ImageryAsset, ImageryItem, RasterMeta,
+    AvailabilityStatus, CatalogError, DirectoryScanReport, GeometryGranularity, ImageryAsset,
+    ImageryItem, IngestJob, IngestJobStatus, RasterMeta, ScanFileFailure, ScannedSceneEntry,
     SensorType, StorageBackendKind, compute_canonical_hash,
 };
 use catalog_geo::NormalizedFootprint;
-use catalog_storage::{PosixStorage, posix::compute_file_sha256};
+use catalog_storage::{CatalogRepository, PosixStorage, posix::compute_file_sha256};
 use catalog_tile::{OutputTileFormat, render_window_in_process};
 use chrono::{DateTime, Utc};
 use gdal::{
@@ -527,6 +528,239 @@ pub fn normalize_scene_to_item(meta: IngestSceneMetadata) -> Result<ImageryItem,
         created_at: now,
         updated_at: now,
     })
+}
+
+/// 递归扫描指定共享目录（如内网 NFS/Samba 存量卷），按 SHA-256 幂等跳过已入库文件，批量转 COG 与快视图入库。
+/// - 当 `allowed_roots` 为 `Some`（HTTP 远程触发模式）时，强制校验规范化后的目标目录必须位于白名单根目录之下；
+/// - 当 `allowed_roots` 为 `None`（管理员本机 CLI `cangling-catalog scan` 子命令模式）时，允许直接扫描指定路径。
+pub async fn scan_shared_directory_and_ingest(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+    target_dir: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    default_opts: LocalRasterIngestOptions,
+    max_files: usize,
+) -> Result<DirectoryScanReport, CatalogError> {
+    let canonical_target = validate_scan_directory(target_dir, allowed_roots)?;
+    let canonical_storage_root = std::fs::canonicalize(storage.root()).ok();
+    let cap = max_files.clamp(1, 5_000);
+
+    let target_for_walk = canonical_target.clone();
+    let discovered = tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        collect_raster_files_recursive(
+            &target_for_walk,
+            canonical_storage_root.as_deref(),
+            cap,
+            &mut files,
+        )?;
+        files.sort();
+        Ok::<Vec<PathBuf>, CatalogError>(files)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("目录遍历线程异常退出: {e}")))??;
+
+    let mut report = DirectoryScanReport {
+        directory: canonical_target.to_string_lossy().into_owned(),
+        scanned_files: discovered.len(),
+        ingested_count: 0,
+        deduplicated_count: 0,
+        failed_count: 0,
+        items: Vec::new(),
+        errors: Vec::new(),
+    };
+
+    for file_path in discovered {
+        let source_file_str = file_path.to_string_lossy().into_owned();
+        let (file_size, file_sha256) = match compute_file_sha256(&file_path).await {
+            Ok(v) => v,
+            Err(err) => {
+                report.failed_count += 1;
+                report.errors.push(ScanFileFailure {
+                    source_file: source_file_str,
+                    error: err.to_string(),
+                });
+                continue;
+            }
+        };
+
+        // 幂等快筛：若库内已存在相同 SHA-256 的物理文件，直接跳过拷贝与 GDAL 转码
+        if let Some(existing_item_id) = repo.find_item_by_asset_sha256(&file_sha256).await? {
+            report.deduplicated_count += 1;
+            report.items.push(ScannedSceneEntry {
+                source_file: source_file_str,
+                item_id: existing_item_id,
+                stac_id: None,
+                deduplicated: true,
+            });
+            continue;
+        }
+
+        let file_name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("scene.tif")
+            .to_string();
+        let job_id = Uuid::new_v4();
+        let now = Utc::now();
+        let job = IngestJob {
+            job_id,
+            source_kind: "SHARED_DIR_SCAN".into(),
+            source_ref: Some(source_file_str.clone()),
+            file_name: file_name.clone(),
+            expected_bytes: Some(file_size as i64),
+            received_bytes: file_size as i64,
+            expected_sha256: Some(file_sha256.clone()),
+            staging_path: None,
+            status: IngestJobStatus::Normalizing,
+            target_item_id: None,
+            error_message: None,
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        repo.create_ingest_job(&job).await?;
+
+        let date_prefix = now.format("%Y/%m");
+        let target_rel = format!("raw/{date_prefix}/{job_id}_{file_name}");
+        let single_result: Result<(Uuid, String), CatalogError> = async {
+            let (raw_href, raw_bytes, raw_sha) = storage
+                .copy_external_file_to_managed(&file_path, &target_rel)
+                .await?;
+            let bundle = prepare_local_raster_archive(
+                storage,
+                &raw_href,
+                raw_bytes,
+                &raw_sha,
+                &file_name,
+                default_opts.clone(),
+            )
+            .await?;
+            let stac_id = bundle.item.stac_id.clone();
+            let final_id = repo
+                .upsert_item_and_assets(&bundle.item, &bundle.assets)
+                .await?;
+            Ok((final_id, stac_id))
+        }
+        .await;
+
+        match single_result {
+            Ok((final_id, stac_id)) => {
+                let _ = repo
+                    .update_ingest_job_status(
+                        job_id,
+                        IngestJobStatus::Completed,
+                        Some(final_id),
+                        None,
+                    )
+                    .await;
+                report.ingested_count += 1;
+                report.items.push(ScannedSceneEntry {
+                    source_file: source_file_str,
+                    item_id: final_id,
+                    stac_id: Some(stac_id),
+                    deduplicated: false,
+                });
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = repo
+                    .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                    .await;
+                report.failed_count += 1;
+                report.errors.push(ScanFileFailure {
+                    source_file: source_file_str,
+                    error: msg,
+                });
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+pub fn validate_scan_directory(
+    target_dir: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+) -> Result<PathBuf, CatalogError> {
+    let canonical_target = std::fs::canonicalize(target_dir).map_err(|e| {
+        CatalogError::NotFound(format!(
+            "待扫描目录不存在或不可访问 {}: {e}",
+            target_dir.display()
+        ))
+    })?;
+    if !canonical_target.is_dir() {
+        return Err(CatalogError::InvalidInput(format!(
+            "目标路径不是目录: {}",
+            canonical_target.display()
+        )));
+    }
+
+    if let Some(roots) = allowed_roots {
+        if roots.is_empty() {
+            return Err(CatalogError::Unauthorized(
+                "服务端未配置 CATALOG_SCAN_ALLOWED_ROOTS 允许扫描的共享根目录白名单".into(),
+            ));
+        }
+        let permitted = roots.iter().any(|root| {
+            std::fs::canonicalize(root)
+                .map(|canon_root| canonical_target.starts_with(&canon_root))
+                .unwrap_or(false)
+        });
+        if !permitted {
+            return Err(CatalogError::Unauthorized(format!(
+                "目录 {} 不在允许扫描的白名单根目录范围内",
+                canonical_target.display()
+            )));
+        }
+    }
+    Ok(canonical_target)
+}
+
+fn collect_raster_files_recursive(
+    dir: &Path,
+    skip_storage_root: Option<&Path>,
+    max_files: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), CatalogError> {
+    if out.len() >= max_files {
+        return Ok(());
+    }
+    if let Some(skip) = skip_storage_root
+        && dir == skip
+    {
+        return Ok(());
+    }
+
+    let entries = std::fs::read_dir(dir)
+        .map_err(|e| CatalogError::Internal(format!("读取目录失败 {}: {e}", dir.display())))?;
+
+    for entry_res in entries {
+        if out.len() >= max_files {
+            break;
+        }
+        let entry =
+            entry_res.map_err(|e| CatalogError::Internal(format!("读取目录项失败: {e}")))?;
+        let name = entry.file_name();
+        if name.to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        let ft = entry
+            .file_type()
+            .map_err(|e| CatalogError::Internal(format!("读取文件类型失败: {e}")))?;
+        if ft.is_dir() {
+            collect_raster_files_recursive(&path, skip_storage_root, max_files, out)?;
+        } else if ft.is_file()
+            && path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "tif" | "tiff"))
+        {
+            out.push(path);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
