@@ -308,6 +308,7 @@ async fn dispatch_tool_call(
                 .await?
                 .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
             let assets = repo.list_assets(item.id).await?;
+            let offerings = repo.list_offerings(item.id).await?;
 
             // 计算完整边界 GeoJSON 字节数与 SHA-256，供 Keeper 下载校验并挂载到三维地球，不把原始顶点数组直接塞进提示词
             let feature = json!({
@@ -347,10 +348,84 @@ async fn dispatch_tool_call(
                 "assets": assets.into_iter().map(|a| json!({
                     "key": a.asset_key,
                     "role": a.asset_role,
+                    "storageBackend": a.storage_backend.as_db_str(),
+                    "href": if a.storage_backend == StorageBackendKind::PosixShared {
+                        format!("{base}/api/v1/items/{}/assets/{}", item.id, a.asset_key)
+                    } else {
+                        a.href
+                    },
                     "mimeType": a.mime_type,
                     "fileSizeBytes": a.file_size_bytes,
                     "checksumSha256": a.checksum_sha256,
-                })).collect::<Vec<_>>()
+                })).collect::<Vec<_>>(),
+                "offerings": offerings
+            })))
+        }
+        "get_keeper_earth_overlay" => {
+            let item_id = args
+                .get("itemId")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    CatalogError::InvalidInput("get_keeper_earth_overlay 需要提供 itemId".into())
+                })?;
+
+            let item = repo
+                .get_item(item_id)
+                .await?
+                .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
+            let assets = repo.list_assets(item.id).await?;
+            let has_local_raster = assets.iter().any(|a| {
+                a.storage_backend == StorageBackendKind::PosixShared
+                    && matches!(
+                        a.asset_key.as_str(),
+                        "visual_cog" | "analytic_cog" | "raw_archive"
+                    )
+            });
+            let [w, s, e, n] = item.bbox;
+            let crosses_antimeridian = (e - w) > 180.0;
+            let supports_image_overlay = has_local_raster && !crosses_antimeridian;
+
+            let center_lon = if crosses_antimeridian {
+                180.0
+            } else {
+                0.5 * (w + e)
+            };
+            let center_lat = 0.5 * (s + n);
+            let span_deg = (e - w).abs().min(360.0 - (e - w).abs()).max((n - s).abs());
+            let camera_height_m = (span_deg * 111_320.0 * 2.2).clamp(3_500.0, 12_000_000.0);
+
+            Ok(ToolCallPayload::json_only(json!({
+                "itemId": item.id,
+                "stacId": item.stac_id,
+                "crs": "EPSG:4326",
+                "northUpReprojected": true,
+                "crossesAntimeridian": crosses_antimeridian,
+                "supportsImageOverlay": supports_image_overlay,
+                "bbox": item.bbox,
+                "earthImagePolygon": if supports_image_overlay {
+                    json!([[w, n], [e, n], [e, s], [w, s]])
+                } else {
+                    Value::Null
+                },
+                "overlayPngUrl": if supports_image_overlay {
+                    Some(format!("{base}/api/v1/items/{}/earth-overlay.png", item.id))
+                } else {
+                    None
+                },
+                "overlayWebpUrl": if item.has_quicklook && !crosses_antimeridian {
+                    Some(format!("{base}/api/v1/items/{}/quicklook.webp", item.id))
+                } else {
+                    None
+                },
+                "footprintGeojsonUrl": format!("{base}/api/v1/items/{}/footprint.geojson", item.id),
+                "recommendedCamera": {
+                    "longitude": center_lon,
+                    "latitude": center_lat,
+                    "height": (camera_height_m * 10.0).round() / 10.0,
+                    "heading": 0.0,
+                    "tilt": 0.0
+                }
             })))
         }
         "inspect_item_quicklook" => {
@@ -621,6 +696,18 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "get_keeper_earth_overlay",
+            "description": "获取面向 Cangling Keeper 三维地球工作台 (earth-workbench) 的 EPSG:4326 北向上重投影透明 PNG/WebP 贴图地址、有序四角坐标 earthImagePolygon、精确矢量边界 GeoJSON 地址及推荐相机视角参数。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "itemId": { "type": "string", "description": "影像 UUID 或 STAC ID" }
+                },
+                "required": ["itemId"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "create_model_dataset",
             "description": "将选定的一组影像创建并固化为不可变的 AI 模型训练/推理数据集版本快照（默认无损 PNG 切片配置）。",
             "inputSchema": {
@@ -674,7 +761,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let tools = list_resp.result.unwrap()["tools"].as_array().unwrap().len();
-        assert_eq!(tools, 5);
+        assert_eq!(tools, 6);
     }
 
     #[test]

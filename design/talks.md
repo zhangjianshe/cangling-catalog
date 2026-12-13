@@ -153,3 +153,50 @@
   - **三层安全鉴权闭环（`0003_admin_auth_tables.sql` + `AdminAuthService`）**：新增 `admin_users` 与 `admin_sessions` 表（并同步更新 `design/02-metadata-schema-and-storage.md`）；支持 `CATALOG_ADMIN_PASSWORD` 幂等引导与 `cangling-catalog reset-password` 子命令；提供 `GET /api/v1/auth/status`、`POST /api/v1/auth/login`（4 路并发限流 + 400ms 失败延时 + `HttpOnly; SameSite=Strict` 会话 Cookie）与 `POST /api/v1/auth/logout`；后台写接口统一支持“浏览器管理员 Cookie 或机器间 Bearer Token”双轨鉴权，前端零机器密钥暴露。
   - **离线 OpenLayers 地图管理控制台（`crates/catalog-server/web/`）**：通过 `rust-embed` 内嵌离线 `ol.js` / `ol.css`，默认提供纯离线 WGS84 经纬网暗色画布（可选配置内网/在线 XYZ 底图）、PostGIS `ST_AsMVT` 全球景框矢量网图层、地图矩形框选 AOI、选中景透明 `WebP` 快视图叠加、本地归档景动态 COG `WebP` 瓦片图层与透明度调节，以及“时空检索 / 入库与目录扫描 / 版本化模型数据集 / 星座字典与协议配置”四大工作台面板。
   - **全量质量门禁与九阶段冒烟验证**：`cargo clippy -- -D warnings`、17 项单元测试及 `test/smoke-test.sh` 全 9 阶段实测全部通过。
+
+### #018 — 发布 v0.1.5 并完成阶段 C（外部 STAC 幂等同步连接器 + 生产容器化 Dockerfile + Cangling Keeper 桌面与三维地球集成）
+- **日期**：2026-12-13
+- **议题**：发布 `v0.1.5` 固化阶段 B 后，完成阶段 C 生态交付与生产容器化收官
+- **结论与产出**：
+  - 发布并推送 **`v0.1.5`** 里程碑（Commit `41dd447`）。
+  - **外部标准 STAC 目录幂等同步连接器（`crates/catalog-ingest/src/stac_sync.rs`）**：实现 `POST /api/v1/ingest/sync-stac` 接口、`cangling-catalog sync-stac` CLI 子命令及 Web 控制台同步卡片；兼容 Element84 Earth Search / Planetary Computer 等 STAC 1.0+ `/search` 服务，内置云元数据地址 SSRF 拦截、反子午线 `±180°` 自动切分、椭球面积计算、`canonical_hash` 同景归并（严格保护既有 `LOCAL_ARCHIVE` 与本地 `POSIX_SHARED` 资产不被远端条目降级覆盖），并幂等维护 `imagery_offerings (vendor_code, vendor_scene_id)` 商业/开源渠道映射。
+  - **生产级容器化构建体系（`Dockerfile` + `tools/install-gdal-prefix.sh`）**：编写开启 `GTiff` + `COG` + `WEBP` + `PNG` + `JPEG` 驱动的私有精简 GDAL 3.10.3 编译脚本与多阶段非特权（`uid=10001`）生产 `Dockerfile`（支持 BuildKit `--mount=type=ssh` 与内置 `HEALTHCHECK`）。
+  - **桌面端 `cangling-keeper` 集成套件（`integrations/cangling-keeper/`）**：服务端新增 `GET /api/v1/items/{id}/earth-overlay(.png)` 与第 6 个 MCP 工具 `get_keeper_earth_overlay`（输出经 GDAL 重投影的 `EPSG:4326` 北向上透明 PNG 贴图与有序四角 `earthImagePolygon`，100% 匹配 Keeper `earth-workbench` 规范）；提供零第三方依赖 Python 标准库桥接客户端 `catalog_keeper_cli.py`（支持 `upload` 断点续传、`stage-earth` 三维地球资源暂存、`export-asset` SHA-256 校验导出）、Keeper 专用技能包 `SKILL.md` 与 `mcp-server.json`。
+  - **十阶段全链路冒烟验证**：全工作区 `cargo clippy -- -D warnings`、19 项单元测试及 `test/smoke-test.sh` 全 10 阶段实测全部通过。
+
+### #019 — 核验 `cangling-base` 中的 `harbor.cangling.cn:22002/cangling/gdal-base` 基础镜像兼容性
+- **日期**：2026-12-13
+- **议题**：检查 `cangling-base/gdal-base` 构建的 `harbor.cangling.cn:22002/cangling/gdal-base:v4.2.35` 镜像是否满足 `cangling-catalog` 的编译与运行要求
+- **核验结论**：
+  - **核心能力 100% 满足且超出需求**：该镜像基于 Ubuntu 22.04.5 LTS（`GLIBC 2.35`）源码编译了完整版 **GDAL 3.13.0**（`libgdal.so.39.3.13.0`），同时保留了 `/usr/local/include/gdal.h`、`/usr/local/bin/gdal-config` 与 `/usr/local/lib/pkgconfig/gdal.pc`（满足 `gdal-sys` `bindgen` 编译），内置 `GTiff`、`COG`（含 `LIBDEFLATE`/`ZSTD`）、**`WEBP`**、`PNG`、`JPEG`、`MEM`、`GeoJSON`、`GPKG`、`ESRI Shapefile`、`MVT` 以及额外的 `JP2OpenJPEG`（原生支持 Sentinel-2 `.jp2`）与 `HDF5`/`NetCDF` 驱动和中文字体，容器内实测 `EPSG:32649 -> EPSG:4326` 透明 `WEBP` 与 `COG` 转码全部通过。
+  - **两项工程对接注意事项**：① Builder 与 Runtime 阶段须**同源基于 `gdal-base:v4.2.35`（Ubuntu 22.04 / `GLIBC 2.35`）**，不可混用 Debian 12 Bookworm（`GLIBC 2.36`）构建阶段，且在 Builder 中显式安装 `clang libclang-dev pkg-config` 并设置 `PKG_CONFIG_PATH=/usr/local/lib/pkgconfig`；② 显式指定版本标签 `:v4.2.35` 并在 Runtime 阶段切换为非特权用户运行。
+
+### #020 — 评估 `gdal-base` 升级至 Ubuntu 26.04 LTS (`resolute`) 及最新 `rustc` 兼容性
+- **日期**：2026-12-13
+- **议题**：评估将 `cangling-base/gdal-base` 升级至 Ubuntu 26.04 LTS 的可行性，以及对新版 `rustc`（Rust Edition 2024 / `rustc 1.99.x`）的支持情况
+- **评估结论**：
+  - **完全可行且更适配最新 `rustc`**：经本机已缓存的 `Ubuntu 26.04.1 LTS (resolute)` 镜像实测，其搭载 `GLIBC 2.43`、`PROJ 9.7.1`（`libproj25`）、`GEOS 3.14.1`（`libgeos-c1t64`）、`libtiff6 4.7.0`、`libwebp7 1.5.0` 与新版 `libclang`，不仅通过 `rustup` 100% 原生支持最新 `rustc`（如本机 `rustc 1.99.1` 及 Rust Edition 2024），系统自带工具链也全面进入 Edition 2024 世代，对 `gdal-sys` `bindgen` 头文件解析兼容性更佳。
+  - **`gdal-base/Dockerfile` 升级需同步修改的 4 项包名与环境迁移**：① Runtime 动态库需适配 `t64` 与新 SONAME（`libproj22 -> libproj25`、`libtiff5 -> libtiff6`、`libgeos-c1v5 -> libgeos-c1t64`、`libpng16-16 -> libpng16-16t64`、`libcurl4 -> libcurl4t64`、`libxml2 -> libxml2-16` 并补齐 `libdeflate0` 及新版 `libhdf5`/`libnetcdf` 包名）；② `openjdk-11` 已从 26.04 官方源退役，需升级至 `openjdk-21-jdk` / `openjdk-21-jre-headless`（或 25 LTS）；③ `docker-ce-cli` 源需确认 `resolute` 分支或改用系统源 `docker.io` / `docker-compose-v2`；④ 26.04 容器内（`GLIBC 2.43`）编译出的二进制应运行在同代 26.04 容器内，勿反向拷回 24.04/22.04 裸机运行。
+
+### #021 — 核验 `cis-server` / `cis-map` 在 Ubuntu 26.04 `gdal-base` 容器中的运行兼容性
+- **日期**：2026-12-13
+- **议题**：检查基于 `gdal-base` 运行的 `cis-server`（及 `cis-map`）在升级到 Ubuntu 26.04 LTS 后是否兼容
+- **实测与字节码解包诊断结论**：
+  - **OS 与 Native 层完全兼容**：解包检查 `cis-server-1.0.0.jar` 并在 `Ubuntu 26.04.1 (GLIBC 2.43)` 容器内实测，`gdal-3.13.0.jar` JNI、`webp-imageio-0.1.6` 内嵌 `libwebp-imageio.so`（`ldd` 全部就绪）、`sqlite-jdbc`、`zstd-jni` 以及外部进程依赖的 `/bin/kill`、`/usr/bin/script`、`/usr/bin/setsid`、`docker compose` 均 100% 兼容。
+  - **直接换用 Ubuntu 26.04 默认 OpenJDK 21 会触发两处阻断性崩溃**：
+    1. **Spring 字节码上限阻断**：`cis-server` 当前实际打包的是 `Spring Boot 2.3.12.RELEASE`（`spring-core-5.2.15.RELEASE`），解包验证其内置 `org.springframework.asm.Opcodes` 最高仅支持到 **`V15`（Java 15, `major=59`）**；若 `gdal-base` 用 JDK 21 默认编译出 `major=65` 的 `gdal.jar` 或触发高版本类扫描，会直接抛 `Unsupported class file major version 65`。
+    2. **JDK 17/21 模块强封装（JEP 403）反射崩溃**：`cis-server/Dockerfile` 使用 `CMD ["java", ..., "-jar", "app.jar"]`，而 OpenJDK 不会自动读取 `gdal-base` 里配置的 `ENV JAVA_OPTS`（仅读取 `JDK_JAVA_OPTIONS`）；在 JDK 11 下因默认 `--illegal-access=permit` 能正常跑，一旦换成移除该开关的 JDK 21，`Spring 5.2 CGLIB` / `Druid 1.1.14` / `Nutz 1.r.69` 反射调用会立即抛 `InaccessibleObjectException`。
+  - **零业务改动的最佳兼容升级方案**：将 `gdal-base` 底座升级至 **Ubuntu 26.04 LTS**（满足新版 `rustc 1.99`、`GLIBC 2.43` 与新版 `PROJ`/`GEOS`），但**容器内 Java 运行时采用 Eclipse Temurin OpenJDK 11（独立官方二进制或 Adoptium 源安装至 `/usr/lib/jvm/default-java`）**，并将 JNI 路径写入 JVM 原生识别的 `JDK_JAVA_OPTIONS="-Djava.library.path=/usr/local/lib/jni"`。这样 `cangling-catalog`（Rust 2024）与 `cis-server`（Spring Boot 2.3 / Java 8-11）可零代码修改在同一基础镜像上 100% 稳定共存。
+
+### #022 — 升级发布 `cangling-base v4.2.36`（Ubuntu 26.04 `gdal-base` + `nginx-rtmp` 漏洞修复）并同步 `cangling-catalog`
+- **日期**：2026-12-13
+- **议题**：按兼容方案升级 `cangling-base` 中的 `gdal-base` 与 `nginx-rtmp` 修复近期安全漏洞并发布新版本，同步对接 `cangling-catalog/Dockerfile`
+- **结论与产出**：
+  - **`cangling-base/gdal-base/Dockerfile` 升级**：底座升级至 **Ubuntu 26.04 LTS (`resolute`, `GLIBC 2.43`)**，GDAL 升级至 **`3.13.4`**（补齐 `libdeflate-dev`），双架构（`amd64`/`arm64`）集成最新安全补丁版 **Eclipse Temurin OpenJDK/JRE 11 (`11.0.33.1+1`)** 并新增 JVM 原生 `JDK_JAVA_OPTIONS`（兼顾 `cis-server` 零代码兼容与最新 `rustc 1.99` / Edition 2024）；通过 `ldd + dpkg -S` 自动解析运行时包名并在构建期做缺库断言，彻底根除跨 LTS SONAME 断链隐患。
+  - **`cangling-base/nginx-rtmp/Dockerfile` 安全升级（本地实测编译通过）**：底座升级至 **Ubuntu 26.04 LTS**，Nginx 从存在多处高危漏洞的 `1.31.0` 升级至 **`1.31.11`**（修复 `CVE-2026-141138` `ngx_http_mp4_module` 缓冲区溢出、`CVE-2026-123007`/`123633` HTTP/2 堆损坏与 UAF、`CVE-2026-141132`/`141133` 内存越界与泄露、`CVE-2026-141128`/`118899` TLS 1.3 DoS）；用现代 **PCRE2 (`libpcre2-dev`)** 替代已弃用的 PCRE1 (`libpcre3-dev`)，开启 `-D_FORTIFY_SOURCE=2 -fstack-protector-strong`、Full RELRO 与默认 `server_tokens off;`，并修复 `docker-nginx.yml` 输出步骤引用。
+  - **版本发布与对接**：提交并执行 `cangling-base/release.sh` 发布 **`v4.2.36`** 触发远端多架构镜像流水线；同步将 `cangling-catalog/Dockerfile` 切换为直接基于 `harbor.cangling.cn:22002/cangling/gdal-base:v4.2.36` 同源多阶段构建。
+
+### #023 — 发布 `cangling-catalog v0.1.6` 固化阶段 C 生态交付与生产容器化
+- **日期**：2026-12-13
+- **议题**：执行 `./release.sh` 发布 `v0.1.6`，正式固化外部 STAC 目录同步连接器、基于 `gdal-base:v4.2.36` 的生产级 `Dockerfile` 及 `cangling-keeper` 桌面与三维地球集成套件
+- **结论与产出**：通过全量编译与 19 项单元测试预检，自动递增修订版本号至 **`v0.1.6`**，提交、打标签并推送至远端 `origin/main`。

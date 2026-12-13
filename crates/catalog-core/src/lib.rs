@@ -398,6 +398,67 @@ pub struct ScanFileFailure {
     pub error: String,
 }
 
+/// 外部标准 STAC API 目录幂等同步请求（如 Element84 Earth Search / Planetary Computer / 异地 Catalog 节点）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StacSyncRequest {
+    /// STAC API Search 端点（如 `https://earth-search.aws.element84.com/v1/search`）
+    pub search_url: String,
+    /// 渠道/数据源编码（写入 `imagery_offerings.vendor_code`，如 `EARTH_SEARCH`）
+    #[serde(default = "default_stac_vendor_code")]
+    pub vendor_code: String,
+    /// 目标 STAC Collections（如 `["sentinel-2-l2a"]`）
+    #[serde(default)]
+    pub collections: Vec<String>,
+    /// WGS84 `[west, south, east, north]`
+    #[serde(default)]
+    pub bbox: Option<[f64; 4]>,
+    /// RFC3339 时间区间（如 `"2026-08-01T00:00:00Z/2026-08-31T23:59:59Z"`）
+    #[serde(default)]
+    pub datetime: Option<String>,
+    /// 单批拉取上限（1..=200，默认 25）
+    #[serde(default = "default_stac_sync_limit")]
+    pub limit: u32,
+    #[serde(default)]
+    pub default_constellation: Option<String>,
+    #[serde(default)]
+    pub default_satellite_id: Option<String>,
+}
+
+fn default_stac_vendor_code() -> String {
+    "EARTH_SEARCH".into()
+}
+
+fn default_stac_sync_limit() -> u32 {
+    25
+}
+
+/// 外部 STAC 目录同步汇总报告
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StacSyncReport {
+    pub search_url: String,
+    pub vendor_code: String,
+    pub fetched_features: usize,
+    pub synced_count: usize,
+    pub failed_count: usize,
+    pub items: Vec<StacSyncedEntry>,
+    pub errors: Vec<StacSyncFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StacSyncedEntry {
+    pub vendor_scene_id: String,
+    pub item_id: Uuid,
+    pub offering_id: Uuid,
+    pub satellite_id: String,
+    pub area_km2: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StacSyncFailure {
+    pub vendor_scene_id: String,
+    pub error: String,
+}
+
 /// STAC 1.0.0 标准条目表达
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StacItem {

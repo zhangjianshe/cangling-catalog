@@ -1,8 +1,8 @@
 use catalog_core::{
     AvailabilityStatus, CatalogError, CatalogSearchFilter, CatalogSearchHit, Constellation,
-    CreateModelDatasetRequest, GeometryGranularity, ImageryAsset, ImageryItem, IngestJob,
-    IngestJobStatus, ModelDataset, ModelDatasetManifest, ModelDatasetManifestItem, RasterMeta,
-    Satellite, SensorType, StorageBackendKind, hex_encode,
+    CreateModelDatasetRequest, GeometryGranularity, ImageryAsset, ImageryItem, ImageryOffering,
+    IngestJob, IngestJobStatus, ModelDataset, ModelDatasetManifest, ModelDatasetManifestItem,
+    RasterMeta, Satellite, SensorType, StorageBackendKind, hex_encode,
 };
 use catalog_geo::NormalizedFootprint;
 use chrono::{DateTime, Utc};
@@ -331,6 +331,81 @@ impl CatalogRepository {
             .collect()
     }
 
+    /// 幂等写入或更新外部渠道/商业编目映射（`UNIQUE (vendor_code, vendor_scene_id)`）。
+    pub async fn upsert_offering(
+        &self,
+        offering: &ImageryOffering,
+        vendor_raw: Option<&Value>,
+    ) -> Result<Uuid, CatalogError> {
+        let offering_id = sqlx::query_scalar::<_, Uuid>(
+            "INSERT INTO imagery_offerings (
+                offering_id, item_id, vendor_code, vendor_scene_id, vendor_catalog_raw,
+                min_order_area_km2, min_order_width_km, unit_price_per_km2,
+                currency, delivery_sla_hours, is_orderable, last_synced_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW())
+             ON CONFLICT (vendor_code, vendor_scene_id) DO UPDATE SET
+                item_id = EXCLUDED.item_id,
+                vendor_catalog_raw = COALESCE(EXCLUDED.vendor_catalog_raw, imagery_offerings.vendor_catalog_raw),
+                unit_price_per_km2 = COALESCE(EXCLUDED.unit_price_per_km2, imagery_offerings.unit_price_per_km2),
+                is_orderable = EXCLUDED.is_orderable,
+                last_synced_at = NOW()
+             RETURNING offering_id",
+        )
+        .bind(offering.offering_id)
+        .bind(offering.item_id)
+        .bind(&offering.vendor_code)
+        .bind(&offering.vendor_scene_id)
+        .bind(vendor_raw)
+        .bind(offering.min_order_area_km2)
+        .bind(offering.min_order_width_km)
+        .bind(offering.unit_price_per_km2)
+        .bind(&offering.currency)
+        .bind(offering.delivery_sla_hours)
+        .bind(offering.is_orderable)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入渠道编目映射 imagery_offerings 失败: {e}")))?;
+
+        Ok(offering_id)
+    }
+
+    pub async fn list_offerings(
+        &self,
+        item_id: Uuid,
+    ) -> Result<Vec<ImageryOffering>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT offering_id, item_id, vendor_code, vendor_scene_id,
+                    min_order_area_km2::float8 AS min_order_area_km2,
+                    min_order_width_km::float8 AS min_order_width_km,
+                    unit_price_per_km2::float8 AS unit_price_per_km2,
+                    COALESCE(currency, 'CNY') AS currency,
+                    delivery_sla_hours, is_orderable
+             FROM imagery_offerings
+             WHERE item_id = $1
+             ORDER BY vendor_code ASC, vendor_scene_id ASC",
+        )
+        .bind(item_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询影像渠道编目映射失败: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| ImageryOffering {
+                offering_id: r.get("offering_id"),
+                item_id: r.get("item_id"),
+                vendor_code: r.get("vendor_code"),
+                vendor_scene_id: r.get("vendor_scene_id"),
+                min_order_area_km2: r.get("min_order_area_km2"),
+                min_order_width_km: r.get("min_order_width_km"),
+                unit_price_per_km2: r.get("unit_price_per_km2"),
+                currency: r.get("currency"),
+                delivery_sla_hours: r.get("delivery_sla_hours"),
+                is_orderable: r.get("is_orderable"),
+            })
+            .collect())
+    }
+
     /// 幂等写入物理影像与单个资产记录。
     pub async fn upsert_item_and_asset(
         &self,
@@ -462,7 +537,9 @@ impl CatalogRepository {
                     file_size_bytes = EXCLUDED.file_size_bytes,
                     checksum_sha256 = EXCLUDED.checksum_sha256,
                     raster_meta = EXCLUDED.raster_meta,
-                    extra_metadata = EXCLUDED.extra_metadata",
+                    extra_metadata = EXCLUDED.extra_metadata
+                WHERE imagery_assets.storage_backend != 'POSIX_SHARED'
+                   OR EXCLUDED.storage_backend = 'POSIX_SHARED'",
             )
             .bind(a.asset_id)
             .bind(final_id)

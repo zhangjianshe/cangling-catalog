@@ -1,0 +1,9 @@
+target/
+test/runtime-data/
+data/
+.git/
+.idea/
+.vscode/
+*.tif
+*.tiff
+*.log

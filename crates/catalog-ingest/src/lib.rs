@@ -1,5 +1,10 @@
 //! `catalog-ingest` — 本地归档影像探查、空间红线清洗、自动转 COG、快视图提取与厂商编目接入适配层
 
+pub mod stac_sync;
+pub use stac_sync::{
+    normalize_external_stac_feature, sync_external_stac_search, validate_stac_search_url,
+};
+
 use std::path::{Path, PathBuf};
 
 use cangling_gdal_core::{DataSource, DatasetInfo, DatasetKind, GdalEngine};

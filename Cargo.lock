@@ -445,7 +445,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-geo"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "catalog-core",
  "serde",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-ingest"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "cangling-gdal-core",
  "catalog-core",
@@ -477,6 +477,7 @@ dependencies = [
  "catalog-tile",
  "chrono",
  "gdal",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -486,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-mcp"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "catalog-core",
@@ -500,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-model"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "catalog-core",
  "catalog-storage",
@@ -511,7 +512,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-server"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "anyhow",
  "argon2",
@@ -543,7 +544,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-storage"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "catalog-core",
  "catalog-geo",
@@ -560,7 +561,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-tile"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "cangling-gdal-core",

@@ -173,6 +173,15 @@ html, body {
   display: flex;
 }
 
+#tab-ingest {
+  overflow-y: auto;
+}
+
+#tab-ingest .subcard.flex-fill {
+  flex: none;
+  min-height: 220px;
+}
+
 /* Forms & Buttons */
 .filter-box {
   padding: 12px;

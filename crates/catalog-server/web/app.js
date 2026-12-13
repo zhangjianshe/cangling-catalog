@@ -535,7 +535,7 @@ async function selectAndInspectScene(itemId, { flyTo = true } = {}) {
       fetch(`/api/v1/items/${encodeURIComponent(itemId)}/footprint.geojson`),
     ]);
     if (!detailResp.ok) return;
-    const { item, assets } = await detailResp.json();
+    const { item, assets, offerings } = await detailResp.json();
 
     // 1. 高亮精确 MultiPolygon 边界（含跨 ±180° 反子午线双多边形）
     const hlSrc = state.layers.highlightVector.getSource();
@@ -618,13 +618,13 @@ async function selectAndInspectScene(itemId, { flyTo = true } = {}) {
     }
 
     // 4. 渲染右下角影像详情抽屉
-    renderInspectorDrawer(item, assets, hasLocalCog);
+    renderInspectorDrawer(item, assets, offerings || [], hasLocalCog);
   } catch (err) {
     showToast(`加载影像详情失败: ${err}`);
   }
 }
 
-function renderInspectorDrawer(item, assets, hasLocalCog) {
+function renderInspectorDrawer(item, assets, offerings, hasLocalCog) {
   const card = $("inspector-card");
   card.classList.remove("hidden");
 
@@ -692,6 +692,27 @@ function renderInspectorDrawer(item, assets, hasLocalCog) {
       })
       .join("");
   }
+
+  const offWrap = $("insp-offerings-wrap");
+  const offList = $("insp-offerings-list");
+  if (!offerings.length) {
+    offWrap.classList.add("hidden");
+  } else {
+    offWrap.classList.remove("hidden");
+    offList.innerHTML = offerings
+      .map(
+        (o) => `
+          <div class="asset-item">
+            <div>
+              <strong>${escapeHtml(o.vendor_code)}</strong>
+              <span class="tag">${o.unit_price_per_km2 === 0 ? "开源免费" : o.unit_price_per_km2 != null ? o.unit_price_per_km2 + " " + escapeHtml(o.currency) + "/km²" : "商业询价"}</span>
+              <div class="muted-text" style="font-size:10.5px">${escapeHtml(o.vendor_scene_id)}</div>
+            </div>
+          </div>
+        `
+      )
+      .join("");
+  }
 }
 
 // ---------------- 入库与目录扫描 ----------------
@@ -738,6 +759,60 @@ async function triggerDirectoryScan() {
     }
   } catch (err) {
     box.textContent = `扫描请求异常: ${err}`;
+  }
+}
+
+async function triggerStacSync() {
+  if (!state.authenticated) {
+    openModal("modal-login");
+    return;
+  }
+  const search_url = $("stac-sync-url").value.trim();
+  if (!search_url) {
+    showToast("请填写外部 STAC Search URL");
+    return;
+  }
+  const box = $("stac-sync-result-box");
+  box.classList.remove("hidden");
+  box.textContent = "正在拉取并清洗外部 STAC 编目元数据...";
+
+  const payload = {
+    search_url,
+    vendor_code: $("stac-sync-vendor").value.trim() || "EXTERNAL_STAC",
+    collections: $("stac-sync-collections")
+      .value.split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    limit: Number($("stac-sync-limit").value) || 15,
+  };
+  const bboxRaw = $("stac-sync-bbox").value.trim();
+  if (bboxRaw) {
+    const parts = bboxRaw.split(",").map((s) => Number(s.trim()));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) {
+      box.textContent = "Bounds 须为 4 个英文逗号分隔数字: west,south,east,north";
+      return;
+    }
+    payload.bbox = parts;
+  }
+  const dtRaw = $("stac-sync-datetime").value.trim();
+  if (dtRaw) payload.datetime = dtRaw;
+
+  try {
+    const resp = await fetch("/api/v1/ingest/sync-stac", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    box.textContent = JSON.stringify(data, null, 2);
+    if (resp.ok) {
+      showToast(`STAC 同步完成：入库/归并 ${data.synced_count} 景远端编目`);
+      refreshMvtTiles();
+      loadIngestJobs();
+      runSearch();
+    }
+  } catch (err) {
+    box.textContent = `STAC 同步异常: ${err}`;
   }
 }
 
@@ -1035,6 +1110,7 @@ function bindEvents() {
   $("form-create-dataset").addEventListener("submit", handleCreateDatasetSubmit);
 
   $("btn-trigger-scan").addEventListener("click", triggerDirectoryScan);
+  $("btn-trigger-stac-sync").addEventListener("click", triggerStacSync);
   $("btn-refresh-jobs").addEventListener("click", loadIngestJobs);
   $("btn-refresh-datasets").addEventListener("click", loadModelDatasets);
   $("btn-refresh-dict").addEventListener("click", loadDictionary);

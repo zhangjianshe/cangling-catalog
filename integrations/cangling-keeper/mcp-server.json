@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "cangling-catalog": {
+      "transport": "http",
+      "url": "http://127.0.0.1:7605/mcp",
+      "protocolVersion": "2025-06-18",
+      "description": "苍灵全局空间数据管理与编目中心（支持时空椭球覆盖率检索、VLM WebP 快视图看图验云、Keeper 三维地球北向上叠加配准与版本化 AI 数据集固化）"
+    }
+  }
+}

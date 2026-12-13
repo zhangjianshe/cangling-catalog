@@ -30,9 +30,15 @@ cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p catalog-server
 
 mkdir -p "${DATA_DIR}"
 SERVER_PID=""
+MOCK_STAC_PID=""
 SCAN_SHARE_DIR="$(mktemp -d)"
+KEEPER_PROJ_DIR="$(mktemp -d)"
 cleanup() {
-  rm -rf "${SCAN_SHARE_DIR}" 2>/dev/null || true
+  rm -rf "${SCAN_SHARE_DIR}" "${KEEPER_PROJ_DIR}" 2>/dev/null || true
+  if [[ -n "${MOCK_STAC_PID}" ]] && kill -0 "${MOCK_STAC_PID}" >/dev/null 2>&1; then
+    kill "${MOCK_STAC_PID}" >/dev/null 2>&1 || true
+    wait "${MOCK_STAC_PID}" 2>/dev/null || true
+  fi
   if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
     kill "${SERVER_PID}" >/dev/null 2>&1 || true
     wait "${SERVER_PID}" 2>/dev/null || true
@@ -465,5 +471,122 @@ AFTER_LOGOUT_CODE="$(curl -s -o /dev/null -w "%{http_code}" -b "${COOKIE_JAR}" "
 rm -f "${COOKIE_JAR}"
 [[ "${AFTER_LOGOUT_CODE}" == "401" ]] || { echo "注销后会话访问受保护接口应返回 401，实际: ${AFTER_LOGOUT_CODE}"; exit 1; }
 echo "管理员会话安全注销校验通过"
+
+echo "==> 10. 校验外部标准 STAC 目录幂等同步 (VENDOR_HARVEST + imagery_offerings) 与 Cangling Keeper 桌面桥接套件..."
+MOCK_STAC_PORT=17699
+python3 - "${MOCK_STAC_PORT}" <<'PY' &
+import json, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+port = int(sys.argv[1])
+FC = {
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "type": "Feature",
+            "stac_version": "1.0.0",
+            "id": "S2A_50SKA_20260818_EARTHSEARCH_DEMO",
+            "collection": "sentinel-2-l2a",
+            "geometry": {
+                "type": "Polygon",
+                "coordinates": [[[113.80, 34.40], [114.60, 34.40], [114.60, 35.10], [113.80, 35.10], [113.80, 34.40]]]
+            },
+            "properties": {
+                "datetime": "2026-08-18T03:05:11Z",
+                "platform": "sentinel-2a",
+                "constellation": "sentinel-2",
+                "eo:cloud_cover": 2.1,
+                "gsd": 10.0
+            },
+            "assets": {
+                "thumbnail": {"href": "https://earth-search.aws.element84.com/demo_thumb.jpg", "type": "image/jpeg", "roles": ["thumbnail"]},
+                "visual": {"href": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/demo_TCI.tif", "type": "image/tiff; application=geotiff; profile=cloud-optimized", "roles": ["visual"]}
+            }
+        }
+    ]
+}
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        body = json.dumps(FC).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/geo+json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+
+HTTPServer(("127.0.0.1", port), Handler).serve_forever()
+PY
+MOCK_STAC_PID=$!
+sleep 0.4
+
+STAC_SYNC_1="$(curl -fsS -X POST "${BASE_URL}/api/v1/ingest/sync-stac" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"search_url\":\"http://127.0.0.1:${MOCK_STAC_PORT}/v1/search\",\"vendor_code\":\"EARTH_SEARCH\",\"collections\":[\"sentinel-2-l2a\"],\"limit\":10}")"
+STAC_SYNC_2="$(curl -fsS -X POST "${BASE_URL}/api/v1/ingest/sync-stac" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"search_url\":\"http://127.0.0.1:${MOCK_STAC_PORT}/v1/search\",\"vendor_code\":\"EARTH_SEARCH\",\"collections\":[\"sentinel-2-l2a\"],\"limit\":10}")"
+
+HARVESTED_ITEM_ID="$(python3 -c '
+import json, sys
+r1 = json.loads(sys.argv[1])
+r2 = json.loads(sys.argv[2])
+assert r1["synced_count"] == 1 and r1["failed_count"] == 0, r1
+assert r2["synced_count"] == 1 and r2["failed_count"] == 0, r2
+assert r1["items"][0]["item_id"] == r2["items"][0]["item_id"], (r1, r2)
+assert r1["items"][0]["offering_id"] == r2["items"][0]["offering_id"], (r1, r2)
+print(r1["items"][0]["item_id"])
+' "${STAC_SYNC_1}" "${STAC_SYNC_2}")"
+
+HARVEST_DETAIL="$(curl -fsS "${BASE_URL}/api/v1/items/${HARVESTED_ITEM_ID}")"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["item"]["availability_status"] == "REMOTE_CATALOG", d
+assert len(d["offerings"]) == 1 and d["offerings"][0]["vendor_code"] == "EARTH_SEARCH", d
+hid = d["item"]["id"]
+print(f"外部 STAC 目录幂等同步与 imagery_offerings 渠道归并校验通过: item_id={hid}")
+' "${HARVEST_DETAIL}"
+
+# 校验 Keeper MCP get_keeper_earth_overlay 与零依赖桥接 CLI (stage-earth + export-asset)
+EARTH_MCP="$(curl -fsS -X POST "${BASE_URL}/mcp" \
+  -H "Content-Type: application/json" \
+  -H "MCP-Protocol-Version: 2025-06-18" \
+  -d "{
+    \"jsonrpc\": \"2.0\",
+    \"id\": 30,
+    \"method\": \"tools/call\",
+    \"params\": {
+      \"name\": \"get_keeper_earth_overlay\",
+      \"arguments\": { \"itemId\": \"${ARCHIVE_ITEM_ID}\" }
+    }
+  }")"
+
+STAGE_OUT="$(python3 "${ROOT_DIR}/integrations/cangling-keeper/catalog_keeper_cli.py" \
+  --base-url "${BASE_URL}" \
+  stage-earth "${ARCHIVE_ITEM_ID}" --project-dir "${KEEPER_PROJ_DIR}" --max-side 512)"
+
+EXPORT_OUT="$(python3 "${ROOT_DIR}/integrations/cangling-keeper/catalog_keeper_cli.py" \
+  --base-url "${BASE_URL}" \
+  export-asset "${ARCHIVE_ITEM_ID}" --asset-key derived_mask -o "${KEEPER_PROJ_DIR}/exported_mask.png")"
+
+python3 -c '
+import json, os, sys
+mcp_sc = json.loads(sys.argv[1])["result"]["structuredContent"]
+st = json.loads(sys.argv[2])
+ex = json.loads(sys.argv[3])
+proj = sys.argv[4]
+assert mcp_sc["supportsImageOverlay"] is True and len(mcp_sc["earthImagePolygon"]) == 4, mcp_sc
+assert os.path.isfile(os.path.join(proj, st["overlayImagePath"])), st
+assert os.path.isfile(os.path.join(proj, st["footprintPath"])), st
+assert ex["verified"] is True and os.path.isfile(ex["outputPath"]), ex
+overlay_bytes = st["overlayImageBytes"]
+print(f"Cangling Keeper 三维地球北向上贴图暂存 ({overlay_bytes} bytes PNG) 与 SHA-256 资产导出验证通过")
+' "${EARTH_MCP}" "${STAGE_OUT}" "${EXPORT_OUT}" "${KEEPER_PROJ_DIR}"
 
 echo "==> 端到端冒烟测试全部通过！"

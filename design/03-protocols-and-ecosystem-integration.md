@@ -31,10 +31,10 @@ cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.gi
 
 | 路由 | 用途 | 输出格式 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 同时适用 `REMOTE_CATALOG` 与 `LOCAL_ARCHIVE`（原生带透明边界） |
-| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持查询参数 `bands=4,3,2`、`stretch=auto\|minmax:0,3000`、`resampling=bilinear` |
-| `GET /tiles/dataset/{dataset_id}/{z}/{x}/{y}.{ext}` | 数据集镶嵌预览瓦片 | `webp` / `png` | 按采集时间或云量优先级动态合成数据集内命中影像 |
-| `GET /tiles/footprints/{z}/{x}/{y}.pbf` | 全球/区域景框覆盖网 | `application/vnd.mapbox-vector-tile` | PostGIS `ST_AsMVT` 直出，支持按时间段/传感器过滤参数 |
+| `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 原生带透明边界，支撑地图叠加与 VLM 看图判读 |
+| `GET /api/v1/items/{id}/earth-overlay.png` | Keeper 三维地球北向上贴图 | `image/png` | 由 GDAL 重投影至 `EPSG:4326` 北向上透明 PNG（边长 `<= 2048px`） |
+| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持查询参数 `bands=4,3,2`、`stretch=auto\|minmax:0,3000` |
+| `GET /tiles/footprints/{z}/{x}/{y}.pbf` | 全球/区域景框覆盖网 | `application/vnd.mapbox-vector-tile` | PostGIS `ST_AsMVT` 直出，支撑百万级景边界实时预览 |
 
 ### 2.2 对接 `cangling-tile` 缓存读写协议（可选配置）
 
@@ -62,20 +62,24 @@ cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.gi
 - **安全边界**：默认拒绝未知浏览器 `Origin`（通过 `CATALOG_MCP_ALLOWED_ORIGINS` 配置白名单）；支持配置可选 Bearer Token 以访问受控私有资产；请求体上限 `32 KiB`。
 - **绝对 URL 构造**：通过环境变量 `CATALOG_PUBLIC_BASE_URL` 构造返回给 Agent 的资源绝对地址，不信任请求头中的 `Host` / `X-Forwarded-Host`。
 
-### 3.1 核心 MCP Tools 清单
+### 3.1 核心 MCP Tools 清单（共 6 项）
 
-1. **`search_catalog_items`**
-   - **输入**：`bbox` (`[west, south, east, north]`) 或简化 `aoi_geojson`、`start_datetime`、`end_datetime`、`sensor_type` (`OPTICAL` / `SAR` / ...)、`max_gsd`、`max_cloud_cover`、`availability_status`、`limit` (`1..=50`)。
-   - **输出**（文本 JSON + `structuredContent`）：命中总数、每景核心元数据摘要、椭球交集覆盖面积 `overlap_area_km2` 与 `aoi_coverage_pct`、快视图 URL、动态瓦片模板 URL。**不包含复杂原始多边形顶点数组**。
-2. **`get_catalog_item`**
-   - **输入**：`item_id` 或 `stac_id`。
-   - **输出**：完整 STAC 属性、挂载资产清单（`assets`）、各商业渠道报价（`offerings`），以及完整原始景边界的独立下载端点 `footprintGeojsonUrl` + `bytes` + `sha256`（供 `cangling-keeper` 下载校验后调用 `earth_add_geojson_layer` 上球渲染，防止大模型手抄坐标失真）。
-3. **`inspect_item_quicklook`**
-   - **输入**：`item_id`。
+1. **`list_constellations_and_satellites`**：获取全局已登记的商业与开源遥感星座、卫星及设计分辨率字典。
+2. **`search_catalog_items`**
+   - **输入**：`bounds` (`[west, south, east, north]`) 或 `aoiGeojson`、`startDatetime`、`endDatetime`、`sensorType` (`OPTICAL` / `SAR` / ...)、`maxGsd`、`maxCloudCover`、`availabilityStatus`、`limit` (`1..=50`)。
+   - **输出**（文本 JSON + `structuredContent`）：命中总数、每景核心元数据摘要、椭球交集覆盖面积 `overlapAreaKm2` 与 `aoiCoveragePct`、快视图 URL、动态瓦片模板 URL。**不包含复杂原始多边形顶点数组**。
+3. **`get_catalog_item`**
+   - **输入**：`itemId`（UUID 或 STAC ID）。
+   - **输出**：完整 STAC 属性、挂载资产清单（`assets`）、各商业/开源渠道编目映射（`offerings`），以及完整原始景边界的独立下载端点 `footprintGeojsonUrl` + `footprintBytes` + `footprintSha256`。
+4. **`inspect_item_quicklook`**
+   - **输入**：`itemId`。
    - **输出**：返回 MCP 标准图像内容块（`type: "image"`, `mimeType: "image/webp"`，尺寸有界压缩）及拍摄参数摘要，供 Keeper 挂载的多模态视觉模型（VLM）直接验云和判读目标区域清晰度。
-4. **`create_model_dataset`**
-   - **输入**：`code`、`name`、`task_type`、`item_ids`（或检索筛选条件）、`patch_spec`、`freeze` (`bool`)。
-   - **输出**：固化后的 `dataset_id`、`item_count`、`manifestUrl` 与 `manifestSha256`。
+5. **`get_keeper_earth_overlay`**
+   - **输入**：`itemId`。
+   - **输出**：面向 Keeper `earth-workbench` 的 `EPSG:4326` 北向上重投影贴图参数（`overlayPngUrl`、有序四角 `earthImagePolygon: [[west,north],[east,north],[east,south],[west,south]]`、`footprintGeojsonUrl` 与 `recommendedCamera`），消除投影旋转影像直接贴图的几何配准失真。
+6. **`create_model_dataset`**
+   - **输入**：`code`、`name`、`taskType`、`itemIds`、`tileSize`、`overlap`、`freeze` (`bool`)。
+   - **输出**：固化后的 `datasetId`、`itemCount`、`manifestUrl` 与 `manifestSha256`。
 
 ---
 

@@ -152,6 +152,43 @@
           <pre id="scan-result-box" class="code-box compact hidden"></pre>
         </div>
 
+        <div class="subcard">
+          <h3>外部标准 STAC 目录同步 (REMOTE_CATALOG)</h3>
+          <p class="subcard-desc">从 Element84 Earth Search、Planetary Computer 或异地 Catalog 节点拉取 STAC 1.0+ 元数据，自动切分 ±180° 反子午线并幂等维护渠道映射 (imagery_offerings)。</p>
+          <label class="field">
+            <span>STAC Search URL</span>
+            <input id="stac-sync-url" type="text" value="https://earth-search.aws.element84.com/v1/search" />
+          </label>
+          <div class="field-grid-3">
+            <label class="field">
+              <span>渠道编码</span>
+              <input id="stac-sync-vendor" type="text" value="EARTH_SEARCH" />
+            </label>
+            <label class="field">
+              <span>Collections</span>
+              <input id="stac-sync-collections" type="text" value="sentinel-2-l2a" placeholder="逗号分隔" />
+            </label>
+            <label class="field">
+              <span>拉取上限</span>
+              <input id="stac-sync-limit" type="number" min="1" max="200" value="15" />
+            </label>
+          </div>
+          <div class="field-grid-2">
+            <label class="field">
+              <span>范围 Bounds [W,S,E,N]</span>
+              <input id="stac-sync-bbox" type="text" placeholder="如: 113.4,34.5,114.2,35.1" />
+            </label>
+            <label class="field">
+              <span>UTC 时间区间</span>
+              <input id="stac-sync-datetime" type="text" placeholder="2026-08-01T00:00:00Z/2026-08-31T23:59:59Z" />
+            </label>
+          </div>
+          <div class="btn-row">
+            <button id="btn-trigger-stac-sync" type="button" class="btn btn-outline">同步远端 STAC 编目</button>
+          </div>
+          <pre id="stac-sync-result-box" class="code-box compact hidden"></pre>
+        </div>
+
         <div class="subcard flex-fill">
           <div class="subcard-header">
             <h3>最近入库流水队列 (ingest_jobs)</h3>
@@ -267,6 +304,10 @@
         <div class="insp-assets-wrap">
           <h4>挂载物理资产 (imagery_assets)</h4>
           <div id="insp-assets-list" class="insp-assets-list"></div>
+        </div>
+        <div id="insp-offerings-wrap" class="insp-assets-wrap hidden">
+          <h4>渠道编目映射 (imagery_offerings)</h4>
+          <div id="insp-offerings-list" class="insp-assets-list"></div>
         </div>
       </aside>
 

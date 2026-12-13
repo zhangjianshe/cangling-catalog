@@ -19,11 +19,11 @@ use axum::{
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use catalog_core::{
     CatalogError, CatalogSearchFilter, CreateModelDatasetRequest, ImageryAsset, IngestJob,
-    IngestJobStatus, LeaseSigner, StorageBackendKind, hex_encode,
+    IngestJobStatus, LeaseSigner, StacSyncRequest, StorageBackendKind, hex_encode,
 };
 use catalog_ingest::{
     IngestSceneMetadata, LocalRasterIngestOptions, normalize_scene_to_item,
-    prepare_local_raster_archive, scan_shared_directory_and_ingest,
+    prepare_local_raster_archive, scan_shared_directory_and_ingest, sync_external_stac_search,
 };
 use catalog_mcp::{
     DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
@@ -31,7 +31,10 @@ use catalog_mcp::{
 };
 use catalog_model::{ModelPatchQuery, export_daemon_raster_source, extract_model_patch};
 use catalog_storage::{CatalogRepository, PosixStorage};
-use catalog_tile::{CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, XyzTileCoord};
+use catalog_tile::{
+    CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, XyzTileCoord,
+    render_window_in_process,
+};
 use chrono::{TimeZone as _, Utc};
 use clap::{Parser, Subcommand};
 use rust_embed::Embed;
@@ -146,6 +149,25 @@ enum Commands {
         #[arg(long)]
         password: String,
     },
+    /// 从外部标准 STAC API (如 Earth Search Sentinel-2/Landsat) 幂等同步远端编目与渠道映射
+    SyncStac {
+        /// STAC Search URL (如 https://earth-search.aws.element84.com/v1/search)
+        #[arg(long)]
+        url: String,
+        #[arg(long, default_value = "EARTH_SEARCH")]
+        vendor_code: String,
+        /// 逗号分隔的集合名 (如 sentinel-2-l2a)
+        #[arg(long, value_delimiter = ',')]
+        collections: Vec<String>,
+        /// WGS84 范围 west,south,east,north
+        #[arg(long)]
+        bbox: Option<String>,
+        /// RFC3339 时间窗口 (如 2026-08-01T00:00:00Z/2026-08-31T23:59:59Z)
+        #[arg(long)]
+        datetime: Option<String>,
+        #[arg(long, default_value_t = 25)]
+        limit: u32,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +269,50 @@ async fn async_main(cli: Cli) -> Result<()> {
                 ..Default::default()
             },
             max_files,
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    if let Some(Commands::SyncStac {
+        url,
+        vendor_code,
+        collections,
+        bbox,
+        datetime,
+        limit,
+    }) = cli.command
+    {
+        let repo =
+            repo.ok_or_else(|| anyhow::anyhow!("执行 sync-stac 子命令必须配置 DATABASE_URL"))?;
+        let parsed_bbox = match bbox {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                let parts: Vec<f64> = raw
+                    .split(',')
+                    .map(|s| s.trim().parse::<f64>())
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(|e| anyhow::anyhow!("解析 --bbox 失败: {e}"))?;
+                if parts.len() != 4 {
+                    bail!("--bbox 必须包含 4 个逗号分隔数字: west,south,east,north");
+                }
+                Some([parts[0], parts[1], parts[2], parts[3]])
+            }
+            _ => None,
+        };
+        let report = sync_external_stac_search(
+            &repo,
+            &StacSyncRequest {
+                search_url: url,
+                vendor_code,
+                collections,
+                bbox: parsed_bbox,
+                datetime,
+                limit,
+                default_constellation: None,
+                default_satellite_id: None,
+            },
         )
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -371,6 +437,14 @@ pub fn build_router(state: AppState) -> Router {
             get(api_item_footprint_geojson),
         )
         .route(
+            "/api/v1/items/{id}/earth-overlay",
+            get(api_item_earth_overlay_meta),
+        )
+        .route(
+            "/api/v1/items/{id}/earth-overlay.png",
+            get(api_item_earth_overlay_png),
+        )
+        .route(
             "/api/v1/items/{id}/derived-assets",
             post(api_register_derived_asset),
         )
@@ -384,6 +458,7 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/ingest/scan-directory",
             post(api_scan_shared_directory),
         )
+        .route("/api/v1/ingest/sync-stac", post(api_sync_external_stac))
         // 自有动态栅格瓦片与 PostGIS MVT 景框瓦片
         .route(
             "/tiles/raster/{item_id}/{z}/{x}/{y_ext}",
@@ -640,7 +715,128 @@ async fn api_get_item(
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
     let assets = repo.list_assets(item.id).await?;
-    Ok(Json(json!({"item": item, "assets": assets})))
+    let offerings = repo.list_offerings(item.id).await?;
+    Ok(Json(
+        json!({"item": item, "assets": assets, "offerings": offerings}),
+    ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct EarthOverlayPngQuery {
+    max_side: Option<u32>,
+}
+
+async fn api_item_earth_overlay_meta(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let has_local_raster = select_primary_raster_asset(&assets).is_ok();
+    let [w, s, e, n] = item.bbox;
+    let crosses_antimeridian = (e - w) > 180.0;
+    let supports_image_overlay = has_local_raster && !crosses_antimeridian;
+    let base = state.public_base_url.trim_end_matches('/');
+
+    let center_lon = if crosses_antimeridian {
+        180.0
+    } else {
+        0.5 * (w + e)
+    };
+    let center_lat = 0.5 * (s + n);
+    let span_deg = (e - w).abs().min(360.0 - (e - w).abs()).max((n - s).abs());
+    let camera_height_m = (span_deg * 111_320.0 * 2.2).clamp(3_500.0, 12_000_000.0);
+
+    Ok(Json(json!({
+        "itemId": item.id,
+        "stacId": item.stac_id,
+        "crs": "EPSG:4326",
+        "northUpReprojected": true,
+        "crossesAntimeridian": crosses_antimeridian,
+        "supportsImageOverlay": supports_image_overlay,
+        "bbox": item.bbox,
+        "earthImagePolygon": if supports_image_overlay {
+            json!([[w, n], [e, n], [e, s], [w, s]])
+        } else {
+            Value::Null
+        },
+        "overlayPngUrl": if supports_image_overlay {
+            Some(format!("{base}/api/v1/items/{}/earth-overlay.png", item.id))
+        } else {
+            None
+        },
+        "overlayWebpUrl": if item.has_quicklook && !crosses_antimeridian {
+            Some(format!("{base}/api/v1/items/{}/quicklook.webp", item.id))
+        } else {
+            None
+        },
+        "footprintGeojsonUrl": format!("{base}/api/v1/items/{}/footprint.geojson", item.id),
+        "recommendedCamera": {
+            "longitude": center_lon,
+            "latitude": center_lat,
+            "height": (camera_height_m * 10.0).round() / 10.0,
+            "heading": 0.0,
+            "tilt": 0.0
+        }
+    })))
+}
+
+async fn api_item_earth_overlay_png(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<EarthOverlayPngQuery>,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let [w, s, e, n] = item.bbox;
+    if (e - w) > 180.0 {
+        return Err(CatalogError::Conflict(
+            "跨 ±180° 反子午线影像不支持北向上矩形贴图，请使用 footprint.geojson 矢量层".into(),
+        )
+        .into());
+    }
+    let assets = repo.list_assets(item.id).await?;
+    let raster_asset = select_primary_raster_asset(&assets)?;
+    let raster_path = state.storage.resolve_href(&raster_asset.href)?;
+
+    let max_side = q.max_side.unwrap_or(1024).clamp(128, 2048);
+    let lon_span = (e - w).abs().max(1e-6);
+    let lat_span = (n - s).abs().max(1e-6);
+    let (width, height) = if lon_span >= lat_span {
+        let h = ((max_side as f64) * (lat_span / lon_span)).round() as u32;
+        (max_side, h.clamp(64, max_side))
+    } else {
+        let w_px = ((max_side as f64) * (lon_span / lat_span)).round() as u32;
+        (w_px.clamp(64, max_side), max_side)
+    };
+
+    let bbox = item.bbox;
+    let png_bytes = tokio::task::spawn_blocking(move || {
+        render_window_in_process(
+            raster_path,
+            "EPSG:4326",
+            bbox,
+            width,
+            height,
+            OutputTileFormat::Png,
+        )
+    })
+    .await
+    .map_err(|err| CatalogError::Internal(format!("渲染 Earth 叠加贴图线程异常: {err}")))??;
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+        png_bytes,
+    )
+        .into_response())
 }
 
 async fn api_item_quicklook_webp(
@@ -1238,6 +1434,17 @@ async fn api_scan_shared_directory(
         req.max_files,
     )
     .await?;
+    Ok(Json(report))
+}
+
+async fn api_sync_external_stac(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<StacSyncRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let report = sync_external_stac_search(repo, &req).await?;
     Ok(Json(report))
 }
 
