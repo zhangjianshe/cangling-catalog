@@ -144,3 +144,12 @@
   - **共享目录递归批量扫描入库（`SHARED_DIR_SCAN`）**：新增 `cangling-catalog scan <dir>` CLI 子命令与 `POST /api/v1/ingest/scan-directory` 接口（含 `CATALOG_SCAN_ALLOWED_ROOTS` 根目录白名单防越界校验、单文件异常隔离与 SHA-256 幂等跳过）。
   - **多模态视觉与数据集 MCP 工具**：在 `POST /mcp` 中新增 `inspect_item_quicklook`（返回 `image/webp` 多模态图像内容块供 VLM 看图判云）与 `create_model_dataset`（创建并冻结版本化数据集）。
   - **模型数据集与推理解译回流 API**：上线 `GET/POST /api/v1/model/datasets`、`POST .../freeze`、`GET .../manifest`（含确定性 `manifest_sha256` ETag）以及 `POST /api/v1/items/{id}/derived-assets`（强制拦截对 `role=labels` 使用有损 WebP，保障分类掩膜无损保真，并自动关联至数据集 Manifest）。
+
+### #017 — 发布 v0.1.4 并完成阶段 B（Argon2 管理员会话鉴权 + 离线 OpenLayers 地图可视化管理控制台）
+- **日期**：2026-12-12
+- **议题**：继续推进阶段 B，发布 `v0.1.4` 固化阶段 A 后端闭环后，落地三层安全鉴权与内嵌式离线 OpenLayers 空间资产可视化控制台
+- **结论与产出**：
+  - 发布并推送 **`v0.1.4`** 里程碑（Commit `8bc30f2`）。
+  - **三层安全鉴权闭环（`0003_admin_auth_tables.sql` + `AdminAuthService`）**：新增 `admin_users` 与 `admin_sessions` 表（并同步更新 `design/02-metadata-schema-and-storage.md`）；支持 `CATALOG_ADMIN_PASSWORD` 幂等引导与 `cangling-catalog reset-password` 子命令；提供 `GET /api/v1/auth/status`、`POST /api/v1/auth/login`（4 路并发限流 + 400ms 失败延时 + `HttpOnly; SameSite=Strict` 会话 Cookie）与 `POST /api/v1/auth/logout`；后台写接口统一支持“浏览器管理员 Cookie 或机器间 Bearer Token”双轨鉴权，前端零机器密钥暴露。
+  - **离线 OpenLayers 地图管理控制台（`crates/catalog-server/web/`）**：通过 `rust-embed` 内嵌离线 `ol.js` / `ol.css`，默认提供纯离线 WGS84 经纬网暗色画布（可选配置内网/在线 XYZ 底图）、PostGIS `ST_AsMVT` 全球景框矢量网图层、地图矩形框选 AOI、选中景透明 `WebP` 快视图叠加、本地归档景动态 COG `WebP` 瓦片图层与透明度调节，以及“时空检索 / 入库与目录扫描 / 版本化模型数据集 / 星座字典与协议配置”四大工作台面板。
+  - **全量质量门禁与九阶段冒烟验证**：`cargo clippy -- -D warnings`、17 项单元测试及 `test/smoke-test.sh` 全 9 阶段实测全部通过。

@@ -19,6 +19,7 @@ TILE_PORT="${TEST_TILE_PORT:-17601}"
 TILE_TOKEN="${CANGLING_TILE_AUTH_TOKEN:-catalog-test-tile-token}"
 CATALOG_PORT="${TEST_CATALOG_PORT:-17605}"
 CATALOG_TOKEN="${CATALOG_AUTH_TOKEN:-catalog-test-write-token}"
+CATALOG_ADMIN_PWD="${CATALOG_ADMIN_PASSWORD:-CanglingCatalog2026!}"
 DATA_DIR="${TEST_DIR}/runtime-data"
 
 echo "==> 1. 启动 Docker Compose 依赖服务 (PostGIS 17 + cangling-tile + cangling-broker)..."
@@ -45,6 +46,7 @@ CATALOG_LISTEN_ADDR="127.0.0.1:${CATALOG_PORT}" \
 CATALOG_PUBLIC_BASE_URL="http://127.0.0.1:${CATALOG_PORT}" \
 CATALOG_DATA_DIR="${DATA_DIR}" \
 CATALOG_AUTH_TOKEN="${CATALOG_TOKEN}" \
+CATALOG_ADMIN_PASSWORD="${CATALOG_ADMIN_PWD}" \
 CATALOG_SCAN_ALLOWED_ROOTS="${SCAN_SHARE_DIR}" \
 CANGLING_TILE_URL="http://127.0.0.1:${TILE_PORT}" \
 CANGLING_TILE_AUTH_TOKEN="${TILE_TOKEN}" \
@@ -421,5 +423,47 @@ code = mf["code"]
 sha = mf["manifest_sha256"][:12]
 print(f"模型数据集版本固化与推理掩膜关联 Manifest 验证通过: code={code}, sha256={sha}...")
 ' "${DS_MCP}" "${MANIFEST_JSON}"
+
+echo "==> 9. 校验离线 OpenLayers Web 控制台静态资源与 Argon2 管理员 Cookie 会话鉴权..."
+OL_SIZE="$(curl -fsS "${BASE_URL}/ui/vendor/openlayers/ol.js" | wc -c)"
+python3 -c '
+import sys
+sz = int(sys.argv[1])
+assert sz > 500000, f"离线 OpenLayers 资源体积异常: {sz}"
+print(f"离线 OpenLayers 引擎内嵌校验通过 ({sz} bytes)")
+' "${OL_SIZE}"
+
+UNAUTH_CODE="$(curl -s -o /dev/null -w "%{http_code}" "${BASE_URL}/api/v1/ingest/jobs")"
+[[ "${UNAUTH_CODE}" == "401" ]] || { echo "未登录访问受保护队列接口应返回 401，实际: ${UNAUTH_CODE}"; exit 1; }
+
+BAD_LOGIN_CODE="$(curl -s -o /dev/null -w "%{http_code}" -X POST "${BASE_URL}/api/v1/auth/login" \
+  -H "Content-Type: application/json" \
+  -d '{"username":"admin","password":"WrongPassword123"}')"
+[[ "${BAD_LOGIN_CODE}" == "401" ]] || { echo "错误管理员密码应返回 401，实际: ${BAD_LOGIN_CODE}"; exit 1; }
+
+COOKIE_JAR="$(mktemp)"
+LOGIN_JSON="$(curl -fsS -c "${COOKIE_JAR}" -X POST "${BASE_URL}/api/v1/auth/login" \
+  -H "Content-Type: application/json" \
+  -d "{\"username\":\"admin\",\"password\":\"${CATALOG_ADMIN_PWD}\"}")"
+AUTH_STATUS_JSON="$(curl -fsS -b "${COOKIE_JAR}" "${BASE_URL}/api/v1/auth/status")"
+JOBS_JSON="$(curl -fsS -b "${COOKIE_JAR}" "${BASE_URL}/api/v1/ingest/jobs?limit=20")"
+
+python3 -c '
+import json, sys
+lg = json.loads(sys.argv[1])
+st = json.loads(sys.argv[2])
+jobs = json.loads(sys.argv[3])
+assert lg["authenticated"] is True and lg["username"] == "admin", lg
+assert st["authenticated"] is True and st["configured"] is True, st
+kinds = {j["source_kind"] for j in jobs}
+assert "KEEPER_UPLOAD" in kinds and "SHARED_DIR_SCAN" in kinds, kinds
+print(f"Argon2 管理员 Cookie 会话登录与受保护流水队列查询验证通过 (共 {len(jobs)} 条入库记录)")
+' "${LOGIN_JSON}" "${AUTH_STATUS_JSON}" "${JOBS_JSON}"
+
+curl -fsS -b "${COOKIE_JAR}" -c "${COOKIE_JAR}" -X POST "${BASE_URL}/api/v1/auth/logout" >/dev/null
+AFTER_LOGOUT_CODE="$(curl -s -o /dev/null -w "%{http_code}" -b "${COOKIE_JAR}" "${BASE_URL}/api/v1/ingest/jobs")"
+rm -f "${COOKIE_JAR}"
+[[ "${AFTER_LOGOUT_CODE}" == "401" ]] || { echo "注销后会话访问受保护接口应返回 401，实际: ${AFTER_LOGOUT_CODE}"; exit 1; }
+echo "管理员会话安全注销校验通过"
 
 echo "==> 端到端冒烟测试全部通过！"

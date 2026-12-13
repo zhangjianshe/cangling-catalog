@@ -43,6 +43,9 @@ use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
+mod auth;
+use auth::{ADMIN_USERNAME, AdminAuthService};
+
 #[derive(Embed)]
 #[folder = "web/"]
 struct EmbeddedWebAssets;
@@ -110,6 +113,14 @@ struct Cli {
     #[arg(long, env = "CATALOG_SCAN_ALLOWED_ROOTS", default_value = "")]
     scan_allowed_roots: String,
 
+    /// Web 管理控制台管理员 (admin) 初始密码（Argon2id 哈希入库，不存明文）
+    #[arg(long, env = "CATALOG_ADMIN_PASSWORD")]
+    admin_password: Option<String>,
+
+    /// 是否为管理员会话 Cookie 附加 `Secure` 属性（HTTPS 部署建议开启）
+    #[arg(long, env = "CATALOG_SECURE_COOKIES", default_value_t = false)]
+    secure_cookies: bool,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -129,6 +140,12 @@ enum Commands {
         #[arg(long, default_value_t = 500)]
         max_files: usize,
     },
+    /// 重置 Web 管理控制台管理员 (admin) 密码并使历史会话失效
+    ResetPassword {
+        /// 新管理员密码（至少 8 位）
+        #[arg(long)]
+        password: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -147,6 +164,7 @@ pub struct AppState {
     pub mcp_cfg: McpConfig,
     pub public_base_url: String,
     pub auth_token: Arc<str>,
+    pub admin_auth: AdminAuthService,
     pub lease_signer: LeaseSigner,
     pub scan_allowed_roots: Arc<[PathBuf]>,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
@@ -194,6 +212,21 @@ async fn async_main(cli: Cli) -> Result<()> {
         );
         None
     };
+
+    if let Some(Commands::ResetPassword { password }) = cli.command {
+        if repo.is_none() {
+            bail!("执行 reset-password 子命令必须配置 DATABASE_URL");
+        }
+        let admin_auth = AdminAuthService::init(repo, None, cli.secure_cookies)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        admin_auth
+            .reset_admin_password(&password)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        println!("已重置管理员账户 ({ADMIN_USERNAME}) 密码，所有旧会话已失效。");
+        return Ok(());
+    }
 
     if let Some(Commands::Scan {
         directory,
@@ -254,6 +287,14 @@ async fn async_main(cli: Cli) -> Result<()> {
         .map(PathBuf::from)
         .collect();
 
+    let admin_auth = AdminAuthService::init(
+        repo.clone(),
+        cli.admin_password.as_deref(),
+        cli.secure_cookies,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
     let state = AppState {
         repo,
         storage,
@@ -264,6 +305,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         },
         public_base_url,
         auth_token: Arc::from(cli.auth_token),
+        admin_auth,
         lease_signer: LeaseSigner::new(cli.lease_secret),
         scan_allowed_roots: Arc::from(scan_allowed_roots),
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -306,6 +348,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(ui_index))
         .route("/ui/{*path}", get(ui_asset))
         .route("/health", get(health_handler))
+        // Web 管理控制台管理员会话鉴权 API
+        .route("/api/v1/auth/status", get(api_auth_status))
+        .route("/api/v1/auth/login", post(api_auth_login))
+        .route("/api/v1/auth/logout", post(api_auth_logout))
         // 标准 STAC API v1 端点
         .route("/stac/v1", get(stac_landing))
         .route("/stac/v1/collections", get(stac_collections))
@@ -409,6 +455,76 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "database_connected": db_ok,
         "remote_tile_cache": state.tiles.remote_cache_enabled(),
     }))
+}
+
+// ---------------- Web 控制台管理员会话鉴权 ----------------
+
+#[derive(Debug, Deserialize)]
+struct AdminLoginRequest {
+    #[serde(default = "default_admin_username")]
+    username: String,
+    password: String,
+}
+
+fn default_admin_username() -> String {
+    ADMIN_USERNAME.to_string()
+}
+
+async fn api_auth_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let configured = state.admin_auth.is_configured().await?;
+    let user = state.admin_auth.validate_request_cookie(&headers).await?;
+    Ok(Json(json!({
+        "configured": configured,
+        "authenticated": user.is_some(),
+        "username": user,
+    })))
+}
+
+async fn api_auth_login(
+    State(state): State<AppState>,
+    Json(req): Json<AdminLoginRequest>,
+) -> Result<Response, ApiError> {
+    if !state.admin_auth.is_configured().await? {
+        return Err(CatalogError::Conflict(
+            "服务尚未配置管理员密码，请设置 CATALOG_ADMIN_PASSWORD 或执行 reset-password 子命令"
+                .into(),
+        )
+        .into());
+    }
+    let Some(token) = state.admin_auth.login(&req.username, &req.password).await? else {
+        return Err(CatalogError::Unauthorized("管理员用户名或密码错误".into()).into());
+    };
+    let cookie = state.admin_auth.build_session_set_cookie(&token);
+    let cookie_val = HeaderValue::from_str(&cookie)
+        .map_err(|_| CatalogError::Internal("生成会话 Cookie 头失败".into()))?;
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie_val)],
+        Json(json!({
+            "authenticated": true,
+            "username": ADMIN_USERNAME,
+        })),
+    )
+        .into_response())
+}
+
+async fn api_auth_logout(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    state.admin_auth.logout_headers(&headers).await?;
+    let clear_cookie = state.admin_auth.build_clear_session_cookie();
+    let cookie_val = HeaderValue::from_str(&clear_cookie)
+        .map_err(|_| CatalogError::Internal("生成注销 Cookie 头失败".into()))?;
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie_val)],
+        Json(json!({ "authenticated": false })),
+    )
+        .into_response())
 }
 
 // ---------------- STAC API v1 ----------------
@@ -636,7 +752,7 @@ async fn api_ingest_scene_metadata(
     headers: HeaderMap,
     Json(meta): Json<IngestSceneMetadata>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_bearer(&headers, &state.auth_token)?;
+    verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let item = normalize_scene_to_item(meta)?;
     let item_id = repo.upsert_item_and_asset(&item, None).await?;
@@ -673,7 +789,7 @@ async fn create_upload_session(
     headers: HeaderMap,
     Json(req): Json<CreateUploadRequest>,
 ) -> Result<Response, ApiError> {
-    verify_machine_bearer(&headers, &state.auth_token)?;
+    verify_machine_or_admin(&headers, &state).await?;
     if req.file_name.trim().is_empty()
         || req.file_name.contains('/')
         || req.file_name.contains('\\')
@@ -1084,8 +1200,10 @@ struct JobsListQuery {
 
 async fn api_list_ingest_jobs(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<JobsListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let jobs = repo.list_recent_ingest_jobs(q.limit.unwrap_or(50)).await?;
     Ok(Json(jobs))
@@ -1109,7 +1227,7 @@ async fn api_scan_shared_directory(
     headers: HeaderMap,
     Json(req): Json<ScanDirectoryRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_bearer(&headers, &state.auth_token)?;
+    verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let report = scan_shared_directory_and_ingest(
         repo,
@@ -1157,7 +1275,7 @@ async fn api_register_derived_asset(
     headers: HeaderMap,
     Json(req): Json<RegisterDerivedAssetRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_bearer(&headers, &state.auth_token)?;
+    verify_machine_or_admin(&headers, &state).await?;
     let key = req.asset_key.trim();
     if key.is_empty()
         || !key
@@ -1271,7 +1389,7 @@ async fn api_create_model_dataset(
     headers: HeaderMap,
     Json(req): Json<CreateModelDatasetRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_bearer(&headers, &state.auth_token)?;
+    verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let ds = repo.create_model_dataset(&req).await?;
     Ok((StatusCode::CREATED, Json(ds)))
@@ -1282,7 +1400,7 @@ async fn api_freeze_model_dataset(
     Path(code_or_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_bearer(&headers, &state.auth_token)?;
+    verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let ds = repo.freeze_model_dataset(&code_or_id).await?;
     Ok(Json(ds))
@@ -1404,19 +1522,40 @@ fn select_primary_raster_asset(assets: &[ImageryAsset]) -> Result<&ImageryAsset,
     ))
 }
 
-fn verify_machine_bearer(headers: &HeaderMap, expected_token: &str) -> Result<(), CatalogError> {
-    let expected = expected_token.trim();
-    if expected.is_empty() {
+async fn verify_machine_or_admin(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<(), CatalogError> {
+    // 1. 优先校验 Web 控制台管理员 HttpOnly Cookie 会话
+    if state
+        .admin_auth
+        .validate_request_cookie(headers)
+        .await?
+        .is_some()
+    {
         return Ok(());
     }
-    let auth_hdr = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    match auth_hdr.strip_prefix("Bearer ") {
-        Some(provided) if provided.trim() == expected => Ok(()),
-        _ => Err(CatalogError::Unauthorized("缺少有效 Bearer Token".into())),
+
+    // 2. 校验机器间 / 守护进程 Bearer Token
+    let expected = state.auth_token.trim();
+    if !expected.is_empty() {
+        let auth_hdr = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if let Some(provided) = auth_hdr.strip_prefix("Bearer ")
+            && provided.trim() == expected
+        {
+            return Ok(());
+        }
+    } else if !state.admin_auth.is_configured().await? {
+        // 仅当既未配置机器 Bearer Token、也未配置管理员密码时，才允许本地无鉴权调试
+        return Ok(());
     }
+
+    Err(CatalogError::Unauthorized(
+        "需要有效的管理员登录会话 (Cookie) 或机器 Bearer Token".into(),
+    ))
 }
 
 struct ApiError(CatalogError);
@@ -1475,6 +1614,9 @@ mod tests {
     async fn test_app() -> (Router, tempfile::TempDir) {
         let tmp = tempfile::tempdir().unwrap();
         let storage = PosixStorage::init(tmp.path()).await.unwrap();
+        let admin_auth = AdminAuthService::init(None, Some("AdminTestPass#2026"), false)
+            .await
+            .unwrap();
         let state = AppState {
             repo: None,
             storage,
@@ -1485,6 +1627,7 @@ mod tests {
             },
             public_base_url: "http://127.0.0.1:7605".into(),
             auth_token: Arc::from("secret-token"),
+            admin_auth,
             lease_signer: LeaseSigner::new("unit-test-lease-key"),
             scan_allowed_roots: Arc::from(Vec::new()),
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
@@ -1514,6 +1657,25 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ui_resp.status(), StatusCode::OK);
+
+        let ol_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/vendor/openlayers/ol.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ol_resp.status(), StatusCode::OK);
+        let ol_bytes = axum::body::to_bytes(ol_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(
+            ol_bytes.len() > 500_000,
+            "OpenLayers bundle size unexpected"
+        );
 
         let get_mcp = app
             .clone()
@@ -1632,5 +1794,98 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(complete.status(), StatusCode::ACCEPTED);
+    }
+
+    #[tokio::test]
+    async fn admin_cookie_session_login_status_protected_route_and_logout() {
+        let (app, _tmp) = test_app().await;
+
+        // 1. 错误密码返回 401
+        let bad_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"username":"admin","password":"wrong"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_login.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. 正确密码返回 200 并签发 HttpOnly Cookie
+        let ok_login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"admin","password":"AdminTestPass#2026"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_login.status(), StatusCode::OK);
+        let set_cookie = ok_login
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set_cookie.contains("cangling_catalog_session="));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Strict"));
+        let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
+
+        // 3. 凭会话 Cookie 访问受保护写接口（无需暴露机器 Bearer Token）
+        let cookie_write = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/ingest/sessions")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::from(r#"{"file_name":"from_admin_ui.tif"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cookie_write.status(), StatusCode::CREATED);
+
+        // 4. 注销后会话立即失效
+        let logout_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/logout")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(logout_resp.status(), StatusCode::OK);
+
+        let after_logout = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/ingest/sessions")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::from(r#"{"file_name":"after_logout.tif"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
     }
 }

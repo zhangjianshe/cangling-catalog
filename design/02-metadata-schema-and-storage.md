@@ -226,6 +226,27 @@ CREATE TABLE model_dataset_items (
 );
 ```
 
+### 3.6 Web 管理控制台管理员账户与会话表（`admin_users` & `admin_sessions`）
+
+对应迁移脚本 `migrations/0003_admin_auth_tables.sql`，遵循苍灵三层鉴权规范：浏览器管理控制台通过 `Argon2id` 密码哈希校验并签发 `HttpOnly; SameSite=Strict` 会话 Cookie，杜绝在前端 URL 或页面脚本中暴露机器间 `Bearer Token`：
+
+```sql
+CREATE TABLE admin_users (
+    username        VARCHAR(64) PRIMARY KEY,
+    password_hash   TEXT NOT NULL,                      -- Argon2id PHC 字符串（严禁存储明文密码）
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE admin_sessions (
+    token           VARCHAR(64) PRIMARY KEY,            -- UUID v4 随机不透明会话令牌
+    username        VARCHAR(64) NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    expires_at      TIMESTAMPTZ NOT NULL,               -- 默认滑动有效期 2 小时（UTC）
+    last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_admin_sessions_expires ON admin_sessions (expires_at);
+```
+
 ---
 
 ## 4. 索引策略（面向亿级规模）

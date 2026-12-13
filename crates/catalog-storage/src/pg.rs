@@ -1065,6 +1065,114 @@ impl CatalogRepository {
 
         Ok(row.get::<Vec<u8>, _>("mvt"))
     }
+
+    // ---------------- Web 控制台管理员账户与会话持久化 ----------------
+
+    pub async fn get_admin_password_hash(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        sqlx::query_scalar::<_, String>("SELECT password_hash FROM admin_users WHERE username = $1")
+            .bind(username)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("查询管理员密码哈希失败: {e}")))
+    }
+
+    pub async fn upsert_admin_password_and_clear_sessions(
+        &self,
+        username: &str,
+        password_hash: &str,
+    ) -> Result<(), CatalogError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启管理员密码更新事务失败: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO admin_users (username, password_hash, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (username) DO UPDATE SET
+                 password_hash = EXCLUDED.password_hash,
+                 updated_at = NOW()",
+        )
+        .bind(username)
+        .bind(password_hash)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入管理员密码哈希失败: {e}")))?;
+
+        sqlx::query("DELETE FROM admin_sessions WHERE username = $1")
+            .bind(username)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("清理历史管理员会话失败: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交管理员密码更新事务失败: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn create_admin_session(
+        &self,
+        token: &str,
+        username: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        let _ = sqlx::query("DELETE FROM admin_sessions WHERE expires_at <= NOW()")
+            .execute(&self.pool)
+            .await;
+
+        sqlx::query(
+            "INSERT INTO admin_sessions (token, username, expires_at, last_seen_at)
+             VALUES ($1, $2, $3, NOW())",
+        )
+        .bind(token)
+        .bind(username)
+        .bind(expires_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("创建管理员会话失败: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn validate_and_touch_admin_session(
+        &self,
+        token: &str,
+        new_expires_at: DateTime<Utc>,
+    ) -> Result<Option<String>, CatalogError> {
+        let username = sqlx::query_scalar::<_, String>(
+            "UPDATE admin_sessions
+             SET last_seen_at = NOW(), expires_at = $2
+             WHERE token = $1 AND expires_at > NOW()
+             RETURNING username",
+        )
+        .bind(token)
+        .bind(new_expires_at)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("校验管理员会话失败: {e}")))?;
+
+        if username.is_none() {
+            let _ =
+                sqlx::query("DELETE FROM admin_sessions WHERE token = $1 AND expires_at <= NOW()")
+                    .bind(token)
+                    .execute(&self.pool)
+                    .await;
+        }
+        Ok(username)
+    }
+
+    pub async fn delete_admin_session(&self, token: &str) -> Result<(), CatalogError> {
+        sqlx::query("DELETE FROM admin_sessions WHERE token = $1")
+            .bind(token)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("注销管理员会话失败: {e}")))?;
+        Ok(())
+    }
 }
 
 fn map_search_hit_row(row: sqlx::postgres::PgRow) -> Result<CatalogSearchHit, CatalogError> {
