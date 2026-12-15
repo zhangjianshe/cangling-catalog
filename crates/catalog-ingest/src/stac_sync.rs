@@ -192,6 +192,15 @@ pub fn normalize_external_stac_feature(
         compute_canonical_hash(&satellite_id, acquisition_time, center_lon, center_lat);
     let now = Utc::now();
 
+    // 5. 提取有界的关键远端资产引用（快视图、真彩色 COG、主波段或元数据）
+    let assets = extract_remote_stac_assets(item_id, acquisition_time, feature.get("assets"));
+    let has_remote_preview = assets.iter().any(|a| {
+        matches!(
+            a.asset_key.as_str(),
+            "remote_thumbnail" | "remote_rendered_preview" | "thumbnail" | "rendered_preview"
+        )
+    });
+
     let item = ImageryItem {
         id: item_id,
         stac_id: vendor_scene_id.clone(),
@@ -215,14 +224,11 @@ pub fn normalize_external_stac_feature(
         incidence_angle,
         properties: Value::Object(clean_props),
         availability_status: AvailabilityStatus::RemoteCatalog,
-        has_quicklook: false,
+        has_quicklook: has_remote_preview,
         is_visible: true,
         created_at: now,
         updated_at: now,
     };
-
-    // 5. 提取有界的关键远端资产引用（快视图、真彩色 COG、主波段或元数据）
-    let assets = extract_remote_stac_assets(item_id, acquisition_time, feature.get("assets"));
 
     // 6. 构建渠道编目映射
     let offering = ImageryOffering {
@@ -269,6 +275,24 @@ pub async fn sync_external_stac_search(
     {
         body.insert("datetime".into(), json!(dt.trim()));
     }
+    let only_sar = !collections.is_empty()
+        && collections
+            .iter()
+            .all(|c| c.to_ascii_lowercase().contains("sentinel-1"));
+    let pushed_cloud_query = if let Some(max_cc) = req.max_cloud_cover
+        && (0.0..=100.0).contains(&max_cc)
+        && !only_sar
+    {
+        body.insert(
+            "query".into(),
+            json!({
+                "eo:cloud_cover": { "lte": max_cc }
+            }),
+        );
+        true
+    } else {
+        false
+    };
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -279,10 +303,21 @@ pub async fn sync_external_stac_search(
 
     let mut resp = client
         .post(url.clone())
-        .json(&Value::Object(body))
+        .json(&Value::Object(body.clone()))
         .send()
         .await
         .map_err(|e| CatalogError::Internal(format!("请求外部 STAC Search 端点失败: {e}")))?;
+
+    // 兼容未实现 STAC Query Extension 的极简外部端点：若带 query 返回 400 则自动去除 query 重试一次
+    if resp.status() == reqwest::StatusCode::BAD_REQUEST && pushed_cloud_query {
+        body.remove("query");
+        resp = client
+            .post(url.clone())
+            .json(&Value::Object(body))
+            .send()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("重试外部 STAC Search 端点失败: {e}")))?;
+    }
 
     if !resp.status().is_success() {
         return Err(CatalogError::InvalidInput(format!(
@@ -643,7 +678,7 @@ fn extract_remote_stac_assets(
 
     let mut out = Vec::new();
     for key in preferred_keys {
-        if out.len() >= 6 {
+        if out.len() >= 8 {
             break;
         }
         let Some(obj) = map.get(key).and_then(Value::as_object) else {

@@ -538,8 +538,8 @@ impl CatalogRepository {
                     checksum_sha256 = EXCLUDED.checksum_sha256,
                     raster_meta = EXCLUDED.raster_meta,
                     extra_metadata = EXCLUDED.extra_metadata
-                WHERE imagery_assets.storage_backend != 'POSIX_SHARED'
-                   OR EXCLUDED.storage_backend = 'POSIX_SHARED'",
+                WHERE imagery_assets.storage_backend NOT IN ('POSIX_SHARED', 'S3_INTERNAL')
+                   OR EXCLUDED.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')",
             )
             .bind(a.asset_id)
             .bind(final_id)
@@ -563,6 +563,151 @@ impl CatalogRepository {
             .map_err(|e| CatalogError::Internal(format!("提交入库事务失败: {e}")))?;
 
         Ok(final_id)
+    }
+
+    /// 将已存在的 `REMOTE_CATALOG` 编目条目原地升级为 `LOCAL_ARCHIVE`（保留原 `id`、`canonical_hash` 与 `imagery_offerings` 渠道记录）。
+    pub async fn upgrade_item_with_local_archive(
+        &self,
+        target_item_id: Uuid,
+        target_acq_time: DateTime<Utc>,
+        measured_item: &ImageryItem,
+        local_assets: &[ImageryAsset],
+    ) -> Result<(), CatalogError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启远程归档升级事务失败: {e}")))?;
+
+        let geojson_str = measured_item.footprint_geojson.to_string();
+        let bbox_slice = measured_item.bbox.as_slice();
+        let updated = sqlx::query(
+            "UPDATE imagery_items
+             SET footprint = ST_Multi(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326))),
+                 bbox = $4,
+                 area_km2 = ROUND((ST_Area(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326))::geography) / 1e6)::numeric, 2),
+                 gsd = $5,
+                 properties = COALESCE(properties, '{}'::jsonb) || $6::jsonb,
+                 availability_status = 'LOCAL_ARCHIVE',
+                 has_quicklook = TRUE,
+                 updated_at = NOW()
+             WHERE id = $1 AND acquisition_time = $2",
+        )
+        .bind(target_item_id)
+        .bind(target_acq_time)
+        .bind(&geojson_str)
+        .bind(bbox_slice)
+        .bind(measured_item.gsd)
+        .bind(&measured_item.properties)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("原地升级 imagery_items 为 LOCAL_ARCHIVE 失败: {e}")))?;
+
+        if updated.rows_affected() == 0 {
+            return Err(CatalogError::NotFound(format!(
+                "未找到待升级的影像记录: {target_item_id}"
+            )));
+        }
+
+        for a in local_assets {
+            let rm_json = a
+                .raster_meta
+                .as_ref()
+                .and_then(|rm| serde_json::to_value(rm).ok())
+                .unwrap_or_else(|| serde_json::json!({}));
+            sqlx::query(
+                "INSERT INTO imagery_assets (
+                    asset_id, item_id, item_acq_time, asset_key, asset_role,
+                    storage_backend, href, mime_type, file_size_bytes,
+                    checksum_sha256, raster_meta, extra_metadata
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                ON CONFLICT (item_id, asset_key) DO UPDATE SET
+                    asset_role = EXCLUDED.asset_role,
+                    storage_backend = EXCLUDED.storage_backend,
+                    href = EXCLUDED.href,
+                    mime_type = EXCLUDED.mime_type,
+                    file_size_bytes = EXCLUDED.file_size_bytes,
+                    checksum_sha256 = EXCLUDED.checksum_sha256,
+                    raster_meta = EXCLUDED.raster_meta,
+                    extra_metadata = EXCLUDED.extra_metadata",
+            )
+            .bind(a.asset_id)
+            .bind(target_item_id)
+            .bind(target_acq_time)
+            .bind(&a.asset_key)
+            .bind(&a.asset_role)
+            .bind(a.storage_backend.as_db_str())
+            .bind(&a.href)
+            .bind(&a.mime_type)
+            .bind(a.file_size_bytes)
+            .bind(&a.checksum_sha256)
+            .bind(rm_json)
+            .bind(&a.extra_metadata)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("挂载本地归档资产失败: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交远程归档升级事务失败: {e}")))?;
+        Ok(())
+    }
+
+    /// 为外部编目条目幂等缓存本地透明 WebP 快视图资产，并置 `has_quicklook = TRUE`。
+    pub async fn save_cached_quicklook_asset(
+        &self,
+        item_id: Uuid,
+        item_acq_time: DateTime<Utc>,
+        ql_asset: &ImageryAsset,
+    ) -> Result<(), CatalogError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启快视图缓存事务失败: {e}")))?;
+
+        sqlx::query(
+            "UPDATE imagery_items
+             SET has_quicklook = TRUE, updated_at = NOW()
+             WHERE id = $1 AND acquisition_time = $2",
+        )
+        .bind(item_id)
+        .bind(item_acq_time)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("更新 has_quicklook 标记失败: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO imagery_assets (
+                asset_id, item_id, item_acq_time, asset_key, asset_role,
+                storage_backend, href, mime_type, file_size_bytes,
+                checksum_sha256, raster_meta, extra_metadata
+            ) VALUES ($1, $2, $3, 'quicklook', 'overview', $4, $5, 'image/webp', $6, $7, '{}'::jsonb, $8)
+            ON CONFLICT (item_id, asset_key) DO UPDATE SET
+                storage_backend = EXCLUDED.storage_backend,
+                href = EXCLUDED.href,
+                mime_type = 'image/webp',
+                file_size_bytes = EXCLUDED.file_size_bytes,
+                checksum_sha256 = EXCLUDED.checksum_sha256,
+                extra_metadata = EXCLUDED.extra_metadata",
+        )
+        .bind(ql_asset.asset_id)
+        .bind(item_id)
+        .bind(item_acq_time)
+        .bind(ql_asset.storage_backend.as_db_str())
+        .bind(&ql_asset.href)
+        .bind(ql_asset.file_size_bytes)
+        .bind(&ql_asset.checksum_sha256)
+        .bind(&ql_asset.extra_metadata)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入缓存快视图资产失败: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交快视图缓存事务失败: {e}")))?;
+        Ok(())
     }
 
     /// 按 SHA-256 查询是否已存在相同物理文件的归档影像（支撑 Keeper 秒传去重）。
@@ -1099,6 +1244,113 @@ impl CatalogRepository {
         })
     }
 
+    /// 查询版本化模型数据集的整体空间外接矩形 `[west, south, east, north]`（供前端地图镶嵌预览一键飞行定位）。
+    pub async fn get_dataset_mosaic_extent(
+        &self,
+        code_or_id: &str,
+    ) -> Result<(ModelDataset, Option<[f64; 4]>), CatalogError> {
+        let ds = self
+            .get_model_dataset(code_or_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到模型数据集: {code_or_id}")))?;
+
+        let row = sqlx::query(
+            "SELECT
+                MIN(i.bbox[1]) AS min_lon,
+                MIN(i.bbox[2]) AS min_lat,
+                MAX(i.bbox[3]) AS max_lon,
+                MAX(i.bbox[4]) AS max_lat
+             FROM model_dataset_items di
+             JOIN imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+             WHERE di.dataset_id = $1 AND i.is_visible = TRUE",
+        )
+        .bind(ds.dataset_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集空间外接矩形失败: {e}")))?;
+
+        let min_lon: Option<f64> = row.get("min_lon");
+        let min_lat: Option<f64> = row.get("min_lat");
+        let max_lon: Option<f64> = row.get("max_lon");
+        let max_lat: Option<f64> = row.get("max_lat");
+        let bbox = match (min_lon, min_lat, max_lon, max_lat) {
+            (Some(w), Some(s), Some(e), Some(n)) => Some([w, s, e, n]),
+            _ => None,
+        };
+        Ok((ds, bbox))
+    }
+
+    /// 针对单个 XYZ 瓦片空间范围，利用 PostGIS GiST 索引检索命中该瓦片的数据集本地归档资产（按云量最低 + 时相最新排序）。
+    pub async fn resolve_dataset_mosaic_tile_sources(
+        &self,
+        code_or_id: &str,
+        z: u32,
+        x: u32,
+        y: u32,
+    ) -> Result<(String, Vec<String>), CatalogError> {
+        let _ = catalog_geo::xyz_tile_bounds_3857(z, x, y)?;
+        let ds = self
+            .get_model_dataset(code_or_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到模型数据集: {code_or_id}")))?;
+
+        let rows = sqlx::query(
+            "WITH tile_env AS (
+                SELECT ST_Transform(ST_TileEnvelope($2, $3, $4), 4326) AS geom_4326
+             )
+             SELECT
+                i.id,
+                a.href
+             FROM model_dataset_items di
+             JOIN imagery_items i
+               ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+             CROSS JOIN tile_env te
+             JOIN LATERAL (
+                SELECT ia.href
+                FROM imagery_assets ia
+                WHERE ia.item_id = i.id
+                  AND ia.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')
+                  AND ia.asset_key IN ('visual_cog', 'analytic_cog', 'raw_archive')
+                ORDER BY CASE ia.asset_key
+                    WHEN 'visual_cog' THEN 1
+                    WHEN 'analytic_cog' THEN 2
+                    ELSE 3
+                END
+                LIMIT 1
+             ) a ON TRUE
+             WHERE di.dataset_id = $1
+               AND i.is_visible = TRUE
+               AND ST_Intersects(i.footprint, te.geom_4326)
+             ORDER BY i.cloud_cover ASC NULLS LAST, i.acquisition_time DESC
+             LIMIT 16",
+        )
+        .bind(ds.dataset_id)
+        .bind(z as i32)
+        .bind(x as i32)
+        .bind(y as i32)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集镶嵌命中景失败: {e}")))?;
+
+        let mut hrefs = Vec::with_capacity(rows.len());
+        let mut rev_hasher = Sha256::new();
+        rev_hasher.update(ds.dataset_id.as_bytes());
+        for r in rows {
+            let id: Uuid = r.get("id");
+            let href: String = r.get("href");
+            rev_hasher.update(id.as_bytes());
+            rev_hasher.update(href.as_bytes());
+            hrefs.push(href);
+        }
+
+        let rev8 = match ds.manifest_sha256 {
+            Some(ref sha) if sha.len() >= 8 => sha[..8].to_string(),
+            _ => hex_encode(&rev_hasher.finalize())[..8].to_string(),
+        };
+        let cache_prefix = format!("ds_{}_{rev8}", ds.dataset_id.simple());
+        Ok((cache_prefix, hrefs))
+    }
+
     /// PostGIS 直出景框覆盖网 MVT 矢量瓦片（支撑百万级景边界实时预览）。
     pub async fn render_footprints_mvt(
         &self,
@@ -1248,6 +1500,40 @@ impl CatalogRepository {
             .execute(&self.pool)
             .await
             .map_err(|e| CatalogError::Internal(format!("注销管理员会话失败: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn get_system_setting_bool(&self, key: &str) -> Result<Option<bool>, CatalogError> {
+        let val: Option<Value> = sqlx::query_scalar(
+            "SELECT setting_value FROM catalog_system_settings WHERE setting_key = $1",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("读取系统全局配置 {key} 失败: {e}")))?;
+        Ok(val.and_then(|v| {
+            v.as_bool()
+                .or_else(|| v.get("enabled").and_then(Value::as_bool))
+        }))
+    }
+
+    pub async fn set_system_setting_bool(
+        &self,
+        key: &str,
+        enabled: bool,
+    ) -> Result<(), CatalogError> {
+        sqlx::query(
+            "INSERT INTO catalog_system_settings (setting_key, setting_value, updated_at)
+             VALUES ($1, $2, NOW())
+             ON CONFLICT (setting_key) DO UPDATE
+               SET setting_value = EXCLUDED.setting_value,
+                   updated_at = NOW()",
+        )
+        .bind(key)
+        .bind(serde_json::json!({ "enabled": enabled }))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("更新系统全局配置 {key} 失败: {e}")))?;
         Ok(())
     }
 }

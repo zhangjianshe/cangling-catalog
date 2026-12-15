@@ -56,6 +56,31 @@ services:
     volumes:
       - catalog_test_brokerdata:/data
 
+  s3:
+    image: ${S3_IMAGE:-ghcr.io/rustfs/rustfs:1.0.7}
+    restart: unless-stopped
+    user: "${S3_UID:-1000}:${S3_GID:-1000}"
+    command:
+      - server
+      - /s3data/disk1
+      - /s3data/disk2
+      - /s3data/disk3
+      - /s3data/disk4
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-cangling_s3_test}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-cangling_s3_test_pwd}
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_UNSAFE_BYPASS_DISK_CHECK: "true"
+      RUSTFS_ADDRESS: ":9000"
+      RUSTFS_CONSOLE_ADDRESS: ":9001"
+      RUSTFS_REGION: ${S3_REGION:-cn-north-1}
+      RUSTFS_OBS_LOG_DIRECTORY: /s3data/logs
+    ports:
+      - "${TEST_S3_API_PORT:-9000}:9000"
+      - "${TEST_S3_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - ./s3-disks:/s3data
+
 volumes:
   catalog_test_pgdata:
   catalog_test_tiledata:

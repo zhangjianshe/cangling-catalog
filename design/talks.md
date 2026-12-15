@@ -200,3 +200,203 @@
 - **日期**：2026-12-13
 - **议题**：执行 `./release.sh` 发布 `v0.1.6`，正式固化外部 STAC 目录同步连接器、基于 `gdal-base:v4.2.36` 的生产级 `Dockerfile` 及 `cangling-keeper` 桌面与三维地球集成套件
 - **结论与产出**：通过全量编译与 19 项单元测试预检，自动递增修订版本号至 **`v0.1.6`**，提交、打标签并推送至远端 `origin/main`。
+
+### #024 — `v0.1.6` 之后的高阶演进路线（Phase 2 深化 & Phase 3 智能选景）规划
+- **日期**：2026-12-13
+- **议题**：对照架构设计蓝图（`design/01~03`），梳理 `v0.1.6` 基础闭环完成后的下一步高价值开发方向
+- **候选演进阶段**：
+  1. **方向 A（多光谱/16-bit 动态波段拉伸 + 数据集动态镶嵌预览瓦片）**：真正实装 `?bands=4,3,2&stretch=auto|minmax` 16-bit 遥感波段重组拉伸渲染及 `GET /tiles/dataset/{code}/{z}/{x}/{y}.webp` 多景实时镶嵌图层，并在内置 OpenLayers 控制台提供波段切换器与数据集整图预览。
+  2. **方向 B（任意 AOI 自动最优选景 / 拼单覆盖求解引擎 + MCP 工具）**：基于 PostGIS 椭球几何实现贪心集合覆盖（Greedy Set-Cover），综合云量、分辨率、时效与 `imagery_offerings` 单价输出最少景/最低成本拼单方案、总覆盖率与盲区矢量（供 Agent 与 WebUI 一键调用）。
+  3. **方向 C（国产卫星 `GF/JL1/SuperView` 原始景包 XML/RPC 自动解析 + 10GB+ 大文件后台异步转码队列 & `cangling-broker` 协同）**：免手工填参自动解析国产卫星标准 XML 元数据，并将重型 COG 转码下沉至异步 Worker 池与进度广播。
+  4. **方向 D（H3 全球离散格网资产热力统计 + S3/OSS 对象存储后端 & 批量签名导出清单）**：填充 `h3_res5_cells` 支撑低层级全球数据密度热力图，并补齐 `POST /api/v1/export/manifests` 与 S3 存储适配。
+
+### #025 — 启动本地 `cangling-catalog` 实例并打开内置 OpenLayers 管理控制台体验验收
+- **日期**：2026-12-13
+- **议题**：拉起本地服务（连接测试库 PostGIS 17 + `cangling-tile` 缓存及已入库的测试影像与数据集），在浏览器中直观查看并检验内置管理 WebUI
+- **运行参数**：监听 `0.0.0.0:7605`（访问地址 `http://127.0.0.1:7605`），挂载 `test/runtime-data` 与 `cangling_catalog_test` 数据库，管理员账户 `admin`。
+
+### #026 — 落地方向 A（16-bit 多光谱波段拉伸 & 数据集跨投影带实时动态镶嵌）并下载真实 Sentinel-2 影像实测
+- **日期**：2026-12-13
+- **议题**：实装 16-bit 多光谱波段重组/光谱指数伪彩与整景分位数拉伸引擎、模型数据集多景实时动态镶嵌瓦片引擎、WebUI 波段/拉伸切换器与镶嵌预览，并从公开卫星源下载真实 16-bit 四波段影像进行端到端验收
+- **结论与产出**：
+  - **16-bit 多光谱波段重组与无接缝拉伸（`crates/catalog-tile`）**：支持 `?bands=1,2,3|4,1,2|4|ndvi:4,1|ndwi:2,4` 与 `?stretch=auto|s2|minmax:min,max[,gamma]|none`；针对非 8-bit 遥感栅格基于 COG 金字塔做整景 2%–98% 稳健分位数缓存拉伸（`BAND_PERCENTILE_CACHE`）及有效邻域双线性重采样，彻底消除跨瓦片色阶跳变缝与刈幅边缘黑边，同步赋能 `/tiles/raster/...`、`/earth-overlay.png`、`/api/v1/model/items/{id}/patch` 与入库快视图。
+  - **数据集跨投影带实时动态镶嵌引擎（`crates/catalog-storage` + `crates/catalog-server`）**：新增 `GET /tiles/dataset/{code_or_id}/{z}/{x}/{y}.{ext}` 与 `GET /api/v1/model/datasets/{code_or_id}/mosaic-info`，通过 PostGIS GiST 空间反查命中瓦片的成员景，按 `cloud_cover ASC NULLS LAST, acquisition_time DESC` 最优像元优先合成并回写 `cangling-tile` 缓存。
+  - **真实卫星数据下载与浏览器实测（`test/fetch-real-sentinel2.py`）**：从 Element84 Earth Search (AWS Open Data Sentinel-2 L2A) 下载郑州黄河大桥及黄河滩区两景跨 `UTM 49N`（`49SGU`, `EPSG:32649`）与 `UTM 50N`（`50SKD`, `EPSG:32650`）接缝重叠的真实 10m 16-bit 四波段（Red/Green/Blue/NIR）影像入库，同时同步 6 景远端 Earth Search STAC 目录记录；在内置 OpenLayers 控制台中实测真彩色、近红外假彩色（`4,1,2`）、`NDVI`、`NDWI` 及 `zhengzhou-yellowriver-s2-16bit` 跨 UTM 分带双景无缝动态镶嵌全部零错误通过，11 阶段 `test/smoke-test.sh` 全绿通过。
+
+### #027 — 参考 `cangling-update` 统一苍灵家族 WebUI 设计体系（Primer 深浅双主题 + 顶栏导航 + 品牌 SVG）
+- **日期**：2026-12-14
+- **议题**：对齐 `cangling-update` 的视觉令牌、56px 顶栏横向图标导航、品牌插画资产、更多菜单与深浅色双主题体系
+- **结论与产出**：
+  - **品牌资产与交互统一**：同步内嵌 `cangling-update` 的 `image-bot.svg` 顶栏品牌标识与 `login-illustration.svg` 卫星麦田日出登录插画；将主导航移入 56px 顶栏 `.top-nav`（配 16px 线性 SVG 图标与 `2px` 激活底线），右侧统一提供 **`更多 ▾`** 下拉菜单（集成 **`系统信息`** 浮层、**`修改密码`** 在线改密对话框、**`深色 / 浅色`** 主题切换与会话退出）。
+  - **后端在线改密接口**：在 `AdminAuthService` 与 `catalog-server` 中新增 `POST /api/v1/auth/change-password`（校验原密码、更新 Argon2id 哈希、清理旧会话并无缝轮换签发新 `HttpOnly; SameSite=Strict` 会话 Cookie）。
+  - **Primer 深浅色双主题与 GIS 画布联动**：全面切换至 `cangling-update` 同款 Primer/GitHub `:root[data-theme="dark"|"light"]` 色彩与直角分割线/6px 控件圆角规范（自动继承 `cangling-update-theme` 本地偏好），并使 OpenLayers 离线经纬网与 MVT 景框配色随深浅主题实时联动；浏览器双主题验收与 11 阶段 `test/smoke-test.sh` 全绿通过。
+
+### #028 — 景框网（MVT）与高亮景框改为纯线框无填充渲染
+- **日期**：2026-12-14
+- **议题**：移除 `景框网 (MVT)` 与选中景高亮框的多边形半透明填充色，避免多景重叠时遮盖底图与动态镶嵌影像色彩
+- **结论与产出**：在 `crates/catalog-server/web/app.js` 中移除 `mvtFootprintsLayer` 与 `highlightVector` 的 `Fill` 样式，仅保留 `Stroke` 矢量边框并配置 `forEachFeatureAtPixel` `hitTolerance: 6` 保障线框点击拾取体验；同时补充 `crates/catalog-server/build.rs`（`cargo:rerun-if-changed=web`）确保内嵌静态资源变更自动触发重编译。
+
+### #029 — 精简左侧工作面板各 Tab 页头（移除副标题描述与底部分割线）
+- **日期**：2026-12-14
+- **议题**：删除每个 Tab 面板标题下方的副标题说明文字与横线分割线，使界面更加干净紧凑
+- **结论与产出**：移除 `index.html` 四个 Tab（`时空检索`、`入库与扫描`、`模型数据集`、`字典与生态`）`.pane-head` 下的 `.hint` 描述段落，并去掉 `styles.css` 中 `.pane-head` 的 `border-bottom` 横线。
+
+### #030 — 实现不依赖操作系统语言环境的全中文 Primer 日期时间选择器
+- **日期**：2026-12-14
+- **议题**：解决原生 `<input type="datetime-local">` 在英文操作系统/浏览器环境下显示英文月份与 AM/PM 的问题，统一使用全中文日期时间选择框
+- **结论与产出**：在 `index.html`、`styles.css` 与 `app.js` 中实现离线零依赖的全中文 Primer 双主题日期时间选择器（`YYYY年 M月`、`日 一 二 三 四 五 六`、`00时..23时 / 00分..59分`、`清空 / 此刻 / 确定`），支持手动键盘输入及起始时间默认 `00:00`、截止时间默认 `23:59:59Z` 的 UTC 时间区间解析。
+
+### #031 — 将界面中的专业缩写 `GSD` 统一替换为直观中文分辨率说明
+- **日期**：2026-12-14
+- **议题**：将检索条件、影像卡片、详情抽屉及卫星字典中的 `GSD` 缩写改为业务人员一目了然的中文分辨率表述
+- **结论与产出**：检索条件由“最高 GSD (m)”改为 **`分辨率 ≤ (米)`**（附悬停提示说明数值越小越清晰），影像列表改为 **`分辨率 10.00m`**，详情抽屉改为 **`空间分辨率 (单像素)`**，星座载荷字典表头改为 **`设计分辨率`**。
+
+### #032 — 全站 UI 文案去术语化改造（统一改为直白易懂的中文名称）
+- **日期**：2026-12-14
+- **议题**：将 WebUI 中所有遥感与开发专业缩写/英文枚举值全面替换为直白易懂的日常中文名称
+- **结论与产出**：
+  - **顶栏与导航**：`时空检索 / 入库与扫描 / 模型数据集 / 字典与生态` 改为 **`影像检索 / 数据入库 / 模型样本集 / 卫星与接口`**；`PostGIS 在线 / 瓦片直出+Tile缓存 / STAC API` 改为 **`数据库正常 / 切片缓存已启用 / 标准元数据接口`**。
+  - **影像状态与属性**：`归档 COG / 远端编目 (LOCAL_ARCHIVE / REMOTE_CATALOG)` 改为 **`本地有原图 / 外部目录`**；`OPTICAL / SAR / HYPERSPECTRAL` 改为 **`光学可见光 / 雷达影像 (全天候穿云) / 高光谱影像`**；`Bounds / AOI / Zoom / WGS84` 改为 **`经纬度范围 / 在地图上框选区域 / 缩放级别 / 经纬度`**。
+  - **地图控制条与详情面板**：`景框网 (MVT) / 快视图 / 动态 COG / 波段 / 拉伸 / 底图 XYZ` 改为 **`拍摄范围框 / 缩略预览图 / 高清原图 / 色彩模式 / 亮度增强 / 背景底图`**（预设改为 **`自然真彩色 / 植被增强假彩色 / 植被长势分析 / 水体河道提取 / 自动均衡亮度 / 哨兵卫星标准亮度`**）；详情抽屉资产文件名（`raw_archive`、`visual_cog`、`quicklook`）、入库状态（`COMPLETED`、`KEEPER_UPLOAD`、`SHARED_DIR_SCAN`）与样本集状态（`已锁定版本`、`样本清单`、`在地图拼接预览`）全部转为直白中文。
+
+### #033 — 影像卡片与详情抽屉的“元数据”按钮改为紧凑图标按钮
+- **日期**：2026-12-14
+- **议题**：将“元数据”文字按钮替换为文档图标按钮，减少卡片视觉噪音并使详情抽屉操作栏单行排布
+- **结论与产出**：在 `styles.css` 与 `app.js` 中新增 `.btn-icon` 与 Primer 风格 `METADATA_SVG_ICON` 文档图标（保留 `title="查看元数据"` 悬停提示与 `aria-label` 无障碍标签），统一替换检索结果卡片与详情抽屉中的元数据按钮。
+
+### #034 — 全局统一控件与卡片圆角尺寸为 `6px`
+- **日期**：2026-12-14
+- **议题**：统一全站所有圆角控件（标签、缩略图、插画、OpenLayers 缩放按钮等）的圆角半径为 `6px`
+- **结论与产出**：清理 `styles.css` 中残留的 `4px` / `5px` 局部圆角及 `ol.css` 默认 `2px` 缩放按钮圆角，除直角结构分割线（`0`）与圆形状态指示点（`50%`）外，全局圆角严格统一为 **`6px`**。
+
+### #035 — 新增外部目录一键后台拉取原图入库（`REMOTE_PULL`）与任务队列实时进度追踪
+- **日期**：2026-12-14
+- **议题**：为公开 `外部目录`（`REMOTE_CATALOG`）影像提供界面一键拉取原图到本地库并原地升级为 `本地有原图`（`LOCAL_ARCHIVE`）的能力，且全程在任务列表中可查看进度
+- **结论与产出**：
+  - **数据库与协议演进**：新增 `migrations/0004_ingest_jobs_remote_pull.sql`（扩展 `ingest_jobs.source_kind` 支持 `REMOTE_PULL`），同步更新 `design/02-metadata-schema-and-storage.md` 与 `design/03-protocols-and-ecosystem-integration.md`。
+  - **128 KiB 并发断点分块拉取与多波段合成归档引擎（`crates/catalog-ingest/src/remote_pull.rs`）**：内置 SSRF 防护与进程内 HTTP Range 分块代理，自动识别单文件 GeoTIFF 或分离的 16-bit 四波段（红/绿/蓝/近红外），支持按经纬度窗口在线裁切或整景自适应拉取，实时回写 `ingest_jobs.received_bytes`，完成后转码标准 COG + 透明 WebP 快视图并原地升级 `imagery_items` 为 `LOCAL_ARCHIVE`（保留原 ID、时空指纹与渠道报价记录）。
+  - **异步 API 与 WebUI 任务联动**：新增 `POST /api/v1/items/{id}/pull` 与 `GET /api/v1/ingest/jobs/{job_id}`；右侧详情抽屉新增 **`拉取原图入库`** 弹窗与内嵌实时进度框，顶栏 **`数据入库`** 标签实时显示进行中任务角标，**`最近入库记录`** 每 1.5s 自动轮询展示 **`远程原图拉取`** 状态、已传输字节数与 **`在地图上查看`** 跳转。浏览器实测 AWS S3 真实 `S2B_49SGU_20261202_0_L2A` 16-bit 四波段拉取升级与 12 阶段 `test/smoke-test.sh` 全绿通过。
+
+### #036 — 外部目录（`REMOTE_CATALOG`）快视图按需拉取、原生投影纠偏重投影缓存与地图自动贴图
+- **日期**：2026-12-14
+- **议题**：解决 `外部目录` 影像在检索结果与地图上仅显示空范围框的问题，实现列表缩略图与地图框内贴地快视图自动展示
+- **结论与产出**：
+  - **历史回填与同步标记**：新增 `migrations/0005_backfill_remote_quicklook_flag.sql` 回填已同步且携带 `remote_thumbnail` / `remote_rendered_preview` 资产记录的 `has_quicklook = TRUE`，并在 `crates/catalog-ingest/src/stac_sync.rs` 同步阶段自动识别设置 `has_quicklook`。
+  - **按需拉取与原生投影纠偏缓存（Read-Through WebP Cache）**：扩展 `GET /api/v1/items/{id}/quicklook.webp`（`crates/catalog-server/src/main.rs` + `crates/catalog-ingest/src/remote_pull.rs`），当本地尚未生成 `quicklook` 时，经 SSRF 校验拉取远端缩略图，自动利用景 `proj:epsg`（如 Sentinel-2 UTM `32649` / `32650`）反解原生平面投影范围并重投影至 `EPSG:4326` 透明边角 RGBA WebP，使倾斜 UTM 轨道景框四角严丝合缝贴合且框外完全透明，随后持久化写入 `PosixStorage` 与 `imagery_assets`（后续访问零远端延迟）。
+  - **地图自动铺底贴图与选中置顶**：将 `crates/catalog-server/web/app.js` 中的 `quicklookLayer` 升级为 `ol.layer.Group`，自动对当前命中的 `外部目录` 景按空间网格去重（优先挑选云量最低的一景）在地图框内铺底贴图，同时将用户点击选中的当前景快视图置顶高亮展示。
+
+### #037 — 修复经纬网格（`graticuleLayer`）被卫星影像图层遮挡的问题
+- **日期**：2026-12-14
+- **议题**：调整地图图层叠放顺序，使经纬网格线与经纬度刻度标签始终叠加在底图、快视图及高清 COG 瓦片上方且清晰可读
+- **结论与产出**：在 `crates/catalog-server/web/app.js` 中将 `graticuleLayer` 的图层栈顺序上移至所有栅格图层（`basemapLayer`、`quicklookLayer`、`datasetMosaicLayer`、`cogTilesLayer`）之上、`mvtFootprintsLayer` 矢量范围框之下；适度提升深/浅色主题下网格虚线对比度与经纬度文字描边光晕，并为地图点击拾取增加 `layerFilter: (layer) => layer === mvtFootprintsLayer` 防止网格线干扰范围框点击。
+
+### #038 — 存储选型研讨（COG vs 切片缓存、S3/MinIO 多节点高可用）与 `cangling-base/nginx-rtmp` 开启四层 `stream` 代理模块
+- **日期**：2026-12-14
+- **议题**：明确 COG 与 `cangling-tile` 按需热缓存的分工边界、S3/MinIO 多盘纠删码及负载均衡机制，并为 `cangling-base` 的 `nginx-rtmp` 基础镜像补齐 TCP/UDP 四层转发能力与完整文档
+- **结论与产出**：
+  - **架构共识**：单机/低并发 SSD 场景可直接由 COG 实时直出（`CANGLING_TILE_URL` 留空即可）；多省市高并发、多景“一张图”动态镶嵌或后端挂载 NAS/S3 对象存储时，保留 `cangling-tile` 作为透明按需热缓存收益显著。海量 PB 级横向扩容可采用对等无中心 MinIO（纠删码跨机打散 + 前置 Nginx `least_conn` 零感知故障切换）。
+  - **`cangling-base` 镜像增强**：在 `/zjs/satway/dev/cangling-base/nginx-rtmp/Dockerfile` 中新增 `--with-stream`、`--with-stream_ssl_module`、`--with-stream_ssl_preread_module` 与 `--with-stream_realip_module` 四层代理模块，并编写了完整的 `/zjs/satway/dev/cangling-base/README.md`（涵盖七层 S3 大文件流式负载均衡、四层 PostGIS/TCP 端口转发、无人机 RTMP/HLS 流媒体网关及安全加固基线说明）。
+
+### #039 — 绘制 `IMAGEBOT` 品牌矢量徽标（`design/imagebot-logo.svg`：润土田野地块 + 升起的太阳 + 遥感卫星）
+- **日期**：2026-12-15
+- **议题**：围绕“润土”意象及“田野地块、升起的太阳、卫星、`IMAGEBOT`”四大核心视觉要素设计纯矢量 SVG 品牌 LOGO
+- **结论与产出**：完成了 `640×400`（`16:10` 黄金顶栏适配比例）纯矢量无外部字体依赖的 [design/imagebot-logo.svg](file:///zjs/satway/dev/cangling-catalog/design/imagebot-logo.svg)——包含全幅贴合地球弧形地平线的翠绿与金黄透视田野地块、东方初升朝阳与光芒、沿轨道运行并投射遥感扫描波束锁定目标地块的光学双翼卫星，以及底部深林绿铭牌上的纯路径几何字标 `IMAGE·BOT`（在小至 `80×50px` 顶栏与深/浅色双主题背景下均保持清晰辨识度）。
+
+### #040 — 本地搭建 4 盘纠删码 S3 对象存储测试环境（RustFS `v1.0.7`）与遥感 COG 直读容灾验证
+- **日期**：2026-12-15
+- **议题**：在本机搭建可体验的 S3 对象存储集群，验证桶管理、`.stac.json` 自描述元数据伴随归档、预签名直链、GDAL `/vsis3/` 免下载直读及底层多盘纠删码坏盘容灾
+- **结论与产出**：
+  - **选型发现**：原开源版 MinIO 已被官方归档停更并下线公共二进制与镜像源（`dl.min.io` 返回 `410 Gone`）；选用同为纯 Rust 编写、采用宽松 `Apache-2.0` 协议、100% 兼容 S3 API 与可视化控制台的 **`RustFS v1.0.7`**（`ghcr.io/rustfs/rustfs:1.0.7`）。
+  - **环境与脚本交付**：在 [test/docker-compose.yml](file:///zjs/satway/dev/cangling-catalog/test/docker-compose.yml) 中新增 `s3` 服务（挂载 `./s3-disks/disk1..disk4` 四块虚拟磁盘开启本地纠删码，暴露 `:9000` S3 API 与 `:9001` Web 管理后台），并交付零外部依赖的全流程体验脚本 [test/s3-demo.py](file:///zjs/satway/dev/cangling-catalog/test/s3-demo.py)，实测上传两景 16-bit 4 波段哨兵 2 号 COG + 快视图 + `.stac.json` 身份证、预签名 `Range` 直读、GDAL `/vsis3/` 直读及模拟单盘分片丢失无感还原全部通过。
+
+### #041 — 正式落地 `POSIX_SHARED` + `S3_INTERNAL` 混合双存储引擎（含 Multipart 上传、`.stac.json` 伴随灾备身份证与 GDAL `/vsis3/` 直读）
+- **日期**：2026-12-15
+- **议题**：在 `cangling-catalog` 全链路接通“本地文件目录 + 内部 S3 对象存储”双后端并存架构，并与本机 4 盘纠删码 `RustFS` 联调验证
+- **结论与产出**：
+  - **S3 存储驱动（`crates/catalog-storage/src/s3.rs` & `posix.rs`）**：纯安全 Rust（`unsafe_code = "deny"`）实现兼容 AWS SigV4 的 `S3Storage`，支持启动幂等建桶、小文件单次上传、`>16 MiB` 大型卫星 COG **Multipart Upload 流式分片上传**、HTTP `Range` 流式转发与 15 分钟有效预签名下载直链（`GET /api/v1/items/{id}/assets/{asset_key}/presign`），并同步更新了 [02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md)。
+  - **自描述 `.stac.json` 灾备身份证与同库混读**：入库与远程拉取（`crates/catalog-ingest`）归档至 S3 时自动伴随写入 `cog/YYYY/MM/{item_id}.stac.json`；`resolve_gdal_dataset_path` 按资产 `href` 自动路由本地路径与 `/vsis3/<bucket>/<key>`，使历史本地目录影像与新入库 S3 影像可在同一数据库乃至同一模型样本集动态镶嵌中无缝混读。
+  - **WebUI 与 13 阶段冒烟测试**：前端 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 在详情抽屉清晰区分 `S3 对象存储` 与 `本地目录存储`，并在顶栏 `系统信息` 展示当前激活存储引擎；扩展 [test/smoke-test.sh](file:///zjs/satway/dev/cangling-catalog/test/smoke-test.sh) 第 13 阶段全链路回归验证通过。
+
+
+### #042 — WebUI 系统名称由“空间编目”更名为“数据资产”
+- **日期**：2026-12-15
+- **议题**：将 Web 管理界面中的系统展示名称统一由“空间编目”调整为更直观的“数据资产”
+- **结论与产出**：已同步更新 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)（页面 `<title>`、左上角品牌主标题 `<h1>`、管理员登录弹窗标题）与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)（`系统信息` 服务版本展示及离线提示文案），统一改为 **`数据资产`**。
+
+### #043 — WebUI 全局圆角调整为 `4px`
+- **日期**：2026-12-15
+- **议题**：将 Web 界面的全局圆角尺寸由 `6px` 统一收紧为更利落的 `4px`
+- **结论与产出**：已更新 [styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css) 中全局 `*` 圆角基线及所有按钮、卡片、输入框、弹窗、提示条与地图缩放控件的 `border-radius` 为 **`4px`**（结构分割线继续保持 `0` 直角，在线状态圆点保持 `50%`），并同步更新 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html) 站点图标圆角为 `rx='4'`。
+
+### #044 — 检索栏“框选区域 / 清空区域 / 回到全景”收纳为标题行右侧紧凑图标按钮
+- **日期**：2026-12-15
+- **议题**：将检索条件中“经纬度范围”输入框下方的三个文字按钮改为图标按钮，并上移至提示标题行右侧，节省左侧栏纵向空间
+- **结论与产出**：已更新 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css) 与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)，将“在地图上框选区域”、“清空区域”、“回到全景”替换为 `24×24px` 矢量图标按钮并置于 `经纬度范围 [西, 南, 东, 北]` 标题行右侧（保留完整悬浮提示与框选激活高亮态）。
+
+### #045 — 拍摄时间条件升级为一体化双月联动时间范围选择器（`开始时间 至 结束时间`）
+- **日期**：2026-12-15
+- **议题**：将检索条件中原本拆分为两个独立弹窗的“开始拍摄时间 / 结束拍摄时间”合并为业界主流的一体化时间范围选择弹出框
+- **结论与产出**：已升级 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css) 与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)：
+  - 左侧检索栏合并为单行一体化范围输入框 `开始时间 至 结束时间`（带行内一键清空按钮）；
+  - 点击弹出全中文 **双月相邻联动日历 + 左侧 7 项快捷范围（今天 / 最近 7 天 / 最近 30 天 / 最近 90 天 / 最近半年 / 最近 1 年 / 今年以来）+ 鼠标悬停区间色带实时预览 + 起止时刻（`HH:mm`）选择** 浮层，两次点击自动按时间先后归整起止区间。
+
+### #046 — 强化表单字段标题视觉层级与占位符对比度
+- **日期**：2026-12-15
+- **议题**：解决检索表单中字段提示标题（如“经纬度范围”、“拍摄时间范围”等）与输入框内示例占位文字灰度接近、层级不明显的问题
+- **结论与产出**：已更新 [styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)，将所有 `.field` 标题提亮加粗至主字色（`13px`、`font-weight: 600`、`color: var(--text)`），同时将 `input::placeholder` / `textarea::placeholder` 统一收淡为辅助弱字色 `var(--subtle)`，并适度拉开字段组垂直间距（`gap: 10px`），形成清晰的“深色加粗标题 → 清晰实填值 → 浅灰占位示例”三级对比。
+
+### #047 — 空间范围输入框支持 `cangling-map` 行政区划联想与精确多边形检索
+- **日期**：2026-12-15
+- **议题**：在检索栏的经纬度范围输入框中支持直接输入行政区划名称/代码，从地图服务获取候选区划列表，选中后按真实行政区范围检索卫星影像
+- **结论与产出**：
+  - **后端双源接入（`crates/catalog-storage/src/admin_regions.rs` & `crates/catalog-server/src/main.rs`）**：支持通过 `CANGLING_MAP_URL` 调用 `cangling-map` 的 `/mcp`（`search_administrative_regions`）与 `/api/admin/regions/{revision}/{id}/boundary.geojson` 接口，并支持 `CATALOG_ADMIN_SQLITE`（含自动探测本地 `admin.sqlite`）只读直连兜底；内置省/市行政代码层级自动解析以区分同名区县（如多地“鼓楼区”），对外暴露 `GET /api/v1/admin/regions/search` 与 `GET /api/v1/admin/regions/{id}/boundary`（详见 [03-protocols-and-ecosystem-integration.md](file:///zjs/satway/dev/cangling-catalog/design/03-protocols-and-ecosystem-integration.md) 第 6 节）。
+  - **前端复合智能输入与精确边界检索（`index.html` / `styles.css` / `app.js`）**：同一输入框同时兼容手输 `西,南,东,北` 坐标与输入省/市/区县/乡镇名或 6 位行政代码实时下拉联想；选中区划后在 OpenLayers 地图绘制真实 WGS84 行政边界多边形并自动缩放定位，调用 `POST /api/v1/search` 的 `intersects` 字段执行 PostGIS 精确多边形相交检索（无矢量边界时自动回退至 `bbox`）。
+
+### #048 — 行政区划与过滤检索未命中数据时自动清空地图残留影像与景框
+- **日期**：2026-12-15
+- **议题**：选择某个无影像数据的行政区划后，右侧地图应清空此前残留的影像瓦片、快视图、景框与详情卡片，仅保留当前所选行政区划边界
+- **结论与产出**：已更新 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)：
+  - 检索返回 `0` 景（或先前选中影像不在本次命中结果内）时，自动调用 `clearActiveSceneInspection()` 清空高清 COG 图层、快视图图层、选中高亮框及右侧详情面板（并自动退出数据集拼接预览态）；
+  - MVT 矢量景框图层同步按当前检索结果集过滤重绘（未命中时返回 `null` 样式并立即触发 `changed()`），确保无数据时地图干净地仅展示所选行政区划矢量轮廓。
+
+### #049 — 本地无结果自动联网检索补齐（Plan A）与部署级/管理员全局联网开关控制
+- **日期**：2026-12-15
+- **议题**：搜索本地尚未同步过的新行政区划（如“孟州市”）时支持自动联网检索公开卫星目录补齐结果，并提供部署期与系统级全局联网允许/禁止配置能力
+- **结论与产出**：
+  - **两级全局联网策略（`migrations/0006_system_settings.sql` + `CATALOG_ALLOW_ONLINE_SEARCH`）**：部署期可通过 `CATALOG_ALLOW_ONLINE_SEARCH=false` 硬锁定为纯内网离线模式（进程级阻断外部在线发现）；当部署允许联网（`true`）时，管理员亦可在顶栏 `更多 ▾ -> 系统信息` 中一键全局允许或禁止联网查询（通过 `POST /api/v1/settings/online-search` 持久化入库）。
+  - **自动联网发现闭环（`POST /api/v1/items/online-discover`）**：当选定空间范围（如“孟州市”）本地库命中 `0` 景且全局允许联网、未勾选“只看本地有原图”时，前端实时提示“正在联网检索公开卫星目录…”并调用服务端受控 STAC 发现接口（固定服务端配置源防 SSRF、有界跨度保护），幂等入库后立即用精确行政区多边形 `intersects` 过滤并在地图上刷出景框与地理配准快视图；下次再搜同一区域直接毫秒级本地命中。
+
+### #050 — 行政区划检索改为严格按“国 → 省 → 市 → 县/区 → 乡/镇 → 村社”层级优先排序
+- **日期**：2026-12-15
+- **议题**：输入简称（如“罗山”）时，OSM 无后缀自然村（`罗山`、`level=10`）因字面全等排到了`罗山县`（`level=6`）之前，不符合按省市县乡行政级别优先检索的习惯
+- **结论与产出**：已更新 [admin_regions.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/admin_regions.rs)，将主排序键调整为 **`level ASC`（国家 2 → 省级 4 → 地市 5 → 区县 6 → 乡镇 8 → 村社 10）**，同级别内再按精确/前缀匹配度、是否具备矢量多边形边界（`has_boundary DESC`）、名称长度与标准行政代码排序，确保搜“罗山”首选“罗山县 → 罗山街道 → 罗山村”。
+
+### #051 — 检索栏云量上限缺省值设为 `20%` 并同步下推至外部 STAC 联网检索
+- **日期**：2026-12-15
+- **议题**：将检索面板“云量 ≤ (%)”默认值设为 `20`，避免默认搜出大量满幅厚云纯白影像
+- **结论与产出**：已将 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html) 中 `#f-cloud` 缺省值设为 **`20`**，同时在 [stac_sync.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/stac_sync.rs) 与 [main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs) 中把 `max_cloud_cover` 下推至外部 STAC 查询（`query.eo:cloud_cover.lte`，并对不支持 Query 扩展的端点自动无损降级），使首次联网发现直接拉取低云量晴空清晰影像（若需查看含厚云的全部过境记录，清空该数值即可）。
+
+### #052 — 地图新增经纬度坐标直达定位框（如输入 `130.0,40.3` 直接跳转并打点标注）
+- **日期**：2026-12-15
+- **议题**：在地图画布上增加经纬度快速定位输入框，输入如 `130.0,40.3` 后直接平滑飞抵该坐标位置
+- **结论与产出**：已在地图左下角悬浮栏新增坐标定位控件（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）：严格遵循 WGS84 `[经度, 纬度]` 规范（兼容英文逗号、中文逗号或空格分隔），回车或点击“定位”即平滑缩放飞抵目标点并在地图上绘制靶心坐标标签（支持一键清除定位点）。
+
+### #053 — 空间范围输入框获取焦点时弹出历史搜索记录列表
+- **日期**：2026-12-15
+- **议题**：空间范围搜索框获取焦点或点击时，自动弹出历史空间搜索记录窗口以便快速复用切换
+- **结论与产出**：已在 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 与 [styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css) 中落地 `localStorage` 持久化空间搜索历史（最多保留最近 5 条去重记录，同时涵盖**行政区划**与**经纬度框选范围**）：输入框获焦或清空时立即弹出“历史空间搜索”列表，支持单击/回车一键回填定位并重新检索、单条 `×` 移除及“清空历史”，开始键入新关键字时无缝切换为实时行政区划联想。
+
+### #054 — 空间范围为空时默认按当前地图可视窗口范围检索
+- **日期**：2026-12-15
+- **议题**：未填写行政区划或经纬度框时，点击“查询影像”默认以右侧地图当前可视窗口作为空间检索范围
+- **结论与产出**：已更新 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 与 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)：当 `#f-bbox` 为空时自动读取 OpenLayers 当前地图视野计算 WGS84 包络框（含宽跨度 `>175°` 中点插值防反子午线误判保护），检索汇总显示 `· 当前地图范围`；且当用户平移/定位到某局部区域（如通过左下角经纬度定位到 `130.0,40.3`，跨度 `≤ 25°`）直接点击“查询影像”时，若本地未命中也会自动按当前地图视野触发联网公开卫星检索。
+
+### #055 — 拍摄时间范围缺省值设为“最近 7 天”
+- **日期**：2026-12-15
+- **议题**：进入检索页面时，拍摄时间范围默认初始化为最近 7 天（同时契合数据库 `acquisition_time` 分区裁剪性能优化）
+- **结论与产出**：已在 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 的 `initZhDateTimePicker()` 初始化阶段默认调用 `applyDateRangePreset("7d")`，页面加载即自动填入最近 7 天（`00:00` 至今日 `23:59`），若需检索全量历史时间可随时点击时间框右侧 `×` 清空或点选其他快捷范围。
+
+### #056 — 地图左下角经纬度快速定位框新增最近 5 条历史定位记录浮窗
+- **日期**：2026-12-15
+- **议题**：为地图左下角的经纬度快速定位输入框也增加最近 5 条历史记录弹出选择能力
+- **结论与产出**：已在 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css) 与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 中为 `#form-map-goto` 新增向上弹出的“历史定位位置”浮窗（基于 `localStorage` 键 `cangling_catalog_goto_history_v1` 去重保留最近 5 条坐标，支持获焦弹出、单击一键飞抵打点、单条 `×` 删除及“清空历史”）。

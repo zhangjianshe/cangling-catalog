@@ -20,9 +20,13 @@ TILE_TOKEN="${CANGLING_TILE_AUTH_TOKEN:-catalog-test-tile-token}"
 CATALOG_PORT="${TEST_CATALOG_PORT:-17605}"
 CATALOG_TOKEN="${CATALOG_AUTH_TOKEN:-catalog-test-write-token}"
 CATALOG_ADMIN_PWD="${CATALOG_ADMIN_PASSWORD:-CanglingCatalog2026!}"
+S3_API_PORT="${TEST_S3_API_PORT:-9000}"
+S3_AK="${S3_ACCESS_KEY:-cangling_s3_test}"
+S3_SK="${S3_SECRET_KEY:-cangling_s3_test_pwd}"
 DATA_DIR="${TEST_DIR}/runtime-data"
 
-echo "==> 1. 启动 Docker Compose 依赖服务 (PostGIS 17 + cangling-tile + cangling-broker)..."
+echo "==> 1. 启动 Docker Compose 依赖服务 (PostGIS 17 + cangling-tile + cangling-broker + RustFS S3)..."
+mkdir -p "${TEST_DIR}/s3-disks/disk"{1,2,3,4} "${TEST_DIR}/s3-disks/logs"
 docker compose -f "${TEST_DIR}/docker-compose.yml" up -d --wait
 
 echo "==> 2. 编译 catalog-server..."
@@ -30,14 +34,20 @@ cargo build --manifest-path "${ROOT_DIR}/Cargo.toml" -p catalog-server
 
 mkdir -p "${DATA_DIR}"
 SERVER_PID=""
+S3_SERVER_PID=""
 MOCK_STAC_PID=""
 SCAN_SHARE_DIR="$(mktemp -d)"
+S3_SCAN_DIR="$(mktemp -d)"
 KEEPER_PROJ_DIR="$(mktemp -d)"
 cleanup() {
-  rm -rf "${SCAN_SHARE_DIR}" "${KEEPER_PROJ_DIR}" 2>/dev/null || true
+  rm -rf "${SCAN_SHARE_DIR}" "${S3_SCAN_DIR}" "${KEEPER_PROJ_DIR}" 2>/dev/null || true
   if [[ -n "${MOCK_STAC_PID}" ]] && kill -0 "${MOCK_STAC_PID}" >/dev/null 2>&1; then
     kill "${MOCK_STAC_PID}" >/dev/null 2>&1 || true
     wait "${MOCK_STAC_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${S3_SERVER_PID}" ]] && kill -0 "${S3_SERVER_PID}" >/dev/null 2>&1; then
+    kill "${S3_SERVER_PID}" >/dev/null 2>&1 || true
+    wait "${S3_SERVER_PID}" 2>/dev/null || true
   fi
   if [[ -n "${SERVER_PID}" ]] && kill -0 "${SERVER_PID}" >/dev/null 2>&1; then
     kill "${SERVER_PID}" >/dev/null 2>&1 || true
@@ -57,6 +67,7 @@ CATALOG_SCAN_ALLOWED_ROOTS="${SCAN_SHARE_DIR}" \
 CANGLING_TILE_URL="http://127.0.0.1:${TILE_PORT}" \
 CANGLING_TILE_AUTH_TOKEN="${TILE_TOKEN}" \
 CANGLING_TILE_DATABASE="catalog_test" \
+CATALOG_ALLOW_LOOPBACK_REMOTE_PULL="1" \
 "${ROOT_DIR}/target/debug/cangling-catalog" &
 SERVER_PID=$!
 
@@ -475,38 +486,92 @@ echo "管理员会话安全注销校验通过"
 echo "==> 10. 校验外部标准 STAC 目录幂等同步 (VENDOR_HARVEST + imagery_offerings) 与 Cangling Keeper 桌面桥接套件..."
 MOCK_STAC_PORT=17699
 python3 - "${MOCK_STAC_PORT}" <<'PY' &
-import json, sys
+import json, re, sys, time
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from osgeo import gdal, osr
 
 port = int(sys.argv[1])
+drv = gdal.GetDriverByName("GTiff")
+mem_path = "/vsimem/mock_remote_pull.tif"
+ds = drv.Create(mem_path, 128, 128, 1, gdal.GDT_UInt16, options=["TILED=YES"])
+ds.SetGeoTransform([765000.0, 10.0, 0.0, 3855000.0, 0.0, -10.0])
+srs = osr.SpatialReference()
+srs.ImportFromEPSG(32649)
+ds.SetProjection(srs.ExportToWkt())
+buf = bytearray()
+for i in range(128 * 128):
+    v = 400 + (i % 2200)
+    buf.extend(v.to_bytes(2, "little"))
+ds.GetRasterBand(1).WriteRaster(0, 0, 128, 128, bytes(buf), buf_type=gdal.GDT_UInt16)
+ds.FlushCache()
+ds = None
+f = gdal.VSIFOpenL(mem_path, "rb")
+gdal.VSIFSeekL(f, 0, 2)
+sz = gdal.VSIFTellL(f)
+gdal.VSIFSeekL(f, 0, 0)
+TIF_BYTES = gdal.VSIFReadL(1, sz, f)
+gdal.VSIFCloseL(f)
+gdal.Unlink(mem_path)
+
+RUN_TS = int(time.time())
 FC = {
     "type": "FeatureCollection",
     "features": [
         {
             "type": "Feature",
             "stac_version": "1.0.0",
-            "id": "S2A_50SKA_20260818_EARTHSEARCH_DEMO",
+            "id": f"S2A_50SKA_20260818_PULLDEMO_{RUN_TS}",
             "collection": "sentinel-2-l2a",
             "geometry": {
                 "type": "Polygon",
-                "coordinates": [[[113.80, 34.40], [114.60, 34.40], [114.60, 35.10], [113.80, 35.10], [113.80, 34.40]]]
+                "coordinates": [[[113.80, 34.70], [114.05, 34.70], [114.05, 34.90], [113.80, 34.90], [113.80, 34.70]]]
             },
             "properties": {
-                "datetime": "2026-08-18T03:05:11Z",
+                "datetime": f"2026-08-18T03:{RUN_TS % 60:02d}:11Z",
                 "platform": "sentinel-2a",
                 "constellation": "sentinel-2",
-                "eo:cloud_cover": 2.1,
+                "eo:cloud_cover": 1.8,
                 "gsd": 10.0
             },
             "assets": {
-                "thumbnail": {"href": "https://earth-search.aws.element84.com/demo_thumb.jpg", "type": "image/jpeg", "roles": ["thumbnail"]},
-                "visual": {"href": "https://sentinel-cogs.s3.us-west-2.amazonaws.com/demo_TCI.tif", "type": "image/tiff; application=geotiff; profile=cloud-optimized", "roles": ["visual"]}
+                "red": {"href": f"http://127.0.0.1:{port}/B04.tif", "type": "image/tiff; application=geotiff; profile=cloud-optimized", "roles": ["data"]},
+                "green": {"href": f"http://127.0.0.1:{port}/B03.tif", "type": "image/tiff; application=geotiff; profile=cloud-optimized", "roles": ["data"]},
+                "blue": {"href": f"http://127.0.0.1:{port}/B02.tif", "type": "image/tiff; application=geotiff; profile=cloud-optimized", "roles": ["data"]},
+                "nir": {"href": f"http://127.0.0.1:{port}/B08.tif", "type": "image/tiff; application=geotiff; profile=cloud-optimized", "roles": ["data"]}
             }
         }
     ]
 }
 
 class Handler(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(200)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(TIF_BYTES)))
+        self.send_header("Content-Type", "image/tiff")
+        self.end_headers()
+    def do_GET(self):
+        total = len(TIF_BYTES)
+        rh = self.headers.get("Range")
+        if rh:
+            m = re.match(r"bytes=(\d+)-(\d*)", rh)
+            s = int(m.group(1))
+            e = min(int(m.group(2)) if m.group(2) else total - 1, total - 1)
+            chunk = TIF_BYTES[s:e+1]
+            self.send_response(206)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Range", f"bytes {s}-{e}/{total}")
+            self.send_header("Content-Length", str(len(chunk)))
+            self.send_header("Content-Type", "image/tiff")
+            self.end_headers()
+            self.wfile.write(chunk)
+        else:
+            self.send_response(200)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(total))
+            self.send_header("Content-Type", "image/tiff")
+            self.end_headers()
+            self.wfile.write(TIF_BYTES)
     def do_POST(self):
         _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         body = json.dumps(FC).encode("utf-8")
@@ -588,5 +653,176 @@ assert ex["verified"] is True and os.path.isfile(ex["outputPath"]), ex
 overlay_bytes = st["overlayImageBytes"]
 print(f"Cangling Keeper 三维地球北向上贴图暂存 ({overlay_bytes} bytes PNG) 与 SHA-256 资产导出验证通过")
 ' "${EARTH_MCP}" "${STAGE_OUT}" "${EXPORT_OUT}" "${KEEPER_PROJ_DIR}"
+
+echo "==> 11. 校验 16-bit 四波段多光谱波段重组拉伸 (4,1,2 假彩色 & NDVI) 与数据集动态镶嵌瓦片..."
+TMP_OUT_DS="$(mktemp)"
+curl -fsS -o "${TMP_OUT_DS}" "${BASE_URL}/tiles/dataset/${DS_CODE}/13/${TILE_X}/${TILE_Y}.webp?bands=3,2,1&stretch=auto"
+MOSAIC_INFO_JSON="$(curl -fsS "${BASE_URL}/api/v1/model/datasets/${DS_CODE}/mosaic-info")"
+python3 -c '
+import json, sys
+b = open(sys.argv[1], "rb").read()
+info = json.loads(sys.argv[2])
+assert len(b) > 32 and b[:4] == b"RIFF" and b[8:12] == b"WEBP", b[:16]
+assert info["itemCount"] == 1 and len(info["bbox"]) == 4, info
+print(f"数据集动态镶嵌瓦片与自定义波段拉伸验证通过 (z=13, {len(b)} bytes WebP)")
+' "${TMP_OUT_DS}" "${MOSAIC_INFO_JSON}"
+rm -f "${TMP_OUT_DS}"
+
+echo "==> 12. 校验外部目录一键后台拉取原图入库 (REMOTE_PULL -> 16-bit 四波段合成 -> 原地升级 LOCAL_ARCHIVE)..."
+PULL_JOB_JSON="$(curl -fsS -X POST "${BASE_URL}/api/v1/items/${HARVESTED_ITEM_ID}/pull" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"prefer_multispectral":true}')"
+
+PULL_JOB_ID="$(python3 -c 'import json, sys; j = json.loads(sys.argv[1]); assert j["source_kind"] == "REMOTE_PULL", j; print(j["job_id"])' "${PULL_JOB_JSON}")"
+
+for _ in {1..40}; do
+  CUR_JOB="$(curl -fsS -H "Authorization: Bearer ${CATALOG_TOKEN}" "${BASE_URL}/api/v1/ingest/jobs/${PULL_JOB_ID}")"
+  CUR_STATUS="$(python3 -c 'import json, sys; print(json.loads(sys.argv[1])["status"])' "${CUR_JOB}")"
+  if [[ "${CUR_STATUS}" == "COMPLETED" || "${CUR_STATUS}" == "FAILED" ]]; then
+    break
+  fi
+  sleep 0.25
+done
+
+UPGRADED_DETAIL="$(curl -fsS "${BASE_URL}/api/v1/items/${HARVESTED_ITEM_ID}")"
+python3 -c '
+import json, sys
+job = json.loads(sys.argv[1])
+det = json.loads(sys.argv[2])
+assert job["status"] == "COMPLETED" and job["received_bytes"] > 0, job
+assert det["item"]["availability_status"] == "LOCAL_ARCHIVE" and det["item"]["has_quicklook"] is True, det["item"]
+cog_asset = next(a for a in det["assets"] if a["asset_key"] == "visual_cog")
+assert cog_asset["raster_meta"]["bands"] == 4, cog_asset
+jid = job["job_id"]
+rb = job["received_bytes"]
+print(f"外部目录异步拉取 4 波段合成与原地升级 LOCAL_ARCHIVE 验证通过: job_id={jid}, bytes={rb}")
+' "${CUR_JOB}" "${UPGRADED_DETAIL}"
+
+echo "==> 13. 校验 S3_INTERNAL + POSIX_SHARED 混合双存储引擎 (RustFS 归档 + .stac.json 身份证 + /vsis3/ 切片 + 预签名直链 + 混合样本集镶嵌)..."
+S3_CATALOG_PORT="$((CATALOG_PORT + 1))"
+S3_BASE_URL="http://127.0.0.1:${S3_CATALOG_PORT}"
+S3_TEST_BUCKET="cangling-smoke-s3"
+
+DATABASE_URL="postgres://${PG_USER}:${PG_PASS}@127.0.0.1:${PG_PORT}/${PG_DB}" \
+CATALOG_LISTEN_ADDR="127.0.0.1:${S3_CATALOG_PORT}" \
+CATALOG_PUBLIC_BASE_URL="${S3_BASE_URL}" \
+CATALOG_DATA_DIR="${DATA_DIR}" \
+CATALOG_AUTH_TOKEN="${CATALOG_TOKEN}" \
+CATALOG_ADMIN_PASSWORD="${CATALOG_ADMIN_PWD}" \
+CATALOG_SCAN_ALLOWED_ROOTS="${S3_SCAN_DIR}" \
+CATALOG_S3_ENDPOINT="http://127.0.0.1:${S3_API_PORT}" \
+CATALOG_S3_BUCKET="${S3_TEST_BUCKET}" \
+CATALOG_S3_REGION="cn-north-1" \
+CATALOG_S3_ACCESS_KEY="${S3_AK}" \
+CATALOG_S3_SECRET_KEY="${S3_SK}" \
+CATALOG_SKIP_MIGRATE="true" \
+"${ROOT_DIR}/target/debug/cangling-catalog" &
+S3_SERVER_PID=$!
+
+for _ in {1..30}; do
+  if curl -fsS "${S3_BASE_URL}/health" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.3
+done
+
+S3_HEALTH="$(curl -fsS "${S3_BASE_URL}/health")"
+python3 -c '
+import json, sys
+h = json.loads(sys.argv[1])
+assert h["storage_backend"] == "S3_INTERNAL" and h["s3_bucket"] == sys.argv[2], h
+be, bk = h["storage_backend"], h["s3_bucket"]
+print(f"S3 存储引擎启动健康自检通过: backend={be}, bucket={bk}")
+' "${S3_HEALTH}" "${S3_TEST_BUCKET}"
+
+python3 - "${S3_SCAN_DIR}" <<'PY'
+import os, sys, time, warnings
+warnings.filterwarnings("ignore")
+from osgeo import gdal, osr
+
+out_tif = os.path.join(sys.argv[1], "s3_utm49n_ms4.tif")
+drv = gdal.GetDriverByName("GTiff")
+srs = osr.SpatialReference()
+srs.ImportFromEPSG(32649)
+ds = drv.Create(out_tif, 256, 256, 4, gdal.GDT_UInt16)
+ds.SetGeoTransform([752000.0, 10.0, 0.0, 3849000.0, 0.0, -10.0])
+ds.SetProjection(srs.ExportToWkt())
+seed = int(time.time() * 1000) % 700 + 200
+import array
+for b in range(1, 5):
+    arr = array.array("H", [((i * 7 + seed + b * 211) % 2800) + 150 for i in range(256 * 256)])
+    ds.GetRasterBand(b).WriteRaster(0, 0, 256, 256, arr.tobytes())
+ds.FlushCache()
+ds = None
+PY
+
+S3_SCAN_JSON="$(curl -fsS -X POST "${S3_BASE_URL}/api/v1/ingest/scan-directory" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"directory\":\"${S3_SCAN_DIR}\",\"options\":{\"satellite_id\":\"S2B\",\"constellation\":\"SENTINEL-2\"}}")"
+
+S3_ITEM_ID="$(python3 -c '
+import json, sys
+r = json.loads(sys.argv[1])
+assert r["ingested_count"] == 1 and r["failed_count"] == 0, r
+print(r["items"][0]["item_id"])
+' "${S3_SCAN_JSON}")"
+
+S3_ITEM_DETAIL="$(curl -fsS "${S3_BASE_URL}/api/v1/items/${S3_ITEM_ID}")"
+S3_PRESIGN_JSON="$(curl -fsS "${S3_BASE_URL}/api/v1/items/${S3_ITEM_ID}/assets/visual_cog/presign")"
+S3_RS_JSON="$(curl -fsS "${S3_BASE_URL}/api/v1/model/items/${S3_ITEM_ID}/raster-source")"
+
+python3 - "${S3_ITEM_DETAIL}" "${S3_PRESIGN_JSON}" "${S3_RS_JSON}" "${S3_TEST_BUCKET}" "${TEST_DIR}/s3-disks" <<'PY'
+import glob, json, os, sys, urllib.request
+
+det = json.loads(sys.argv[1])
+pre = json.loads(sys.argv[2])
+rs = json.loads(sys.argv[3])
+bucket = sys.argv[4]
+s3_disks = sys.argv[5]
+
+cog = next(a for a in det["assets"] if a["asset_key"] == "visual_cog")
+ql = next(a for a in det["assets"] if a["asset_key"] == "quicklook")
+assert cog["storage_backend"] == "S3_INTERNAL" and cog["href"].startswith(f"s3://{bucket}/cog/"), cog
+assert ql["storage_backend"] == "S3_INTERNAL" and ql["href"].startswith(f"s3://{bucket}/quicklooks/"), ql
+assert rs["path"].startswith(f"/vsis3/{bucket}/cog/"), rs
+assert pre["storageBackend"] == "S3_INTERNAL" and "X-Amz-Signature=" in pre["url"], pre
+
+# 验证预签名 URL 免密 Range 读取前 16 字节 TIFF 魔数
+req = urllib.request.Request(pre["url"], headers={"Range": "bytes=0-15"})
+with urllib.request.urlopen(req, timeout=10) as r:
+    hdr = r.read()
+    assert r.status == 206 and hdr[:4] == b"II*\x00", (r.status, hdr)
+
+# 验证底层 4 盘纠删码目录中已自动伴随生成 .stac.json 自描述灾备身份证
+item_id = det["item"]["id"]
+sidecars = glob.glob(os.path.join(s3_disks, "disk1", bucket, "cog", "*", "*", f"{item_id}.stac.json", "xl.meta"))
+assert len(sidecars) == 1, f"未在 S3 磁盘分片中找到伴随 .stac.json: {item_id}"
+print(f"S3 归档、伴随 .stac.json 身份证、Daemon /vsis3/ 路径与预签名 Range 直读全部通过: item_id={item_id}")
+PY
+
+# 验证 S3 /vsis3/ 动态假彩色瓦片、快视图读取与“POSIX + S3 跨存储后端混合样本集动态镶嵌”
+TMP_S3_TILE="$(mktemp)"
+TMP_S3_QL="$(mktemp)"
+TMP_HYB_TILE="$(mktemp)"
+curl -fsS -o "${TMP_S3_QL}" "${S3_BASE_URL}/api/v1/items/${S3_ITEM_ID}/quicklook.webp"
+curl -fsS -o "${TMP_S3_TILE}" "${S3_BASE_URL}/tiles/raster/${S3_ITEM_ID}/13/${TILE_X}/${TILE_Y}.webp?bands=4,1,2&stretch=auto"
+
+HYB_DS_CODE="hybrid-posix-s3-$(date +%s)"
+curl -fsS -X POST "${S3_BASE_URL}/api/v1/model/datasets" \
+  -H "Authorization: Bearer ${CATALOG_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d "{\"code\":\"${HYB_DS_CODE}\",\"name\":\"POSIX与S3混合镶嵌测试集\",\"task_type\":\"farmland\",\"item_ids\":[\"${ARCHIVE_ITEM_ID}\",\"${S3_ITEM_ID}\"],\"freeze\":true}" >/dev/null
+
+curl -fsS -o "${TMP_HYB_TILE}" "${S3_BASE_URL}/tiles/dataset/${HYB_DS_CODE}/13/${TILE_X}/${TILE_Y}.webp?bands=1,2,3&stretch=auto"
+python3 -c '
+import sys
+for p in sys.argv[1:]:
+    b = open(p, "rb").read()
+    assert len(b) > 32 and b[:4] == b"RIFF" and b[8:12] == b"WEBP", (p, b[:16])
+print("GDAL /vsis3/ 动态假彩色瓦片与 POSIX+S3 双存储混合样本集镶嵌渲染验证通过")
+' "${TMP_S3_QL}" "${TMP_S3_TILE}" "${TMP_HYB_TILE}"
+rm -f "${TMP_S3_TILE}" "${TMP_S3_QL}" "${TMP_HYB_TILE}"
 
 echo "==> 端到端冒烟测试全部通过！"

@@ -8,7 +8,7 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use catalog_core::{
     AvailabilityStatus, CatalogError, CatalogSearchFilter, CreateModelDatasetRequest, SensorType,
-    StorageBackendKind, hex_encode,
+    hex_encode,
 };
 use catalog_storage::{CatalogRepository, PosixStorage};
 use chrono::{DateTime, Utc};
@@ -349,7 +349,7 @@ async fn dispatch_tool_call(
                     "key": a.asset_key,
                     "role": a.asset_role,
                     "storageBackend": a.storage_backend.as_db_str(),
-                    "href": if a.storage_backend == StorageBackendKind::PosixShared {
+                    "href": if a.storage_backend.is_managed() {
                         format!("{base}/api/v1/items/{}/assets/{}", item.id, a.asset_key)
                     } else {
                         a.href
@@ -376,7 +376,7 @@ async fn dispatch_tool_call(
                 .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
             let assets = repo.list_assets(item.id).await?;
             let has_local_raster = assets.iter().any(|a| {
-                a.storage_backend == StorageBackendKind::PosixShared
+                a.storage_backend.is_managed()
                     && matches!(
                         a.asset_key.as_str(),
                         "visual_cog" | "analytic_cog" | "raw_archive"
@@ -447,10 +447,7 @@ async fn dispatch_tool_call(
             let assets = repo.list_assets(item.id).await?;
             let ql_asset = assets
                 .iter()
-                .find(|a| {
-                    a.asset_key == "quicklook"
-                        && a.storage_backend == StorageBackendKind::PosixShared
-                })
+                .find(|a| a.asset_key == "quicklook" && a.storage_backend.is_managed())
                 .ok_or_else(|| {
                     CatalogError::NotFound(format!("影像 {} 尚无本地 WebP 快视图", item.stac_id))
                 })?;

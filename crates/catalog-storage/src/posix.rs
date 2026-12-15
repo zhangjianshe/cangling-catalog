@@ -1,6 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
-use catalog_core::{CatalogError, hex_encode};
+use catalog_core::{CatalogError, ImageryAsset, ImageryItem, StorageBackendKind, hex_encode};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, OpenOptions},
@@ -8,11 +9,17 @@ use tokio::{
 };
 use uuid::Uuid;
 
-/// 面向内网本地目录 / NFS / Samba 共享卷的分层物理存储实现。
-/// 目录分层：`raw/`、`cog/`、`quicklooks/`、`datasets/`、`staging/`。
+use crate::s3::{S3Storage, parse_s3_href};
+
+/// 统一受管物理存储引擎：
+/// - 始终使用本地 `root` 目录下的 `staging/` 作为断点续传分片接收与 GDAL COG 转码高速暂存区；
+/// - 未挂载 `S3Storage` 时（默认），归档资产写入本地 / NFS / Samba 共享目录（`POSIX_SHARED` -> `posix://...`）；
+/// - 挂载 `S3Storage` 后，新入库归档资产自动流式推入 S3 对象存储（`S3_INTERNAL` -> `s3://<bucket>/...`）并伴随生成 `.stac.json` 自描述元数据快照；
+/// - 读取侧根据资产 `href` 前缀（`posix://` vs `s3://`）自动路由，天然支持同一数据库内历史本地目录资产与新 S3 资产无缝混合读取。
 #[derive(Debug, Clone)]
 pub struct PosixStorage {
     root: PathBuf,
+    s3: Option<S3Storage>,
 }
 
 impl PosixStorage {
@@ -23,7 +30,25 @@ impl PosixStorage {
                 .await
                 .map_err(|e| CatalogError::Internal(format!("创建存储子目录 {sub} 失败: {e}")))?;
         }
-        Ok(Self { root })
+        Ok(Self { root, s3: None })
+    }
+
+    pub fn with_s3(mut self, s3: S3Storage) -> Self {
+        self.s3 = Some(s3);
+        self
+    }
+
+    pub fn s3(&self) -> Option<&S3Storage> {
+        self.s3.as_ref()
+    }
+
+    /// 当前新入库资产默认使用的存储后端类型。
+    pub fn active_backend_kind(&self) -> StorageBackendKind {
+        if self.s3.is_some() {
+            StorageBackendKind::S3Internal
+        } else {
+            StorageBackendKind::PosixShared
+        }
     }
 
     pub fn root(&self) -> &Path {
@@ -32,6 +57,22 @@ impl PosixStorage {
 
     /// 解析 `posix://...` 或受管相对路径为安全宿主机绝对路径，拒绝任何 `..` 路径穿越。
     pub fn resolve_href(&self, href: &str) -> Result<PathBuf, CatalogError> {
+        if href.trim().starts_with("s3://") {
+            return self.resolve_gdal_dataset_path(href);
+        }
+        let rel = href.strip_prefix("posix://").unwrap_or(href);
+        let clean = sanitize_relative_path(rel)?;
+        Ok(self.root.join(clean))
+    }
+
+    /// 将受管资产 `href`（`posix://...` 或 `s3://<bucket>/<key>`）解析为 GDAL 可直接按块读取的数据源路径：
+    /// - `posix://cog/...` -> `/abs/data_dir/cog/...`
+    /// - `s3://cangling-imagery/cog/...` -> `/vsis3/cangling-imagery/cog/...`（免整景下载，按需 Range 读取）
+    pub fn resolve_gdal_dataset_path(&self, href: &str) -> Result<PathBuf, CatalogError> {
+        if href.trim().starts_with("s3://") {
+            let (bucket, clean_key) = parse_s3_href(href)?;
+            return Ok(PathBuf::from(format!("/vsis3/{bucket}/{clean_key}")));
+        }
         let rel = href.strip_prefix("posix://").unwrap_or(href);
         let clean = sanitize_relative_path(rel)?;
         Ok(self.root.join(clean))
@@ -83,7 +124,7 @@ impl PosixStorage {
         Ok(expected_offset + chunk.len() as u64)
     }
 
-    /// 流式校验临时文件完整 SHA-256 并在校验通过后原子提升至目标受管相对路径。
+    /// 流式校验临时文件完整 SHA-256 并在校验通过后提升至目标受管路径（本地目录或 S3）。
     pub async fn finalize_staging(
         &self,
         job_id: Uuid,
@@ -103,6 +144,15 @@ impl PosixStorage {
         }
 
         let clean_rel = sanitize_relative_path(target_rel_path)?;
+        let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+
+        if let Some(ref s3) = self.s3 {
+            let mime = infer_mime_type(&rel_str);
+            let (s3_href, _, _) = s3.put_file_streaming(&staging, &rel_str, &mime).await?;
+            let _ = fs::remove_file(&staging).await;
+            return Ok((s3_href, size, actual_sha256));
+        }
+
         let final_path = self.root.join(&clean_rel);
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)
@@ -113,17 +163,55 @@ impl PosixStorage {
             .await
             .map_err(|e| CatalogError::Internal(format!("原子切换归档文件失败: {e}")))?;
 
-        let href = format!("posix://{}", clean_rel.to_string_lossy().replace('\\', "/"));
+        let href = format!("posix://{rel_str}");
         Ok((href, size, actual_sha256))
     }
 
-    /// 原子写入派生受管文件（如自动生成的 `quicklook.webp`），返回 `(posix://..., size, sha256)`。
+    /// 将本地 `staging/` 中已生成的临时文件（如转码完成的 COG）提升为正式受管资产（本地原子重命名或流式上传 S3 后清理暂存文件）。
+    pub async fn promote_local_file_to_managed(
+        &self,
+        local_temp_path: &Path,
+        target_rel_path: &str,
+        content_type: &str,
+    ) -> Result<(String, u64, String), CatalogError> {
+        let clean_rel = sanitize_relative_path(target_rel_path)?;
+        let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+
+        if let Some(ref s3) = self.s3 {
+            let res = s3
+                .put_file_streaming(local_temp_path, &rel_str, content_type)
+                .await?;
+            let _ = fs::remove_file(local_temp_path).await;
+            return Ok(res);
+        }
+
+        let (size, sha256) = compute_file_sha256(local_temp_path).await?;
+        let final_path = self.root.join(&clean_rel);
+        if let Some(parent) = final_path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("创建 COG 归档目录失败: {e}")))?;
+        }
+        fs::rename(local_temp_path, &final_path)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("原子切换归档文件失败: {e}")))?;
+        Ok((format!("posix://{rel_str}"), size, sha256))
+    }
+
+    /// 写入派生受管文件（如自动生成的 `quicklook.webp`、推理掩膜或 `.stac.json`），返回 `(posix://...|s3://..., size, sha256)`。
     pub async fn write_managed_bytes(
         &self,
         target_rel_path: &str,
         bytes: &[u8],
     ) -> Result<(String, u64, String), CatalogError> {
         let clean_rel = sanitize_relative_path(target_rel_path)?;
+        let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+
+        if let Some(ref s3) = self.s3 {
+            let mime = infer_mime_type(&rel_str);
+            return s3.put_bytes(&rel_str, bytes, &mime).await;
+        }
+
         let final_path = self.root.join(&clean_rel);
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)
@@ -142,17 +230,24 @@ impl PosixStorage {
             .map_err(|e| CatalogError::Internal(format!("原子切换派生文件失败: {e}")))?;
 
         let sha256 = hex_encode(&Sha256::digest(bytes));
-        let href = format!("posix://{}", clean_rel.to_string_lossy().replace('\\', "/"));
+        let href = format!("posix://{rel_str}");
         Ok((href, bytes.len() as u64, sha256))
     }
 
-    /// 将外部共享目录中的存量文件流式拷贝并校验 SHA-256 后原子归入受管存储，不破坏原目录文件。
+    /// 将外部共享目录中的存量文件流式拷贝并校验 SHA-256 后归入受管存储（本地目录或 S3），不破坏原目录文件。
     pub async fn copy_external_file_to_managed(
         &self,
         external_path: &Path,
         target_rel_path: &str,
     ) -> Result<(String, u64, String), CatalogError> {
         let clean_rel = sanitize_relative_path(target_rel_path)?;
+        let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
+
+        if let Some(ref s3) = self.s3 {
+            let mime = infer_mime_type(&rel_str);
+            return s3.put_file_streaming(external_path, &rel_str, &mime).await;
+        }
+
         let final_path = self.root.join(&clean_rel);
         if let Some(parent) = final_path.parent() {
             fs::create_dir_all(parent)
@@ -201,25 +296,91 @@ impl PosixStorage {
             .map_err(|e| CatalogError::Internal(format!("原子切换拷贝归档文件失败: {e}")))?;
 
         let sha256 = hex_encode(&hasher.finalize());
-        let href = format!("posix://{}", clean_rel.to_string_lossy().replace('\\', "/"));
+        let href = format!("posix://{rel_str}");
         Ok((href, total, sha256))
     }
 
-    /// 读取受管文件完整字节（用于快视图等有界资产直出）。
+    /// 当启用 S3 存储时，在 COG 同路径下伴随写入自描述 `.stac.json` 元数据身份证（极端灾备下可脱离数据库 100% 反向重建编目库）。
+    pub async fn write_s3_stac_sidecar_if_enabled(
+        &self,
+        target_rel_path: &str,
+        item: &ImageryItem,
+        assets: &[ImageryAsset],
+    ) -> Result<Option<String>, CatalogError> {
+        let Some(ref s3) = self.s3 else {
+            return Ok(None);
+        };
+        let mut assets_obj = serde_json::Map::new();
+        for a in assets {
+            assets_obj.insert(
+                a.asset_key.clone(),
+                json!({
+                    "href": a.href,
+                    "type": a.mime_type,
+                    "roles": [a.asset_role],
+                    "storage_backend": a.storage_backend.as_db_str(),
+                    "file:size": a.file_size_bytes,
+                    "file:checksum_sha256": a.checksum_sha256,
+                    "raster_meta": a.raster_meta,
+                }),
+            );
+        }
+        let sidecar = json!({
+            "stac_version": "1.0.0",
+            "type": "Feature",
+            "id": item.stac_id,
+            "cangling_item_uuid": item.id,
+            "canonical_hash": item.canonical_hash,
+            "geometry": item.footprint_geojson,
+            "bbox": item.bbox,
+            "properties": {
+                "datetime": item.acquisition_time.to_rfc3339(),
+                "platform": item.satellite_id,
+                "constellation": item.constellation,
+                "cangling:sensor_type": item.sensor_type.as_db_str(),
+                "cangling:product_level": item.product_level,
+                "cangling:area_km2": item.area_km2,
+                "gsd": item.gsd,
+                "eo:cloud_cover": item.cloud_cover,
+                "view:off_nadir": item.off_nadir,
+                "cangling:availability_status": item.availability_status.as_db_str(),
+                "cangling:extra_properties": item.properties,
+            },
+            "assets": assets_obj,
+        });
+        let payload = serde_json::to_vec_pretty(&sidecar)
+            .map_err(|e| CatalogError::Internal(format!("序列化伴随 STAC JSON 失败: {e}")))?;
+        let (href, _, _) = s3
+            .put_bytes(target_rel_path, &payload, "application/geo+json")
+            .await?;
+        Ok(Some(href))
+    }
+
+    /// 读取受管资产完整字节（自动路由 `posix://` 本地文件与 `s3://` 对象存储）。
     pub async fn read_all(&self, href: &str) -> Result<Vec<u8>, CatalogError> {
+        if href.trim().starts_with("s3://") {
+            let s3 = self.require_s3_for_href(href)?;
+            let (bucket, key) = parse_s3_href(href)?;
+            return s3.get_bytes(bucket, &key).await;
+        }
         let path = self.resolve_href(href)?;
         fs::read(&path)
             .await
             .map_err(|_| CatalogError::NotFound(format!("物理资产文件不存在: {href}")))
     }
 
-    /// 读取指定字节区间（支撑 Keeper 断点续传导出与远程 Range 读取）。
+    /// 读取指定字节区间（自动路由 `posix://` 本地文件与 `s3://` HTTP Range 对象读取）。
     pub async fn read_range(
         &self,
         href: &str,
         start: u64,
         max_len: usize,
     ) -> Result<(Vec<u8>, u64), CatalogError> {
+        if href.trim().starts_with("s3://") {
+            let s3 = self.require_s3_for_href(href)?;
+            let (bucket, key) = parse_s3_href(href)?;
+            return s3.get_range(bucket, &key, start, max_len).await;
+        }
         let path = self.resolve_href(href)?;
         let mut file = fs::File::open(&path)
             .await
@@ -243,6 +404,30 @@ impl PosixStorage {
             .await
             .map_err(|e| CatalogError::Internal(format!("读取资产字节块失败: {e}")))?;
         Ok((buf, total))
+    }
+
+    fn require_s3_for_href(&self, href: &str) -> Result<&S3Storage, CatalogError> {
+        self.s3.as_ref().ok_or_else(|| {
+            CatalogError::Internal(format!(
+                "当前服务未配置 CATALOG_S3_ENDPOINT，无法读取 S3 资产: {href}"
+            ))
+        })
+    }
+}
+
+fn infer_mime_type(rel_path: &str) -> String {
+    let lower = rel_path.to_ascii_lowercase();
+    if lower.ends_with(".webp") {
+        "image/webp".into()
+    } else if lower.ends_with(".stac.json") || lower.ends_with(".geojson") {
+        "application/geo+json".into()
+    } else if lower.ends_with(".tif") || lower.ends_with(".tiff") {
+        "image/tiff; application=geotiff".into()
+    } else {
+        mime_guess::from_path(rel_path)
+            .first_or_octet_stream()
+            .essence_str()
+            .to_string()
     }
 }
 
@@ -302,7 +487,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(off1, 6);
-        // 错误偏移应被拒绝
         assert!(store.write_staging_chunk(job_id, 0, b"dup").await.is_err());
 
         let off2 = store
@@ -324,6 +508,19 @@ mod tests {
         let (slice, total) = store.read_range(&href, 6, 8).await.unwrap();
         assert_eq!(total, 14);
         assert_eq!(&slice, b"cangling");
+    }
+
+    #[tokio::test]
+    async fn resolves_s3_href_to_gdal_vsis3_virtual_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = PosixStorage::init(tmp.path()).await.unwrap();
+        let p = store
+            .resolve_gdal_dataset_path("s3://cangling-imagery/cog/2026/12/scene.tif")
+            .unwrap();
+        assert_eq!(
+            p,
+            PathBuf::from("/vsis3/cangling-imagery/cog/2026/12/scene.tif")
+        );
     }
 
     #[test]

@@ -1,0 +1,205 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400" viewBox="0 0 640 400" role="img" aria-labelledby="logo-title logo-desc">
+  <title id="logo-title">IMAGEBOT · 卫星日出与润土田野徽标</title>
+  <desc id="logo-desc">遥感卫星沿轨道掠过晨空，朝阳自弧形地平线升起，照亮透视交错的翠绿与金黄田野地块，底部配以 IMAGEBOT 品牌字标。</desc>
+  <defs>
+    <!-- 徽标主体圆角裁剪框（适配浅色/深色任意背景与小尺寸顶栏） -->
+    <clipPath id="badge-clip">
+      <rect x="18" y="16" width="604" height="368" rx="28"/>
+    </clipPath>
+
+    <!-- 天空区域裁剪（精确贴合弧形地平线 Q 320,152） -->
+    <clipPath id="sky-clip">
+      <path d="M18 16H622V194Q320 152 18 194Z"/>
+    </clipPath>
+
+    <!-- 田野区域裁剪（弧形地平线至底部品牌栏之间） -->
+    <clipPath id="field-clip">
+      <path d="M18 194Q320 152 622 194V312H18Z"/>
+    </clipPath>
+
+    <!-- 晨空渐变：左上清朗晨曦向右下朝阳暖金过渡 -->
+    <linearGradient id="sky-grad" x1="80" y1="20" x2="480" y2="195" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f3f9f5"/>
+      <stop offset="0.52" stop-color="#fdf6df"/>
+      <stop offset="1" stop-color="#ffe19c"/>
+    </linearGradient>
+
+    <!-- 朝阳柔光晕 -->
+    <radialGradient id="sun-glow" cx="446.0" cy="188.0" r="132" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ffb703" stop-opacity="0.44"/>
+      <stop offset="0.58" stop-color="#fb8500" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#fb8500" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- 升起的太阳球体渐变 -->
+    <linearGradient id="sun-core" x1="446.0" y1="132.0" x2="446.0" y2="213.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff4b8"/>
+      <stop offset="0.45" stop-color="#ffb703"/>
+      <stop offset="1" stop-color="#ea580c"/>
+    </linearGradient>
+
+    <!-- 卫星太阳翼深蓝渐变 -->
+    <linearGradient id="solar-wing" x1="-90" y1="-12" x2="90" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#1d6fa5"/>
+      <stop offset="0.5" stop-color="#2b93d8"/>
+      <stop offset="1" stop-color="#175b8a"/>
+    </linearGradient>
+
+    <!-- 卫星遥感扫描波束（连接卫星镜头与目标田野地块外切角） -->
+    <linearGradient id="swath-beam" x1="176.3" y1="113.1" x2="320.43" y2="243.89" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2b93d8" stop-opacity="0.34"/>
+      <stop offset="0.55" stop-color="#38bdf8" stop-opacity="0.16"/>
+      <stop offset="1" stop-color="#fffdf0" stop-opacity="0.06"/>
+    </linearGradient>
+
+    <!-- 田野地平线晨雾柔化 -->
+    <linearGradient id="field-haze" x1="320" y1="170" x2="320" y2="232" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#fff8dc" stop-opacity="0.34"/>
+      <stop offset="1" stop-color="#fff8dc" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- 底部品牌铭牌深林绿渐变 -->
+    <linearGradient id="brand-bar" x1="18" y1="312" x2="622" y2="384" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#163223"/>
+      <stop offset="0.5" stop-color="#1e4430"/>
+      <stop offset="1" stop-color="#152e20"/>
+    </linearGradient>
+  </defs>
+
+  <!-- 外层浅色描边衬底：确保在深色主题顶栏与深色背景上同样轮廓分明 -->
+  <rect x="14" y="12" width="612" height="376" rx="31" fill="#fffdf7" fill-opacity="0.96"/>
+
+  <g clip-path="url(#badge-clip)">
+    <!-- 1. 晨空、卫星轨道弧与升起的太阳 -->
+    <g clip-path="url(#sky-clip)">
+      <rect x="18" y="16" width="604" height="200" fill="url(#sky-grad)"/>
+      <circle cx="446.0" cy="188.0" r="132" fill="url(#sun-glow)"/>
+
+      <!-- 穿过卫星中心的运行轨道虚线弧 -->
+      <path d="M 26.0 148.0 Q 248.0 18.0 610.0 96.0" fill="none" stroke="#2d6a4f" stroke-opacity="0.32" stroke-width="2.2" stroke-dasharray="7 7" stroke-linecap="round"/>
+
+      <!-- 升起的太阳与光芒 -->
+      <path d="M381.04 190.27L363.05 190.9 M382.75 173.01L373.99 170.93 M388.97 156.82L373.17 148.18 M399.24 142.85L392.77 136.6 M412.85 132.09L403.67 116.61 M428.81 125.31L426.43 116.63 M446.0 123.0L446.0 105.0 M463.19 125.31L465.57 116.63 M479.15 132.09L488.33 116.61 M492.76 142.85L499.23 136.6 M503.03 156.82L518.83 148.18 M509.25 173.01L518.01 170.93 M510.96 190.27L528.95 190.9" fill="none" stroke="#f59e0b" stroke-width="4.2" stroke-linecap="round"/>
+      <circle cx="446.0" cy="188.0" r="56.0" fill="url(#sun-core)" stroke="#1c3b28" stroke-width="3.2"/>
+      <path d="M 408.0 174.0 A 41 41 0 0 1 480.0 166.0" fill="none" stroke="#fffbeb" stroke-opacity="0.68" stroke-width="3" stroke-linecap="round"/>
+    </g>
+
+    <!-- 2. 透视田野地块（全幅铺满弧形地平线，翠绿与金黄农田交错） -->
+    <g clip-path="url(#field-clip)">
+      <rect x="18" y="168" width="604" height="148" fill="#4f925b"/>
+      <polygon points="-40.0,202.84 48.0,190.04 -1225.6,312.0 -1595.2,312.0" fill="#6da35d" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="48.0,190.04 138.0,180.63 -847.6,312.0 -1225.6,312.0" fill="#e9c45a" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="138.0,180.63 222.0,175.21 -69.26,230.79 -847.6,312.0" fill="#488852" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="222.0,175.21 294.0,173.16 174.01,207.41 -69.26,230.79" fill="#f2d36b" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="294.0,173.16 352.0,173.24 285.77,203.79 174.01,207.41" fill="#7fb363" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="352.0,173.24 398.0,174.4 365.02,203.94 285.77,203.79" fill="#eab842" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="398.0,174.4 434.0,175.99 425.65,205.58 365.02,203.94" fill="#3f7e4d" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="434.0,175.99 466.0,177.91 480.46,208.2 425.65,205.58" fill="#f0ce63" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="466.0,177.91 502.0,180.63 545.8,212.74 480.46,208.2" fill="#6fa65c" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="502.0,180.63 548.0,184.97 644.37,222.48 545.8,212.74" fill="#e7be4c" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="548.0,184.97 606.0,191.83 1118.0,312.0 644.37,222.48" fill="#4d8d56" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="606.0,191.83 680.0,202.84 1428.8,312.0 1118.0,312.0" fill="#edd06b" stroke="#1c3b28" stroke-width="1.15" stroke-linejoin="round"/>
+      <polygon points="-69.26,230.79 174.01,207.41 7.64,254.9 -494.8,312.0" fill="#e5ae3b" stroke="#1c3b28" stroke-width="1.55" stroke-linejoin="round"/>
+      <line x1="-32.26" y1="232.09" x2="-283.23" y2="283.87" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <line x1="60.06" y1="222.84" x2="-126.98" y2="266.3" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <polygon points="174.01,207.41 285.77,203.79 195.02,245.65 7.64,254.9" fill="#4f925b" stroke="#1c3b28" stroke-width="1.55" stroke-linejoin="round"/>
+      <line x1="192.91" y1="212.13" x2="88.45" y2="245.89" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <line x1="233.44" y1="210.68" x2="147.63" y2="243.05" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <polygon points="285.77,203.79 365.02,203.94 320.43,243.89 195.02,245.65" fill="#f3d168" stroke="#1c3b28" stroke-width="1.55" stroke-linejoin="round"/>
+      <line x1="302.39" y1="209.2" x2="246.62" y2="239.7" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <line x1="330.81" y1="209.17" x2="286.42" y2="239.2" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <polygon points="365.02,203.94 425.65,205.58 414.55,244.9 320.43,243.89" fill="#357044" stroke="#1c3b28" stroke-width="1.55" stroke-linejoin="round"/>
+      <line x1="380.88" y1="209.65" x2="356.15" y2="239.06" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <line x1="402.55" y1="210.17" x2="386.07" y2="239.42" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <polygon points="425.65,205.58 480.46,208.2 499.22,247.51 414.55,244.9" fill="#95bf64" stroke="#1c3b28" stroke-width="1.55" stroke-linejoin="round"/>
+      <line x1="443.77" y1="211.56" x2="442.92" y2="240.66" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <line x1="463.33" y1="212.44" x2="469.85" y2="241.53" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <polygon points="480.46,208.2 545.8,212.74 600.39,252.76 499.22,247.51" fill="#eab944" stroke="#1c3b28" stroke-width="1.55" stroke-linejoin="round"/>
+      <line x1="506.23" y1="214.85" x2="528.95" y2="244.12" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <line x1="529.56" y1="216.4" x2="561.12" y2="245.84" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <polygon points="545.8,212.74 644.37,222.48 754.0,265.14 600.39,252.76" fill="#4b8c56" stroke="#1c3b28" stroke-width="1.55" stroke-linejoin="round"/>
+      <line x1="588.14" y1="221.3" x2="642.11" y2="251.57" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <line x1="623.38" y1="224.66" x2="690.93" y2="255.58" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.05" stroke-linecap="round"/>
+      <polygon points="7.64,254.9 195.02,245.65 51.2,312.0 -192.4,312.0" fill="#9ec76b" stroke="#1c3b28" stroke-width="2.05" stroke-linejoin="round"/>
+      <line x1="30.31" y1="260.31" x2="-107.32" y2="304.28" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="78.98" y1="258.3" x2="-48.25" y2="303.98" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="127.65" y1="256.29" x2="10.82" y2="303.68" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <polygon points="195.02,245.65 320.43,243.89 244.4,312.0 51.2,312.0" fill="#2f6840" stroke="#1c3b28" stroke-width="2.05" stroke-linejoin="round"/>
+      <line x1="209.88" y1="253.89" x2="115.99" y2="303.32" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="243.43" y1="253.51" x2="162.09" y2="303.26" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="276.99" y1="253.13" x2="208.19" y2="303.2" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <polygon points="320.43,243.89 414.55,244.9 395.6,312.0 244.4,312.0" fill="#ecc354" stroke="#1c3b28" stroke-width="2.05" stroke-linejoin="round"/>
+      <line x1="335.93" y1="252.96" x2="290.23" y2="303.18" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="361.32" y1="253.18" x2="326.17" y2="303.21" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="386.7" y1="253.4" x2="362.12" y2="303.24" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <polygon points="414.55,244.9 499.22,247.51 530.0,312.0 395.6,312.0" fill="#58995d" stroke="#1c3b28" stroke-width="2.05" stroke-linejoin="round"/>
+      <line x1="434.87" y1="254.19" x2="430.05" y2="303.36" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="457.65" y1="254.76" x2="462.03" y2="303.45" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="480.44" y1="255.33" x2="494.01" y2="303.53" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <polygon points="499.22,247.51 600.39,252.76 681.2,312.0 530.0,312.0" fill="#e2ad3b" stroke="#1c3b28" stroke-width="2.05" stroke-linejoin="round"/>
+      <line x1="530.14" y1="257.04" x2="562.17" y2="303.79" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="557.06" y1="258.18" x2="598.35" y2="303.96" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="583.98" y1="259.32" x2="634.52" y2="304.13" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <polygon points="600.39,252.76 754.0,265.14 874.4,312.0 681.2,312.0" fill="#397749" stroke="#1c3b28" stroke-width="2.05" stroke-linejoin="round"/>
+      <line x1="650.58" y1="263.15" x2="717.71" y2="304.7" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="690.27" y1="265.85" x2="764.72" y2="305.1" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="729.96" y1="268.54" x2="811.73" y2="305.51" stroke="#fffdf2" stroke-opacity="0.30" stroke-width="1.35" stroke-linecap="round"/>
+      <rect x="18" y="168" width="604" height="66" fill="url(#field-haze)"/>
+    </g>
+
+    <!-- 弧形地平线主轮廓线 -->
+    <path d="M 18 194 Q 320 152 622 194" fill="none" stroke="#1c3b28" stroke-width="3.2" stroke-linecap="round"/>
+
+    <!-- 3. 遥感卫星对地扫描波束与采样地块高亮框 -->
+    <polygon points="176.3,113.1 195.02,245.65 320.43,243.89 365.02,203.94" fill="url(#swath-beam)"/>
+    <line x1="176.3" y1="113.1" x2="195.02" y2="245.65" stroke="#1d6fa5" stroke-opacity="0.52" stroke-width="1.6" stroke-dasharray="5 4"/>
+    <line x1="176.3" y1="113.1" x2="365.02" y2="203.94" stroke="#1d6fa5" stroke-opacity="0.52" stroke-width="1.6" stroke-dasharray="5 4"/>
+    <polygon points="285.77,203.79 365.02,203.94 320.43,243.89 195.02,245.65" fill="#fffdf5" fill-opacity="0.14" stroke="#fffdf5" stroke-width="2.4" stroke-linejoin="round"/>
+
+    <!-- 4. 遥感卫星本体（双翼太阳能帆板 + 光学载荷镜头 + 测绘电波弧） -->
+    <g transform="translate(166.53 90.09) rotate(-23.0)">
+      <line x1="-84" y1="0" x2="84" y2="0" stroke="#1c3b28" stroke-width="4" stroke-linecap="round"/>
+      <!-- 左侧太阳翼 -->
+      <rect x="-86" y="-13" width="58" height="26" rx="3.5" fill="url(#solar-wing)" stroke="#1c3b28" stroke-width="2.6"/>
+      <line x1="-67" y1="-13" x2="-67" y2="13" stroke="#bae6fd" stroke-opacity="0.78" stroke-width="1.5"/>
+      <line x1="-47" y1="-13" x2="-47" y2="13" stroke="#bae6fd" stroke-opacity="0.78" stroke-width="1.5"/>
+      <line x1="-86" y1="0" x2="-28" y2="0" stroke="#bae6fd" stroke-opacity="0.68" stroke-width="1.3"/>
+      <!-- 右侧太阳翼 -->
+      <rect x="28" y="-13" width="58" height="26" rx="3.5" fill="url(#solar-wing)" stroke="#1c3b28" stroke-width="2.6"/>
+      <line x1="47" y1="-13" x2="47" y2="13" stroke="#bae6fd" stroke-opacity="0.78" stroke-width="1.5"/>
+      <line x1="67" y1="-13" x2="67" y2="13" stroke="#bae6fd" stroke-opacity="0.78" stroke-width="1.5"/>
+      <line x1="28" y1="0" x2="86" y2="0" stroke="#bae6fd" stroke-opacity="0.68" stroke-width="1.3"/>
+
+      <!-- 卫星主舱体 -->
+      <rect x="-19" y="-18" width="38" height="34" rx="6" fill="#f4b942" stroke="#1c3b28" stroke-width="2.8"/>
+      <rect x="-12" y="-11" width="24" height="14" rx="2.5" fill="#fff8dc" fill-opacity="0.68"/>
+      <!-- 顶部星载通信天线 -->
+      <line x1="0" y1="-18" x2="0" y2="-27" stroke="#1c3b28" stroke-width="2.6" stroke-linecap="round"/>
+      <circle cx="0" cy="-29" r="3.2" fill="#ea580c" stroke="#1c3b28" stroke-width="1.8"/>
+
+      <!-- 对地光学遥感相机镜筒 -->
+      <path d="M-11 16H11L8 25H-8Z" fill="#264a33" stroke="#1c3b28" stroke-width="2.4" stroke-linejoin="round"/>
+      <circle cx="0" cy="20" r="4.5" fill="#38bdf8" stroke="#fffdf7" stroke-width="1.6"/>
+      <!-- 测绘电波脉冲弧 -->
+      <path d="M -11 31 A 15 15 0 0 0 11 31" fill="none" stroke="#1d6fa5" stroke-width="2.2" stroke-linecap="round"/>
+      <path d="M -17 37 A 23 23 0 0 0 17 37" fill="none" stroke="#1d6fa5" stroke-opacity="0.55" stroke-width="2.0" stroke-linecap="round"/>
+    </g>
+
+    <!-- 5. 底部 IMAGEBOT 品牌字标铭牌（纯几何矢量路径，零字体依赖） -->
+    <rect x="18" y="311" width="604" height="73" fill="url(#brand-bar)"/>
+    <line x1="18" y1="311.5" x2="622" y2="311.5" stroke="#f59e0b" stroke-width="3"/>
+
+    <g transform="translate(121.88 323.0) scale(1.04)" aria-label="IMAGEBOT">
+      <g fill="#fffdf5">
+        <path d="M0 0H10V44H0Z"/><path d="M22 44V0H32.5L45 23.5L57.5 0H68V44H58V17.5L47.5 36.5H42.5L32 17.5V44Z"/><path d="M94.5 0H103.5L120 44H109.2L105.8 34.2H92.2L88.8 44H78ZM94.9 25.6H103.1L99 13.2Z"/><path d="M149 0C160.5 0 167.8 6.2 168.8 14.8H158.4C157.4 10.8 153.9 8.8 148.8 8.8C141.2 8.8 137.5 13.8 137.5 22C137.5 30.3 141.3 35.2 149.2 35.2C155.3 35.2 159.2 32.3 159.6 27.2H149V19.4H169.2V44H160.8L159.9 38.8C157.0 42.4 152.6 44.3 147.2 44.3C134.8 44.3 127.2 35.8 127.2 22C127.2 8.2 135.3 0 149 0Z"/><path d="M181 0H215V9H191V17.5H212V26.2H191V35H215.5V44H181Z"/>
+      </g>
+      <path d="M228 16.5L233.5 22L228 27.5L222.5 22Z" fill="#f59e0b"/>
+      <g fill="#f7c948">
+        <path d="M245 0H267.5C276.8 0 282.2 4.4 282.2 11.4C282.2 16.3 279.5 19.7 275.0 21.2C280.6 22.7 283.8 26.6 283.8 32.2C283.8 39.6 277.9 44 268.0 44H245ZM255 8.6V17.8H266.2C270.2 17.8 272.4 15.9 272.4 13.1C272.4 10.3 270.2 8.6 266.2 8.6ZM255 25.8V35.4H267.2C271.6 35.4 273.9 33.5 273.9 30.5C273.9 27.5 271.5 25.8 267.2 25.8Z" fill-rule="evenodd"/><path d="M314 0C327.2 0 335.5 8.6 335.5 22C335.5 35.4 327.2 44 314 44C300.8 44 292.5 35.4 292.5 22C292.5 8.6 300.8 0 314 0ZM314 9.0C306.4 9.0 302.7 14.0 302.7 22C302.7 30.0 306.4 35.0 314 35.0C321.6 35.0 325.3 30.0 325.3 22C325.3 14.0 321.6 9.0 314 9.0Z" fill-rule="evenodd"/><path d="M343 0H381V9.2H367V44H357V9.2H343Z" fill-rule="evenodd"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- 徽标外框线 -->
+  <rect x="18" y="16" width="604" height="368" rx="28" fill="none" stroke="#1c3b28" stroke-width="3.5"/>
+</svg>

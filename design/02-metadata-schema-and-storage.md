@@ -116,7 +116,7 @@ CREATE TABLE imagery_items (
     -- 'REMOTE_CATALOG' (外部厂商编目，需采购拉取)
     -- 'OFFLINE_TAPE' (本地冷备磁带/归档存储，需解冻)
     
-    has_quicklook       BOOLEAN NOT NULL DEFAULT FALSE,
+    has_quicklook       BOOLEAN NOT NULL DEFAULT FALSE, -- 本地已生成 quicklook 或远端具备可按需代理转换缓存的缩略图资产时为 TRUE
     is_visible          BOOLEAN NOT NULL DEFAULT TRUE,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -177,7 +177,7 @@ CREATE TABLE imagery_offerings (
 ```sql
 CREATE TABLE ingest_jobs (
     job_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_kind         VARCHAR(32) NOT NULL,           -- 'KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST'
+    source_kind         VARCHAR(32) NOT NULL,           -- 'KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST', 'REMOTE_PULL'
     source_ref          VARCHAR(256),                   -- 客户端会话标识、目录路径或连接器批次号
     file_name           VARCHAR(256) NOT NULL,
     expected_bytes      BIGINT,
@@ -310,3 +310,45 @@ WHERE i.is_visible = TRUE
 ORDER BY aoi_coverage_pct DESC, i.acquisition_time DESC
 LIMIT 100;
 ```
+
+---
+
+## 6. 物理资产双存储引擎设计（`POSIX_SHARED` + `S3_INTERNAL` 混合并存）
+
+为同时满足单机/部门级零外部依赖部署与百 TB ～ PB 级多节点横向扩容需求，`catalog-storage` 采用**“本地目录暂存 + 可插拔双归档后端混合并存”**架构：
+
+1. **双模式平滑切换与历史数据混读**：
+   - **未配置 `CATALOG_S3_ENDPOINT`（默认）**：新入库资产写入 `CATALOG_DATA_DIR` 下的 `raw/`、`cog/`、`quicklooks/`、`derived/`，数据库记录 `storage_backend = 'POSIX_SHARED'`、`href = 'posix://...'`。
+   - **配置 `CATALOG_S3_ENDPOINT`（兼容 RustFS / MinIO / Ceph RGW / 云厂商 OSS）**：本地 `staging/` 仅作为分片断点接收与 GDAL 转码高速暂存区；定稿后的 COG、快视图与原始归档自动流式上传（大文件自动启用 **S3 Multipart Upload 分片上传**）至目标 Bucket，数据库记录 `storage_backend = 'S3_INTERNAL'`、`href = 's3://<bucket>/<key>'`。
+   - **同库混合读取**：读取侧按每条 `imagery_assets` 自身的 `storage_backend` / `href` 协议头（`posix://` vs `s3://`）自动路由，即使同一套样本集内同时包含早期本地磁盘影像与新入库 S3 影像，动态镶嵌切片亦可无缝混读。
+2. **GDAL `/vsis3/` 免下载实时瓦片与模型采样**：
+   - 启动时通过 `gdal::config::set_config_option` 向进程内 `libgdal` 注入 S3 端点与凭证（支持 Path-Style 内网寻址）。
+   - `PosixStorage::resolve_gdal_dataset_path` 自动将 `s3://<bucket>/<key>` 映射为 `/vsis3/<bucket>/<key>`，使 `catalog-tile` 与 `catalog-model` 无需下载整景几十 GB 原图，直接通过 HTTP `Range` 按块读取瓦片像素。
+3. **S3 自描述灾备防线（伴随 `.stac.json` 元数据身份证）**：
+   - 每次将影像归档至 `S3_INTERNAL` 时，自动在 S3 同目录伴随写入一份完整 STAC 1.0 Feature 快照（`cog/YYYY/MM/{item_id}.stac.json`，内含 `stac_id`、时空边界、卫星参数及各资产 `SHA-256` 校验码），确保极端情况下即使脱离数据库亦能自解释并支持 100% 反向扫描重建。
+4. **环境变量契约（严禁硬编码凭证）**：
+   - `CATALOG_S3_ENDPOINT`：S3 API 地址（如 `http://127.0.0.1:9000`）
+   - `CATALOG_S3_PUBLIC_ENDPOINT`：可选，面向外部浏览器/客户端签发预签名直链的公开访问地址
+   - `CATALOG_S3_BUCKET`：存储桶名（默认 `cangling-imagery`，启动时自动幂等建桶）
+   - `CATALOG_S3_REGION`：签名区域（默认 `cn-north-1`）
+   - `CATALOG_S3_ACCESS_KEY` / `CATALOG_S3_SECRET_KEY`：访问密钥对
+   - `CATALOG_S3_PATH_STYLE`：是否启用 Path-Style 寻址（默认 `true`，适配内网 IP 与私有化 RustFS/MinIO）
+
+
+---
+
+## 7. 系统全局运行配置表（`catalog_system_settings`）
+
+为支撑私有化离线内网与互联网混合部署场景下的全局策略控制（例如**全局允许或禁止联网查询外部卫星目录**），引入轻量级键值配置表（`migrations/0006_system_settings.sql`）：
+
+```sql
+CREATE TABLE IF NOT EXISTS catalog_system_settings (
+    setting_key     VARCHAR(64) PRIMARY KEY,
+    setting_value   JSONB NOT NULL,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+- **两级控制优先级（部署级边界优先于运行时开关）**：
+  1. **部署级硬开关（`CATALOG_ALLOW_ONLINE_SEARCH`）**：设为 `false` 时（涉密/纯内网隔离部署），系统在进程级硬锁定禁止一切外部在线检索与 STAC 联网发现，管理员亦不可在界面越权开启。
+  2. **管理员全局持久化开关（`setting_key = 'online_search_enabled'`）**：当 `CATALOG_ALLOW_ONLINE_SEARCH=true` 时，默认允许联网补充检索；管理员可在控制台通过 `POST /api/v1/settings/online-search` 动态开启或关闭全站联网查询策略，状态持久化至 `catalog_system_settings`。

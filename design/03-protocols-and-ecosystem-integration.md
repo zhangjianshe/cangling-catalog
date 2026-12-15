@@ -31,9 +31,10 @@ cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.gi
 
 | 路由 | 用途 | 输出格式 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 原生带透明边界，支撑地图叠加与 VLM 看图判读 |
+| `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 原生带透明边界，16-bit 影像自动按整景 2%–98% 分位数拉伸 |
 | `GET /api/v1/items/{id}/earth-overlay.png` | Keeper 三维地球北向上贴图 | `image/png` | 由 GDAL 重投影至 `EPSG:4326` 北向上透明 PNG（边长 `<= 2048px`） |
-| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持查询参数 `bands=4,3,2`、`stretch=auto\|minmax:0,3000` |
+| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持 `bands=1,2,3\|4,1,2\|4\|ndvi:4,1\|ndwi:2,4` 与 `stretch=auto\|s2\|minmax:min,max[,gamma]\|none` |
+| `GET /tiles/dataset/{code_or_id}/{z}/{x}/{y}.{ext}` | 版本化数据集动态镶嵌瓦片 | `webp` (默认推荐) / `png` / `jpg` | PostGIS 空间裁剪命中景并按“最低云量优先 + 最新采集时间”像素级透明合成镶嵌，支持相同 `bands` / `stretch` 参数 |
 | `GET /tiles/footprints/{z}/{x}/{y}.pbf` | 全球/区域景框覆盖网 | `application/vnd.mapbox-vector-tile` | PostGIS `ST_AsMVT` 直出，支撑百万级景边界实时预览 |
 
 ### 2.2 对接 `cangling-tile` 缓存读写协议（可选配置）
@@ -122,6 +123,15 @@ sequenceDiagram
   - 若为 `REMOTE_CATALOG`，使用 `quicklook.webp` + 四角坐标通过 `image-overlay` 贴地预览；
   - 若为 `LOCAL_ARCHIVE`，直接将 `/tiles/raster/{item_id}/{z}/{x}/{y}.webp` 挂载为地球动态影像图层（`tiles-overlay`），实现无损缩放查看。
 
+### 4.4 远端编目按需异步拉取本地归档（`REMOTE_CATALOG` -> `LOCAL_ARCHIVE`）
+- **触发端点**：`POST /api/v1/items/{item_id}/pull`（受管理员会话或 Bearer Token 保护）
+  - 可选请求体：`{ "crop_bbox": [west, south, east, north], "prefer_multispectral": true }`
+  - 服务端校验远端资产 URL（内置 SSRF 防护）、立即在 `ingest_jobs` 创建 `source_kind = 'REMOTE_PULL'` 任务并返回 `202 Accepted`（含 `job_id`）。
+- **后台执行与进度可观测**：
+  - 后台任务通过 128 KiB 分块断点续传 HTTP Range 代理拉取远端 COG（若识别到分离的 `red/green/blue[/nir]` 16-bit 波段则自动合成为多波段 GeoTIFF，支持按 `crop_bbox` 在线窗口裁切），实时将已拉取字节数回写 `ingest_jobs.received_bytes`。
+  - 拉取完成后自动执行 `NORMALIZING`（转码标准 COG + 生成透明 WebP 快视图），原地将该条目升级为 `LOCAL_ARCHIVE` 并置任务状态为 `COMPLETED`。
+  - 前端与客户端均可通过 `GET /api/v1/ingest/jobs` 或 `GET /api/v1/ingest/jobs/{job_id}` 实时轮询拉取进度。
+
 ---
 
 ## 5. 模型数据供给与 `cangling-daemon` 协同接口
@@ -137,3 +147,38 @@ sequenceDiagram
 1. **标准 `RasterSource` 导出**：`GET /api/v1/model/items/{item_id}/raster-source` 直接返回与 `cangling-protocol::RasterSource` 字段严格一致的 JSON（`path`、`width`、`height`、`bands`、`crs`、`geotransform: [f64; 6]`），元数据来自入库时 `cangling-gdal-core` 实测结果，绝不猜测像素尺寸或投影。
 2. **版本化数据集清单**：`GET /api/v1/model/datasets/{code}/manifest` 返回不可变的样本条目与标注资产列表（含 `SHA-256` 指纹），保障模型迭代评估前后一致。
 3. **推理掩膜/解译成果回流**：`cangling-daemon` 完成建筑物、道路、耕地等推理后，可通过 `POST /api/v1/items/{item_id}/derived-assets` 将生成的掩膜栅格（Mask COG）或解译矢量挂载回原影像条目，立即复用同一套瓦片引擎在 WebUI 与 Keeper 地球上叠加审阅。
+
+
+---
+
+## 6. 行政区划检索与 `cangling-map` 协同接口
+
+> **边界原则**：瓦片渲染层仍保持独立，但在**行政区划空间条件输入**场景下，`cangling-catalog` 可选联动 `cangling-map` 的行政区划元数据与矢量边界能力，同时支持直接挂载只读 `admin.sqlite` 作为离线/单机兜底，做到零外部依赖开箱即用。
+
+### 6.1 双源解析策略
+1. **远端 `cangling-map` 优先（配置 `CANGLING_MAP_URL` 时）**：
+   - 联想检索：调用 `POST {CANGLING_MAP_URL}/mcp`（Streamable HTTP JSON-RPC 2.0，`MCP-Protocol-Version: 2025-06-18`，工具 `search_administrative_regions`）。
+   - 精确边界获取：调用 `GET {CANGLING_MAP_URL}/api/admin/regions/{revision}/{id}/boundary.geojson` 拉取未裁切的 `EPSG:4326` 原始区划多边形。
+2. **本地只读 `admin.sqlite` 直读兜底（`CATALOG_ADMIN_SQLITE` 或自动发现 `../cangling-map/data/admin.sqlite` / `/data/admin.sqlite`）**：
+   - 当未配置 `CANGLING_MAP_URL` 或远端暂时不可达时，直接通过只读 SQLite 连接查询同源 `admin_units` 表，并基于 6 位行政代码自动补齐上级省/地市归属名称（如 `江苏省 · 南京市 · 鼓楼区` vs `河南省 · 开封市 · 鼓楼区`），消除同名区县歧义。
+
+### 6.2 对外 REST 端点契约
+- `GET /api/v1/admin/regions/search?q=<keyword>&level=<optional>&limit=<1..30>`：
+  - 按中文名称、行政区划代码（如 `410100`）或多词层级组合（如 `河南 鼓楼`）检索候选区划列表，返回 `id`、`region_id`、`name`、`admin_level`、`level_label`、`adcode`、`parent_label`、`bbox` (`[west, south, east, north]`) 及 `has_boundary`。
+- `GET /api/v1/admin/regions/{id}/boundary?revision=<optional>`：
+  - 返回该行政区的 `EPSG:4326` GeoJSON `Polygon` / `MultiPolygon` 几何对象及包络框 `bbox`。
+- **空间检索联动**：前端选中区划后，在地图上高亮渲染真实行政边界轮廓并平滑缩放定位，向 `POST /api/v1/search` 提交 `intersects` 精确多边形过滤（命中 `imagery_items` PostGIS GiST 空间索引并计算椭球精确覆盖率；若该记录无矢量边界则自动降级使用 `bbox` 矩形框）。
+
+
+### 6.3 本地未命中自动联网发现（Plan A）与全局联网策略控制
+- **配置环境变量**：
+  - `CATALOG_ALLOW_ONLINE_SEARCH`（布尔值，默认 `true`；部署时设为 `false` 即进入离线隔离锁定模式，全局禁止联网查询）；
+  - `CATALOG_ONLINE_STAC_URL`（默认 `https://earth-search.aws.element84.com/v1/search`）；
+  - `CATALOG_ONLINE_STAC_VENDOR`（默认 `EARTH_SEARCH`）；
+  - `CATALOG_ONLINE_STAC_COLLECTIONS`（逗号分隔集合列表，默认 `sentinel-2-l2a,landsat-c2-l2`）。
+- **全局策略查询与管理员切换接口**：
+  - `GET /api/v1/settings/online-search`（同时内聚输出于 `/health`）：返回 `{ "deployment_allowed": bool, "runtime_enabled": bool, "effective_enabled": bool, "provider_vendor": "...", "collections": [...] }`。
+  - `POST /api/v1/settings/online-search`（需管理员登录或机器 Token）：请求 `{ "enabled": bool }`，当 `deployment_allowed = true` 时更新并持久化全局开关；若 `deployment_allowed = false` 则返回 `409 Conflict` 拒绝开启。
+- **按需联网补齐检索接口（`POST /api/v1/items/online-discover`）**：
+  - 当客户端在已选定有界空间范围（如“孟州市”行政边界或 `bbox`，跨度受 `<= 25°` 保护）检索本地库返回 `0` 景，且 `effective_enabled = true` 时自动调用；
+  - 服务端严格使用部署配置的 `CATALOG_ONLINE_STAC_URL`（不接受客户端传入任意 URL，杜绝 SSRF），按该区域的 `bbox`、采集时间区间与星座映射向外部公开目录拉取元数据、幂等写入 `imagery_items (REMOTE_CATALOG)`，随即用精确行政多边形 `intersects` 二次过滤并计算区域覆盖率返回。

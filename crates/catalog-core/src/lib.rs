@@ -125,6 +125,11 @@ impl StorageBackendKind {
             Self::OssPublic => "OSS_PUBLIC",
         }
     }
+
+    /// 判断资产是否已归档至本系统受管物理存储（本地共享目录 `POSIX_SHARED` 或内部对象存储 `S3_INTERNAL`）。
+    pub fn is_managed(self) -> bool {
+        matches!(self, Self::PosixShared | Self::S3Internal)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +427,9 @@ pub struct StacSyncRequest {
     pub default_constellation: Option<String>,
     #[serde(default)]
     pub default_satellite_id: Option<String>,
+    /// 可选云量上限过滤（百分比 0..=100，下推至外部 STAC `query.eo:cloud_cover.lte`）
+    #[serde(default)]
+    pub max_cloud_cover: Option<f64>,
 }
 
 fn default_stac_vendor_code() -> String {

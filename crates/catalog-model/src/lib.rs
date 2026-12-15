@@ -1,8 +1,8 @@
 //! `catalog-model` — 面向 AI 模型训练采样与 `cangling-daemon` 多算力推理流水线的数据供给层
 
-use catalog_core::{CatalogError, ImageryAsset, StorageBackendKind};
+use catalog_core::{CatalogError, ImageryAsset};
 use catalog_storage::PosixStorage;
-use catalog_tile::{CatalogTileService, OutputTileFormat};
+use catalog_tile::{CatalogTileService, OutputTileFormat, RasterStyleSpec};
 use serde::{Deserialize, Serialize};
 
 /// 与 `cangling-daemon` (`cangling-protocol::RasterSource`) 字段 1:1 严格对齐的推理输入描述。
@@ -29,6 +29,10 @@ pub struct ModelPatchQuery {
     pub height: u32,
     #[serde(default = "default_format")]
     pub format: String,
+    #[serde(default)]
+    pub bands: Option<String>,
+    #[serde(default)]
+    pub stretch: Option<String>,
 }
 
 fn default_crs() -> String {
@@ -82,9 +86,9 @@ pub fn export_daemon_raster_source(
     asset: &ImageryAsset,
     storage: &PosixStorage,
 ) -> Result<DaemonRasterSource, CatalogError> {
-    if asset.storage_backend != StorageBackendKind::PosixShared {
+    if !asset.storage_backend.is_managed() {
         return Err(CatalogError::InvalidInput(format!(
-            "当前资产位于 {:?}，尚未本地归档至共享存储，无法直接导出给 cangling-daemon",
+            "当前资产位于 {:?}，尚未归档至受管存储（本地目录或内部 S3），无法直接导出给 cangling-daemon",
             asset.storage_backend
         )));
     }
@@ -94,7 +98,7 @@ pub fn export_daemon_raster_source(
                 .into(),
         )
     })?;
-    let resolved_path = storage.resolve_href(&asset.href)?;
+    let resolved_path = storage.resolve_gdal_dataset_path(&asset.href)?;
 
     Ok(DaemonRasterSource {
         path: resolved_path.to_string_lossy().into_owned(),
@@ -116,10 +120,11 @@ pub async fn extract_model_patch(
     let bbox = query.parse_bbox()?;
     let (w, h) = query.validate_dimensions()?;
     let fmt = OutputTileFormat::parse_ext(&query.format)?;
-    let raster_path = storage.resolve_href(&asset.href)?;
+    let style = RasterStyleSpec::parse(query.bands.as_deref(), query.stretch.as_deref())?;
+    let raster_path = storage.resolve_gdal_dataset_path(&asset.href)?;
 
     let bytes = tile_service
-        .render_bbox_window(raster_path, query.crs.clone(), bbox, w, h, fmt)
+        .render_styled_bbox_window(raster_path, query.crs.clone(), bbox, (w, h), fmt, style)
         .await?;
     Ok((bytes, fmt))
 }
@@ -136,6 +141,8 @@ mod tests {
             width: 512,
             height: 512,
             format: "webp".into(),
+            bands: None,
+            stretch: None,
         };
         assert_eq!(q.parse_bbox().unwrap(), [113.5, 34.6, 113.8, 34.9]);
         assert_eq!(q.validate_dimensions().unwrap(), (512, 512));
@@ -146,6 +153,8 @@ mod tests {
             width: 8192,
             height: 512,
             format: "png".into(),
+            bands: None,
+            stretch: None,
         };
         assert!(bad.parse_bbox().is_err());
         assert!(bad.validate_dimensions().is_err());

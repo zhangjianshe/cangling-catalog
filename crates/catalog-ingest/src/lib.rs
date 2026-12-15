@@ -1,6 +1,11 @@
 //! `catalog-ingest` — 本地归档影像探查、空间红线清洗、自动转 COG、快视图提取与厂商编目接入适配层
 
+pub mod remote_pull;
 pub mod stac_sync;
+pub use remote_pull::{
+    RemotePullPlan, RemotePullRequest, build_remote_pull_plan,
+    fetch_and_cache_remote_quicklook_webp, start_remote_pull_job,
+};
 pub use stac_sync::{
     normalize_external_stac_feature, sync_external_stac_search, validate_stac_search_url,
 };
@@ -24,7 +29,6 @@ use gdal::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::fs;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +60,15 @@ pub struct LocalRasterIngestOptions {
     pub off_nadir: Option<f64>,
     pub product_level: Option<String>,
     pub properties: Option<Value>,
+    #[serde(skip)]
+    pub target_item_id: Option<Uuid>,
+}
+
+/// 将 `S3Storage` 的连接端点与凭证注入进程内 `libgdal`，开启 `/vsis3/` 免下载按块直读。
+pub fn configure_gdal_vsis3(s3: &catalog_storage::S3Storage) {
+    for (k, v) in s3.gdal_vsis3_options() {
+        let _ = gdal::config::set_config_option(k, &v);
+    }
 }
 
 /// 真实栅格文件标准化处理后的完整归档产物包（物理影像条目 + 原始归档/COG/快视图三项资产）。
@@ -125,8 +138,34 @@ pub async fn prepare_local_raster_archive(
     file_name: &str,
     opts: LocalRasterIngestOptions,
 ) -> Result<PreparedArchiveBundle, CatalogError> {
-    let raw_path = storage.resolve_href(raw_href)?;
-    let item_id = Uuid::new_v4();
+    prepare_local_raster_archive_with_source(
+        storage,
+        raw_href,
+        None,
+        raw_size_bytes,
+        raw_sha256,
+        file_name,
+        opts,
+    )
+    .await
+}
+
+/// 支持可选传入本地磁盘临时源路径 `local_source_hint`（避免 S3 模式下转码前重复回读刚上传的 `raw/` 对象），
+/// 转码完成后自动归档至当前激活后端（`POSIX_SHARED` 或 `S3_INTERNAL`），并在 S3 模式下伴随生成 `.stac.json` 灾备身份证。
+pub async fn prepare_local_raster_archive_with_source(
+    storage: &PosixStorage,
+    raw_href: &str,
+    local_source_hint: Option<&Path>,
+    raw_size_bytes: u64,
+    raw_sha256: &str,
+    file_name: &str,
+    opts: LocalRasterIngestOptions,
+) -> Result<PreparedArchiveBundle, CatalogError> {
+    let raw_path = match local_source_hint {
+        Some(p) => p.to_path_buf(),
+        None => storage.resolve_gdal_dataset_path(raw_href)?,
+    };
+    let item_id = opts.target_item_id.unwrap_or_else(Uuid::new_v4);
     let acq_time = opts.acquisition_time.unwrap_or_else(Utc::now);
     let date_prefix = acq_time.format("%Y/%m").to_string();
 
@@ -142,21 +181,17 @@ pub async fn prepare_local_raster_archive(
     .await
     .map_err(|e| CatalogError::Internal(format!("栅格标准化工作线程异常退出: {e}")))??;
 
-    // 计算新生成 COG 的精确字节大小与 SHA-256，并原子移入 cog/YYYY/MM/
-    let (cog_size, cog_sha256) = compute_file_sha256(&cog_staging_path).await?;
+    // 计算新生成 COG 的精确字节大小与 SHA-256，并归档至当前激活后端（本地 cog/YYYY/MM/ 或 S3 桶）
     let cog_rel = format!("cog/{date_prefix}/{item_id}.tif");
-    let cog_final_path = storage.root().join(&cog_rel);
-    if let Some(parent) = cog_final_path.parent() {
-        fs::create_dir_all(parent)
-            .await
-            .map_err(|e| CatalogError::Internal(format!("创建 COG 归档目录失败: {e}")))?;
-    }
-    fs::rename(&cog_staging_path, &cog_final_path)
-        .await
-        .map_err(|e| CatalogError::Internal(format!("原子切换 COG 归档文件失败: {e}")))?;
-    let cog_href = format!("posix://{cog_rel}");
+    let (cog_href, cog_size, cog_sha256) = storage
+        .promote_local_file_to_managed(
+            &cog_staging_path,
+            &cog_rel,
+            "image/tiff; application=geotiff; profile=cloud-optimized",
+        )
+        .await?;
 
-    // 原子写入 WebP 快视图至 quicklooks/YYYY/MM/
+    // 写入 WebP 快视图至 quicklooks/YYYY/MM/（本地或 S3）
     let ql_rel = format!("quicklooks/{date_prefix}/{item_id}.webp");
     let (ql_href, ql_size, ql_sha256) = storage
         .write_managed_bytes(&ql_rel, &norm_out.quicklook_webp)
@@ -256,6 +291,13 @@ pub async fn prepare_local_raster_archive(
         updated_at: now,
     };
 
+    let active_backend = storage.active_backend_kind();
+    let raw_backend = if raw_href.trim().starts_with("s3://") {
+        StorageBackendKind::S3Internal
+    } else {
+        StorageBackendKind::PosixShared
+    };
+
     let assets = vec![
         ImageryAsset {
             asset_id: Uuid::new_v4(),
@@ -263,7 +305,7 @@ pub async fn prepare_local_raster_archive(
             item_acq_time: acq_time,
             asset_key: "raw_archive".into(),
             asset_role: "archive".into(),
-            storage_backend: StorageBackendKind::PosixShared,
+            storage_backend: raw_backend,
             href: raw_href.to_string(),
             mime_type: "image/tiff; application=geotiff".into(),
             file_size_bytes: Some(raw_size_bytes as i64),
@@ -277,7 +319,7 @@ pub async fn prepare_local_raster_archive(
             item_acq_time: acq_time,
             asset_key: "visual_cog".into(),
             asset_role: "data".into(),
-            storage_backend: StorageBackendKind::PosixShared,
+            storage_backend: active_backend,
             href: cog_href,
             mime_type: "image/tiff; application=geotiff; profile=cloud-optimized".into(),
             file_size_bytes: Some(cog_size as i64),
@@ -291,7 +333,7 @@ pub async fn prepare_local_raster_archive(
             item_acq_time: acq_time,
             asset_key: "quicklook".into(),
             asset_role: "overview".into(),
-            storage_backend: StorageBackendKind::PosixShared,
+            storage_backend: active_backend,
             href: ql_href,
             mime_type: "image/webp".into(),
             file_size_bytes: Some(ql_size as i64),
@@ -300,6 +342,12 @@ pub async fn prepare_local_raster_archive(
             extra_metadata: json!({"bbox": norm_out.footprint.bbox}),
         },
     ];
+
+    // S3 归档模式下自动在 COG 同目录伴随写入自描述 `.stac.json` 身份证文件
+    let sidecar_rel = format!("cog/{date_prefix}/{item_id}.stac.json");
+    let _ = storage
+        .write_s3_stac_sidecar_if_enabled(&sidecar_rel, &item, &assets)
+        .await?;
 
     Ok(PreparedArchiveBundle { item, assets })
 }
@@ -632,9 +680,10 @@ pub async fn scan_shared_directory_and_ingest(
             let (raw_href, raw_bytes, raw_sha) = storage
                 .copy_external_file_to_managed(&file_path, &target_rel)
                 .await?;
-            let bundle = prepare_local_raster_archive(
+            let bundle = prepare_local_raster_archive_with_source(
                 storage,
                 &raw_href,
+                Some(&file_path),
                 raw_bytes,
                 &raw_sha,
                 &file_name,

@@ -18,6 +18,7 @@ tmp/
 temp/
 data/
 test/runtime-data/
+test/s3-disks/
 
 # Python
 __pycache__/

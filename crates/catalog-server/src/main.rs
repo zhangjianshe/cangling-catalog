@@ -3,14 +3,17 @@ use std::{
     io::{Read as _, Write as _},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use anyhow::{Result, bail};
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -18,22 +21,24 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use catalog_core::{
-    CatalogError, CatalogSearchFilter, CreateModelDatasetRequest, ImageryAsset, IngestJob,
-    IngestJobStatus, LeaseSigner, StacSyncRequest, StorageBackendKind, hex_encode,
+    AvailabilityStatus, CatalogError, CatalogSearchFilter, CreateModelDatasetRequest, ImageryAsset,
+    IngestJob, IngestJobStatus, LeaseSigner, SensorType, StacSyncRequest, hex_encode,
 };
+use catalog_geo::NormalizedFootprint;
 use catalog_ingest::{
-    IngestSceneMetadata, LocalRasterIngestOptions, normalize_scene_to_item,
-    prepare_local_raster_archive, scan_shared_directory_and_ingest, sync_external_stac_search,
+    IngestSceneMetadata, LocalRasterIngestOptions, RemotePullRequest, configure_gdal_vsis3,
+    fetch_and_cache_remote_quicklook_webp, normalize_scene_to_item, prepare_local_raster_archive,
+    scan_shared_directory_and_ingest, start_remote_pull_job, sync_external_stac_search,
 };
 use catalog_mcp::{
     DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
     handle_mcp_request,
 };
 use catalog_model::{ModelPatchQuery, export_daemon_raster_source, extract_model_patch};
-use catalog_storage::{CatalogRepository, PosixStorage};
+use catalog_storage::{AdminRegionService, CatalogRepository, PosixStorage, S3Config, S3Storage};
 use catalog_tile::{
-    CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, XyzTileCoord,
-    render_window_in_process,
+    CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, RasterStyleSpec, XyzTileCoord,
+    render_mosaic_window_in_process,
 };
 use chrono::{TimeZone as _, Utc};
 use clap::{Parser, Subcommand};
@@ -76,9 +81,37 @@ struct Cli {
     #[arg(long, env = "CATALOG_SKIP_MIGRATE", default_value_t = false)]
     skip_migrate: bool,
 
-    /// 本地 / NFS / Samba 共享物理存储根目录
+    /// 本地 / NFS / Samba 共享物理存储根目录（启用 S3 时亦作为分片上传与转码暂存目录）
     #[arg(long, env = "CATALOG_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
+
+    /// 可选：启用内部 S3 对象存储归档引擎（适配 RustFS / MinIO / Ceph / 云 OSS，如 http://127.0.0.1:9000）
+    #[arg(long, env = "CATALOG_S3_ENDPOINT")]
+    s3_endpoint: Option<String>,
+
+    /// 可选：面向外部客户端签发 S3 预签名下载直链的公开 Endpoint（未配置时复用 CATALOG_S3_ENDPOINT）
+    #[arg(long, env = "CATALOG_S3_PUBLIC_ENDPOINT")]
+    s3_public_endpoint: Option<String>,
+
+    /// S3 归档存储桶名称（启动时自动幂等校验建桶）
+    #[arg(long, env = "CATALOG_S3_BUCKET", default_value = "cangling-imagery")]
+    s3_bucket: String,
+
+    /// S3 签名区域（Region）
+    #[arg(long, env = "CATALOG_S3_REGION", default_value = "cn-north-1")]
+    s3_region: String,
+
+    /// S3 访问密钥 ID（Access Key，统一通过环境变量注入）
+    #[arg(long, env = "CATALOG_S3_ACCESS_KEY")]
+    s3_access_key: Option<String>,
+
+    /// S3 秘密访问密钥（Secret Key，统一通过环境变量注入）
+    #[arg(long, env = "CATALOG_S3_SECRET_KEY")]
+    s3_secret_key: Option<String>,
+
+    /// S3 是否采用 Path-Style 路径寻址（私有化 RustFS / MinIO 默认为 true）
+    #[arg(long, env = "CATALOG_S3_PATH_STYLE", default_value_t = true)]
+    s3_path_style: bool,
 
     /// 对外公开根 URL（用于构造 STAC links 与 MCP 资源绝对 URL，不信任请求 Host 头）
     #[arg(long, env = "CATALOG_PUBLIC_BASE_URL")]
@@ -111,6 +144,47 @@ struct Cli {
     /// cangling-tile 中用于本编目预览缓存的数据库名
     #[arg(long, env = "CANGLING_TILE_DATABASE", default_value = "catalog")]
     cangling_tile_database: String,
+
+    /// 可选：对接 cangling-map 行政区划与地图服务的根地址（如 http://127.0.0.1:3000）
+    #[arg(long, env = "CANGLING_MAP_URL")]
+    cangling_map_url: Option<String>,
+
+    /// 可选：本地只读 admin.sqlite 行政区划数据库路径（未配置时自动探测 /data/admin.sqlite 或 ../cangling-map/data/admin.sqlite）
+    #[arg(long, env = "CATALOG_ADMIN_SQLITE")]
+    admin_sqlite_path: Option<PathBuf>,
+
+    /// 部署级全局开关：是否允许联网查询外部公开卫星目录（涉密/纯内网离线部署设为 false 即硬锁定禁止联网）
+    #[arg(
+        long,
+        env = "CATALOG_ALLOW_ONLINE_SEARCH",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    allow_online_search: bool,
+
+    /// 按需自动联网检索所使用的外部标准 STAC Search 地址
+    #[arg(
+        long,
+        env = "CATALOG_ONLINE_STAC_URL",
+        default_value = "https://earth-search.aws.element84.com/v1/search"
+    )]
+    online_stac_url: String,
+
+    /// 按需自动联网检索记录的来源渠道标识
+    #[arg(
+        long,
+        env = "CATALOG_ONLINE_STAC_VENDOR",
+        default_value = "EARTH_SEARCH"
+    )]
+    online_stac_vendor: String,
+
+    /// 按需自动联网检索默认拉取的公开卫星集合（逗号分隔；默认采用免鉴权公网可读的 sentinel-2-l2a）
+    #[arg(
+        long,
+        env = "CATALOG_ONLINE_STAC_COLLECTIONS",
+        default_value = "sentinel-2-l2a"
+    )]
+    online_stac_collections: String,
 
     /// 允许通过 HTTP 接口触发批量扫描的共享目录根路径白名单（逗号分隔）
     #[arg(long, env = "CATALOG_SCAN_ALLOWED_ROOTS", default_value = "")]
@@ -179,9 +253,40 @@ struct UploadSessionMem {
 }
 
 #[derive(Clone)]
+pub struct OnlineSearchPolicy {
+    /// 部署期环境变量决定的硬上限（false 时任何人均不可开启联网查询）
+    pub deployment_allowed: bool,
+    /// 运行时管理员可切换的全局开关（持久化于 catalog_system_settings）
+    pub runtime_enabled: Arc<AtomicBool>,
+    pub stac_url: Arc<str>,
+    pub vendor_code: Arc<str>,
+    pub default_collections: Arc<[String]>,
+}
+
+impl OnlineSearchPolicy {
+    pub fn effective_enabled(&self) -> bool {
+        self.deployment_allowed && self.runtime_enabled.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for OnlineSearchPolicy {
+    fn default() -> Self {
+        Self {
+            deployment_allowed: true,
+            runtime_enabled: Arc::new(AtomicBool::new(true)),
+            stac_url: Arc::from("https://earth-search.aws.element84.com/v1/search"),
+            vendor_code: Arc::from("EARTH_SEARCH"),
+            default_collections: Arc::from(vec!["sentinel-2-l2a".to_string()]),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct AppState {
     pub repo: Option<CatalogRepository>,
     pub storage: PosixStorage,
+    pub admin_regions: AdminRegionService,
+    pub online_policy: OnlineSearchPolicy,
     pub tiles: CatalogTileService,
     pub mcp_cfg: McpConfig,
     pub public_base_url: String,
@@ -213,9 +318,30 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
-    let storage = PosixStorage::init(&cli.data_dir)
+    let mut storage = PosixStorage::init(&cli.data_dir)
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+
+    if let Some(s3_ep) = cli
+        .s3_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let s3 = S3Storage::init(S3Config {
+            endpoint: s3_ep.to_string(),
+            public_endpoint: cli.s3_public_endpoint.clone(),
+            bucket: cli.s3_bucket.clone(),
+            region: cli.s3_region.clone(),
+            access_key: cli.s3_access_key.clone().unwrap_or_default(),
+            secret_key: cli.s3_secret_key.clone().unwrap_or_default(),
+            path_style: cli.s3_path_style,
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        configure_gdal_vsis3(&s3);
+        storage = storage.with_s3(s3);
+    }
 
     let repo = if let Some(db_url) = cli.database_url.as_ref().filter(|s| !s.trim().is_empty()) {
         let r = CatalogRepository::connect(db_url, cli.db_max_connections)
@@ -312,6 +438,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 limit,
                 default_constellation: None,
                 default_satellite_id: None,
+                max_cloud_cover: None,
             },
         )
         .await
@@ -361,9 +488,43 @@ async fn async_main(cli: Cli) -> Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
+    let admin_regions = AdminRegionService::init(
+        cli.cangling_map_url.as_deref(),
+        cli.admin_sqlite_path.as_deref(),
+    )
+    .await;
+
+    let initial_runtime_online = if !cli.allow_online_search {
+        false
+    } else if let Some(ref r) = repo {
+        r.get_system_setting_bool("online_search_enabled")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(true)
+    } else {
+        true
+    };
+    let default_online_collections: Vec<String> = cli
+        .online_stac_collections
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    let online_policy = OnlineSearchPolicy {
+        deployment_allowed: cli.allow_online_search,
+        runtime_enabled: Arc::new(AtomicBool::new(initial_runtime_online)),
+        stac_url: Arc::from(cli.online_stac_url.trim().to_string()),
+        vendor_code: Arc::from(cli.online_stac_vendor.trim().to_string()),
+        default_collections: Arc::from(default_online_collections),
+    };
+
     let state = AppState {
         repo,
         storage,
+        admin_regions,
+        online_policy,
         tiles: CatalogTileService::new(remote_cache),
         mcp_cfg: McpConfig {
             public_base_url: public_base_url.clone(),
@@ -418,15 +579,35 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/auth/status", get(api_auth_status))
         .route("/api/v1/auth/login", post(api_auth_login))
         .route("/api/v1/auth/logout", post(api_auth_logout))
+        .route(
+            "/api/v1/auth/change-password",
+            post(api_auth_change_password),
+        )
         // 标准 STAC API v1 端点
         .route("/stac/v1", get(stac_landing))
         .route("/stac/v1/collections", get(stac_collections))
         .route("/stac/v1/search", post(stac_search))
         .route("/stac/v1/items/{id}", get(stac_get_item))
         // 编目管理与检索 API
+        .route(
+            "/api/v1/settings/online-search",
+            get(api_get_online_search_setting).post(api_set_online_search_setting),
+        )
+        .route(
+            "/api/v1/admin/regions/search",
+            get(api_search_admin_regions),
+        )
+        .route(
+            "/api/v1/admin/regions/{id}/boundary",
+            get(api_get_admin_region_boundary),
+        )
         .route("/api/v1/constellations", get(list_constellations))
         .route("/api/v1/satellites", get(list_satellites))
         .route("/api/v1/items/search", post(api_search_items))
+        .route(
+            "/api/v1/items/online-discover",
+            post(api_online_discover_items),
+        )
         .route("/api/v1/items/{id}", get(api_get_item))
         .route(
             "/api/v1/items/{id}/quicklook.webp",
@@ -452,17 +633,27 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/items/{id}/assets/{asset_key}",
             get(api_download_item_asset),
         )
+        .route(
+            "/api/v1/items/{id}/assets/{asset_key}/presign",
+            get(api_presign_item_asset),
+        )
+        .route("/api/v1/items/{id}/pull", post(api_pull_remote_item))
         .route("/api/v1/ingest/items", post(api_ingest_scene_metadata))
         .route("/api/v1/ingest/jobs", get(api_list_ingest_jobs))
+        .route("/api/v1/ingest/jobs/{job_id}", get(api_get_ingest_job))
         .route(
             "/api/v1/ingest/scan-directory",
             post(api_scan_shared_directory),
         )
         .route("/api/v1/ingest/sync-stac", post(api_sync_external_stac))
-        // 自有动态栅格瓦片与 PostGIS MVT 景框瓦片
+        // 自有动态栅格瓦片、数据集动态镶嵌瓦片与 PostGIS MVT 景框瓦片
         .route(
             "/tiles/raster/{item_id}/{z}/{x}/{y_ext}",
             get(tile_raster_xyz),
+        )
+        .route(
+            "/tiles/dataset/{code_or_id}/{z}/{x}/{y_ext}",
+            get(tile_dataset_mosaic_xyz),
         )
         .route(
             "/tiles/footprints/{z}/{x}/{y_pbf}",
@@ -488,6 +679,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/model/datasets/{code_or_id}/manifest",
             get(api_get_model_dataset_manifest),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/mosaic-info",
+            get(api_get_dataset_mosaic_info),
         )
         .merge(mcp_routes)
         .merge(upload_routes)
@@ -529,6 +724,14 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "database_connected": db_ok,
         "remote_tile_cache": state.tiles.remote_cache_enabled(),
+        "storage_backend": state.storage.active_backend_kind().as_db_str(),
+        "s3_bucket": state.storage.s3().map(|s| s.bucket()),
+        "admin_regions_available": state.admin_regions.is_available(),
+        "admin_regions_source": state.admin_regions.active_source_label(),
+        "online_search_deployment_allowed": state.online_policy.deployment_allowed,
+        "online_search_runtime_enabled": state.online_policy.runtime_enabled.load(Ordering::Relaxed),
+        "online_search_enabled": state.online_policy.effective_enabled(),
+        "online_search_vendor": state.online_policy.vendor_code.as_ref(),
     }))
 }
 
@@ -581,6 +784,47 @@ async fn api_auth_login(
         Json(json!({
             "authenticated": true,
             "username": ADMIN_USERNAME,
+        })),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminChangePasswordRequest {
+    current_password: String,
+    new_password: String,
+}
+
+async fn api_auth_change_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminChangePasswordRequest>,
+) -> Result<Response, ApiError> {
+    if state
+        .admin_auth
+        .validate_request_cookie(&headers)
+        .await?
+        .is_none()
+    {
+        return Err(CatalogError::Unauthorized("请先登录管理员会话后再修改密码".into()).into());
+    }
+    let Some(new_token) = state
+        .admin_auth
+        .change_password(&req.current_password, &req.new_password)
+        .await?
+    else {
+        return Err(CatalogError::Unauthorized("当前管理员密码校验不通过".into()).into());
+    };
+    let cookie = state.admin_auth.build_session_set_cookie(&new_token);
+    let cookie_val = HeaderValue::from_str(&cookie)
+        .map_err(|_| CatalogError::Internal("生成新会话 Cookie 头失败".into()))?;
+    Ok((
+        StatusCode::OK,
+        [(header::SET_COOKIE, cookie_val)],
+        Json(json!({
+            "authenticated": true,
+            "username": ADMIN_USERNAME,
+            "password_updated": true,
         })),
     )
         .into_response())
@@ -687,6 +931,43 @@ async fn stac_get_item(
 
 // ---------------- 核心 REST API ----------------
 
+#[derive(Debug, Deserialize, Default)]
+struct AdminRegionSearchQuery {
+    #[serde(default)]
+    q: String,
+    level: Option<i64>,
+    limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AdminRegionBoundaryQuery {
+    revision: Option<String>,
+}
+
+async fn api_search_admin_regions(
+    State(state): State<AppState>,
+    Query(query): Query<AdminRegionSearchQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let limit = query.limit.unwrap_or(15).clamp(1, 30);
+    let resp = state
+        .admin_regions
+        .search(&query.q, query.level, limit)
+        .await?;
+    Ok(Json(resp))
+}
+
+async fn api_get_admin_region_boundary(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Query(query): Query<AdminRegionBoundaryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let resp = state
+        .admin_regions
+        .get_boundary(id, query.revision.as_deref())
+        .await?;
+    Ok(Json(resp))
+}
+
 async fn list_constellations(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
     Ok(Json(repo.list_constellations().await?))
@@ -703,6 +984,153 @@ async fn api_search_items(
 ) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
     Ok(Json(repo.search_items(&filter).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateOnlineSearchSettingRequest {
+    enabled: bool,
+}
+
+async fn api_get_online_search_setting(State(state): State<AppState>) -> impl IntoResponse {
+    Json(json!({
+        "deployment_allowed": state.online_policy.deployment_allowed,
+        "runtime_enabled": state.online_policy.runtime_enabled.load(Ordering::Relaxed),
+        "effective_enabled": state.online_policy.effective_enabled(),
+        "provider_vendor": state.online_policy.vendor_code.as_ref(),
+        "collections": state.online_policy.default_collections.as_ref(),
+    }))
+}
+
+async fn api_set_online_search_setting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateOnlineSearchSettingRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    if !state.online_policy.deployment_allowed && req.enabled {
+        return Err(CatalogError::Conflict(
+            "当前实例在部署时已通过 CATALOG_ALLOW_ONLINE_SEARCH=false 锁定为纯内网离线模式，无法开启联网查询".into(),
+        )
+        .into());
+    }
+    if let Some(ref repo) = state.repo {
+        repo.set_system_setting_bool("online_search_enabled", req.enabled)
+            .await?;
+    }
+    state
+        .online_policy
+        .runtime_enabled
+        .store(req.enabled, Ordering::Relaxed);
+    tracing::info!(
+        online_search_enabled = req.enabled,
+        "管理员已更新全局联网查询策略"
+    );
+    Ok(Json(json!({
+        "deployment_allowed": state.online_policy.deployment_allowed,
+        "runtime_enabled": req.enabled,
+        "effective_enabled": state.online_policy.effective_enabled(),
+    })))
+}
+
+fn select_online_stac_collections(
+    policy: &OnlineSearchPolicy,
+    filter: &CatalogSearchFilter,
+) -> Vec<String> {
+    if let Some(ref c) = filter.constellation {
+        let up = c.trim().to_ascii_uppercase();
+        if up.contains("SENTINEL-2") {
+            return vec!["sentinel-2-l2a".into()];
+        }
+        if up.contains("LANDSAT") {
+            return vec!["landsat-c2-l2".into()];
+        }
+        if up.contains("SENTINEL-1") {
+            return vec!["sentinel-1-grd".into()];
+        }
+        return Vec::new();
+    }
+    if filter.sensor_type == Some(SensorType::Sar) {
+        return vec!["sentinel-1-grd".into()];
+    }
+    policy.default_collections.to_vec()
+}
+
+async fn api_online_discover_items(
+    State(state): State<AppState>,
+    Json(filter): Json<CatalogSearchFilter>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !state.online_policy.effective_enabled() {
+        return Err(
+            CatalogError::Conflict("当前系统已全局禁止联网查询外部公开卫星目录".into()).into(),
+        );
+    }
+    let repo = require_repo(&state)?;
+
+    if filter.availability_status == Some(AvailabilityStatus::LocalArchive) {
+        return Ok(Json(json!({
+            "synced_count": 0,
+            "fetched_count": 0,
+            "hits": Vec::<catalog_core::CatalogSearchHit>::new(),
+        })));
+    }
+
+    let query_bbox = if let Some(ref geom) = filter.intersects {
+        NormalizedFootprint::from_geojson(geom)?.bbox
+    } else if let Some(b) = filter.bbox {
+        b
+    } else {
+        return Err(CatalogError::InvalidInput(
+            "按需联网查询必须先指定行政区划或经纬度范围".into(),
+        )
+        .into());
+    };
+
+    let lon_span = (query_bbox[2] - query_bbox[0]).abs();
+    let lat_span = (query_bbox[3] - query_bbox[1]).abs();
+    if lon_span > 25.0 || lat_span > 25.0 {
+        return Err(CatalogError::InvalidInput(
+            "单次联网自动检索跨度过大（经纬度跨度须 ≤ 25°），请缩小至省/市/区县级范围".into(),
+        )
+        .into());
+    }
+
+    let collections = select_online_stac_collections(&state.online_policy, &filter);
+    if collections.is_empty() {
+        return Ok(Json(json!({
+            "synced_count": 0,
+            "fetched_count": 0,
+            "hits": Vec::<catalog_core::CatalogSearchHit>::new(),
+        })));
+    }
+
+    let datetime = match (filter.start_datetime, filter.end_datetime) {
+        (Some(s), Some(e)) => Some(format!("{}/{}", s.to_rfc3339(), e.to_rfc3339())),
+        (Some(s), None) => Some(format!("{}/..", s.to_rfc3339())),
+        (None, Some(e)) => Some(format!("../{}", e.to_rfc3339())),
+        (None, None) => None,
+    };
+
+    let stac_req = StacSyncRequest {
+        search_url: state.online_policy.stac_url.to_string(),
+        vendor_code: state.online_policy.vendor_code.to_string(),
+        collections,
+        bbox: Some(query_bbox),
+        datetime,
+        limit: filter.clamped_limit().clamp(12, 35),
+        default_constellation: None,
+        default_satellite_id: None,
+        max_cloud_cover: filter.max_cloud_cover,
+    };
+
+    let report = sync_external_stac_search(repo, &stac_req).await?;
+    let hits = repo.search_items(&filter).await?;
+
+    Ok(Json(json!({
+        "synced_count": report.synced_count,
+        "fetched_count": report.fetched_features,
+        "vendor_code": state.online_policy.vendor_code.as_ref(),
+        "hits": hits,
+    })))
 }
 
 async fn api_get_item(
@@ -724,6 +1152,8 @@ async fn api_get_item(
 #[derive(Debug, Deserialize, Default)]
 struct EarthOverlayPngQuery {
     max_side: Option<u32>,
+    bands: Option<String>,
+    stretch: Option<String>,
 }
 
 async fn api_item_earth_overlay_meta(
@@ -804,7 +1234,9 @@ async fn api_item_earth_overlay_png(
     }
     let assets = repo.list_assets(item.id).await?;
     let raster_asset = select_primary_raster_asset(&assets)?;
-    let raster_path = state.storage.resolve_href(&raster_asset.href)?;
+    let raster_path = state
+        .storage
+        .resolve_gdal_dataset_path(&raster_asset.href)?;
 
     let max_side = q.max_side.unwrap_or(1024).clamp(128, 2048);
     let lon_span = (e - w).abs().max(1e-6);
@@ -818,14 +1250,16 @@ async fn api_item_earth_overlay_png(
     };
 
     let bbox = item.bbox;
+    let style = RasterStyleSpec::parse(q.bands.as_deref(), q.stretch.as_deref())?;
     let png_bytes = tokio::task::spawn_blocking(move || {
-        render_window_in_process(
-            raster_path,
+        render_mosaic_window_in_process(
+            &[raster_path],
             "EPSG:4326",
             bbox,
             width,
             height,
             OutputTileFormat::Png,
+            &style,
         )
     })
     .await
@@ -850,29 +1284,42 @@ async fn api_item_quicklook_webp(
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
     let assets = repo.list_assets(item.id).await?;
-    let ql_asset = assets
+    let (bytes, etag_val) = if let Some(ql_asset) = assets
         .iter()
-        .find(|a| {
-            a.asset_key == "quicklook" && a.storage_backend == StorageBackendKind::PosixShared
-        })
-        .ok_or_else(|| CatalogError::NotFound(format!("影像 {id} 暂无本地快视图资产")))?;
-
-    if let Some(ref sha) = ql_asset.checksum_sha256 {
-        let etag = format!("\"{sha}\"");
-        if let Some(inm) = headers
-            .get(header::IF_NONE_MATCH)
-            .and_then(|v| v.to_str().ok())
-            && inm.trim() == etag
-        {
-            return Ok(StatusCode::NOT_MODIFIED.into_response());
+        .find(|a| a.asset_key == "quicklook" && a.storage_backend.is_managed())
+    {
+        if let Some(ref sha) = ql_asset.checksum_sha256 {
+            let etag = format!("\"{sha}\"");
+            if let Some(inm) = headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                && inm.trim() == etag
+            {
+                return Ok(StatusCode::NOT_MODIFIED.into_response());
+            }
         }
-    }
-
-    let bytes = state.storage.read_all(&ql_asset.href).await?;
-    let etag_val = ql_asset
-        .checksum_sha256
-        .clone()
-        .unwrap_or_else(|| hex_encode(&Sha256::digest(&bytes)));
+        let data = state.storage.read_all(&ql_asset.href).await?;
+        let sha = ql_asset
+            .checksum_sha256
+            .clone()
+            .unwrap_or_else(|| hex_encode(&Sha256::digest(&data)));
+        (data, sha)
+    } else {
+        let allow_loopback = std::env::var("CATALOG_ALLOW_LOOPBACK_REMOTE_PULL")
+            .ok()
+            .as_deref()
+            == Some("1");
+        let data = fetch_and_cache_remote_quicklook_webp(
+            repo,
+            &state.storage,
+            &item,
+            &assets,
+            allow_loopback,
+        )
+        .await?;
+        let sha = hex_encode(&Sha256::digest(&data));
+        (data, sha)
+    };
     let etag_hdr = format!("\"{etag_val}\"");
 
     Ok((
@@ -1304,24 +1751,59 @@ async fn tile_raster_xyz(
         .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {item_id}")))?;
     let assets = repo.list_assets(item.id).await?;
     let raster_asset = select_primary_raster_asset(&assets)?;
-    let raster_path = state.storage.resolve_href(&raster_asset.href)?;
+    let raster_path = state
+        .storage
+        .resolve_gdal_dataset_path(&raster_asset.href)?;
 
-    let bands_str = style.bands.as_deref().map(str::trim).unwrap_or_default();
-    let stretch_str = style.stretch.as_deref().map(str::trim).unwrap_or_default();
-    let style_sig = if bands_str.is_empty() && stretch_str.is_empty() {
-        "default".to_string()
-    } else {
-        format!("bands={bands_str}&stretch={stretch_str}")
-    };
+    let spec = RasterStyleSpec::parse(style.bands.as_deref(), style.stretch.as_deref())?;
     let bytes = state
         .tiles
-        .get_or_render_xyz_tile(
+        .get_or_render_styled_xyz_tile(
             &item.id.to_string(),
             raster_path,
             XyzTileCoord { z, x, y },
             fmt,
-            &style_sig,
+            spec,
         )
+        .await?;
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, fmt.content_type())],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn tile_dataset_mosaic_xyz(
+    State(state): State<AppState>,
+    Path((code_or_id, z, x, y_ext)): Path<(String, u32, u32, String)>,
+    Query(style): Query<RasterTileStyleQuery>,
+) -> Result<Response, ApiError> {
+    let (y_str, ext) = y_ext.rsplit_once('.').ok_or_else(|| {
+        CatalogError::InvalidInput("镶嵌瓦片路径须包含扩展名 (.webp/.png/.jpg)".into())
+    })?;
+    let y: u32 = y_str
+        .parse()
+        .map_err(|_| CatalogError::InvalidInput(format!("非法瓦片 Y 坐标: {y_str}")))?;
+    let fmt = OutputTileFormat::parse_ext(ext)?;
+    let spec = RasterStyleSpec::parse(style.bands.as_deref(), style.stretch.as_deref())?;
+
+    let repo = require_repo(&state)?;
+    let (cache_prefix, hrefs) = repo
+        .resolve_dataset_mosaic_tile_sources(&code_or_id, z, x, y)
+        .await?;
+
+    let mut paths = Vec::with_capacity(hrefs.len());
+    for href in &hrefs {
+        if let Ok(p) = state.storage.resolve_gdal_dataset_path(href) {
+            paths.push(p);
+        }
+    }
+
+    let bytes = state
+        .tiles
+        .get_or_render_mosaic_xyz_tile(&cache_prefix, paths, XyzTileCoord { z, x, y }, fmt, spec)
         .await?;
 
     Ok((
@@ -1405,6 +1887,58 @@ async fn api_list_ingest_jobs(
     Ok(Json(jobs))
 }
 
+async fn api_get_ingest_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let job = repo
+        .get_ingest_job(job_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
+    Ok(Json(job))
+}
+
+async fn api_pull_remote_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?.clone();
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到目标影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+
+    let req: RemotePullRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        RemotePullRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| CatalogError::InvalidInput(format!("解析远程拉取请求参数失败: {e}")))?
+    };
+
+    let allow_loopback = std::env::var("CATALOG_ALLOW_LOOPBACK_REMOTE_PULL")
+        .ok()
+        .as_deref()
+        == Some("1");
+    let job = start_remote_pull_job(
+        repo,
+        state.storage.clone(),
+        item,
+        assets,
+        req,
+        allow_loopback,
+    )
+    .await?;
+
+    Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
 #[derive(Debug, Deserialize)]
 struct ScanDirectoryRequest {
     directory: String,
@@ -1443,6 +1977,12 @@ async fn api_sync_external_stac(
     Json(req): Json<StacSyncRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
     verify_machine_or_admin(&headers, &state).await?;
+    if !state.online_policy.deployment_allowed {
+        return Err(CatalogError::Conflict(
+            "当前实例已通过 CATALOG_ALLOW_ONLINE_SEARCH=false 锁定为纯内网离线模式，禁止外部目录联网同步".into(),
+        )
+        .into());
+    }
     let repo = require_repo(&state)?;
     let report = sync_external_stac_search(repo, &req).await?;
     Ok(Json(report))
@@ -1551,7 +2091,7 @@ async fn api_register_derived_asset(
         item_acq_time: item.acquisition_time,
         asset_key: key.to_string(),
         asset_role: req.asset_role,
-        storage_backend: StorageBackendKind::PosixShared,
+        storage_backend: state.storage.active_backend_kind(),
         href,
         mime_type: req.mime_type,
         file_size_bytes: Some(size as i64),
@@ -1567,6 +2107,7 @@ async fn api_register_derived_asset(
 async fn api_download_item_asset(
     State(state): State<AppState>,
     Path((id, asset_key)): Path<(String, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let repo = require_repo(&state)?;
     let item = repo
@@ -1576,12 +2117,82 @@ async fn api_download_item_asset(
     let assets = repo.list_assets(item.id).await?;
     let asset = assets
         .iter()
-        .find(|a| a.asset_key == asset_key && a.storage_backend == StorageBackendKind::PosixShared)
-        .ok_or_else(|| CatalogError::NotFound(format!("未找到本地资产: {asset_key}")))?;
-    let bytes = state.storage.read_all(&asset.href).await?;
+        .find(|a| a.asset_key == asset_key && a.storage_backend.is_managed())
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到已归档资产: {asset_key}")))?;
     let ct = HeaderValue::from_str(&asset.mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+
+    if asset.href.trim().starts_with("s3://") {
+        let s3 = state.storage.s3().ok_or_else(|| {
+            CatalogError::Internal("服务当前未配置 S3 引擎，无法流式读取 S3 资产".into())
+        })?;
+        let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let (status_u16, content_range, content_len, stream) =
+            s3.open_byte_stream(&asset.href, range_hdr).await?;
+        let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::ACCEPT_RANGES, "bytes");
+        if let Some(cr) = content_range {
+            builder = builder.header(header::CONTENT_RANGE, cr);
+        }
+        if let Some(cl) = content_len {
+            builder = builder.header(header::CONTENT_LENGTH, cl.to_string());
+        }
+        return builder
+            .body(Body::from_stream(stream))
+            .map_err(|e| CatalogError::Internal(format!("构造 S3 流式下载响应失败: {e}")).into());
+    }
+
+    let bytes = state.storage.read_all(&asset.href).await?;
     Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PresignAssetQuery {
+    expires_secs: Option<u64>,
+}
+
+async fn api_presign_item_asset(
+    State(state): State<AppState>,
+    Path((id, asset_key)): Path<(String, String)>,
+    Query(q): Query<PresignAssetQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let asset = assets
+        .iter()
+        .find(|a| a.asset_key == asset_key && a.storage_backend.is_managed())
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到已归档资产: {asset_key}")))?;
+    let expires = q.expires_secs.unwrap_or(900).clamp(60, 86_400);
+
+    if asset.href.trim().starts_with("s3://") {
+        let s3 = state.storage.s3().ok_or_else(|| {
+            CatalogError::Internal("服务当前未配置 S3 引擎，无法签发预签名直链".into())
+        })?;
+        let url = s3.presign_get_href(&asset.href, expires)?;
+        return Ok(Json(json!({
+            "itemId": item.id,
+            "assetKey": asset.asset_key,
+            "storageBackend": asset.storage_backend.as_db_str(),
+            "url": url,
+            "expiresInSecs": expires,
+        })));
+    }
+
+    let base = state.public_base_url.trim_end_matches('/');
+    Ok(Json(json!({
+        "itemId": item.id,
+        "assetKey": asset.asset_key,
+        "storageBackend": asset.storage_backend.as_db_str(),
+        "url": format!("{base}/api/v1/items/{}/assets/{}", item.id, asset.asset_key),
+        "expiresInSecs": null,
+    })))
 }
 
 async fn api_list_model_datasets(
@@ -1644,6 +2255,25 @@ async fn api_get_model_dataset_manifest(
         body,
     )
         .into_response())
+}
+
+async fn api_get_dataset_mosaic_info(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let (ds, bbox) = repo.get_dataset_mosaic_extent(&code_or_id).await?;
+    let base = state.public_base_url.trim_end_matches('/');
+    Ok(Json(json!({
+        "datasetId": ds.dataset_id,
+        "code": ds.code,
+        "name": ds.name,
+        "taskType": ds.task_type,
+        "itemCount": ds.item_count,
+        "isFrozen": ds.is_frozen,
+        "bbox": bbox,
+        "mosaicTileUrlTemplate": format!("{base}/tiles/dataset/{}/{{z}}/{{x}}/{{y}}.webp", ds.code)
+    })))
 }
 
 // ---------------- Streamable HTTP MCP ----------------
@@ -1718,14 +2348,15 @@ fn require_repo(state: &AppState) -> Result<&CatalogRepository, CatalogError> {
 
 fn select_primary_raster_asset(assets: &[ImageryAsset]) -> Result<&ImageryAsset, CatalogError> {
     for preferred_key in ["visual_cog", "analytic_cog", "raw_archive"] {
-        if let Some(found) = assets.iter().find(|a| {
-            a.storage_backend == StorageBackendKind::PosixShared && a.asset_key == preferred_key
-        }) {
+        if let Some(found) = assets
+            .iter()
+            .find(|a| a.storage_backend.is_managed() && a.asset_key == preferred_key)
+        {
             return Ok(found);
         }
     }
     Err(CatalogError::NotFound(
-        "该影像暂无已归档本地栅格资产".into(),
+        "该影像暂无已归档栅格资产（本地目录或内部 S3）".into(),
     ))
 }
 
@@ -1827,6 +2458,8 @@ mod tests {
         let state = AppState {
             repo: None,
             storage,
+            admin_regions: AdminRegionService::default(),
+            online_policy: OnlineSearchPolicy::default(),
             tiles: CatalogTileService::new(None),
             mcp_cfg: McpConfig {
                 public_base_url: "http://127.0.0.1:7605".into(),
@@ -2066,6 +2699,55 @@ mod tests {
             .unwrap();
         assert_eq!(cookie_write.status(), StatusCode::CREATED);
 
+        // 3.5 在线修改管理员密码并校验品牌 SVG 资源内嵌
+        let svg_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/image-bot.svg")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            svg_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "image/svg+xml"
+        );
+
+        let change_pwd = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/auth/change-password")
+                    .header("content-type", "application/json")
+                    .header(header::COOKIE, &cookie_pair)
+                    .body(Body::from(
+                        r#"{"current_password":"AdminTestPass#2026","new_password":"NewAdminPass#2027"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(change_pwd.status(), StatusCode::OK);
+        let rotated_cookie = change_pwd
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
         // 4. 注销后会话立即失效
         let logout_resp = app
             .clone()
@@ -2073,7 +2755,7 @@ mod tests {
                 Request::builder()
                     .method("POST")
                     .uri("/api/v1/auth/logout")
-                    .header(header::COOKIE, &cookie_pair)
+                    .header(header::COOKIE, &rotated_cookie)
                     .body(Body::empty())
                     .unwrap(),
             )

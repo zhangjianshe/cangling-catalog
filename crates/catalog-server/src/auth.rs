@@ -150,6 +150,51 @@ impl AdminAuthService {
         Ok(Some(token))
     }
 
+    pub async fn change_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        validate_password_strength(new_password)?;
+        let _permit = self
+            .login_slots
+            .acquire()
+            .await
+            .map_err(|_| CatalogError::Internal("登录限流器已关闭".into()))?;
+
+        let Some(stored_hash) = self.current_password_hash().await? else {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            return Ok(None);
+        };
+
+        let cur_owned = current_password.to_owned();
+        let matched =
+            tokio::task::spawn_blocking(move || verify_argon2_password(&cur_owned, &stored_hash))
+                .await
+                .map_err(|e| CatalogError::Internal(format!("Argon2 验证任务失败: {e}")))?;
+
+        if !matched {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            return Ok(None);
+        }
+
+        self.reset_admin_password(new_password).await?;
+
+        let token = Uuid::new_v4().to_string();
+        let expires_at = Utc::now() + ChronoDuration::seconds(SESSION_TTL_SECS);
+        if let Some(ref repo) = self.repo {
+            repo.create_admin_session(&token, ADMIN_USERNAME, expires_at)
+                .await?;
+        } else {
+            self.mem
+                .write()
+                .await
+                .sessions
+                .insert(token.clone(), (ADMIN_USERNAME.to_string(), expires_at));
+        }
+        Ok(Some(token))
+    }
+
     pub async fn validate_request_cookie(
         &self,
         headers: &HeaderMap,
