@@ -441,14 +441,17 @@ sha = mf["manifest_sha256"][:12]
 print(f"模型数据集版本固化与推理掩膜关联 Manifest 验证通过: code={code}, sha256={sha}...")
 ' "${DS_MCP}" "${MANIFEST_JSON}"
 
-echo "==> 9. 校验离线 OpenLayers Web 控制台静态资源与 Argon2 管理员 Cookie 会话鉴权..."
-OL_SIZE="$(curl -fsS "${BASE_URL}/ui/vendor/openlayers/ol.js" | wc -c)"
+echo "==> 9. 校验内嵌 cangling-desktop WASM 三维地球静态资源与 Argon2 管理员 Cookie 会话鉴权..."
+WASM_CT="$(curl -fsSI "${BASE_URL}/ui/earth/pkg/cangling_desktop_bg.wasm" | tr -d '\r' | awk -F': ' 'tolower($1)=="content-type"{print $2}')"
+WASM_SIZE="$(curl -fsS "${BASE_URL}/ui/earth/pkg/cangling_desktop_bg.wasm" | wc -c)"
 python3 -c '
 import sys
 sz = int(sys.argv[1])
-assert sz > 500000, f"离线 OpenLayers 资源体积异常: {sz}"
-print(f"离线 OpenLayers 引擎内嵌校验通过 ({sz} bytes)")
-' "${OL_SIZE}"
+ct = sys.argv[2].strip()
+assert sz > 5000000, f"cangling-desktop WASM 资源体积异常: {sz}"
+assert ct == "application/wasm", f"WASM Content-Type 异常: {ct}"
+print(f"cangling-desktop WASM 三维地球引擎内嵌校验通过 ({sz} bytes, {ct})")
+' "${WASM_SIZE}" "${WASM_CT}"
 
 UNAUTH_CODE="$(curl -s -o /dev/null -w "%{http_code}" "${BASE_URL}/api/v1/ingest/jobs")"
 [[ "${UNAUTH_CODE}" == "401" ]] || { echo "未登录访问受保护队列接口应返回 401，实际: ${UNAUTH_CODE}"; exit 1; }

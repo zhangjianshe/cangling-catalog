@@ -21,6 +21,8 @@ pub enum CatalogError {
     Conflict(String),
     #[error("鉴权失败或租约已失效: {0}")]
     Unauthorized(String),
+    #[error("权限不足: {0}")]
+    Forbidden(String),
     #[error("存储或内部服务异常: {0}")]
     Internal(String),
 }
@@ -135,36 +137,49 @@ impl StorageBackendKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum IngestJobStatus {
+    Pending,
     Uploading,
     Verifying,
     Normalizing,
+    NeedsReview,
     Completed,
+    Rejected,
     Failed,
 }
 
 impl IngestJobStatus {
     pub fn as_db_str(self) -> &'static str {
         match self {
+            Self::Pending => "PENDING",
             Self::Uploading => "UPLOADING",
             Self::Verifying => "VERIFYING",
             Self::Normalizing => "NORMALIZING",
+            Self::NeedsReview => "NEEDS_REVIEW",
             Self::Completed => "COMPLETED",
+            Self::Rejected => "REJECTED",
             Self::Failed => "FAILED",
         }
     }
 
     pub fn parse_db(value: &str) -> Result<Self, CatalogError> {
         match value.trim().to_ascii_uppercase().as_str() {
+            "PENDING" => Ok(Self::Pending),
             "UPLOADING" => Ok(Self::Uploading),
             "VERIFYING" => Ok(Self::Verifying),
             "NORMALIZING" => Ok(Self::Normalizing),
+            "NEEDS_REVIEW" => Ok(Self::NeedsReview),
             "COMPLETED" => Ok(Self::Completed),
+            "REJECTED" => Ok(Self::Rejected),
             "FAILED" => Ok(Self::Failed),
             other => Err(CatalogError::InvalidInput(format!(
                 "未知的入库任务状态: {other}"
             ))),
         }
     }
+}
+
+fn default_empty_json_object() -> Value {
+    json!({})
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,9 +195,46 @@ pub struct IngestJob {
     pub status: IngestJobStatus,
     pub target_item_id: Option<Uuid>,
     pub error_message: Option<String>,
+    #[serde(default = "default_empty_json_object")]
+    pub review_context: Value,
     pub lease_expires_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// 入库队列实时汇总指标（区分待处理、正在处理、待人工审核、已完成、失败）
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IngestJobQueueSummary {
+    pub pending_count: i64,
+    pub processing_count: i64,
+    pub needs_review_count: i64,
+    pub completed_count: i64,
+    pub failed_count: i64,
+    pub rejected_count: i64,
+    pub today_total: i64,
+    pub today_completed: i64,
+    pub today_needs_review: i64,
+}
+
+/// 按天（自然日）聚合的入库任务统计行
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DailyIngestStatRow {
+    pub date: String,
+    pub total: i64,
+    pub completed: i64,
+    pub needs_review: i64,
+    pub processing: i64,
+    pub pending: i64,
+    pub failed: i64,
+    pub total_bytes: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IngestStatsResponse {
+    pub days: u32,
+    pub timezone: String,
+    pub summary: IngestJobQueueSummary,
+    pub daily: Vec<DailyIngestStatRow>,
 }
 
 /// 缓存由 cangling-gdal-core 实测的栅格几何参数，严禁猜测像素尺寸或 CRS。
@@ -214,6 +266,25 @@ pub struct Satellite {
     pub swath_width_km: Option<f64>,
     pub bands_spec: Value,
     pub status: String,
+    /// 已缓存两行根数（TLE）的历元（UTC），未缓存为 None
+    #[serde(default)]
+    pub tle_epoch: Option<DateTime<Utc>>,
+}
+
+/// 卫星两行根数缓存记录（轨道预报用）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SatelliteTleRecord {
+    pub satellite_id: String,
+    pub constellation: String,
+    pub norad_id: Option<i32>,
+    pub sensor_type: SensorType,
+    pub swath_width_km: Option<f64>,
+    pub tle_name: Option<String>,
+    pub tle_line1: Option<String>,
+    pub tle_line2: Option<String>,
+    pub tle_epoch: Option<DateTime<Utc>>,
+    pub tle_source: Option<String>,
+    pub tle_fetched_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +393,91 @@ pub struct ModelDataset {
     pub is_frozen: bool,
     pub manifest_sha256: Option<String>,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub created_by: Option<String>,
+    #[serde(default)]
+    pub locked_by: Option<String>,
+    #[serde(default)]
+    pub locked_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub region_code: Option<String>,
+    #[serde(default)]
+    pub region_name: Option<String>,
+    #[serde(default)]
+    pub region_area_km2: Option<f64>,
+    #[serde(default)]
+    pub coverage_pct: Option<f64>,
+    #[serde(default)]
+    pub overlap_pct: Option<f64>,
+    /// 数据集中所有影像主资产文件总字节数（优先取标准化 COG 资产大小，避免与原始备份重复累加）
+    #[serde(default)]
+    pub total_size_bytes: i64,
+    /// 当前请求用户对该数据集的直接归属/协作权限：`"owner"` | `"write"` | `"read"` | `None`
+    #[serde(default)]
+    pub my_permission: Option<String>,
+}
+
+/// 面向共享用户选择器的活跃用户目录项（脱敏，不含禁用账号）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserDirectoryEntry {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub auth_source: String,
+    pub email: Option<String>,
+}
+
+/// 数据集协作者记录
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetCollaborator {
+    pub username: String,
+    pub display_name: Option<String>,
+    pub auth_source: String,
+    pub email: Option<String>,
+    /// `"read"`（可读）或 `"write"`（可写）
+    pub permission: String,
+    pub added_by: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 数据集访问令牌摘要（脱敏，绝不含完整明文或哈希）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetAccessTokenView {
+    pub token_id: Uuid,
+    pub dataset_id: Uuid,
+    pub name: String,
+    pub token_prefix: String,
+    /// `"read"`（可读）或 `"write"`（可写）
+    pub permission: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 控制台账号摘要（不含密码哈希）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleUser {
+    pub username: String,
+    pub role: String,
+    pub display_name: Option<String>,
+    pub is_disabled: bool,
+    #[serde(default = "default_local_auth_source")]
+    pub auth_source: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub ldap_dn: Option<String>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+fn default_local_auth_source() -> String {
+    "local".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -342,6 +498,56 @@ pub struct CreateModelDatasetRequest {
     pub default_role: String,
     #[serde(default)]
     pub freeze: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub region_code: Option<String>,
+    #[serde(default)]
+    pub region_name: Option<String>,
+    #[serde(default)]
+    pub region_id: Option<i64>,
+    #[serde(default)]
+    pub region_revision: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateModelDatasetRequest {
+    pub name: Option<String>,
+    pub task_type: Option<String>,
+    /// `Some("")` 清空备注；`None` 保持原备注不变
+    pub description: Option<String>,
+    pub patch_spec: Option<Value>,
+    /// `Some(false)` 切换为草稿未锁定（可增删影像与修改参数），`Some(true)` 锁定版本并重新计算校验码
+    pub is_frozen: Option<bool>,
+    /// `Some(true)` 设为开放共享，`Some(false)` 设为私有
+    pub is_public: Option<bool>,
+    /// 可选：更新关联行政区划代码
+    #[serde(default)]
+    pub region_code: Option<String>,
+    /// 可选：更新关联行政区划名称
+    #[serde(default)]
+    pub region_name: Option<String>,
+    /// 可选：按行政区划服务 ID 自动拉取边界
+    #[serde(default)]
+    pub region_id: Option<i64>,
+    #[serde(default)]
+    pub region_revision: Option<String>,
+    /// 可选：更新关联行政区划或自定义 AOI 边界 GeoJSON
+    #[serde(default)]
+    pub aoi_geojson: Option<Value>,
+    /// 设为 `true` 时清空已绑定的行政区划与空间边界
+    #[serde(default)]
+    pub clear_region: bool,
+    /// 要追加关联的影像 UUID 或 STAC ID 列表（已存在项自动幂等跳过）
+    #[serde(default)]
+    pub add_item_ids: Vec<String>,
+    /// 要移除关联的影像 UUID 或 STAC ID 列表
+    #[serde(default)]
+    pub remove_item_ids: Vec<String>,
+    #[serde(default = "default_dataset_item_role")]
+    pub default_role: String,
 }
 
 fn default_dataset_item_role() -> String {
@@ -377,6 +583,20 @@ pub struct ModelDatasetManifest {
     pub items: Vec<ModelDatasetManifestItem>,
 }
 
+/// 数据集三维地球镶嵌预览时的单景空间摘要（区分本地已归档高清 COG 与仅同步外部目录的远端条目）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetMosaicSceneEntry {
+    pub id: Uuid,
+    pub stac_id: String,
+    pub bbox: [f64; 4],
+    pub footprint_geojson: Value,
+    pub has_local_cog: bool,
+    pub has_quicklook: bool,
+    pub gsd: f64,
+    #[serde(default)]
+    pub file_size_bytes: Option<i64>,
+}
+
 /// 共享目录批量递归扫描入库汇总报告
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectoryScanReport {
@@ -384,8 +604,12 @@ pub struct DirectoryScanReport {
     pub scanned_files: usize,
     pub ingested_count: usize,
     pub deduplicated_count: usize,
+    #[serde(default)]
+    pub needs_review_count: usize,
     pub failed_count: usize,
     pub items: Vec<ScannedSceneEntry>,
+    #[serde(default)]
+    pub review_job_ids: Vec<Uuid>,
     pub errors: Vec<ScanFileFailure>,
 }
 

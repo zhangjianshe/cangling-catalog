@@ -17,18 +17,22 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use catalog_core::{
-    AvailabilityStatus, CatalogError, CatalogSearchFilter, CreateModelDatasetRequest, ImageryAsset,
-    IngestJob, IngestJobStatus, LeaseSigner, SensorType, StacSyncRequest, hex_encode,
+    AvailabilityStatus, CatalogError, CatalogSearchFilter, CreateModelDatasetRequest,
+    DirectoryScanReport, ImageryAsset, IngestJob, IngestJobQueueSummary, IngestJobStatus,
+    IngestStatsResponse, LeaseSigner, ModelDataset, SensorType, StacSyncRequest,
+    UpdateModelDatasetRequest, hex_encode,
 };
 use catalog_geo::NormalizedFootprint;
 use catalog_ingest::{
-    IngestSceneMetadata, LocalRasterIngestOptions, RemotePullRequest, configure_gdal_vsis3,
-    fetch_and_cache_remote_quicklook_webp, normalize_scene_to_item, prepare_local_raster_archive,
-    scan_shared_directory_and_ingest, start_remote_pull_job, sync_external_stac_search,
+    IngestSceneMetadata, LocalRasterIngestOptions, ManualReviewApproveRequest, RemotePullRequest,
+    configure_gdal_vsis3, fetch_and_cache_remote_quicklook_webp, normalize_scene_to_item,
+    prepare_local_raster_archive, probe_raster_review_requirement, resolve_review_job_and_ingest,
+    scan_shared_directory_and_ingest, scan_shared_directory_and_ingest_with_kind,
+    start_remote_pull_job, sync_external_stac_search, validate_stac_search_url,
 };
 use catalog_mcp::{
     DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
@@ -52,7 +56,9 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 mod auth;
-use auth::{ADMIN_USERNAME, AdminAuthService};
+mod ldap;
+use auth::{ADMIN_USERNAME, AdminAuthService, Principal};
+use ldap::{DEFAULT_SEARCH_PATTERN, LdapAuthConfig, LdapAuthPublicView, test_ldap_connection};
 
 #[derive(Embed)]
 #[folder = "web/"]
@@ -70,7 +76,7 @@ struct Cli {
     addr: SocketAddr,
 
     /// PostgreSQL + PostGIS 数据库连接串（未设置时仅以无库降级模式启动协议与静态自检）
-    #[arg(long, env = "DATABASE_URL")]
+    #[arg(long, env = "DATABASE_URL", global = true)]
     database_url: Option<String>,
 
     /// 数据库连接池上限
@@ -78,7 +84,12 @@ struct Cli {
     db_max_connections: u32,
 
     /// 启动时跳过自动执行 migrations/
-    #[arg(long, env = "CATALOG_SKIP_MIGRATE", default_value_t = false)]
+    #[arg(
+        long,
+        env = "CATALOG_SKIP_MIGRATE",
+        default_value_t = false,
+        global = true
+    )]
     skip_migrate: bool,
 
     /// 本地 / NFS / Samba 共享物理存储根目录（启用 S3 时亦作为分片上传与转码暂存目录）
@@ -190,6 +201,14 @@ struct Cli {
     #[arg(long, env = "CATALOG_SCAN_ALLOWED_ROOTS", default_value = "")]
     scan_allowed_roots: String,
 
+    /// 可选：自动化后台盯盘入库目录（未显式指定但配置了 CATALOG_SCAN_ALLOWED_ROOTS 时，自动使用首个根目录下的 incoming_watch 子目录）
+    #[arg(long, env = "CATALOG_WATCH_DIR")]
+    watch_dir: Option<PathBuf>,
+
+    /// 自动化后台盯盘巡检间隔秒数（最小 5 秒）
+    #[arg(long, env = "CATALOG_WATCH_INTERVAL_SECS", default_value_t = 30)]
+    watch_interval_secs: u64,
+
     /// Web 管理控制台管理员 (admin) 初始密码（Argon2id 哈希入库，不存明文）
     #[arg(long, env = "CATALOG_ADMIN_PASSWORD")]
     admin_password: Option<String>,
@@ -217,11 +236,14 @@ enum Commands {
         #[arg(long, default_value_t = 500)]
         max_files: usize,
     },
-    /// 重置 Web 管理控制台管理员 (admin) 密码并使历史会话失效
+    /// 重置 Web 管理控制台管理员（或指定本地账号）密码并使历史会话失效
     ResetPassword {
-        /// 新管理员密码（至少 8 位）
-        #[arg(long)]
+        /// 新密码（至少 8 位），支持 `-p <PASSWORD>` 或 `--password <PASSWORD>`
+        #[arg(short = 'p', long)]
         password: String,
+        /// 目标账号用户名（默认重置内置管理员 `admin`）
+        #[arg(short = 'u', long, default_value = ADMIN_USERNAME)]
+        username: String,
     },
     /// 从外部标准 STAC API (如 Earth Search Sentinel-2/Landsat) 幂等同步远端编目与渠道映射
     SyncStac {
@@ -252,31 +274,159 @@ struct UploadSessionMem {
     received_bytes: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicStacSource {
+    pub id: String,
+    pub name: String,
+    pub vendor_code: String,
+    pub search_url: String,
+    pub collections: Vec<String>,
+    pub enabled: bool,
+}
+
+fn normalize_public_vendor_code(raw: &str) -> String {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_uppercase()
+            } else {
+                '_'
+            }
+        })
+        .take(32)
+        .collect();
+    let trimmed = cleaned.trim_matches('_');
+    if trimmed.is_empty() {
+        "EXTERNAL_STAC".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn default_public_stac_sources(
+    primary_url: &str,
+    primary_vendor: &str,
+    primary_collections: &[String],
+) -> Vec<PublicStacSource> {
+    let cols = if primary_collections.is_empty() {
+        vec!["sentinel-2-l2a".to_string()]
+    } else {
+        primary_collections.to_vec()
+    };
+    let clean_url = primary_url.trim().to_string();
+    let mut list = vec![PublicStacSource {
+        id: "earth-search-aws".to_string(),
+        name: "Element84 Earth Search (AWS 公开遥感源)".to_string(),
+        vendor_code: normalize_public_vendor_code(primary_vendor),
+        search_url: clean_url.clone(),
+        collections: cols,
+        enabled: true,
+    }];
+    if !clean_url
+        .to_ascii_lowercase()
+        .contains("planetarycomputer.microsoft.com")
+    {
+        list.push(PublicStacSource {
+            id: "planetary-computer".to_string(),
+            name: "Microsoft Planetary Computer (全球公开遥感源)".to_string(),
+            vendor_code: "PLANETARY_COMPUTER".to_string(),
+            search_url: "https://planetarycomputer.microsoft.com/api/stac/v1/search".to_string(),
+            collections: vec!["sentinel-2-l2a".to_string(), "landsat-c2-l2".to_string()],
+            enabled: false,
+        });
+    }
+    list
+}
+
 #[derive(Clone)]
 pub struct OnlineSearchPolicy {
     /// 部署期环境变量决定的硬上限（false 时任何人均不可开启联网查询）
     pub deployment_allowed: bool,
     /// 运行时管理员可切换的全局开关（持久化于 catalog_system_settings）
     pub runtime_enabled: Arc<AtomicBool>,
-    pub stac_url: Arc<str>,
-    pub vendor_code: Arc<str>,
-    pub default_collections: Arc<[String]>,
+    /// 已配置的公开 STAC 1.0+ 数据源列表（持久化于 catalog_system_settings.public_stac_sources）
+    pub sources: Arc<std::sync::RwLock<Vec<PublicStacSource>>>,
 }
 
 impl OnlineSearchPolicy {
+    pub fn snapshot_sources(&self) -> Vec<PublicStacSource> {
+        self.sources.read().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn active_sources(&self) -> Vec<PublicStacSource> {
+        self.snapshot_sources()
+            .into_iter()
+            .filter(|s| s.enabled)
+            .collect()
+    }
+
     pub fn effective_enabled(&self) -> bool {
-        self.deployment_allowed && self.runtime_enabled.load(Ordering::Relaxed)
+        self.deployment_allowed
+            && self.runtime_enabled.load(Ordering::Relaxed)
+            && !self.active_sources().is_empty()
+    }
+
+    pub fn active_vendor_summary(&self) -> String {
+        let active = self.active_sources();
+        if active.is_empty() {
+            "NONE".to_string()
+        } else {
+            active
+                .iter()
+                .map(|s| s.vendor_code.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
     }
 }
 
 impl Default for OnlineSearchPolicy {
     fn default() -> Self {
+        let defaults = default_public_stac_sources(
+            "https://earth-search.aws.element84.com/v1/search",
+            "EARTH_SEARCH",
+            &["sentinel-2-l2a".to_string()],
+        );
         Self {
             deployment_allowed: true,
             runtime_enabled: Arc::new(AtomicBool::new(true)),
-            stac_url: Arc::from("https://earth-search.aws.element84.com/v1/search"),
-            vendor_code: Arc::from("EARTH_SEARCH"),
-            default_collections: Arc::from(vec!["sentinel-2-l2a".to_string()]),
+            sources: Arc::new(std::sync::RwLock::new(defaults)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AutoWatchLastRun {
+    pub last_scan_at: Option<chrono::DateTime<Utc>>,
+    pub scanned_files: usize,
+    pub ingested_count: usize,
+    pub deduplicated_count: usize,
+    pub needs_review_count: usize,
+    pub failed_count: usize,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct AutoWatchState {
+    pub watch_dir: Option<PathBuf>,
+    pub interval_secs: u64,
+    pub enabled: Arc<AtomicBool>,
+    pub running_sweep: Arc<AtomicBool>,
+    pub last_run: Arc<RwLock<AutoWatchLastRun>>,
+    sweep_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Default for AutoWatchState {
+    fn default() -> Self {
+        Self {
+            watch_dir: None,
+            interval_secs: 30,
+            enabled: Arc::new(AtomicBool::new(false)),
+            running_sweep: Arc::new(AtomicBool::new(false)),
+            last_run: Arc::new(RwLock::new(AutoWatchLastRun::default())),
+            sweep_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -287,6 +437,7 @@ pub struct AppState {
     pub storage: PosixStorage,
     pub admin_regions: AdminRegionService,
     pub online_policy: OnlineSearchPolicy,
+    pub auto_watch: AutoWatchState,
     pub tiles: CatalogTileService,
     pub mcp_cfg: McpConfig,
     pub public_base_url: String,
@@ -318,6 +469,45 @@ fn main() -> Result<()> {
 }
 
 async fn async_main(cli: Cli) -> Result<()> {
+    if let Some(Commands::ResetPassword { password, username }) = cli.command {
+        let db_url = cli
+            .database_url
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "执行 reset-password 必须配置 DATABASE_URL 环境变量或传入 --database-url"
+                )
+            })?;
+        let r = CatalogRepository::connect(db_url, cli.db_max_connections)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        if !cli.skip_migrate {
+            r.migrate()
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        }
+        let admin_auth = AdminAuthService::init(Some(r), None, cli.secure_cookies)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        let target_user = username.trim();
+        if target_user.is_empty() || target_user == ADMIN_USERNAME {
+            admin_auth
+                .reset_admin_password(&password)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            println!("已重置管理员账户 ({ADMIN_USERNAME}) 密码，所有旧会话已失效。");
+        } else {
+            admin_auth
+                .set_user_password(target_user, &password)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+            println!("已重置用户账户 ({target_user}) 密码，所有旧会话已失效。");
+        }
+        return Ok(());
+    }
+
     let mut storage = PosixStorage::init(&cli.data_dir)
         .await
         .map_err(|e| anyhow::anyhow!(e.to_string()))?;
@@ -360,21 +550,6 @@ async fn async_main(cli: Cli) -> Result<()> {
         );
         None
     };
-
-    if let Some(Commands::ResetPassword { password }) = cli.command {
-        if repo.is_none() {
-            bail!("执行 reset-password 子命令必须配置 DATABASE_URL");
-        }
-        let admin_auth = AdminAuthService::init(repo, None, cli.secure_cookies)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        admin_auth
-            .reset_admin_password(&password)
-            .await
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        println!("已重置管理员账户 ({ADMIN_USERNAME}) 密码，所有旧会话已失效。");
-        return Ok(());
-    }
 
     if let Some(Commands::Scan {
         directory,
@@ -512,12 +687,65 @@ async fn async_main(cli: Cli) -> Result<()> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .collect();
+    let seed_sources = default_public_stac_sources(
+        cli.online_stac_url.trim(),
+        cli.online_stac_vendor.trim(),
+        &default_online_collections,
+    );
+    let initial_sources: Vec<PublicStacSource> = if let Some(ref r) = repo {
+        r.get_system_setting_json("public_stac_sources")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|val| {
+                if let Some(arr) = val.get("sources") {
+                    serde_json::from_value::<Vec<PublicStacSource>>(arr.clone()).ok()
+                } else {
+                    serde_json::from_value::<Vec<PublicStacSource>>(val).ok()
+                }
+            })
+            .unwrap_or(seed_sources)
+    } else {
+        seed_sources
+    };
     let online_policy = OnlineSearchPolicy {
         deployment_allowed: cli.allow_online_search,
         runtime_enabled: Arc::new(AtomicBool::new(initial_runtime_online)),
-        stac_url: Arc::from(cli.online_stac_url.trim().to_string()),
-        vendor_code: Arc::from(cli.online_stac_vendor.trim().to_string()),
-        default_collections: Arc::from(default_online_collections),
+        sources: Arc::new(std::sync::RwLock::new(initial_sources)),
+    };
+
+    let resolved_watch_dir: Option<PathBuf> = cli
+        .watch_dir
+        .clone()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| scan_allowed_roots.first().map(|r| r.join("incoming_watch")));
+    if let Some(ref wd) = resolved_watch_dir
+        && let Err(err) = std::fs::create_dir_all(wd)
+    {
+        tracing::warn!(
+            watch_dir = %wd.display(),
+            error = %err,
+            "自动创建后台盯盘入库目录失败，后续巡检时将重试"
+        );
+    }
+    let initial_auto_watch_enabled = if resolved_watch_dir.is_none() {
+        false
+    } else if let Some(ref r) = repo {
+        r.get_system_setting_bool("auto_watch_ingest_enabled")
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(true)
+    } else {
+        false
+    };
+    let auto_watch = AutoWatchState {
+        watch_dir: resolved_watch_dir,
+        interval_secs: cli.watch_interval_secs.max(5),
+        enabled: Arc::new(AtomicBool::new(initial_auto_watch_enabled)),
+        running_sweep: Arc::new(AtomicBool::new(false)),
+        last_run: Arc::new(RwLock::new(AutoWatchLastRun::default())),
+        sweep_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
     let state = AppState {
@@ -525,6 +753,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         storage,
         admin_regions,
         online_policy,
+        auto_watch,
         tiles: CatalogTileService::new(remote_cache),
         mcp_cfg: McpConfig {
             public_base_url: public_base_url.clone(),
@@ -537,6 +766,32 @@ async fn async_main(cli: Cli) -> Result<()> {
         scan_allowed_roots: Arc::from(scan_allowed_roots),
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
+
+    if state.repo.is_some() && state.auto_watch.watch_dir.is_some() {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            loop {
+                if bg_state.auto_watch.enabled.load(Ordering::Relaxed)
+                    && let Err(err) = run_auto_watch_sweep_once(&bg_state).await
+                {
+                    tracing::warn!(error = %err, "后台自动盯盘入库巡检执行失败");
+                }
+                tokio::time::sleep(Duration::from_secs(bg_state.auto_watch.interval_secs)).await;
+            }
+        });
+    }
+
+    if state.repo.is_some() {
+        let bg_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            loop {
+                recover_orphaned_ingest_jobs(&bg_state).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+    }
 
     tracing::info!(
         addr = %cli.addr,
@@ -575,13 +830,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(ui_index))
         .route("/ui/{*path}", get(ui_asset))
         .route("/health", get(health_handler))
-        // Web 管理控制台管理员会话鉴权 API
+        // Web 管理控制台多用户会话鉴权与账号管理 API
         .route("/api/v1/auth/status", get(api_auth_status))
         .route("/api/v1/auth/login", post(api_auth_login))
         .route("/api/v1/auth/logout", post(api_auth_logout))
         .route(
             "/api/v1/auth/change-password",
             post(api_auth_change_password),
+        )
+        .route("/api/v1/users", get(api_list_users).post(api_create_user))
+        .route("/api/v1/users/directory", get(api_search_user_directory))
+        .route(
+            "/api/v1/users/{username}/password",
+            post(api_admin_reset_user_password),
+        )
+        .route(
+            "/api/v1/users/{username}/disabled",
+            post(api_admin_set_user_disabled),
         )
         // 标准 STAC API v1 端点
         .route("/stac/v1", get(stac_landing))
@@ -594,6 +859,19 @@ pub fn build_router(state: AppState) -> Router {
             get(api_get_online_search_setting).post(api_set_online_search_setting),
         )
         .route(
+            "/api/v1/settings/ldap",
+            get(api_get_ldap_setting).post(api_set_ldap_setting),
+        )
+        .route("/api/v1/settings/ldap/test", post(api_test_ldap_setting))
+        .route(
+            "/api/v1/settings/public-sources",
+            post(api_upsert_public_stac_source),
+        )
+        .route(
+            "/api/v1/settings/public-sources/{id}",
+            delete(api_delete_public_stac_source),
+        )
+        .route(
             "/api/v1/admin/regions/search",
             get(api_search_admin_regions),
         )
@@ -603,6 +881,14 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/constellations", get(list_constellations))
         .route("/api/v1/satellites", get(list_satellites))
+        .route(
+            "/api/v1/satellites/{satellite_id}/orbit",
+            get(api_satellite_orbit),
+        )
+        .route(
+            "/api/v1/satellites/{satellite_id}/tle",
+            post(api_import_satellite_tle),
+        )
         .route("/api/v1/items/search", post(api_search_items))
         .route(
             "/api/v1/items/online-discover",
@@ -639,8 +925,17 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/items/{id}/pull", post(api_pull_remote_item))
         .route("/api/v1/ingest/items", post(api_ingest_scene_metadata))
+        .route("/api/v1/ingest/stats", get(api_get_ingest_stats))
+        .route(
+            "/api/v1/ingest/auto-watch",
+            get(api_get_auto_watch_status).post(api_update_auto_watch),
+        )
         .route("/api/v1/ingest/jobs", get(api_list_ingest_jobs))
         .route("/api/v1/ingest/jobs/{job_id}", get(api_get_ingest_job))
+        .route(
+            "/api/v1/ingest/jobs/{job_id}/resolve-review",
+            post(api_resolve_review_ingest_job),
+        )
         .route(
             "/api/v1/ingest/scan-directory",
             post(api_scan_shared_directory),
@@ -673,8 +968,18 @@ pub fn build_router(state: AppState) -> Router {
             get(api_list_model_datasets).post(api_create_model_dataset),
         )
         .route(
+            "/api/v1/model/datasets/{code_or_id}",
+            get(api_get_model_dataset_detail)
+                .patch(api_update_model_dataset)
+                .delete(api_delete_model_dataset),
+        )
+        .route(
             "/api/v1/model/datasets/{code_or_id}/freeze",
             post(api_freeze_model_dataset),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/unfreeze",
+            post(api_unfreeze_model_dataset),
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/manifest",
@@ -684,33 +989,152 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/model/datasets/{code_or_id}/mosaic-info",
             get(api_get_dataset_mosaic_info),
         )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/earth-overlay.png",
+            get(api_get_dataset_earth_overlay_png),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/collaborators",
+            get(api_list_dataset_collaborators).post(api_upsert_dataset_collaborators),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/collaborators/{username}",
+            delete(api_remove_dataset_collaborator),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/tokens",
+            get(api_list_dataset_tokens).post(api_create_dataset_token),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/tokens/{token_id}",
+            delete(api_revoke_dataset_token),
+        )
+        .route("/api/v1/earth-cache", get(api_earth_resource_cache))
         .merge(mcp_routes)
         .merge(upload_routes)
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
-async fn ui_index() -> Response {
-    serve_embedded_file("index.html")
+async fn ui_index(headers: HeaderMap) -> Response {
+    serve_embedded_file("index.html", &headers)
 }
 
-async fn ui_asset(Path(path): Path<String>) -> Response {
-    serve_embedded_file(&path)
+async fn ui_asset(Path(path): Path<String>, headers: HeaderMap) -> Response {
+    serve_embedded_file(&path, &headers)
 }
 
-fn serve_embedded_file(path: &str) -> Response {
+fn serve_embedded_file(path: &str, req_headers: &HeaderMap) -> Response {
     match EmbeddedWebAssets::get(path) {
         Some(file) => {
-            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            let is_wasm = path.ends_with(".wasm");
+            let etag = format!("\"{}\"", hex_encode(&file.metadata.sha256_hash()[..16]));
+            // 使用 ETag + must-revalidate：未变更时 0 字节 304 秒复用 V8 WASM 编译缓存，版本升级时立即拉取新包绝不错配
+            let cache_control = "public, max-age=0, must-revalidate";
+            if let Some(inm) = req_headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                && inm.split(',').any(|tag| tag.trim() == etag)
+            {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::ETAG, etag),
+                        (header::CACHE_CONTROL, cache_control.to_string()),
+                    ],
+                )
+                    .into_response();
+            }
+
+            let content_type = if is_wasm {
+                "application/wasm".to_string()
+            } else {
+                mime_guess::from_path(path)
+                    .first_or_octet_stream()
+                    .as_ref()
+                    .to_string()
+            };
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, mime.as_ref())],
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::ETAG, etag),
+                    (header::CACHE_CONTROL, cache_control.to_string()),
+                ],
                 file.data.into_owned(),
             )
                 .into_response()
         }
         None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct EarthCacheQuery {
+    u: String,
+}
+
+async fn api_earth_resource_cache(
+    State(state): State<AppState>,
+    Query(q): Query<EarthCacheQuery>,
+    req_headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let etag = format!(
+        "\"{}\"",
+        &hex_encode(&Sha256::digest(q.u.trim().as_bytes()))[..20]
+    );
+    if let Some(inm) = req_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        && inm.split(',').any(|tag| tag.trim() == etag)
+    {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            [
+                (header::ETAG, etag),
+                (
+                    header::CACHE_CONTROL,
+                    "public, max-age=604800, stale-while-revalidate=86400".to_string(),
+                ),
+            ],
+        )
+            .into_response());
+    }
+
+    let (bytes, disk_hit) = state
+        .tiles
+        .get_or_fetch_earth_resource(state.storage.root(), &q.u)
+        .await?;
+
+    let ct = if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(b"\xFF\xD8\xFF") {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"{") || bytes.starts_with(b"[") {
+        "application/json"
+    } else {
+        "application/octet-stream"
+    };
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, ct.to_string()),
+            (header::ETAG, etag),
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=604800, stale-while-revalidate=86400".to_string(),
+            ),
+            (
+                header::HeaderName::from_static("x-earth-cache"),
+                if disk_hit { "HIT" } else { "MISS" }.to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
@@ -731,7 +1155,8 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "online_search_deployment_allowed": state.online_policy.deployment_allowed,
         "online_search_runtime_enabled": state.online_policy.runtime_enabled.load(Ordering::Relaxed),
         "online_search_enabled": state.online_policy.effective_enabled(),
-        "online_search_vendor": state.online_policy.vendor_code.as_ref(),
+        "online_search_active_sources": state.online_policy.active_sources().len(),
+        "online_search_vendor": state.online_policy.active_vendor_summary(),
     }))
 }
 
@@ -753,11 +1178,18 @@ async fn api_auth_status(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let configured = state.admin_auth.is_configured().await?;
-    let user = state.admin_auth.validate_request_cookie(&headers).await?;
+    let principal = state.admin_auth.validate_request_cookie(&headers).await?;
+    let ldap_cfg = state.admin_auth.get_ldap_config().await;
+    let ldap_enabled = ldap_cfg.enabled && !ldap_cfg.url.trim().is_empty();
     Ok(Json(json!({
         "configured": configured,
-        "authenticated": user.is_some(),
-        "username": user,
+        "authenticated": principal.is_some(),
+        "username": principal.as_ref().map(|p| p.username.as_str()),
+        "role": principal.as_ref().map(|p| p.role.as_str()),
+        "display_name": principal.as_ref().and_then(|p| p.display_name.as_deref()),
+        "auth_source": principal.as_ref().map(|p| p.auth_source.as_str()),
+        "ldap_enabled": ldap_enabled,
+        "ldap_server_hint": if ldap_enabled { ldap_cfg.server_host_hint() } else { None },
     })))
 }
 
@@ -767,13 +1199,14 @@ async fn api_auth_login(
 ) -> Result<Response, ApiError> {
     if !state.admin_auth.is_configured().await? {
         return Err(CatalogError::Conflict(
-            "服务尚未配置管理员密码，请设置 CATALOG_ADMIN_PASSWORD 或执行 reset-password 子命令"
+            "服务尚未配置管理员密码或 LDAP 认证，请设置 CATALOG_ADMIN_PASSWORD 或执行 reset-password 子命令"
                 .into(),
         )
         .into());
     }
-    let Some(token) = state.admin_auth.login(&req.username, &req.password).await? else {
-        return Err(CatalogError::Unauthorized("管理员用户名或密码错误".into()).into());
+    let Some((token, principal)) = state.admin_auth.login(&req.username, &req.password).await?
+    else {
+        return Err(CatalogError::Unauthorized("用户名或密码错误，或账号已被停用".into()).into());
     };
     let cookie = state.admin_auth.build_session_set_cookie(&token);
     let cookie_val = HeaderValue::from_str(&cookie)
@@ -783,10 +1216,109 @@ async fn api_auth_login(
         [(header::SET_COOKIE, cookie_val)],
         Json(json!({
             "authenticated": true,
-            "username": ADMIN_USERNAME,
+            "username": principal.username,
+            "role": principal.role,
+            "display_name": principal.display_name,
+            "auth_source": principal.auth_source,
         })),
     )
         .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateLdapSettingRequest {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    base_dn: String,
+    #[serde(default)]
+    search_pattern: String,
+    #[serde(default)]
+    manager_dn: String,
+    #[serde(default)]
+    manager_password: String,
+    #[serde(default)]
+    clear_manager_password: bool,
+    #[serde(default = "default_user_role")]
+    default_role: String,
+    #[serde(default)]
+    skip_tls_verify: bool,
+    #[serde(default)]
+    test_username: Option<String>,
+}
+
+async fn api_get_ldap_setting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let cfg = state.admin_auth.get_ldap_config().await;
+    Ok(Json(LdapAuthPublicView::from(&cfg)))
+}
+
+async fn api_set_ldap_setting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateLdapSettingRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let next = LdapAuthConfig {
+        enabled: req.enabled,
+        url: req.url,
+        base_dn: req.base_dn,
+        search_pattern: if req.search_pattern.trim().is_empty() {
+            DEFAULT_SEARCH_PATTERN.to_string()
+        } else {
+            req.search_pattern
+        },
+        manager_dn: req.manager_dn,
+        manager_password: req.manager_password,
+        default_role: req.default_role,
+        skip_tls_verify: req.skip_tls_verify,
+    };
+    let saved = state
+        .admin_auth
+        .update_ldap_config(next, req.clear_manager_password)
+        .await?;
+    Ok(Json(LdapAuthPublicView::from(&saved)))
+}
+
+async fn api_test_ldap_setting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateLdapSettingRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let existing = state.admin_auth.get_ldap_config().await;
+    let effective_pwd = if req.clear_manager_password {
+        String::new()
+    } else if req.manager_password.is_empty() {
+        existing.manager_password
+    } else {
+        req.manager_password
+    };
+    let probe_cfg = LdapAuthConfig {
+        enabled: true,
+        url: req.url.trim().to_string(),
+        base_dn: req.base_dn.trim().to_string(),
+        search_pattern: if req.search_pattern.trim().is_empty() {
+            DEFAULT_SEARCH_PATTERN.to_string()
+        } else {
+            req.search_pattern.trim().to_string()
+        },
+        manager_dn: req.manager_dn.trim().to_string(),
+        manager_password: effective_pwd,
+        default_role: if req.default_role.trim().is_empty() {
+            "user".to_string()
+        } else {
+            req.default_role.trim().to_ascii_lowercase()
+        },
+        skip_tls_verify: req.skip_tls_verify,
+    };
+    let res = test_ldap_connection(&probe_cfg, req.test_username.as_deref()).await?;
+    Ok(Json(res))
 }
 
 #[derive(Debug, Deserialize)]
@@ -800,20 +1332,19 @@ async fn api_auth_change_password(
     headers: HeaderMap,
     Json(req): Json<AdminChangePasswordRequest>,
 ) -> Result<Response, ApiError> {
-    if state
-        .admin_auth
-        .validate_request_cookie(&headers)
-        .await?
-        .is_none()
-    {
-        return Err(CatalogError::Unauthorized("请先登录管理员会话后再修改密码".into()).into());
-    }
+    let Some(principal) = state.admin_auth.validate_request_cookie(&headers).await? else {
+        return Err(CatalogError::Unauthorized("请先登录账号会话后再修改密码".into()).into());
+    };
     let Some(new_token) = state
         .admin_auth
-        .change_password(&req.current_password, &req.new_password)
+        .change_password(
+            &principal.username,
+            &req.current_password,
+            &req.new_password,
+        )
         .await?
     else {
-        return Err(CatalogError::Unauthorized("当前管理员密码校验不通过".into()).into());
+        return Err(CatalogError::Unauthorized("当前密码校验不通过".into()).into());
     };
     let cookie = state.admin_auth.build_session_set_cookie(&new_token);
     let cookie_val = HeaderValue::from_str(&cookie)
@@ -823,7 +1354,9 @@ async fn api_auth_change_password(
         [(header::SET_COOKIE, cookie_val)],
         Json(json!({
             "authenticated": true,
-            "username": ADMIN_USERNAME,
+            "username": principal.username,
+            "role": principal.role,
+            "display_name": principal.display_name,
             "password_updated": true,
         })),
     )
@@ -844,6 +1377,122 @@ async fn api_auth_logout(
         Json(json!({ "authenticated": false })),
     )
         .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateConsoleUserRequest {
+    username: String,
+    password: String,
+    #[serde(default = "default_user_role")]
+    role: String,
+    display_name: Option<String>,
+}
+
+fn default_user_role() -> String {
+    "user".into()
+}
+
+async fn api_list_users(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let users = repo.list_console_users().await?;
+    Ok(Json(users))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UserDirectoryQuery {
+    q: Option<String>,
+}
+
+async fn api_search_user_directory(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UserDirectoryQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_authenticated_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let users = repo.search_user_directory(q.q.as_deref()).await?;
+    Ok(Json(users))
+}
+
+async fn api_create_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateConsoleUserRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let role = req.role.trim().to_ascii_lowercase();
+    state
+        .admin_auth
+        .create_user(
+            &req.username,
+            &req.password,
+            &role,
+            req.display_name.as_deref(),
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "created": true,
+            "username": req.username.trim(),
+            "role": role,
+            "display_name": req.display_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminResetUserPasswordRequest {
+    new_password: String,
+}
+
+async fn api_admin_reset_user_password(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<AdminResetUserPasswordRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    state
+        .admin_auth
+        .set_user_password(username.trim(), &req.new_password)
+        .await?;
+    Ok(Json(json!({
+        "updated": true,
+        "username": username.trim(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminSetUserDisabledRequest {
+    disabled: bool,
+}
+
+async fn api_admin_set_user_disabled(
+    State(state): State<AppState>,
+    Path(username): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<AdminSetUserDisabledRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let actor = verify_machine_or_admin(&headers, &state).await?;
+    let uname = username.trim();
+    if req.disabled && uname == ADMIN_USERNAME {
+        return Err(CatalogError::InvalidInput("内置 admin 管理员账号不允许停用".into()).into());
+    }
+    if req.disabled && uname == actor.username {
+        return Err(CatalogError::InvalidInput("不能停用当前正在登录的自身账号".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    repo.set_console_user_disabled(uname, req.disabled).await?;
+    Ok(Json(json!({
+        "updated": true,
+        "username": uname,
+        "disabled": req.disabled,
+    })))
 }
 
 // ---------------- STAC API v1 ----------------
@@ -978,6 +1627,218 @@ async fn list_satellites(State(state): State<AppState>) -> Result<impl IntoRespo
     Ok(Json(repo.list_satellites().await?))
 }
 
+// ---------------- 卫星轨道预报（TLE 缓存 + SGP4） ----------------
+
+/// TLE 缓存有效期：超过该时长且允许联网时自动刷新
+const TLE_REFRESH_HOURS: i64 = 6;
+
+fn jd_epoch_to_utc(tle: &catalog_geo::orbit::TwoLineElements) -> chrono::DateTime<Utc> {
+    Utc.timestamp_millis_opt(tle.epoch_unix_ms())
+        .single()
+        .unwrap_or_else(Utc::now)
+}
+
+#[derive(Debug, Deserialize)]
+struct OrbitQuery {
+    before_min: Option<f64>,
+    after_min: Option<f64>,
+    step_sec: Option<f64>,
+}
+
+async fn api_satellite_orbit(
+    State(state): State<AppState>,
+    Path(satellite_id): Path<String>,
+    Query(q): Query<OrbitQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let mut rec = repo
+        .get_satellite_tle(satellite_id.trim())
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到卫星 '{satellite_id}'")))?;
+
+    let network_allowed = state.online_policy.deployment_allowed
+        && state.online_policy.runtime_enabled.load(Ordering::Relaxed);
+    let has_cache = rec.tle_line1.is_some() && rec.tle_line2.is_some();
+    let cache_fresh = rec
+        .tle_fetched_at
+        .is_some_and(|t| Utc::now() - t < chrono::Duration::hours(TLE_REFRESH_HOURS));
+    let mut refresh_error: Option<String> = None;
+
+    if !(has_cache && cache_fresh) && network_allowed {
+        match rec.norad_id {
+            Some(norad) => match catalog_ingest::fetch_tle_online(norad).await {
+                Ok(f) => {
+                    let parsed = catalog_geo::orbit::parse_tle(&f.line1, &f.line2)?;
+                    let epoch = jd_epoch_to_utc(&parsed);
+                    repo.update_satellite_tle(
+                        &rec.satellite_id,
+                        norad,
+                        f.name.as_deref(),
+                        &f.line1,
+                        &f.line2,
+                        epoch,
+                        f.source,
+                    )
+                    .await?;
+                    rec.tle_name = f.name;
+                    rec.tle_line1 = Some(f.line1);
+                    rec.tle_line2 = Some(f.line2);
+                    rec.tle_epoch = Some(epoch);
+                    rec.tle_source = Some(f.source.to_string());
+                    rec.tle_fetched_at = Some(Utc::now());
+                }
+                Err(e) => refresh_error = Some(e.to_string()),
+            },
+            None => refresh_error = Some("该卫星未登记 NORAD 编号".into()),
+        }
+    }
+
+    let (Some(l1), Some(l2)) = (rec.tle_line1.clone(), rec.tle_line2.clone()) else {
+        let reason = if !network_allowed {
+            "当前系统禁止联网且尚未导入该卫星的轨道根数（TLE），请管理员手工导入".to_string()
+        } else {
+            format!(
+                "暂无该卫星的轨道根数（{}），可由管理员手工导入 TLE",
+                refresh_error.unwrap_or_else(|| "未知原因".into())
+            )
+        };
+        return Err(CatalogError::Conflict(reason).into());
+    };
+
+    let tle = catalog_geo::orbit::parse_tle(&l1, &l2)?;
+    let period = tle.period_minutes();
+    let inclination = tle.inclination_deg;
+    let ecc = tle.eccentricity;
+    let mean_motion = tle.mean_motion_rev_day;
+    let epoch_utc = jd_epoch_to_utc(&tle);
+    let prop = catalog_geo::orbit::Sgp4Propagator::new(tle)?;
+
+    let now_ms = Utc::now().timestamp_millis();
+    let before = q.before_min.unwrap_or(period * 0.5).clamp(0.0, 720.0);
+    let after = q.after_min.unwrap_or(period * 1.5).clamp(5.0, 1440.0);
+    let mut step = q.step_sec.unwrap_or(30.0).clamp(10.0, 300.0);
+    let span_sec = (before + after) * 60.0;
+    if span_sec / step > 2000.0 {
+        step = span_sec / 2000.0;
+    }
+    let step_ms = (step * 1000.0) as i64;
+    let start_ms = now_ms - (before * 60_000.0) as i64;
+    let end_ms = now_ms + (after * 60_000.0) as i64;
+
+    let mut samples: Vec<[f64; 4]> = Vec::new();
+    let mut t = start_ms;
+    while t <= end_ms {
+        let p = prop.sub_satellite_point(t)?;
+        samples.push([
+            t as f64,
+            (p.lon_deg * 1e5).round() / 1e5,
+            (p.lat_deg * 1e5).round() / 1e5,
+            (p.alt_km * 100.0).round() / 100.0,
+        ]);
+        t += step_ms;
+    }
+    let now_pt = prop.sub_satellite_point(now_ms)?;
+    let track_pts: Vec<[f64; 2]> = samples.iter().map(|s| [s[1], s[2]]).collect();
+    let ground_track = catalog_geo::orbit::split_track_at_antimeridian(&track_pts);
+
+    // 近地点 / 远地点高度（半长轴由平均运动推算）
+    let n_rad_s = mean_motion * 2.0 * std::f64::consts::PI / 86_400.0;
+    let a_km = (398_600.441_8 / (n_rad_s * n_rad_s)).cbrt();
+    let age_hours = (Utc::now() - epoch_utc).num_minutes() as f64 / 60.0;
+
+    Ok(Json(json!({
+        "satellite_id": rec.satellite_id,
+        "constellation": rec.constellation,
+        "norad_id": rec.norad_id,
+        "sensor_type": rec.sensor_type,
+        "swath_width_km": rec.swath_width_km,
+        "tle": {
+            "name": rec.tle_name,
+            "line1": l1,
+            "line2": l2,
+            "epoch": epoch_utc,
+            "source": rec.tle_source,
+            "fetched_at": rec.tle_fetched_at,
+            "epoch_age_hours": (age_hours * 10.0).round() / 10.0,
+            "stale": refresh_error.is_some(),
+            "refresh_error": refresh_error,
+        },
+        "orbit": {
+            "period_min": (period * 100.0).round() / 100.0,
+            "inclination_deg": inclination,
+            "eccentricity": ecc,
+            "mean_motion_rev_day": mean_motion,
+            "perigee_km": ((a_km * (1.0 - ecc) - 6378.137) * 10.0).round() / 10.0,
+            "apogee_km": ((a_km * (1.0 + ecc) - 6378.137) * 10.0).round() / 10.0,
+        },
+        "now": {
+            "time_ms": now_ms,
+            "lon": now_pt.lon_deg,
+            "lat": now_pt.lat_deg,
+            "alt_km": now_pt.alt_km,
+            "speed_km_s": now_pt.speed_km_s,
+        },
+        "step_sec": step,
+        "samples": samples,
+        "ground_track": { "type": "MultiLineString", "coordinates": ground_track },
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportTleRequest {
+    line1: String,
+    line2: String,
+    name: Option<String>,
+}
+
+/// 管理员手工导入 TLE（适用于纯内网离线部署）
+async fn api_import_satellite_tle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(satellite_id): Path<String>,
+    Json(req): Json<ImportTleRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let rec = repo
+        .get_satellite_tle(satellite_id.trim())
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到卫星 '{satellite_id}'")))?;
+    let l1 = req.line1.trim().to_string();
+    let l2 = req.line2.trim().to_string();
+    let tle = catalog_geo::orbit::parse_tle(&l1, &l2)?;
+    if let Some(existing) = rec.norad_id
+        && existing != tle.norad_id as i32
+    {
+        return Err(CatalogError::InvalidInput(format!(
+            "TLE 卫星编号 {} 与该卫星登记的 NORAD 编号 {existing} 不一致",
+            tle.norad_id
+        ))
+        .into());
+    }
+    catalog_geo::orbit::Sgp4Propagator::new(tle.clone())?;
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(64).collect::<String>());
+    let epoch = jd_epoch_to_utc(&tle);
+    repo.update_satellite_tle(
+        &rec.satellite_id,
+        tle.norad_id as i32,
+        name.as_deref(),
+        &l1,
+        &l2,
+        epoch,
+        "MANUAL",
+    )
+    .await?;
+    Ok(Json(
+        json!({ "satellite_id": rec.satellite_id, "norad_id": tle.norad_id, "tle_epoch": epoch }),
+    ))
+}
+
 async fn api_search_items(
     State(state): State<AppState>,
     Json(filter): Json<CatalogSearchFilter>,
@@ -991,14 +1852,36 @@ struct UpdateOnlineSearchSettingRequest {
     enabled: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct UpsertPublicStacSourceRequest {
+    id: Option<String>,
+    name: String,
+    vendor_code: String,
+    search_url: String,
+    collections: Vec<String>,
+    #[serde(default = "default_true_flag")]
+    enabled: bool,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn build_online_settings_payload(policy: &OnlineSearchPolicy) -> Value {
+    let sources = policy.snapshot_sources();
+    let active_count = sources.iter().filter(|s| s.enabled).count();
+    json!({
+        "deployment_allowed": policy.deployment_allowed,
+        "runtime_enabled": policy.runtime_enabled.load(Ordering::Relaxed),
+        "effective_enabled": policy.effective_enabled(),
+        "active_source_count": active_count,
+        "provider_vendor": policy.active_vendor_summary(),
+        "sources": sources,
+    })
+}
+
 async fn api_get_online_search_setting(State(state): State<AppState>) -> impl IntoResponse {
-    Json(json!({
-        "deployment_allowed": state.online_policy.deployment_allowed,
-        "runtime_enabled": state.online_policy.runtime_enabled.load(Ordering::Relaxed),
-        "effective_enabled": state.online_policy.effective_enabled(),
-        "provider_vendor": state.online_policy.vendor_code.as_ref(),
-        "collections": state.online_policy.default_collections.as_ref(),
-    }))
+    Json(build_online_settings_payload(&state.online_policy))
 }
 
 async fn api_set_online_search_setting(
@@ -1009,7 +1892,7 @@ async fn api_set_online_search_setting(
     verify_machine_or_admin(&headers, &state).await?;
     if !state.online_policy.deployment_allowed && req.enabled {
         return Err(CatalogError::Conflict(
-            "当前实例在部署时已通过 CATALOG_ALLOW_ONLINE_SEARCH=false 锁定为纯内网离线模式，无法开启联网查询".into(),
+            "当前实例在部署时已通过 CATALOG_ALLOW_ONLINE_SEARCH=false 锁定为纯内网离线模式，无法开启在线搜索".into(),
         )
         .into());
     }
@@ -1023,36 +1906,187 @@ async fn api_set_online_search_setting(
         .store(req.enabled, Ordering::Relaxed);
     tracing::info!(
         online_search_enabled = req.enabled,
-        "管理员已更新全局联网查询策略"
+        "管理员已更新全局在线搜索策略"
     );
-    Ok(Json(json!({
-        "deployment_allowed": state.online_policy.deployment_allowed,
-        "runtime_enabled": req.enabled,
-        "effective_enabled": state.online_policy.effective_enabled(),
-    })))
+    Ok(Json(build_online_settings_payload(&state.online_policy)))
 }
 
-fn select_online_stac_collections(
-    policy: &OnlineSearchPolicy,
+async fn api_upsert_public_stac_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertPublicStacSourceRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+
+    let name = req.name.trim().to_string();
+    if name.is_empty() || name.chars().count() > 80 {
+        return Err(
+            CatalogError::InvalidInput("数据源名称不能为空且长度不超过 80 个字符".into()).into(),
+        );
+    }
+    let validated_url = validate_stac_search_url(req.search_url.trim())?;
+    let vendor_code = normalize_public_vendor_code(&req.vendor_code);
+    let mut collections = Vec::new();
+    for raw_c in &req.collections {
+        for part in raw_c.split(',') {
+            let c = part.trim();
+            if c.is_empty() {
+                continue;
+            }
+            if c.len() > 64
+                || !c
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+            {
+                return Err(CatalogError::InvalidInput(format!(
+                    "集合名称 '{c}' 非法（仅允许字母、数字、连字符、下划线与点号）"
+                ))
+                .into());
+            }
+            if !collections.iter().any(|existing: &String| existing == c) {
+                collections.push(c.to_string());
+            }
+        }
+    }
+    if collections.is_empty() || collections.len() > 16 {
+        return Err(CatalogError::InvalidInput(
+            "请至少填写 1 个有效的 STAC 集合名（最多 16 个）".into(),
+        )
+        .into());
+    }
+
+    let source_id = req
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.chars()
+                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                .take(48)
+                .collect::<String>()
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            format!(
+                "src-{}-{}",
+                vendor_code.to_ascii_lowercase(),
+                &Uuid::new_v4().simple().to_string()[..6]
+            )
+        });
+
+    let entry = PublicStacSource {
+        id: source_id.clone(),
+        name,
+        vendor_code,
+        search_url: validated_url.to_string(),
+        collections,
+        enabled: req.enabled,
+    };
+
+    let updated_list = {
+        let mut guard = state
+            .online_policy
+            .sources
+            .write()
+            .map_err(|_| CatalogError::Internal("更新公开数据源读写锁异常".into()))?;
+        if let Some(existing) = guard.iter_mut().find(|s| s.id == source_id) {
+            *existing = entry;
+        } else {
+            if guard.len() >= 16 {
+                return Err(CatalogError::InvalidInput("公开数据源数量上限为 16 个".into()).into());
+            }
+            guard.push(entry);
+        }
+        guard.clone()
+    };
+
+    if let Some(ref repo) = state.repo {
+        repo.set_system_setting_json("public_stac_sources", &json!({ "sources": updated_list }))
+            .await?;
+    }
+
+    Ok(Json(build_online_settings_payload(&state.online_policy)))
+}
+
+async fn api_delete_public_stac_source(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(source_id): Path<String>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let target = source_id.trim();
+    if target.is_empty() {
+        return Err(CatalogError::InvalidInput("数据源 ID 不能为空".into()).into());
+    }
+
+    let updated_list = {
+        let mut guard = state
+            .online_policy
+            .sources
+            .write()
+            .map_err(|_| CatalogError::Internal("更新公开数据源读写锁异常".into()))?;
+        let before = guard.len();
+        guard.retain(|s| s.id != target);
+        if guard.len() == before {
+            return Err(CatalogError::NotFound(format!("未找到公开数据源 '{target}'")).into());
+        }
+        guard.clone()
+    };
+
+    if let Some(ref repo) = state.repo {
+        repo.set_system_setting_json("public_stac_sources", &json!({ "sources": updated_list }))
+            .await?;
+    }
+
+    Ok(Json(build_online_settings_payload(&state.online_policy)))
+}
+
+fn select_source_stac_collections(
+    source: &PublicStacSource,
     filter: &CatalogSearchFilter,
 ) -> Vec<String> {
     if let Some(ref c) = filter.constellation {
         let up = c.trim().to_ascii_uppercase();
-        if up.contains("SENTINEL-2") {
-            return vec!["sentinel-2-l2a".into()];
+        let keyword = if up.contains("SENTINEL-2") {
+            Some(("sentinel-2", "sentinel-2-l2a"))
+        } else if up.contains("LANDSAT") {
+            Some(("landsat", "landsat-c2-l2"))
+        } else if up.contains("SENTINEL-1") {
+            Some(("sentinel-1", "sentinel-1-grd"))
+        } else {
+            None
+        };
+        let Some((kw, fallback)) = keyword else {
+            return Vec::new();
+        };
+        let matched: Vec<String> = source
+            .collections
+            .iter()
+            .filter(|col| col.to_ascii_lowercase().contains(kw))
+            .cloned()
+            .collect();
+        if !matched.is_empty() {
+            return matched;
         }
-        if up.contains("LANDSAT") {
-            return vec!["landsat-c2-l2".into()];
-        }
-        if up.contains("SENTINEL-1") {
-            return vec!["sentinel-1-grd".into()];
-        }
-        return Vec::new();
+        return vec![fallback.to_string()];
     }
     if filter.sensor_type == Some(SensorType::Sar) {
+        let sar_cols: Vec<String> = source
+            .collections
+            .iter()
+            .filter(|col| {
+                let lc = col.to_ascii_lowercase();
+                lc.contains("sentinel-1") || lc.contains("sar")
+            })
+            .cloned()
+            .collect();
+        if !sar_cols.is_empty() {
+            return sar_cols;
+        }
         return vec!["sentinel-1-grd".into()];
     }
-    policy.default_collections.to_vec()
+    source.collections.clone()
 }
 
 async fn api_online_discover_items(
@@ -1060,9 +2094,10 @@ async fn api_online_discover_items(
     Json(filter): Json<CatalogSearchFilter>,
 ) -> Result<impl IntoResponse, ApiError> {
     if !state.online_policy.effective_enabled() {
-        return Err(
-            CatalogError::Conflict("当前系统已全局禁止联网查询外部公开卫星目录".into()).into(),
-        );
+        return Err(CatalogError::Conflict(
+            "当前系统未启用在线搜索或无已启用的公开卫星数据源".into(),
+        )
+        .into());
     }
     let repo = require_repo(&state)?;
 
@@ -1080,7 +2115,7 @@ async fn api_online_discover_items(
         b
     } else {
         return Err(CatalogError::InvalidInput(
-            "按需联网查询必须先指定行政区划或经纬度范围".into(),
+            "按需在线搜索必须先指定行政区划或经纬度范围".into(),
         )
         .into());
     };
@@ -1089,18 +2124,9 @@ async fn api_online_discover_items(
     let lat_span = (query_bbox[3] - query_bbox[1]).abs();
     if lon_span > 25.0 || lat_span > 25.0 {
         return Err(CatalogError::InvalidInput(
-            "单次联网自动检索跨度过大（经纬度跨度须 ≤ 25°），请缩小至省/市/区县级范围".into(),
+            "单次在线搜索跨度过大（经纬度跨度须 ≤ 25°），请缩小至省/市/区县级范围".into(),
         )
         .into());
-    }
-
-    let collections = select_online_stac_collections(&state.online_policy, &filter);
-    if collections.is_empty() {
-        return Ok(Json(json!({
-            "synced_count": 0,
-            "fetched_count": 0,
-            "hits": Vec::<catalog_core::CatalogSearchHit>::new(),
-        })));
     }
 
     let datetime = match (filter.start_datetime, filter.end_datetime) {
@@ -1110,25 +2136,62 @@ async fn api_online_discover_items(
         (None, None) => None,
     };
 
-    let stac_req = StacSyncRequest {
-        search_url: state.online_policy.stac_url.to_string(),
-        vendor_code: state.online_policy.vendor_code.to_string(),
-        collections,
-        bbox: Some(query_bbox),
-        datetime,
-        limit: filter.clamped_limit().clamp(12, 35),
-        default_constellation: None,
-        default_satellite_id: None,
-        max_cloud_cover: filter.max_cloud_cover,
-    };
+    let active_sources = state.online_policy.active_sources();
+    let per_source_limit = filter.clamped_limit().clamp(12, 35);
+    let mut total_synced = 0usize;
+    let mut total_fetched = 0usize;
+    let mut any_attempted = false;
+    let mut any_succeeded = false;
+    let mut last_err: Option<CatalogError> = None;
 
-    let report = sync_external_stac_search(repo, &stac_req).await?;
+    for src in active_sources.iter().take(4) {
+        let collections = select_source_stac_collections(src, &filter);
+        if collections.is_empty() {
+            continue;
+        }
+        any_attempted = true;
+        let stac_req = StacSyncRequest {
+            search_url: src.search_url.clone(),
+            vendor_code: src.vendor_code.clone(),
+            collections,
+            bbox: Some(query_bbox),
+            datetime: datetime.clone(),
+            limit: per_source_limit,
+            default_constellation: None,
+            default_satellite_id: None,
+            max_cloud_cover: filter.max_cloud_cover,
+        };
+        match sync_external_stac_search(repo, &stac_req).await {
+            Ok(report) => {
+                any_succeeded = true;
+                total_synced += report.synced_count;
+                total_fetched += report.fetched_features;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    source_id = %src.id,
+                    vendor = %src.vendor_code,
+                    error = %err,
+                    "公开 STAC 数据源在线检索失败"
+                );
+                last_err = Some(err);
+            }
+        }
+    }
+
+    if any_attempted
+        && !any_succeeded
+        && let Some(err) = last_err
+    {
+        return Err(err.into());
+    }
+
     let hits = repo.search_items(&filter).await?;
 
     Ok(Json(json!({
-        "synced_count": report.synced_count,
-        "fetched_count": report.fetched_features,
-        "vendor_code": state.online_policy.vendor_code.as_ref(),
+        "synced_count": total_synced,
+        "fetched_count": total_fetched,
+        "vendor_code": state.online_policy.active_vendor_summary(),
         "hits": hits,
     })))
 }
@@ -1477,6 +2540,7 @@ async fn create_upload_session(
             status: IngestJobStatus::Uploading,
             target_item_id: None,
             error_message: None,
+            review_context: json!({}),
             lease_expires_at: Utc.timestamp_opt(expires_at, 0).single(),
             created_at: now,
             updated_at: now,
@@ -1616,6 +2680,10 @@ async fn complete_upload_session(
         repo.update_ingest_job_status(job_id, IngestJobStatus::Verifying, None, None)
             .await?;
 
+        // 在本地暂存文件移交归档前，先做非破坏性 GDAL 空间信息预检（< 1ms），在 finalize_staging 完成 SHA-256 校验与原始文件持久化后决定自动入库或转人工审核
+        let staging_probe_res =
+            probe_raster_review_requirement(state.storage.staging_path(job_id)).await;
+
         let date_prefix = Utc::now().format("%Y/%m");
         let target_rel = format!("raw/{date_prefix}/{job_id}_{}", job.file_name);
         let (raw_href, raw_size, raw_sha256) = match state
@@ -1632,6 +2700,44 @@ async fn complete_upload_session(
                 return Err(err.into());
             }
         };
+
+        match staging_probe_res {
+            Ok(Some(review_req)) => {
+                let review_ctx = json!({
+                    "raw_href": raw_href,
+                    "raw_size_bytes": raw_size,
+                    "raw_sha256": raw_sha256,
+                    "missing_fields": review_req.missing_fields,
+                    "detected_width": review_req.detected_width,
+                    "detected_height": review_req.detected_height,
+                    "detected_bands": review_req.detected_bands,
+                    "detected_crs": review_req.detected_crs,
+                    "detected_geotransform": review_req.detected_geotransform,
+                    "suggested_satellite_id": opts.satellite_id,
+                    "suggested_constellation": opts.constellation,
+                });
+                repo.mark_ingest_job_needs_review(job_id, &review_req.reason, &review_ctx)
+                    .await?;
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "jobId": job_id,
+                        "status": "NEEDS_REVIEW",
+                        "reason": review_req.reason,
+                        "reviewContext": review_ctx,
+                    })),
+                )
+                    .into_response());
+            }
+            Ok(None) => {}
+            Err(corrupt_err) => {
+                let msg = corrupt_err.to_string();
+                let _ = repo
+                    .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                    .await;
+                return Err(corrupt_err.into());
+            }
+        }
 
         repo.update_ingest_job_status(job_id, IngestJobStatus::Normalizing, None, None)
             .await?;
@@ -1729,6 +2835,8 @@ async fn complete_upload_session(
 struct RasterTileStyleQuery {
     bands: Option<String>,
     stretch: Option<String>,
+    access_token: Option<String>,
+    token: Option<String>,
 }
 
 async fn tile_raster_xyz(
@@ -1778,6 +2886,7 @@ async fn tile_raster_xyz(
 async fn tile_dataset_mosaic_xyz(
     State(state): State<AppState>,
     Path((code_or_id, z, x, y_ext)): Path<(String, u32, u32, String)>,
+    headers: HeaderMap,
     Query(style): Query<RasterTileStyleQuery>,
 ) -> Result<Response, ApiError> {
     let (y_str, ext) = y_ext.rsplit_once('.').ok_or_else(|| {
@@ -1790,6 +2899,13 @@ async fn tile_dataset_mosaic_xyz(
     let spec = RasterStyleSpec::parse(style.bands.as_deref(), style.stretch.as_deref())?;
 
     let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = style.access_token.as_deref().or(style.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
     let (cache_prefix, hrefs) = repo
         .resolve_dataset_mosaic_tile_sources(&code_or_id, z, x, y)
         .await?;
@@ -1874,6 +2990,166 @@ async fn model_extract_patch(
 #[derive(Debug, Deserialize, Default)]
 struct JobsListQuery {
     limit: Option<u32>,
+    status: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct IngestStatsQuery {
+    days: Option<u32>,
+}
+
+async fn build_auto_watch_status_json(state: &AppState, is_privileged: bool) -> Value {
+    let last_run = state.auto_watch.last_run.read().await.clone();
+    let watch_dir_display = state.auto_watch.watch_dir.as_ref().map(|p| {
+        if is_privileged {
+            p.to_string_lossy().into_owned()
+        } else {
+            p.file_name()
+                .map(|n| format!(".../{}", n.to_string_lossy()))
+                .unwrap_or_else(|| "incoming_watch".into())
+        }
+    });
+    json!({
+        "configured": state.auto_watch.watch_dir.is_some() && state.repo.is_some(),
+        "enabled": state.auto_watch.enabled.load(Ordering::Relaxed),
+        "running_sweep": state.auto_watch.running_sweep.load(Ordering::Relaxed),
+        "interval_secs": state.auto_watch.interval_secs,
+        "watch_dir": watch_dir_display,
+        "last_run": last_run,
+    })
+}
+
+async fn run_auto_watch_sweep_once(state: &AppState) -> Result<DirectoryScanReport, CatalogError> {
+    let repo = require_repo(state)?;
+    let watch_dir = state.auto_watch.watch_dir.as_ref().ok_or_else(|| {
+        CatalogError::InvalidInput(
+            "服务端未配置后台盯盘目录（请设置 CATALOG_WATCH_DIR 或 CATALOG_SCAN_ALLOWED_ROOTS）"
+                .into(),
+        )
+    })?;
+    tokio::fs::create_dir_all(watch_dir)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("创建后台盯盘目录失败: {e}")))?;
+
+    let _guard = state.auto_watch.sweep_lock.lock().await;
+    state
+        .auto_watch
+        .running_sweep
+        .store(true, Ordering::Relaxed);
+    let res = scan_shared_directory_and_ingest_with_kind(
+        repo,
+        &state.storage,
+        watch_dir,
+        None,
+        LocalRasterIngestOptions::default(),
+        200,
+        "AUTO_WATCH_DIR",
+    )
+    .await;
+    state
+        .auto_watch
+        .running_sweep
+        .store(false, Ordering::Relaxed);
+
+    let now = Utc::now();
+    match res {
+        Ok(report) => {
+            *state.auto_watch.last_run.write().await = AutoWatchLastRun {
+                last_scan_at: Some(now),
+                scanned_files: report.scanned_files,
+                ingested_count: report.ingested_count,
+                deduplicated_count: report.deduplicated_count,
+                needs_review_count: report.needs_review_count,
+                failed_count: report.failed_count,
+                last_error: None,
+            };
+            if report.ingested_count > 0 || report.needs_review_count > 0 || report.failed_count > 0
+            {
+                tracing::info!(
+                    watch_dir = %watch_dir.display(),
+                    ingested = report.ingested_count,
+                    needs_review = report.needs_review_count,
+                    failed = report.failed_count,
+                    "自动盯盘巡检处理完成"
+                );
+            }
+            Ok(report)
+        }
+        Err(err) => {
+            state.auto_watch.last_run.write().await.last_scan_at = Some(now);
+            state.auto_watch.last_run.write().await.last_error = Some(err.to_string());
+            Err(err)
+        }
+    }
+}
+
+async fn api_get_ingest_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<IngestStatsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let days = q.days.unwrap_or(14).clamp(3, 60);
+    let stats = if let Some(ref repo) = state.repo {
+        repo.get_ingest_stats(days).await?
+    } else {
+        IngestStatsResponse {
+            days,
+            timezone: "Asia/Shanghai".into(),
+            summary: IngestJobQueueSummary::default(),
+            daily: Vec::new(),
+        }
+    };
+    let is_priv = verify_machine_or_admin(&headers, &state).await.is_ok();
+    let auto_watch = build_auto_watch_status_json(&state, is_priv).await;
+    Ok(Json(json!({
+        "summary": stats.summary,
+        "daily": stats.daily,
+        "auto_watch": auto_watch,
+    })))
+}
+
+async fn api_get_auto_watch_status(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let is_priv = verify_machine_or_admin(&headers, &state).await.is_ok();
+    Ok(Json(build_auto_watch_status_json(&state, is_priv).await))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct UpdateAutoWatchRequest {
+    enabled: Option<bool>,
+    #[serde(default)]
+    run_now: bool,
+}
+
+async fn api_update_auto_watch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateAutoWatchRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    if let Some(en) = req.enabled {
+        if en && state.auto_watch.watch_dir.is_none() {
+            return Err(
+                CatalogError::InvalidInput("未配置后台盯盘目录，无法开启自动盯盘".into()).into(),
+            );
+        }
+        state.auto_watch.enabled.store(en, Ordering::Relaxed);
+        repo.set_system_setting_bool("auto_watch_ingest_enabled", en)
+            .await?;
+    }
+    let report = if req.run_now {
+        Some(run_auto_watch_sweep_once(&state).await?)
+    } else {
+        None
+    };
+    let status = build_auto_watch_status_json(&state, true).await;
+    Ok(Json(json!({
+        "auto_watch": status,
+        "scan_report": report,
+    })))
 }
 
 async fn api_list_ingest_jobs(
@@ -1883,7 +3159,9 @@ async fn api_list_ingest_jobs(
 ) -> Result<impl IntoResponse, ApiError> {
     verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
-    let jobs = repo.list_recent_ingest_jobs(q.limit.unwrap_or(50)).await?;
+    let jobs = repo
+        .list_recent_ingest_jobs_filtered(q.limit.unwrap_or(60), q.status.as_deref())
+        .await?;
     Ok(Json(jobs))
 }
 
@@ -1899,6 +3177,73 @@ async fn api_get_ingest_job(
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
     Ok(Json(job))
+}
+
+#[derive(Debug, Deserialize)]
+struct ResolveReviewJobRequest {
+    /// `"approve"`（人工补全并转码入库）或 `"reject"`（驳回该异常任务）
+    action: String,
+    #[serde(default)]
+    reject_reason: Option<String>,
+    #[serde(flatten)]
+    approve: ManualReviewApproveRequest,
+}
+
+async fn api_resolve_review_ingest_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<ResolveReviewJobRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let action = req.action.trim().to_ascii_lowercase();
+    if action == "reject" {
+        let job = repo
+            .get_ingest_job(job_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
+        if job.status != IngestJobStatus::NeedsReview {
+            return Err(CatalogError::Conflict(format!(
+                "任务当前状态为 {}，仅待人工审核任务可驳回",
+                job.status.as_db_str()
+            ))
+            .into());
+        }
+        let reason = req
+            .reject_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("管理员人工审核驳回");
+        repo.update_ingest_job_status(job_id, IngestJobStatus::Rejected, None, Some(reason))
+            .await?;
+        return Ok(Json(json!({
+            "jobId": job_id,
+            "status": "REJECTED",
+            "reason": reason,
+        })));
+    }
+    if action != "approve" {
+        return Err(
+            CatalogError::InvalidInput("action 仅支持 'approve' 或 'reject'".into()).into(),
+        );
+    }
+
+    let bundle = resolve_review_job_and_ingest(repo, &state.storage, job_id, req.approve).await?;
+    let base = state.public_base_url.trim_end_matches('/');
+    let final_item_id = bundle.item.id;
+    Ok(Json(json!({
+        "jobId": job_id,
+        "status": "COMPLETED",
+        "itemId": final_item_id,
+        "stacId": bundle.item.stac_id,
+        "areaKm2": bundle.item.area_km2,
+        "gsdMeters": bundle.item.gsd,
+        "bbox": bundle.item.bbox,
+        "quicklookUrl": format!("{base}/api/v1/items/{final_item_id}/quicklook.webp"),
+        "rasterTileUrlTemplate": format!("{base}/tiles/raster/{final_item_id}/{{z}}/{{x}}/{{y}}.webp")
+    })))
 }
 
 async fn api_pull_remote_item(
@@ -1937,6 +3282,60 @@ async fn api_pull_remote_item(
     .await?;
 
     Ok((StatusCode::ACCEPTED, Json(job)))
+}
+
+/// 远程拉取任务心跳超时阈值：心跳每 20 秒一次，超过 90 秒无心跳视为所属进程已退出
+const REMOTE_PULL_STALE_SECS: i64 = 90;
+/// 其他服务端处理任务（无心跳）超过 30 分钟无进展视为已中断
+const PROCESSING_STALE_SECS: i64 = 30 * 60;
+
+/// 恢复服务重启/崩溃后遗留的“进行中”任务：远程拉取按原参数自动重新拉取，
+/// 其他服务端处理任务标记失败（自动盯盘目录中的源文件会在下次巡检时重新入库）。
+async fn recover_orphaned_ingest_jobs(state: &AppState) {
+    let Some(repo) = state.repo.clone() else {
+        return;
+    };
+    let allow_loopback = std::env::var("CATALOG_ALLOW_LOOPBACK_REMOTE_PULL")
+        .ok()
+        .as_deref()
+        == Some("1");
+    match repo
+        .claim_stale_remote_pull_jobs(REMOTE_PULL_STALE_SECS, 8)
+        .await
+    {
+        Ok(jobs) => {
+            for job in jobs {
+                let job_id = job.job_id;
+                let name = job.file_name.clone();
+                match catalog_ingest::resume_remote_pull_job(
+                    repo.clone(),
+                    state.storage.clone(),
+                    job,
+                    allow_loopback,
+                )
+                .await
+                {
+                    Ok(outcome) => tracing::info!(
+                        %job_id,
+                        file_name = %name,
+                        ?outcome,
+                        "已处理服务重启后中断的远程拉取任务"
+                    ),
+                    Err(err) => tracing::warn!(
+                        %job_id,
+                        error = %err,
+                        "恢复中断的远程拉取任务失败"
+                    ),
+                }
+            }
+        }
+        Err(err) => tracing::warn!(error = %err, "查询中断的远程拉取任务失败"),
+    }
+    match repo.fail_stale_processing_jobs(PROCESSING_STALE_SECS).await {
+        Ok(n) if n > 0 => tracing::info!(count = n, "已将长时间无进展的中断入库任务标记为失败"),
+        Ok(_) => {}
+        Err(err) => tracing::warn!(error = %err, "清理中断的入库任务失败"),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2195,41 +3594,608 @@ async fn api_presign_item_asset(
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct ListDatasetsQuery {
+    /// `mine` = 仅本人创建；`appendable` = 本人创建 + 开放共享数据集（供“加入已有数据集”搜索，管理员亦不混入他人私有集）；默认：管理员看全库，普通用户看本人 + 开放共享
+    scope: Option<String>,
+    /// 可选关键字，匹配名称、编码、用途、创建人或备注
+    q: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DatasetAccessTokenQuery {
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct DatasetAccessGrant {
+    actor_username: String,
+    /// `"owner"` | `"write"` | `"read"` | `"public_append"`
+    effective_permission: &'static str,
+    can_manage_security: bool,
+}
+
+fn extract_dataset_access_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
+    for hdr_name in ["x-dataset-token", "x-access-token"] {
+        if let Some(val) = headers
+            .get(hdr_name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_hdr.strip_prefix("Bearer ").map(str::trim)
+        && bearer.starts_with("clds_")
+    {
+        return Some(bearer.to_string());
+    }
+    query_token
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+async fn authorize_dataset_access(
+    state: &AppState,
+    repo: &CatalogRepository,
+    ds: &ModelDataset,
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    need_write: bool,
+) -> Result<DatasetAccessGrant, CatalogError> {
+    if let Some(raw_token) = extract_dataset_access_token(headers, query_token) {
+        let token_hash = hex_encode(&Sha256::digest(raw_token.as_bytes()));
+        let Some((_token_id, token_name, perm)) = repo
+            .verify_and_touch_dataset_access_token(ds.dataset_id, &token_hash)
+            .await?
+        else {
+            return Err(CatalogError::Unauthorized(
+                "数据集 AccessToken 无效、不属于该数据集或已过期".into(),
+            ));
+        };
+        if need_write && perm != "write" {
+            return Err(CatalogError::Forbidden(
+                "该数据集 AccessToken 仅为可读权限 (read)，无权执行写入或锁定修改".into(),
+            ));
+        }
+        return Ok(DatasetAccessGrant {
+            actor_username: format!("token:{token_name}"),
+            effective_permission: if perm == "write" { "write" } else { "read" },
+            can_manage_security: false,
+        });
+    }
+
+    if let Some(principal) = try_resolve_request_principal(headers, state).await? {
+        if principal.is_admin() || ds.created_by.as_deref() == Some(principal.username.as_str()) {
+            return Ok(DatasetAccessGrant {
+                actor_username: principal.username,
+                effective_permission: "owner",
+                can_manage_security: true,
+            });
+        }
+        if let Some(collab_perm) = repo
+            .get_dataset_collaborator_permission(ds.dataset_id, &principal.username)
+            .await?
+        {
+            if collab_perm == "write" {
+                return Ok(DatasetAccessGrant {
+                    actor_username: principal.username,
+                    effective_permission: "write",
+                    can_manage_security: false,
+                });
+            }
+            if !need_write {
+                return Ok(DatasetAccessGrant {
+                    actor_username: principal.username,
+                    effective_permission: "read",
+                    can_manage_security: false,
+                });
+            }
+            if !ds.is_public {
+                return Err(CatalogError::Forbidden(
+                    "您在该数据集中为只读协作者（可读），无权修改数据集内容".into(),
+                ));
+            }
+        }
+        if ds.is_public {
+            return Ok(DatasetAccessGrant {
+                actor_username: principal.username,
+                effective_permission: if need_write { "public_append" } else { "read" },
+                can_manage_security: false,
+            });
+        }
+        return Err(CatalogError::Forbidden(
+            "无权查看或编辑其他用户的私有数据集".into(),
+        ));
+    }
+
+    if !need_write && ds.is_public {
+        return Ok(DatasetAccessGrant {
+            actor_username: "anonymous".into(),
+            effective_permission: "read",
+            can_manage_security: false,
+        });
+    }
+
+    Err(CatalogError::Unauthorized(
+        "私有数据集需登录授权账号或携带有效的 AccessToken 访问".into(),
+    ))
+}
+
 async fn api_list_model_datasets(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListDatasetsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
-    Ok(Json(repo.list_model_datasets().await?))
+    let Some(principal) = try_resolve_request_principal(&headers, &state).await? else {
+        // 未登录访客不返回用户数据集列表
+        return Ok(Json(Vec::<ModelDataset>::new()));
+    };
+    let scope_mode = match q.scope.as_deref() {
+        Some("mine") => "mine",
+        Some("appendable") => "appendable",
+        _ => {
+            if principal.is_admin() {
+                "all"
+            } else {
+                "visible"
+            }
+        }
+    };
+    Ok(Json(
+        repo.list_model_datasets_filtered(
+            Some(principal.username.as_str()),
+            scope_mode,
+            q.q.as_deref(),
+        )
+        .await?,
+    ))
 }
 
 async fn api_create_model_dataset(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(req): Json<CreateModelDatasetRequest>,
+    Json(mut req): Json<CreateModelDatasetRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    let principal = verify_authenticated_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
-    let ds = repo.create_model_dataset(&req).await?;
+    if req.aoi_geojson.is_none()
+        && let Some(rid) = req.region_id
+    {
+        let b = state
+            .admin_regions
+            .get_boundary(rid, req.region_revision.as_deref())
+            .await?;
+        if req.region_code.is_none() {
+            req.region_code = b.adcode.or_else(|| Some(rid.to_string()));
+        }
+        if req.region_name.is_none() {
+            req.region_name = Some(b.display_name);
+        }
+        req.aoi_geojson = Some(b.geometry);
+    }
+    let ds = repo.create_model_dataset(&req, &principal.username).await?;
     Ok((StatusCode::CREATED, Json(ds)))
+}
+
+async fn api_get_model_dataset_detail(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let (mut ds, local_cog_bbox, full_bbox, scenes) =
+        repo.list_dataset_mosaic_scenes(&code_or_id).await?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+    ds.my_permission = Some(grant.effective_permission.to_string());
+    Ok(Json(json!({
+        "dataset": ds,
+        "bbox": local_cog_bbox.or(full_bbox),
+        "scenes": scenes,
+        "myPermission": grant.effective_permission,
+        "canManageSecurity": grant.can_manage_security,
+    })))
+}
+
+async fn api_update_model_dataset(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(mut req): Json<UpdateModelDatasetRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let existing = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
+
+    if !grant.can_manage_security {
+        if grant.effective_permission == "write" {
+            if let Some(req_pub) = req.is_public
+                && req_pub != existing.is_public
+            {
+                return Err(CatalogError::Forbidden(
+                    "仅数据集创建人或管理员可修改开放共享范围".into(),
+                )
+                .into());
+            }
+        } else {
+            let has_restricted_edit = req.name.is_some()
+                || req.task_type.is_some()
+                || req.description.is_some()
+                || req.patch_spec.is_some()
+                || req.is_public.is_some()
+                || req.region_code.is_some()
+                || req.region_name.is_some()
+                || req.region_id.is_some()
+                || req.aoi_geojson.is_some()
+                || req.clear_region
+                || !req.remove_item_ids.is_empty()
+                || req.is_frozen == Some(true);
+            if has_restricted_edit {
+                return Err(CatalogError::Forbidden(
+                    "开放共享数据集仅允许非协作用户追加新影像，修改参数、移除影像或锁定版本需创建人或可写协作者操作"
+                        .into(),
+                )
+                .into());
+            }
+            if existing.is_frozen {
+                return Err(CatalogError::Conflict(
+                    "该开放共享数据集已锁定版本，需切换为草稿后方可加入新影像".into(),
+                )
+                .into());
+            }
+        }
+    }
+    if !req.clear_region
+        && req.aoi_geojson.is_none()
+        && let Some(rid) = req.region_id
+    {
+        let b = state
+            .admin_regions
+            .get_boundary(rid, req.region_revision.as_deref())
+            .await?;
+        if req.region_code.is_none() {
+            req.region_code = b.adcode.or_else(|| Some(rid.to_string()));
+        }
+        if req.region_name.is_none() {
+            req.region_name = Some(b.display_name);
+        }
+        req.aoi_geojson = Some(b.geometry);
+    }
+    let mut updated = repo
+        .update_model_dataset(&code_or_id, &req, &grant.actor_username)
+        .await?;
+    updated.my_permission = Some(grant.effective_permission.to_string());
+    Ok(Json(updated))
 }
 
 async fn api_freeze_model_dataset(
     State(state): State<AppState>,
     Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
-    let ds = repo.freeze_model_dataset(&code_or_id).await?;
+    let existing = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
+    if grant.effective_permission != "owner" && grant.effective_permission != "write" {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员、可写协作者或可写 AccessToken 可锁定该数据集".into(),
+        )
+        .into());
+    }
+    let mut ds = repo
+        .freeze_model_dataset(&code_or_id, Some(&grant.actor_username))
+        .await?;
+    ds.my_permission = Some(grant.effective_permission.to_string());
     Ok(Json(ds))
+}
+
+async fn api_unfreeze_model_dataset(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let existing = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
+    if grant.effective_permission != "owner" && grant.effective_permission != "write" {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员、可写协作者或可写 AccessToken 可解锁该数据集".into(),
+        )
+        .into());
+    }
+    let mut ds = repo.unfreeze_model_dataset(&code_or_id).await?;
+    ds.my_permission = Some(grant.effective_permission.to_string());
+    Ok(Json(ds))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeleteDatasetInput {
+    confirm_code: Option<String>,
+}
+
+async fn api_delete_model_dataset(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DeleteDatasetInput>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    if !principal.is_admin() && ds.created_by.as_deref() != Some(principal.username.as_str()) {
+        return Err(CatalogError::Forbidden("仅数据集创建人或管理员可删除该数据集".into()).into());
+    }
+
+    let body_confirm = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        serde_json::from_slice::<DeleteDatasetInput>(&body)
+            .map_err(|e| CatalogError::InvalidInput(format!("解析删除确认参数失败: {e}")))?
+            .confirm_code
+    };
+    let confirm_code = body_confirm.or(q.confirm_code);
+
+    if ds.is_frozen {
+        let provided = confirm_code.as_deref().map(str::trim).unwrap_or("");
+        if provided != ds.code {
+            return Err(CatalogError::InvalidInput(format!(
+                "数据集 {} 已锁定版本，删除前须输入完整数据集编码进行二次确认",
+                ds.code
+            ))
+            .into());
+        }
+    }
+
+    repo.delete_model_dataset(ds.dataset_id).await?;
+    Ok(Json(json!({
+        "deleted": true,
+        "datasetId": ds.dataset_id,
+        "code": ds.code,
+        "wasFrozen": ds.is_frozen,
+    })))
+}
+
+async fn api_list_dataset_collaborators(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let grant = authorize_dataset_access(&state, repo, &ds, &headers, None, false).await?;
+    let collaborators = repo.list_dataset_collaborators(ds.dataset_id).await?;
+    Ok(Json(json!({
+        "owner": ds.created_by.as_deref().unwrap_or(ADMIN_USERNAME),
+        "canManage": grant.can_manage_security,
+        "collaborators": collaborators,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertDatasetCollaboratorsRequest {
+    #[serde(default)]
+    usernames: Vec<String>,
+    #[serde(default)]
+    username: Option<String>,
+    permission: String,
+}
+
+async fn api_upsert_dataset_collaborators(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertDatasetCollaboratorsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    if !principal.is_admin() && ds.created_by.as_deref() != Some(principal.username.as_str()) {
+        return Err(CatalogError::Forbidden("仅数据集创建人或管理员可管理协作者".into()).into());
+    }
+    let mut targets = req.usernames;
+    if let Some(single) = req.username {
+        targets.push(single);
+    }
+    if targets.iter().all(|u| u.trim().is_empty()) {
+        return Err(CatalogError::InvalidInput("请至少选择一位协作者用户".into()).into());
+    }
+    let perm = req.permission.trim().to_ascii_lowercase();
+    let collaborators = repo
+        .upsert_dataset_collaborators(
+            ds.dataset_id,
+            ds.created_by.as_deref(),
+            &targets,
+            &perm,
+            &principal.username,
+        )
+        .await?;
+    Ok(Json(json!({
+        "owner": ds.created_by.as_deref().unwrap_or(ADMIN_USERNAME),
+        "canManage": true,
+        "collaborators": collaborators,
+    })))
+}
+
+async fn api_remove_dataset_collaborator(
+    State(state): State<AppState>,
+    Path((code_or_id, username)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    if !principal.is_admin() && ds.created_by.as_deref() != Some(principal.username.as_str()) {
+        return Err(CatalogError::Forbidden("仅数据集创建人或管理员可移除协作者".into()).into());
+    }
+    repo.remove_dataset_collaborator(ds.dataset_id, &username)
+        .await?;
+    Ok(Json(json!({ "removed": true, "username": username })))
+}
+
+async fn api_list_dataset_tokens(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    if !principal.is_admin() && ds.created_by.as_deref() != Some(principal.username.as_str()) {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人或管理员可查看与管理 AccessToken".into(),
+        )
+        .into());
+    }
+    let tokens = repo.list_dataset_access_tokens(ds.dataset_id).await?;
+    Ok(Json(json!({ "tokens": tokens })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDatasetTokenRequest {
+    name: String,
+    permission: String,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+async fn api_create_dataset_token(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDatasetTokenRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    if !principal.is_admin() && ds.created_by.as_deref() != Some(principal.username.as_str()) {
+        return Err(
+            CatalogError::Forbidden("仅数据集创建人或管理员可签发 AccessToken".into()).into(),
+        );
+    }
+    let perm = req.permission.trim().to_ascii_lowercase();
+    let expires_at = match req.expires_in_days {
+        Some(days) if days > 0 => {
+            if days > 3650 {
+                return Err(CatalogError::InvalidInput(
+                    "AccessToken 有效期最长不超过 3650 天".into(),
+                )
+                .into());
+            }
+            Some(Utc::now() + chrono::Duration::days(days))
+        }
+        _ => None,
+    };
+    let u1 = Uuid::new_v4().simple().to_string();
+    let u2 = Uuid::new_v4().simple().to_string();
+    let raw_token = format!("clds_{u1}{}", &u2[..12]);
+    let token_prefix = format!(
+        "{}...{}",
+        &raw_token[..12],
+        &raw_token[raw_token.len() - 4..]
+    );
+    let token_hash = hex_encode(&Sha256::digest(raw_token.as_bytes()));
+
+    let view = repo
+        .create_dataset_access_token(
+            ds.dataset_id,
+            &req.name,
+            &token_prefix,
+            &token_hash,
+            &perm,
+            expires_at,
+            &principal.username,
+        )
+        .await?;
+    let base = state.public_base_url.trim_end_matches('/');
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "token": view,
+            "plainToken": raw_token,
+            "manifestUrl": format!("{base}/api/v1/model/datasets/{}/manifest?access_token={raw_token}", ds.code),
+            "mosaicTileUrlTemplate": format!("{base}/tiles/dataset/{}/{{z}}/{{x}}/{{y}}.webp?access_token={raw_token}", ds.code),
+        })),
+    ))
+}
+
+async fn api_revoke_dataset_token(
+    State(state): State<AppState>,
+    Path((code_or_id, token_id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    if !principal.is_admin() && ds.created_by.as_deref() != Some(principal.username.as_str()) {
+        return Err(
+            CatalogError::Forbidden("仅数据集创建人或管理员可吊销 AccessToken".into()).into(),
+        );
+    }
+    repo.revoke_dataset_access_token(ds.dataset_id, token_id)
+        .await?;
+    Ok(Json(json!({ "revoked": true, "tokenId": token_id })))
 }
 
 async fn api_get_model_dataset_manifest(
     State(state): State<AppState>,
     Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
     let manifest = repo.get_model_dataset_manifest(&code_or_id).await?;
     let etag = format!("\"{}\"", manifest.manifest_sha256);
     if let Some(inm) = headers
@@ -2260,10 +4226,31 @@ async fn api_get_model_dataset_manifest(
 async fn api_get_dataset_mosaic_info(
     State(state): State<AppState>,
     Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
-    let (ds, bbox) = repo.get_dataset_mosaic_extent(&code_or_id).await?;
+    let (ds, local_cog_bbox, full_bbox, scenes) =
+        repo.list_dataset_mosaic_scenes(&code_or_id).await?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
+    let bbox = local_cog_bbox.or(full_bbox);
+    let local_cog_count = scenes.iter().filter(|s| s.has_local_cog).count();
+    let remote_only_count = scenes.len().saturating_sub(local_cog_count);
     let base = state.public_base_url.trim_end_matches('/');
+    let earth_polygon = bbox.and_then(|[w, s, e, n]| {
+        if (e - w) <= 180.0 {
+            Some(json!([[w, n], [e, n], [e, s], [w, s]]))
+        } else {
+            None
+        }
+    });
+    let tok_suffix = q_tok
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("?access_token={t}"))
+        .unwrap_or_default();
     Ok(Json(json!({
         "datasetId": ds.dataset_id,
         "code": ds.code,
@@ -2271,9 +4258,135 @@ async fn api_get_dataset_mosaic_info(
         "taskType": ds.task_type,
         "itemCount": ds.item_count,
         "isFrozen": ds.is_frozen,
+        "isPublic": ds.is_public,
+        "patchSpec": ds.patch_spec,
+        "manifestSha256": ds.manifest_sha256,
+        "createdAt": ds.created_at,
+        "createdBy": ds.created_by,
+        "lockedBy": ds.locked_by,
+        "lockedAt": ds.locked_at,
+        "description": ds.description,
+        "aoiGeojson": ds.aoi_geojson,
+        "regionCode": ds.region_code,
+        "regionName": ds.region_name,
+        "regionAreaKm2": ds.region_area_km2,
+        "coveragePct": ds.coverage_pct,
+        "overlapPct": ds.overlap_pct,
+        "totalSizeBytes": ds.total_size_bytes,
+        "myPermission": grant.effective_permission,
+        "canManageSecurity": grant.can_manage_security,
         "bbox": bbox,
-        "mosaicTileUrlTemplate": format!("{base}/tiles/dataset/{}/{{z}}/{{x}}/{{y}}.webp", ds.code)
+        "localCogBbox": local_cog_bbox,
+        "fullBbox": full_bbox,
+        "localCogCount": local_cog_count,
+        "remoteOnlyCount": remote_only_count,
+        "scenes": scenes,
+        "earthImagePolygon": earth_polygon,
+        "earthOverlayPngUrl": format!("{base}/api/v1/model/datasets/{}/earth-overlay.png{tok_suffix}", ds.code),
+        "mosaicTileUrlTemplate": format!("{base}/tiles/dataset/{}/{{z}}/{{x}}/{{y}}.webp{tok_suffix}", ds.code)
     })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DatasetEarthOverlayQuery {
+    bbox: Option<String>,
+    max_side: Option<u32>,
+    bands: Option<String>,
+    stretch: Option<String>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_get_dataset_earth_overlay_png(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<DatasetEarthOverlayQuery>,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+    let bbox_override = match q.bbox.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => {
+            let parts: Vec<f64> = raw
+                .split(',')
+                .map(|p| {
+                    p.trim()
+                        .parse::<f64>()
+                        .map_err(|_| CatalogError::InvalidInput(format!("非法 bbox 坐标分量: {p}")))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            if parts.len() != 4 {
+                return Err(
+                    CatalogError::InvalidInput("bbox 必须包含 4 个逗号分隔经纬度".into()).into(),
+                );
+            }
+            Some([parts[0], parts[1], parts[2], parts[3]])
+        }
+        _ => None,
+    };
+
+    let (bbox, hrefs) = repo
+        .resolve_dataset_mosaic_window_sources(&code_or_id, bbox_override)
+        .await?;
+    let [w, s, e, n] = bbox;
+    if (e - w) > 180.0 {
+        return Err(CatalogError::Conflict(
+            "跨 ±180° 反子午线数据集不支持单张北向上矩形贴图".into(),
+        )
+        .into());
+    }
+    let mut paths = Vec::with_capacity(hrefs.len());
+    for href in &hrefs {
+        if let Ok(p) = state.storage.resolve_gdal_dataset_path(href) {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return Err(CatalogError::NotFound(
+            "目标空间窗口内未找到数据集关联的本地归档栅格资产".into(),
+        )
+        .into());
+    }
+
+    let max_side = q.max_side.unwrap_or(1280).clamp(128, 2048);
+    let lon_span = (e - w).abs().max(1e-6);
+    let lat_span = (n - s).abs().max(1e-6);
+    let (width, height) = if lon_span >= lat_span {
+        let h = ((max_side as f64) * (lat_span / lon_span)).round() as u32;
+        (max_side, h.clamp(64, max_side))
+    } else {
+        let w_px = ((max_side as f64) * (lon_span / lat_span)).round() as u32;
+        (w_px.clamp(64, max_side), max_side)
+    };
+
+    let style = RasterStyleSpec::parse(q.bands.as_deref(), q.stretch.as_deref())?;
+    let png_bytes = tokio::task::spawn_blocking(move || {
+        render_mosaic_window_in_process(
+            &paths,
+            "EPSG:4326",
+            bbox,
+            width,
+            height,
+            OutputTileFormat::Png,
+            &style,
+        )
+    })
+    .await
+    .map_err(|err| {
+        CatalogError::Internal(format!("渲染数据集三维地球镶嵌贴图线程异常: {err}"))
+    })??;
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
+        png_bytes,
+    )
+        .into_response())
 }
 
 // ---------------- Streamable HTTP MCP ----------------
@@ -2360,18 +4473,13 @@ fn select_primary_raster_asset(assets: &[ImageryAsset]) -> Result<&ImageryAsset,
     ))
 }
 
-async fn verify_machine_or_admin(
+async fn try_resolve_request_principal(
     headers: &HeaderMap,
     state: &AppState,
-) -> Result<(), CatalogError> {
-    // 1. 优先校验 Web 控制台管理员 HttpOnly Cookie 会话
-    if state
-        .admin_auth
-        .validate_request_cookie(headers)
-        .await?
-        .is_some()
-    {
-        return Ok(());
+) -> Result<Option<Principal>, CatalogError> {
+    // 1. 优先校验 Web 控制台 HttpOnly Cookie 会话（管理员或普通账号）
+    if let Some(principal) = state.admin_auth.validate_request_cookie(headers).await? {
+        return Ok(Some(principal));
     }
 
     // 2. 校验机器间 / 守护进程 Bearer Token
@@ -2384,16 +4492,43 @@ async fn verify_machine_or_admin(
         if let Some(provided) = auth_hdr.strip_prefix("Bearer ")
             && provided.trim() == expected
         {
-            return Ok(());
+            return Ok(Some(Principal::machine()));
         }
     } else if !state.admin_auth.is_configured().await? {
-        // 仅当既未配置机器 Bearer Token、也未配置管理员密码时，才允许本地无鉴权调试
-        return Ok(());
+        // 仅当既未配置机器 Bearer Token、也未配置控制台密码时，才允许本地无鉴权调试
+        return Ok(Some(Principal {
+            username: ADMIN_USERNAME.into(),
+            role: "admin".into(),
+            display_name: None,
+            auth_source: "local".into(),
+        }));
     }
 
-    Err(CatalogError::Unauthorized(
-        "需要有效的管理员登录会话 (Cookie) 或机器 Bearer Token".into(),
-    ))
+    Ok(None)
+}
+
+async fn verify_authenticated_user(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Principal, CatalogError> {
+    try_resolve_request_principal(headers, state)
+        .await?
+        .ok_or_else(|| {
+            CatalogError::Unauthorized("需要有效的登录会话 (Cookie) 或机器 Bearer Token".into())
+        })
+}
+
+async fn verify_machine_or_admin(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Principal, CatalogError> {
+    let principal = verify_authenticated_user(headers, state).await?;
+    if !principal.is_admin() {
+        return Err(CatalogError::Forbidden(
+            "当前账号为普通用户，仅管理员可执行此操作".into(),
+        ));
+    }
+    Ok(principal)
 }
 
 struct ApiError(CatalogError);
@@ -2411,6 +4546,7 @@ impl IntoResponse for ApiError {
             CatalogError::NotFound(_) => StatusCode::NOT_FOUND,
             CatalogError::Conflict(_) => StatusCode::CONFLICT,
             CatalogError::Unauthorized(_) => StatusCode::UNAUTHORIZED,
+            CatalogError::Forbidden(_) => StatusCode::FORBIDDEN,
             CatalogError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         (status, Json(json!({ "error": self.0.to_string() }))).into_response()
@@ -2460,6 +4596,7 @@ mod tests {
             storage,
             admin_regions: AdminRegionService::default(),
             online_policy: OnlineSearchPolicy::default(),
+            auto_watch: AutoWatchState::default(),
             tiles: CatalogTileService::new(None),
             mcp_cfg: McpConfig {
                 public_base_url: "http://127.0.0.1:7605".into(),
@@ -2498,23 +4635,44 @@ mod tests {
             .unwrap();
         assert_eq!(ui_resp.status(), StatusCode::OK);
 
-        let ol_resp = app
+        let earth_html_resp = app
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/ui/vendor/openlayers/ol.js")
+                    .uri("/ui/earth/index.html")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(ol_resp.status(), StatusCode::OK);
-        let ol_bytes = axum::body::to_bytes(ol_resp.into_body(), 2 * 1024 * 1024)
+        assert_eq!(earth_html_resp.status(), StatusCode::OK);
+
+        let wasm_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ui/earth/pkg/cangling_desktop_bg.wasm")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wasm_resp.status(), StatusCode::OK);
+        assert_eq!(
+            wasm_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "application/wasm"
+        );
+        let wasm_bytes = axum::body::to_bytes(wasm_resp.into_body(), 32 * 1024 * 1024)
             .await
             .unwrap();
         assert!(
-            ol_bytes.len() > 500_000,
-            "OpenLayers bundle size unexpected"
+            wasm_bytes.len() > 5_000_000,
+            "cangling-desktop WASM bundle size unexpected"
         );
 
         let get_mcp = app
@@ -2776,5 +4934,29 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_logout.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn cli_reset_password_accepts_short_p_flag_and_global_db_url() {
+        let parsed = Cli::try_parse_from([
+            "cangling-catalog",
+            "reset-password",
+            "-p",
+            "NewAdminPass#2026",
+            "--database-url",
+            "postgres://cangling:pwd@127.0.0.1:5432/catalog",
+        ])
+        .expect("parse reset-password -p");
+        assert_eq!(
+            parsed.database_url.as_deref(),
+            Some("postgres://cangling:pwd@127.0.0.1:5432/catalog")
+        );
+        match parsed.command {
+            Some(Commands::ResetPassword { password, username }) => {
+                assert_eq!(password, "NewAdminPass#2026");
+                assert_eq!(username, ADMIN_USERNAME);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }

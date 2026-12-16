@@ -11,9 +11,37 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
+use crate::ldap::{LdapAuthConfig, authenticate_ldap_user};
+
 pub const ADMIN_USERNAME: &str = "admin";
+pub const MACHINE_PRINCIPAL: &str = "machine";
 pub const SESSION_COOKIE_NAME: &str = "cangling_catalog_session";
 pub const SESSION_TTL_SECS: i64 = 2 * 60 * 60;
+pub const LDAP_CONFIG_SETTING_KEY: &str = "ldap_auth_config";
+
+/// 当前请求的操作主体（控制台登录账号或机器 Token）
+#[derive(Debug, Clone)]
+pub struct Principal {
+    pub username: String,
+    pub role: String,
+    pub display_name: Option<String>,
+    pub auth_source: String,
+}
+
+impl Principal {
+    pub fn is_admin(&self) -> bool {
+        self.role == "admin"
+    }
+
+    pub fn machine() -> Self {
+        Self {
+            username: MACHINE_PRINCIPAL.into(),
+            role: "admin".into(),
+            display_name: Some("机器接口".into()),
+            auth_source: "machine".into(),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct InMemoryAuthStore {
@@ -25,6 +53,7 @@ struct InMemoryAuthStore {
 pub struct AdminAuthService {
     repo: Option<CatalogRepository>,
     mem: Arc<RwLock<InMemoryAuthStore>>,
+    ldap_cfg: Arc<RwLock<LdapAuthConfig>>,
     login_slots: Arc<Semaphore>,
     secure_cookies: bool,
 }
@@ -35,9 +64,19 @@ impl AdminAuthService {
         bootstrap_password: Option<&str>,
         secure_cookies: bool,
     ) -> Result<Self, CatalogError> {
+        let initial_ldap = if let Some(ref r) = repo {
+            match r.get_system_setting_json(LDAP_CONFIG_SETTING_KEY).await? {
+                Some(val) => serde_json::from_value::<LdapAuthConfig>(val).unwrap_or_default(),
+                None => LdapAuthConfig::from_env_if_present().unwrap_or_default(),
+            }
+        } else {
+            LdapAuthConfig::from_env_if_present().unwrap_or_default()
+        };
+
         let svc = Self {
             repo,
             mem: Arc::new(RwLock::new(InMemoryAuthStore::default())),
+            ldap_cfg: Arc::new(RwLock::new(initial_ldap)),
             login_slots: Arc::new(Semaphore::new(4)),
             secure_cookies,
         };
@@ -55,19 +94,12 @@ impl AdminAuthService {
 
     async fn sync_bootstrap_password(&self, password: &str) -> Result<(), CatalogError> {
         validate_password_strength(password)?;
-        if let Some(existing_hash) = self.current_password_hash().await? {
-            let pwd_owned = password.to_owned();
-            let already_matches = tokio::task::spawn_blocking(move || {
-                verify_argon2_password(&pwd_owned, &existing_hash)
-            })
-            .await
-            .map_err(|e| CatalogError::Internal(format!("Argon2 校验线程异常: {e}")))?;
-            if already_matches {
-                return Ok(());
-            }
+        if self.current_password_hash().await?.is_some() {
+            // 数据库中已存在管理员密码时保持现有密码（避免服务重启时覆盖通过 reset-password 或控制台修改的新密码）
+            return Ok(());
         }
         self.reset_admin_password(password).await?;
-        tracing::info!("已根据 CATALOG_ADMIN_PASSWORD 同步初始化管理员 (admin) Argon2id 凭据");
+        tracing::info!("已根据 CATALOG_ADMIN_PASSWORD 首次初始化管理员 (admin) Argon2id 凭据");
         Ok(())
     }
 
@@ -90,7 +122,48 @@ impl AdminAuthService {
     }
 
     pub async fn is_configured(&self) -> Result<bool, CatalogError> {
-        Ok(self.current_password_hash().await?.is_some())
+        if self.current_password_hash().await?.is_some() {
+            return Ok(true);
+        }
+        let ldap = self.ldap_cfg.read().await;
+        Ok(ldap.enabled && !ldap.url.trim().is_empty())
+    }
+
+    pub async fn get_ldap_config(&self) -> LdapAuthConfig {
+        self.ldap_cfg.read().await.clone()
+    }
+
+    pub async fn update_ldap_config(
+        &self,
+        mut next: LdapAuthConfig,
+        clear_manager_password: bool,
+    ) -> Result<LdapAuthConfig, CatalogError> {
+        {
+            let cur = self.ldap_cfg.read().await;
+            if clear_manager_password {
+                next.manager_password.clear();
+            } else if next.manager_password.is_empty() {
+                next.manager_password = cur.manager_password.clone();
+            }
+        }
+        next.url = next.url.trim().to_string();
+        next.base_dn = next.base_dn.trim().to_string();
+        next.manager_dn = next.manager_dn.trim().to_string();
+        next.search_pattern = next.search_pattern.trim().to_string();
+        next.default_role = next.default_role.trim().to_ascii_lowercase();
+        if next.default_role.is_empty() {
+            next.default_role = "user".to_string();
+        }
+        next.validate()?;
+
+        if let Some(ref repo) = self.repo {
+            let val = serde_json::to_value(&next)
+                .map_err(|e| CatalogError::Internal(format!("序列化 LDAP 配置失败: {e}")))?;
+            repo.set_system_setting_json(LDAP_CONFIG_SETTING_KEY, &val)
+                .await?;
+        }
+        *self.ldap_cfg.write().await = next.clone();
+        Ok(next)
     }
 
     async fn current_password_hash(&self) -> Result<Option<String>, CatalogError> {
@@ -105,38 +178,120 @@ impl AdminAuthService {
         &self,
         username: &str,
         password: &str,
-    ) -> Result<Option<String>, CatalogError> {
+    ) -> Result<Option<(String, Principal)>, CatalogError> {
         let _permit = self
             .login_slots
             .acquire()
             .await
             .map_err(|_| CatalogError::Internal("登录限流器已关闭".into()))?;
 
-        if username.trim() != ADMIN_USERNAME {
-            tokio::time::sleep(Duration::from_millis(400)).await;
+        let uname = username.trim().to_string();
+        if uname.is_empty() || password.is_empty() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
             return Ok(None);
         }
 
-        let Some(stored_hash) = self.current_password_hash().await? else {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            return Ok(None);
+        // 1. 先检查本地账号（auth_source == "local"）
+        let local_row = if let Some(ref repo) = self.repo {
+            repo.get_console_user_credential(&uname).await?
+        } else if uname == ADMIN_USERNAME {
+            self.mem
+                .read()
+                .await
+                .password_hash
+                .clone()
+                .map(|h| (h, "admin".to_string(), None, false, "local".to_string()))
+        } else {
+            None
         };
 
-        let pwd_owned = password.to_owned();
-        let matched =
-            tokio::task::spawn_blocking(move || verify_argon2_password(&pwd_owned, &stored_hash))
+        if let Some((stored_hash, role, display_name, is_disabled, auth_source)) = local_row {
+            if is_disabled {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                return Ok(None);
+            }
+            if auth_source == "local" {
+                let pwd_owned = password.to_owned();
+                let matched = tokio::task::spawn_blocking(move || {
+                    verify_argon2_password(&pwd_owned, &stored_hash)
+                })
                 .await
                 .map_err(|e| CatalogError::Internal(format!("Argon2 验证任务失败: {e}")))?;
-
-        if !matched {
-            tokio::time::sleep(Duration::from_millis(400)).await;
-            return Ok(None);
+                if matched {
+                    let token = self.issue_session(&uname).await?;
+                    return Ok(Some((
+                        token,
+                        Principal {
+                            username: uname,
+                            role,
+                            display_name,
+                            auth_source: "local".into(),
+                        },
+                    )));
+                }
+                // 内置 admin 或已注册的本地账号口令不匹配时直接拒绝，禁止被外部同名 LDAP 账号碰撞接管
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                return Ok(None);
+            }
         }
 
+        // 2. 若启用了 LDAP 统一认证，走 LDAP 子树检索 + 用户 DN Simple Bind
+        let ldap_cfg = self.ldap_cfg.read().await.clone();
+        if ldap_cfg.enabled && !ldap_cfg.url.trim().is_empty() {
+            match authenticate_ldap_user(&ldap_cfg, &uname, password).await {
+                Ok(Some(ldap_user)) => {
+                    if ldap_user.username == ADMIN_USERNAME
+                        || ldap_user.username == MACHINE_PRINCIPAL
+                    {
+                        return Err(CatalogError::Conflict(
+                            "LDAP 账号标识与系统保留管理员账号冲突".into(),
+                        ));
+                    }
+                    let (role, display_name) = if let Some(ref repo) = self.repo {
+                        let (r, disp, is_disabled) = repo
+                            .upsert_ldap_console_user(
+                                &ldap_user.username,
+                                &ldap_cfg.default_role,
+                                ldap_user.display_name.as_deref(),
+                                ldap_user.email.as_deref(),
+                                &ldap_user.dn,
+                            )
+                            .await?;
+                        if is_disabled {
+                            tokio::time::sleep(Duration::from_millis(400)).await;
+                            return Ok(None);
+                        }
+                        (r, disp)
+                    } else {
+                        (ldap_cfg.default_role.clone(), ldap_user.display_name)
+                    };
+                    let token = self.issue_session(&ldap_user.username).await?;
+                    return Ok(Some((
+                        token,
+                        Principal {
+                            username: ldap_user.username,
+                            role,
+                            display_name,
+                            auth_source: "ldap".into(),
+                        },
+                    )));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!("LDAP 登录校验异常 ({uname}): {err}");
+                }
+            }
+        }
+
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        Ok(None)
+    }
+
+    async fn issue_session(&self, username: &str) -> Result<String, CatalogError> {
         let token = Uuid::new_v4().to_string();
         let expires_at = Utc::now() + ChronoDuration::seconds(SESSION_TTL_SECS);
         if let Some(ref repo) = self.repo {
-            repo.create_admin_session(&token, ADMIN_USERNAME, expires_at)
+            repo.create_admin_session(&token, username, expires_at)
                 .await?;
         } else {
             let mut guard = self.mem.write().await;
@@ -144,14 +299,15 @@ impl AdminAuthService {
             guard.sessions.retain(|_, (_, exp)| *exp > now);
             guard
                 .sessions
-                .insert(token.clone(), (ADMIN_USERNAME.to_string(), expires_at));
+                .insert(token.clone(), (username.to_string(), expires_at));
         }
-
-        Ok(Some(token))
+        Ok(token)
     }
 
+    /// 修改当前登录账号自己的密码。
     pub async fn change_password(
         &self,
+        username: &str,
         current_password: &str,
         new_password: &str,
     ) -> Result<Option<String>, CatalogError> {
@@ -162,7 +318,22 @@ impl AdminAuthService {
             .await
             .map_err(|_| CatalogError::Internal("登录限流器已关闭".into()))?;
 
-        let Some(stored_hash) = self.current_password_hash().await? else {
+        let stored_hash = if let Some(ref repo) = self.repo {
+            match repo.get_console_user_credential(username).await? {
+                Some((_, _, _, _, src)) if src == "ldap" => {
+                    return Err(CatalogError::Conflict(
+                        "LDAP 统一认证账号的密码由企业目录管理，不支持在此处修改本地密码".into(),
+                    ));
+                }
+                Some((h, _, _, _, _)) => Some(h),
+                None => None,
+            }
+        } else if username == ADMIN_USERNAME {
+            self.mem.read().await.password_hash.clone()
+        } else {
+            None
+        };
+        let Some(stored_hash) = stored_hash else {
             tokio::time::sleep(Duration::from_millis(400)).await;
             return Ok(None);
         };
@@ -178,34 +349,102 @@ impl AdminAuthService {
             return Ok(None);
         }
 
-        self.reset_admin_password(new_password).await?;
-
-        let token = Uuid::new_v4().to_string();
-        let expires_at = Utc::now() + ChronoDuration::seconds(SESSION_TTL_SECS);
-        if let Some(ref repo) = self.repo {
-            repo.create_admin_session(&token, ADMIN_USERNAME, expires_at)
-                .await?;
+        if username == ADMIN_USERNAME {
+            self.reset_admin_password(new_password).await?;
         } else {
-            self.mem
-                .write()
-                .await
-                .sessions
-                .insert(token.clone(), (ADMIN_USERNAME.to_string(), expires_at));
+            self.set_user_password(username, new_password).await?;
         }
-        Ok(Some(token))
+        self.issue_session(username).await.map(Some)
+    }
+
+    /// 管理员创建账号。
+    pub async fn create_user(
+        &self,
+        username: &str,
+        password: &str,
+        role: &str,
+        display_name: Option<&str>,
+    ) -> Result<(), CatalogError> {
+        let repo = self
+            .repo
+            .as_ref()
+            .ok_or_else(|| CatalogError::Conflict("无数据库模式不支持多账号".into()))?;
+        let uname = username.trim();
+        if uname.len() < 2
+            || uname.len() > 32
+            || !uname
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+        {
+            return Err(CatalogError::InvalidInput(
+                "用户名须为 2~32 位字母、数字、下划线、连字符或点".into(),
+            ));
+        }
+        if uname == MACHINE_PRINCIPAL {
+            return Err(CatalogError::InvalidInput(
+                "用户名 machine 为系统保留".into(),
+            ));
+        }
+        if role != "admin" && role != "user" {
+            return Err(CatalogError::InvalidInput(
+                "角色仅支持 admin 或 user".into(),
+            ));
+        }
+        validate_password_strength(password)?;
+        let pwd_owned = password.to_owned();
+        let hash = tokio::task::spawn_blocking(move || hash_argon2_password(&pwd_owned))
+            .await
+            .map_err(|e| CatalogError::Internal(format!("Argon2 哈希线程异常: {e}")))??;
+        let dn = display_name.map(str::trim).filter(|s| !s.is_empty());
+        repo.create_console_user(uname, &hash, role, dn).await
+    }
+
+    /// 重置指定账号密码（同时注销其全部会话）。
+    pub async fn set_user_password(
+        &self,
+        username: &str,
+        new_password: &str,
+    ) -> Result<(), CatalogError> {
+        validate_password_strength(new_password)?;
+        if username == ADMIN_USERNAME {
+            return self.reset_admin_password(new_password).await;
+        }
+        let repo = self
+            .repo
+            .as_ref()
+            .ok_or_else(|| CatalogError::Conflict("无数据库模式不支持多账号".into()))?;
+        if let Some((_, _, _, _, src)) = repo.get_console_user_credential(username).await?
+            && src == "ldap"
+        {
+            return Err(CatalogError::Conflict(
+                "LDAP 统一认证账号由企业目录托管口令，不支持在本地重置密码".into(),
+            ));
+        }
+        let pwd_owned = new_password.to_owned();
+        let hash = tokio::task::spawn_blocking(move || hash_argon2_password(&pwd_owned))
+            .await
+            .map_err(|e| CatalogError::Internal(format!("Argon2 哈希线程异常: {e}")))??;
+        repo.set_console_user_password(username, &hash).await
     }
 
     pub async fn validate_request_cookie(
         &self,
         headers: &HeaderMap,
-    ) -> Result<Option<String>, CatalogError> {
+    ) -> Result<Option<Principal>, CatalogError> {
         let Some(token) = extract_session_cookie(headers) else {
             return Ok(None);
         };
         let new_expires = Utc::now() + ChronoDuration::seconds(SESSION_TTL_SECS);
         if let Some(ref repo) = self.repo {
-            repo.validate_and_touch_admin_session(token, new_expires)
-                .await
+            Ok(repo
+                .validate_and_touch_admin_session(token, new_expires)
+                .await?
+                .map(|(username, role, display_name, auth_source)| Principal {
+                    username,
+                    role,
+                    display_name,
+                    auth_source,
+                }))
         } else {
             let mut guard = self.mem.write().await;
             let now = Utc::now();
@@ -213,7 +452,12 @@ impl AdminAuthService {
                 && *exp > now
             {
                 *exp = new_expires;
-                return Ok(Some(user.clone()));
+                return Ok(Some(Principal {
+                    username: user.clone(),
+                    role: "admin".into(),
+                    display_name: None,
+                    auth_source: "local".into(),
+                }));
             }
             guard.sessions.remove(token);
             Ok(None)
@@ -258,7 +502,7 @@ pub fn extract_session_cookie(headers: &HeaderMap) -> Option<&str> {
 fn validate_password_strength(password: &str) -> Result<(), CatalogError> {
     if password.chars().count() < 8 {
         return Err(CatalogError::InvalidInput(
-            "管理员密码长度不得少于 8 个字符".into(),
+            "密码长度不得少于 8 个字符".into(),
         ));
     }
     Ok(())

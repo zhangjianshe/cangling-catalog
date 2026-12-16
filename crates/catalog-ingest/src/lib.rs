@@ -1,10 +1,12 @@
 //! `catalog-ingest` — 本地归档影像探查、空间红线清洗、自动转 COG、快视图提取与厂商编目接入适配层
 
+pub mod orbit_tle;
 pub mod remote_pull;
 pub mod stac_sync;
+pub use orbit_tle::{FetchedTle, fetch_tle_online};
 pub use remote_pull::{
-    RemotePullPlan, RemotePullRequest, build_remote_pull_plan,
-    fetch_and_cache_remote_quicklook_webp, start_remote_pull_job,
+    RemotePullPlan, RemotePullRequest, ResumeOutcome, build_remote_pull_plan,
+    fetch_and_cache_remote_quicklook_webp, resume_remote_pull_job, start_remote_pull_job,
 };
 pub use stac_sync::{
     normalize_external_stac_feature, sync_external_stac_search, validate_stac_search_url,
@@ -69,6 +71,347 @@ pub fn configure_gdal_vsis3(s3: &catalog_storage::S3Storage) {
     for (k, v) in s3.gdal_vsis3_options() {
         let _ = gdal::config::set_config_option(k, &v);
     }
+}
+
+/// 当栅格文件像素可读但缺失空间参考系（CRS）、缺失地理定位（GeoTransform）或坐标越界无法自动归一化时，
+/// 生成结构化的“待人工审核”诊断摘要。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RasterReviewRequirement {
+    pub reason: String,
+    pub missing_fields: Vec<String>,
+    pub detected_width: u32,
+    pub detected_height: u32,
+    pub detected_bands: u32,
+    pub detected_crs: Option<String>,
+    pub detected_geotransform: Option<[f64; 6]>,
+}
+
+/// 管理员对 `NEEDS_REVIEW`（待人工审核）入库任务的人工补全与重入库请求。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManualReviewApproveRequest {
+    /// 人工指定的原图坐标系（如 `"EPSG:4326"`、`"EPSG:32649"`、`"EPSG:4490"`）
+    pub override_crs: Option<String>,
+    /// 人工指定的原图四至范围 `[west, south, east, north]`（单位与 `override_crs` 一致，默认 WGS84 经纬度）
+    pub override_bbox: Option<[f64; 4]>,
+    pub satellite_id: Option<String>,
+    pub constellation: Option<String>,
+    pub sensor_type: Option<SensorType>,
+    pub acquisition_time: Option<DateTime<Utc>>,
+    pub cloud_cover: Option<f64>,
+    pub product_level: Option<String>,
+}
+
+/// 进程内检测栅格文件是否具备自动入库所需的完整空间参考与有效地理范围：
+/// - 若文件损坏或根本不是有效栅格，返回 `Err(...)`（对应 `FAILED`）；
+/// - 若像素正常可读但缺少 CRS / GeoTransform 或投影越界，返回 `Ok(Some(RasterReviewRequirement))`（对应 `NEEDS_REVIEW`）；
+/// - 若空间信息完备合法，返回 `Ok(None)`（可全自动继续转 COG 入库）。
+pub async fn probe_raster_review_requirement(
+    raster_path: PathBuf,
+) -> Result<Option<RasterReviewRequirement>, CatalogError> {
+    tokio::task::spawn_blocking(move || probe_raster_review_blocking(&raster_path))
+        .await
+        .map_err(|e| CatalogError::Internal(format!("空间预检工作线程异常退出: {e}")))?
+}
+
+fn is_unreferenced_identity_geotransform(gt: &[f64; 6]) -> bool {
+    (gt[0].abs() < 1e-9)
+        && ((gt[1] - 1.0).abs() < 1e-9)
+        && (gt[2].abs() < 1e-9)
+        && (gt[3].abs() < 1e-9)
+        && (gt[4].abs() < 1e-9)
+        && ((gt[5].abs() - 1.0).abs() < 1e-9)
+}
+
+fn parse_user_spatial_ref(raw: &str) -> Result<SpatialRef, CatalogError> {
+    let trimmed = raw.trim();
+    if let Some(code_str) = trimmed
+        .strip_prefix("EPSG:")
+        .or_else(|| trimmed.strip_prefix("epsg:"))
+        && let Ok(epsg) = code_str.trim().parse::<u32>()
+    {
+        return SpatialRef::from_epsg(epsg)
+            .map_err(|e| CatalogError::InvalidInput(format!("无效的 EPSG 编码 {trimmed}: {e}")));
+    }
+    if let Ok(epsg) = trimmed.parse::<u32>() {
+        return SpatialRef::from_epsg(epsg)
+            .map_err(|e| CatalogError::InvalidInput(format!("无效的 EPSG 编码 {epsg}: {e}")));
+    }
+    SpatialRef::from_definition(trimmed)
+        .map_err(|e| CatalogError::InvalidInput(format!("无法解析空间坐标系 '{trimmed}': {e}")))
+}
+
+fn probe_raster_review_blocking(
+    raw_path: &Path,
+) -> Result<Option<RasterReviewRequirement>, CatalogError> {
+    let src_ds = Dataset::open(raw_path)
+        .map_err(|e| CatalogError::InvalidInput(format!("无法作为有效栅格文件打开: {e}")))?;
+    let (width, height) = src_ds.raster_size();
+    let bands = src_ds.raster_count();
+    if width == 0 || height == 0 || bands == 0 {
+        return Err(CatalogError::InvalidInput(format!(
+            "栅格尺寸或波段数非法: {width}x{height}, bands={bands}"
+        )));
+    }
+
+    let mut missing_fields = Vec::new();
+    let mut reasons = Vec::new();
+
+    let srs_opt = src_ds.spatial_ref().ok().and_then(|srs| {
+        let wkt = srs.to_wkt().unwrap_or_default();
+        if wkt.trim().is_empty() {
+            None
+        } else {
+            Some(srs)
+        }
+    });
+    let detected_crs = srs_opt
+        .as_ref()
+        .and_then(|s| s.authority().or_else(|_| s.to_wkt()).ok());
+
+    if srs_opt.is_none() {
+        missing_fields.push("crs".to_string());
+        reasons.push("缺少空间参考系 (CRS)".to_string());
+    }
+
+    let gt_raw = src_ds.geo_transform().ok();
+    let gt_missing = match gt_raw {
+        None => true,
+        Some(ref gt) => {
+            is_unreferenced_identity_geotransform(gt)
+                && (srs_opt.is_none() || width > 360 || height > 180)
+        }
+    };
+    let detected_geotransform = if gt_missing { None } else { gt_raw };
+
+    if gt_missing {
+        missing_fields.push("geotransform".to_string());
+        reasons.push("缺少地理坐标定位范围 (GeoTransform)".to_string());
+    }
+
+    if let (Some(mut src_srs), Some(gt)) = (srs_opt, detected_geotransform) {
+        src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        if let Ok(mut wgs84_srs) = SpatialRef::from_epsg(4326) {
+            wgs84_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+            match CoordTransform::new(&src_srs, &wgs84_srs) {
+                Ok(ct) => {
+                    let wf = width as f64;
+                    let hf = height as f64;
+                    let corners = [(0.0, 0.0), (wf, 0.0), (wf, hf), (0.0, hf)];
+                    let mut xs = Vec::with_capacity(4);
+                    let mut ys = Vec::with_capacity(4);
+                    for (c, r) in corners {
+                        let (gx, gy) = gt.apply(c, r);
+                        xs.push(gx);
+                        ys.push(gy);
+                    }
+                    let mut zs = vec![0.0_f64; 4];
+                    if let Err(e) = ct.transform_coords(&mut xs, &mut ys, &mut zs) {
+                        missing_fields.push("valid_bounds".to_string());
+                        reasons.push(format!("重投影至 WGS84 失败 ({e})"));
+                    } else {
+                        let ring: Vec<[f64; 2]> = (0..4).map(|i| [xs[i], ys[i]]).collect();
+                        if let Err(e) = NormalizedFootprint::from_exterior_ring(ring) {
+                            missing_fields.push("valid_bounds".to_string());
+                            reasons.push(format!("重投影后经纬度越界或几何非法 ({e})"));
+                        }
+                    }
+                }
+                Err(e) => {
+                    missing_fields.push("crs".to_string());
+                    reasons.push(format!("无法构建至 WGS84 坐标转换 ({e})"));
+                }
+            }
+        }
+    }
+
+    if missing_fields.is_empty() {
+        return Ok(None);
+    }
+
+    Ok(Some(RasterReviewRequirement {
+        reason: format!("{}，需人工审核补全空间信息后入库", reasons.join("、")),
+        missing_fields,
+        detected_width: width as u32,
+        detected_height: height as u32,
+        detected_bands: bands as u32,
+        detected_crs,
+        detected_geotransform,
+    }))
+}
+
+/// 管理员人工补全 `NEEDS_REVIEW` 任务缺失的空间参考 / 四至范围 / 卫星属性后，对原图盖章并执行标准 COG + 透明快视图入库。
+pub async fn resolve_review_job_and_ingest(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+    job_id: Uuid,
+    req: ManualReviewApproveRequest,
+) -> Result<PreparedArchiveBundle, CatalogError> {
+    let job = repo
+        .get_ingest_job(job_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
+    if job.status != IngestJobStatus::NeedsReview {
+        return Err(CatalogError::Conflict(format!(
+            "任务当前状态为 {}，仅待人工审核 (NEEDS_REVIEW) 任务可执行人工补全入库",
+            job.status.as_db_str()
+        )));
+    }
+
+    let raw_href = job
+        .review_context
+        .get("raw_href")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or(job.source_ref.as_deref())
+        .ok_or_else(|| CatalogError::InvalidInput("待审核任务缺少原始影像暂存路径".into()))?
+        .to_string();
+
+    let raw_bytes_vec = if raw_href.starts_with("posix://") || raw_href.starts_with("s3://") {
+        storage.read_all(&raw_href).await?
+    } else {
+        tokio::fs::read(&raw_href).await.map_err(|e| {
+            CatalogError::NotFound(format!("读取待审核源文件失败 ({raw_href}): {e}"))
+        })?
+    };
+
+    let staging_dir = storage.root().join("staging");
+    let src_tmp = staging_dir.join(format!("{job_id}_review_src.tif"));
+    let stamped_tmp = staging_dir.join(format!("{job_id}_review_stamped.tif"));
+    tokio::fs::write(&src_tmp, &raw_bytes_vec)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入审核临时源文件失败: {e}")))?;
+
+    let override_crs = req.override_crs.clone();
+    let override_bbox = req.override_bbox;
+    let src_tmp_for_worker = src_tmp.clone();
+    let stamped_for_worker = stamped_tmp.clone();
+
+    tokio::task::spawn_blocking(move || -> Result<(), CatalogError> {
+        let src_ds = Dataset::open(&src_tmp_for_worker)
+            .map_err(|e| CatalogError::InvalidInput(format!("打开待审核栅格失败: {e}")))?;
+        let (width, height) = src_ds.raster_size();
+        if width == 0 || height == 0 {
+            return Err(CatalogError::InvalidInput("栅格宽高非法".into()));
+        }
+        let gtiff_drv = DriverManager::get_driver_by_name("GTiff")
+            .map_err(|e| CatalogError::Internal(format!("获取 GTiff 驱动失败: {e}")))?;
+        let copy_opts = RasterCreationOptions::from_iter(["TILED=YES", "COMPRESS=DEFLATE"]);
+        let mut out_ds = src_ds
+            .create_copy(&gtiff_drv, &stamped_for_worker, &copy_opts)
+            .map_err(|e| CatalogError::Internal(format!("创建人工补全 GeoTIFF 副本失败: {e}")))?;
+
+        if let Some(ref crs_str) = override_crs
+            && !crs_str.trim().is_empty()
+        {
+            let mut srs = parse_user_spatial_ref(crs_str)?;
+            srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+            out_ds
+                .set_spatial_ref(&srs)
+                .map_err(|e| CatalogError::InvalidInput(format!("写入空间参考系失败: {e}")))?;
+        } else if out_ds
+            .spatial_ref()
+            .ok()
+            .and_then(|s| s.to_wkt().ok())
+            .is_none_or(|w| w.trim().is_empty())
+        {
+            // 若原图无 CRS 且用户填写了经纬度 bbox，默认采用标准 WGS84 (EPSG:4326)
+            let mut wgs84 = SpatialRef::from_epsg(4326)
+                .map_err(|e| CatalogError::Internal(format!("初始化 EPSG:4326 失败: {e}")))?;
+            wgs84.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+            out_ds
+                .set_spatial_ref(&wgs84)
+                .map_err(|e| CatalogError::Internal(format!("写入默认 EPSG:4326 失败: {e}")))?;
+        }
+
+        if let Some([w, s, e, n]) = override_bbox {
+            if !w.is_finite()
+                || !s.is_finite()
+                || !e.is_finite()
+                || !n.is_finite()
+                || w >= e
+                || s >= n
+            {
+                return Err(CatalogError::InvalidInput(format!(
+                    "四至范围不合法（须满足 西 < 东 且 南 < 北），收到: [{w}, {s}, {e}, {n}]"
+                )));
+            }
+            let px_w = (e - w) / (width as f64);
+            let px_h = -(n - s) / (height as f64);
+            out_ds
+                .set_geo_transform(&[w, px_w, 0.0, n, 0.0, px_h])
+                .map_err(|e| CatalogError::InvalidInput(format!("写入四至仿射变换失败: {e}")))?;
+        }
+
+        out_ds.flush_cache().ok();
+        Ok(())
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("人工补全盖章线程异常退出: {e}")))??;
+
+    let _ = tokio::fs::remove_file(&src_tmp).await;
+
+    // 复核补全后的文件是否已满足全部空间红线要求
+    if let Some(still_missing) = probe_raster_review_requirement(stamped_tmp.clone()).await? {
+        let _ = tokio::fs::remove_file(&stamped_tmp).await;
+        return Err(CatalogError::InvalidInput(format!(
+            "补全后的空间参数仍未通过校验：{}",
+            still_missing.reason
+        )));
+    }
+
+    repo.update_ingest_job_status(job_id, IngestJobStatus::Normalizing, None, None)
+        .await?;
+
+    let date_prefix = Utc::now().format("%Y/%m");
+    let stamped_rel = format!("raw/{date_prefix}/{job_id}_reviewed_{}", job.file_name);
+    let (stamped_href, stamped_bytes, stamped_sha) = storage
+        .copy_external_file_to_managed(&stamped_tmp, &stamped_rel)
+        .await?;
+
+    let opts = LocalRasterIngestOptions {
+        stac_id: None,
+        satellite_id: req.satellite_id,
+        constellation: req.constellation,
+        sensor_type: req.sensor_type,
+        acquisition_time: req.acquisition_time,
+        cloud_cover: req.cloud_cover,
+        off_nadir: None,
+        product_level: req.product_level,
+        properties: Some(json!({ "cangling:manual_reviewed": true })),
+        target_item_id: job.target_item_id,
+    };
+
+    let bundle_res = prepare_local_raster_archive_with_source(
+        storage,
+        &stamped_href,
+        Some(&stamped_tmp),
+        stamped_bytes,
+        &stamped_sha,
+        &job.file_name,
+        opts,
+    )
+    .await;
+    let _ = tokio::fs::remove_file(&stamped_tmp).await;
+
+    let mut bundle = match bundle_res {
+        Ok(b) => b,
+        Err(err) => {
+            let msg = err.to_string();
+            let _ = repo
+                .mark_ingest_job_needs_review(job_id, &msg, &job.review_context)
+                .await;
+            return Err(err);
+        }
+    };
+
+    let final_id = repo
+        .upsert_item_and_assets(&bundle.item, &bundle.assets)
+        .await?;
+    bundle.item.id = final_id;
+    repo.update_ingest_job_status(job_id, IngestJobStatus::Completed, Some(final_id), None)
+        .await?;
+
+    Ok(bundle)
 }
 
 /// 真实栅格文件标准化处理后的完整归档产物包（物理影像条目 + 原始归档/COG/快视图三项资产）。
@@ -594,6 +937,27 @@ pub async fn scan_shared_directory_and_ingest(
     default_opts: LocalRasterIngestOptions,
     max_files: usize,
 ) -> Result<DirectoryScanReport, CatalogError> {
+    scan_shared_directory_and_ingest_with_kind(
+        repo,
+        storage,
+        target_dir,
+        allowed_roots,
+        default_opts,
+        max_files,
+        "SHARED_DIR_SCAN",
+    )
+    .await
+}
+
+pub async fn scan_shared_directory_and_ingest_with_kind(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+    target_dir: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    default_opts: LocalRasterIngestOptions,
+    max_files: usize,
+    source_kind: &str,
+) -> Result<DirectoryScanReport, CatalogError> {
     let canonical_target = validate_scan_directory(target_dir, allowed_roots)?;
     let canonical_storage_root = std::fs::canonicalize(storage.root()).ok();
     let cap = max_files.clamp(1, 5_000);
@@ -618,8 +982,10 @@ pub async fn scan_shared_directory_and_ingest(
         scanned_files: discovered.len(),
         ingested_count: 0,
         deduplicated_count: 0,
+        needs_review_count: 0,
         failed_count: 0,
         items: Vec::new(),
+        review_job_ids: Vec::new(),
         errors: Vec::new(),
     };
 
@@ -637,7 +1003,7 @@ pub async fn scan_shared_directory_and_ingest(
             }
         };
 
-        // 幂等快筛：若库内已存在相同 SHA-256 的物理文件，直接跳过拷贝与 GDAL 转码
+        // 幂等快筛 1：库内已存在相同 SHA-256 的已归档影像，直接跳过
         if let Some(existing_item_id) = repo.find_item_by_asset_sha256(&file_sha256).await? {
             report.deduplicated_count += 1;
             report.items.push(ScannedSceneEntry {
@@ -646,6 +1012,16 @@ pub async fn scan_shared_directory_and_ingest(
                 stac_id: None,
                 deduplicated: true,
             });
+            continue;
+        }
+
+        // 幂等快筛 2：若相同 SHA-256 的文件已在“待人工审核 / 已驳回 / 正在处理”队列中，不再重复建单
+        if repo
+            .find_active_or_review_job_by_sha256(&file_sha256)
+            .await?
+            .is_some()
+        {
+            report.deduplicated_count += 1;
             continue;
         }
 
@@ -658,7 +1034,7 @@ pub async fn scan_shared_directory_and_ingest(
         let now = Utc::now();
         let job = IngestJob {
             job_id,
-            source_kind: "SHARED_DIR_SCAN".into(),
+            source_kind: source_kind.to_string(),
             source_ref: Some(source_file_str.clone()),
             file_name: file_name.clone(),
             expected_bytes: Some(file_size as i64),
@@ -668,6 +1044,7 @@ pub async fn scan_shared_directory_and_ingest(
             status: IngestJobStatus::Normalizing,
             target_item_id: None,
             error_message: None,
+            review_context: json!({}),
             lease_expires_at: None,
             created_at: now,
             updated_at: now,
@@ -676,6 +1053,53 @@ pub async fn scan_shared_directory_and_ingest(
 
         let date_prefix = now.format("%Y/%m");
         let target_rel = format!("raw/{date_prefix}/{job_id}_{file_name}");
+
+        // 先执行非破坏性空间信息完备度预检：像素正常但缺 CRS / GeoTransform 时自动转入待人工审核
+        match probe_raster_review_requirement(file_path.clone()).await {
+            Ok(Some(review_req)) => {
+                let raw_copy_res = storage
+                    .copy_external_file_to_managed(&file_path, &target_rel)
+                    .await;
+                let (saved_href, saved_bytes, saved_sha) = match raw_copy_res {
+                    Ok(v) => v,
+                    Err(_) => (source_file_str.clone(), file_size, file_sha256.clone()),
+                };
+                let review_ctx = json!({
+                    "raw_href": saved_href,
+                    "raw_size_bytes": saved_bytes,
+                    "raw_sha256": saved_sha,
+                    "source_file": source_file_str,
+                    "missing_fields": review_req.missing_fields,
+                    "detected_width": review_req.detected_width,
+                    "detected_height": review_req.detected_height,
+                    "detected_bands": review_req.detected_bands,
+                    "detected_crs": review_req.detected_crs,
+                    "detected_geotransform": review_req.detected_geotransform,
+                    "suggested_satellite_id": default_opts.satellite_id,
+                    "suggested_constellation": default_opts.constellation,
+                });
+                let _ = repo
+                    .mark_ingest_job_needs_review(job_id, &review_req.reason, &review_ctx)
+                    .await;
+                report.needs_review_count += 1;
+                report.review_job_ids.push(job_id);
+                continue;
+            }
+            Ok(None) => {}
+            Err(corrupt_err) => {
+                let msg = corrupt_err.to_string();
+                let _ = repo
+                    .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                    .await;
+                report.failed_count += 1;
+                report.errors.push(ScanFileFailure {
+                    source_file: source_file_str,
+                    error: msg,
+                });
+                continue;
+            }
+        }
+
         let single_result: Result<(Uuid, String), CatalogError> = async {
             let (raw_href, raw_bytes, raw_sha) = storage
                 .copy_external_file_to_managed(&file_path, &target_rel)

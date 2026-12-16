@@ -19,6 +19,7 @@ temp/
 data/
 test/runtime-data/
 test/s3-disks/
+test/incoming_watch/
 
 # Python
 __pycache__/

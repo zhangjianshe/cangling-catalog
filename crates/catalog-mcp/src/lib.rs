@@ -536,9 +536,15 @@ async fn dispatch_tool_call(
                     .unwrap_or("train")
                     .to_string(),
                 freeze,
+                description: None,
+                is_public: false,
+                region_code: None,
+                region_name: None,
+                region_id: None,
+                region_revision: None,
             };
 
-            let ds = repo.create_model_dataset(&req).await?;
+            let ds = repo.create_model_dataset(&req, "mcp").await?;
             Ok(ToolCallPayload::json_only(json!({
                 "datasetId": ds.dataset_id,
                 "code": ds.code,

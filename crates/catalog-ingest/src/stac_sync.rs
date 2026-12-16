@@ -364,6 +364,7 @@ pub async fn sync_external_stac_search(
         status: IngestJobStatus::Normalizing,
         target_item_id: None,
         error_message: None,
+        review_context: json!({}),
         lease_expires_at: None,
         created_at: now,
         updated_at: now,
@@ -673,12 +674,13 @@ fn extract_remote_stac_assets(
         "B08",
         "vv",
         "vh",
+        "scl",
         "granule_metadata",
     ];
 
     let mut out = Vec::new();
     for key in preferred_keys {
-        if out.len() >= 8 {
+        if out.len() >= 10 {
             break;
         }
         let Some(obj) = map.get(key).and_then(Value::as_object) else {

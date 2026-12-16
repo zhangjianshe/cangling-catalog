@@ -170,30 +170,32 @@ CREATE TABLE imagery_offerings (
 );
 ```
 
-### 3.5 数据导入与分片传输任务表 (`ingest_jobs`)
+### 3.5 自动化数据导入、人工审核与分片传输任务表 (`ingest_jobs`)
 
-支撑 `cangling-keeper` 桌面工作站大文件断点续传导入、本地共享目录扫描入库及异步转 COG 流水线状态追踪：
+支撑后台自动目录监听（`AUTO_WATCH_DIR`）、共享目录批量扫描（`SHARED_DIR_SCAN`）、`cangling-keeper` 桌面工作站大文件断点续传（`KEEPER_UPLOAD`）、外部目录拉取（`REMOTE_PULL`）、缺失空间元数据人工审核补全（`NEEDS_REVIEW`）及按天入库统计：
 
 ```sql
 CREATE TABLE ingest_jobs (
     job_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_kind         VARCHAR(32) NOT NULL,           -- 'KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST', 'REMOTE_PULL'
-    source_ref          VARCHAR(256),                   -- 客户端会话标识、目录路径或连接器批次号
+    source_kind         VARCHAR(32) NOT NULL,           -- 'AUTO_WATCH_DIR', 'KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST', 'REMOTE_PULL'
+    source_ref          VARCHAR(256),                   -- 客户端会话标识、源文件路径或连接器批次号
     file_name           VARCHAR(256) NOT NULL,
     expected_bytes      BIGINT,
     received_bytes      BIGINT NOT NULL DEFAULT 0,
     expected_sha256     VARCHAR(64),
     staging_path        TEXT,                           -- 临时分片落盘路径（完整校验 SHA-256 后再原子转入正式存储）
     status              VARCHAR(24) NOT NULL DEFAULT 'UPLOADING',
-    -- 'UPLOADING' -> 'VERIFYING' -> 'NORMALIZING' (空间清洗/转COG/提快视图) -> 'COMPLETED' | 'FAILED'
+    -- 'PENDING' | 'UPLOADING' -> 'VERIFYING' -> 'NORMALIZING' (空间清洗/转COG/提快视图) -> 'COMPLETED' | 'NEEDS_REVIEW' (缺CRS/范围待人工审核) | 'REJECTED' | 'FAILED'
     target_item_id      UUID,                           -- 入库成功后关联的 imagery_items.id
-    error_message       TEXT,
+    error_message       TEXT,                           -- 失败报错或待人工审核缺失项说明
+    review_context      JSONB NOT NULL DEFAULT '{}'::jsonb, -- 待审核上下文（raw_href、实测宽高波段、缺失字段列表等）
     lease_expires_at    TIMESTAMPTZ,
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
 CREATE INDEX idx_ingest_jobs_status ON ingest_jobs (status, created_at DESC);
+CREATE INDEX idx_ingest_jobs_created_at ON ingest_jobs (created_at DESC);
 ```
 
 ### 3.6 模型数据集快照与关联表 (`model_datasets` & `model_dataset_items`)
@@ -349,6 +351,132 @@ CREATE TABLE IF NOT EXISTS catalog_system_settings (
 );
 ```
 
-- **两级控制优先级（部署级边界优先于运行时开关）**：
+- **两级控制优先级与公开 STAC 数据源持久化配置**：
   1. **部署级硬开关（`CATALOG_ALLOW_ONLINE_SEARCH`）**：设为 `false` 时（涉密/纯内网隔离部署），系统在进程级硬锁定禁止一切外部在线检索与 STAC 联网发现，管理员亦不可在界面越权开启。
-  2. **管理员全局持久化开关（`setting_key = 'online_search_enabled'`）**：当 `CATALOG_ALLOW_ONLINE_SEARCH=true` 时，默认允许联网补充检索；管理员可在控制台通过 `POST /api/v1/settings/online-search` 动态开启或关闭全站联网查询策略，状态持久化至 `catalog_system_settings`。
+  2. **管理员全局持久化开关（`setting_key = 'online_search_enabled'`）**：当 `CATALOG_ALLOW_ONLINE_SEARCH=true` 时，默认允许联网检索；管理员可在「卫星与接口」页或顶栏系统信息面板通过 `POST /api/v1/settings/online-search` 动态开启或关闭全站在线搜索策略，状态持久化至 `catalog_system_settings`。
+  3. **公开卫星数据源列表（`setting_key = 'public_stac_sources'`）**：以 JSONB 数组持久化配置的免费公开 STAC 1.0+ 数据源（包含 `id`、`name`、`vendor_code`、`search_url`、`collections`、`enabled`），默认内置 Element84 Earth Search (AWS Open Data) 与 Microsoft Planetary Computer 预设；管理员可通过 `POST /api/v1/settings/public-sources` 与 `DELETE /api/v1/settings/public-sources/{id}` 在线增删改及启停各数据源（所有 `search_url` 均强制经过 HTTPS 与内网/元数据地址 SSRF 校验）。
+- **入库与远程拉取任务细粒度进度（`ingest_jobs.expected_bytes` + `ingest_jobs.review_context`）**：
+  - `REMOTE_PULL` 在通过本地 Range 代理探测远端 COG 头与空间窗口后自动写入预估总字节数 `expected_bytes`，并在分条带（`512` 行 Strip）/分波段拉取及本地 COG 金字塔转码各阶段向 `review_context` 增量合并 `{ "progress_pct": 0..100, "progress_stage": "...", "bands_done": k, "bands_total": n }`，供任务队列与详情面板展示实时进度条、百分比、当前波段阶段与传输速率。
+
+- **服务重启后的任务恢复（无 Schema 变更）**：
+  - `REMOTE_PULL` 创建时把原始请求写入 `review_context.pull_request`（`crop_bbox`、`prefer_multispectral`）；流水线运行期间每 20 秒刷新 `updated_at` 作为心跳。
+  - 服务启动 3 秒后及此后每 30 秒执行恢复：用 `UPDATE … WHERE job_id IN (SELECT … FOR UPDATE SKIP LOCKED)` 原子认领心跳超过 90 秒的进行中 `REMOTE_PULL`（多实例部署下同一任务只会被一个实例认领），按记录参数从头重新拉取，`review_context.resume_count` 累加，超过 3 次标记失败；若目标条目已是 `LOCAL_ARCHIVE` 则直接标记完成；旧版任务缺少参数时，整景拉取按默认参数恢复，区域裁切标记失败并提示重新发起。
+  - 其他服务端处理任务（目录扫描、自动盯盘、上传后的校验/转码）无心跳，超过 30 分钟无进展即标记失败；自动盯盘目录中的源文件会在下次巡检时重新入库。客户端驱动的 `KEEPER_UPLOAD + UPLOADING` 断点续传不受影响。
+
+### 3.9 多用户账号体系、数据集归属与开放共享（迁移 `0008`、`0009`）
+
+```sql
+ALTER TABLE admin_users
+    ADD COLUMN role          VARCHAR(16) NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
+    ADD COLUMN display_name  VARCHAR(64),
+    ADD COLUMN is_disabled   BOOLEAN     NOT NULL DEFAULT FALSE,
+    ADD COLUMN created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW();
+
+ALTER TABLE model_datasets
+    ADD COLUMN created_by   VARCHAR(64),                 -- 创建人用户名；机器 Token 调用记为 'machine'
+    ADD COLUMN locked_by    VARCHAR(64),                 -- 锁定版本操作人
+    ADD COLUMN locked_at    TIMESTAMPTZ,                 -- 锁定时间 (UTC)
+    ADD COLUMN description  TEXT,                        -- 备注
+    ADD COLUMN is_public    BOOLEAN NOT NULL DEFAULT FALSE; -- FALSE = 私有（仅自己），TRUE = 开放共享
+CREATE INDEX idx_model_datasets_owner_created  ON model_datasets (created_by, created_at DESC);
+CREATE INDEX idx_model_datasets_public_created ON model_datasets (is_public, created_at DESC);
+```
+
+- **角色**：`admin`（全部数据集运维、入库与系统设置、用户管理）与 `user`（检索影像、管理自己的数据集、浏览及向未锁定的开放共享数据集追加新影像）。内置账号 `admin` 恒为管理员；机器 Bearer Token 视同管理员，操作人记为 `machine`。
+- **可见性与“加入已有数据集”检索边界**：
+  - `GET /api/v1/model/datasets`：普通用户默认返回 `created_by = 本人 OR is_public = TRUE`（传 `scope=mine` 仅返回本人）；管理员默认返回全库（传 `scope=mine` 仅返回本人）。
+  - **加入已有数据集检索（`GET /api/v1/model/datasets?scope=appendable&q=...`）**：**无论普通用户还是管理员**，统一严格过滤 `WHERE (created_by = 当前用户 OR is_public = TRUE)` 并按关键字 `q` 匹配名称、编码、用途或创建人，确保向已有数据集加图时绝不混入其他用户的私有数据集。
+  - **协作追加规则**：对 `is_public = TRUE` 的开放共享数据集，其他已登录用户可在该数据集处于**未锁定（`is_frozen = FALSE`）**状态时通过 `PATCH` 追加新影像（`add_item_ids`）；修改数据集参数、切换私有/开放属性、切换锁定状态、移除既有影像及删除数据集仍严格仅限创建人或管理员。
+- **删除**：`DELETE /api/v1/model/datasets/{code}`，仅创建人或管理员可删；已锁定版本须在请求体中提交 `confirm_code` 与数据集编码完全一致。删除仅移除 `model_datasets` 及级联的 `model_dataset_items`，不删除任何影像条目、资产或原图文件。
+- **用户管理**（仅管理员）：`GET/POST /api/v1/users`、`POST /api/v1/users/{username}/password`（重置密码并注销其会话）、`POST /api/v1/users/{username}/disabled`（停用/启用，停用即刻注销会话；不可停用 `admin`）。
+
+### 3.10 卫星轨道根数缓存与实时轨道预报（迁移 `0010`）
+
+```sql
+ALTER TABLE satellites
+    ADD COLUMN tle_name       VARCHAR(64),
+    ADD COLUMN tle_line1      VARCHAR(80),
+    ADD COLUMN tle_line2      VARCHAR(80),
+    ADD COLUMN tle_epoch      TIMESTAMPTZ,   -- 根数历元 (UTC)
+    ADD COLUMN tle_source     VARCHAR(32),   -- CELESTRAK / TLE_API / MANUAL
+    ADD COLUMN tle_fetched_at TIMESTAMPTZ;   -- 最近获取时间 (UTC)
+```
+
+- **根数获取**：`GET /api/v1/satellites/{satellite_id}/orbit` 读取缓存；缓存超过 6 小时且部署与运行时均允许联网（`CATALOG_ALLOW_ONLINE_SEARCH` + `online_search_enabled`）时，按 `norad_id` 先查 CelesTrak、失败回退 `tle.ivanstanojevic.me`，严格校验校验位与 NORAD 编号一致后回写。刷新失败时继续用旧根数预报，并在响应中标记 `stale`。
+- **离线部署**：管理员通过 `POST /api/v1/satellites/{satellite_id}/tle`（`{name?, line1, line2}`）手工导入，编号须与登记的 `norad_id` 一致。
+- **预报算法**：`catalog-geo::orbit` 内置 SGP4 近地分支（WGS-72 根数常数，经 Vallado 00005 参考向量验证），TEME → GMST 旋转 → WGS84 大地坐标，输出星下点 `[lon, lat]`（EPSG:4326）与椭球高；周期 ≥ 225 分钟的深空轨道不支持。
+- **响应内容**：当前星下点、高度、速度，轨道周期 / 倾角 / 近远地点，按时间采样的 `samples: [[t_ms, lon, lat, alt_km], …]`（默认过去半圈 + 未来 1.5 圈、步长 30 s、上限 2000 点），以及在 ±180° 处切分的 `ground_track`（`MultiLineString`）。
+- **种子校正**：迁移同时校正了 JL1GF02A / JL1KF01A / SVNEO-1 / BJ3N / PIESAT-1A 的错误 NORAD 编号，并补充 S2C（60989）。
+- **删除无编号卫星（迁移 `0011`）**：删除无法核实 NORAD 编号、不能预报轨道的 PSSCENE / SV1-01 / CAPELLA-10 字典条目；`satellites` 无外键约束，引用这些 `satellite_id` 的历史影像（当前 1 景 CAPELLA-10）保持不变、仍可检索。
+- **高空绘制**：WebUI 以 `[lon, lat, 高度米]` 将轨道画在真实高度（`cangling-desktop` 矢量层已支持 `-100 km ~ 50 000 km` 显式高度，`> 10 km` 的顶点按地球椭球视线遮挡剔除），同时保留贴地星下点轨迹、星下点垂线与幅宽带。
+
+### 3.11 数据集关联行政区划、椭球覆盖度/重叠度持久化与单景移除（迁移 `0012`）
+
+```sql
+ALTER TABLE model_datasets
+    ADD COLUMN region_code     VARCHAR(32),          -- 行政区划代码/标识（如 '410100'）
+    ADD COLUMN region_name     VARCHAR(128),         -- 行政区划显示名称（如 '河南省 · 郑州市'）
+    ADD COLUMN region_area_km2 NUMERIC(12, 3),       -- 行政区划椭球面积（km²，ST_Area(::geography)/1e6）
+    ADD COLUMN coverage_pct    NUMERIC(6, 2),        -- 区域覆盖度（0 ~ 100%，未关联区划时为 NULL）
+    ADD COLUMN overlap_pct     NUMERIC(6, 2);        -- 多景重叠度（0 ~ 100%，已覆盖区内 ≥2 景重复覆盖面积占比）
+```
+
+- **行政区划绑定**：新建或编辑数据集时可搜索并绑定 `AdminRegionService` 提供的省/市/县/乡行政区划；其边界经 `NormalizedFootprint` 归一化为 WGS84 `MultiPolygon` 存入 `model_datasets.aoi_geom`，同时记录 `region_code`、`region_name` 与椭球面积 `region_area_km2`。
+- **椭球覆盖度与重叠度计算（`::geography`）**：每当数据集创建、追加影像、移除影像或变更关联行政区划时，仓储层在同一事务后自动执行 `recompute_dataset_spatial_metrics`：
+  - 若数据集关联了行政区划（`aoi_geom IS NOT NULL`），先将各成员影像 `footprint` 与 `aoi_geom` 求交并提取多边形分量 $C_i$（未关联区划时取 $C_i = \text{footprint}$）；
+  - 总覆盖并集 $U = \bigcup_i C_i$，多景重叠并集 $O = \bigcup_{i < j} (C_i \cap C_j)$；
+  - **覆盖度（`coverage_pct`）**：$\text{clamp}\big(\text{ST\_Area}(U::\text{geography}) / \text{ST\_Area}(\text{aoi\_geom}::\text{geography}) \times 100,\ 0,\ 100\big)$（未关联行政区划时为 `NULL`）；
+  - **重叠度（`overlap_pct`）**：当 $\text{ST\_Area}(U::\text{geography}) > 0$ 时为 $\text{clamp}\big(\text{ST\_Area}(O::\text{geography}) / \text{ST\_Area}(U::\text{geography}) \times 100,\ 0,\ 100\big)$，否则为 `0.00`。
+- **数据集中单景删除**：在右侧「拼接信息 → 参与影像」列表及「编辑数据集」对话框中均支持直接将单景影像从数据集中移除（仅删除 `model_dataset_items` 关联行并自动重算 `item_count`、`coverage_pct`、`overlap_pct`，绝不删除编目库中的影像记录或原图资产）。
+
+### 3.12 LDAP 企业统一身份认证配置与双模账号融合（迁移 `0013`）
+
+```sql
+ALTER TABLE admin_users
+    ADD COLUMN auth_source VARCHAR(16) NOT NULL DEFAULT 'local'
+        CHECK (auth_source IN ('local', 'ldap')),
+    ADD COLUMN email       VARCHAR(128),
+    ADD COLUMN ldap_dn     TEXT;
+```
+
+- **配置持久化与密钥脱敏**：
+  - LDAP 连接参数持久化于 `catalog_system_settings`（`setting_key = 'ldap_auth_config'`），同时支持环境变量（`CATALOG_LDAP_URL`、`CATALOG_LDAP_BASE_DN`、`CATALOG_LDAP_SEARCH_PATTERN`、`CATALOG_LDAP_MANAGER_DN`、`CATALOG_LDAP_MANAGER_PASSWORD`、`CATALOG_LDAP_ENABLED`）作为初始引导值，严禁在源码或迁移脚本中硬编码任何绑定密钥。
+  - 对齐苍灵 `gwt-template` / `ldap.cangling.cn` 目录结构：默认支持 `ldaps://ldap.cangling.cn:636`（或 `ldap://ldap.cangling.cn:389`），`base_dn = dc=cangling,dc=cn`，检索过滤规则 `(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))`（对 `{0}` 执行 RFC 4515 特殊字符转义防注入），可选管理绑定 `manager_dn` + `manager_password`（兼容允许匿名检索目录与需管理账号检索目录两种部署形态）。
+  - `GET /api/v1/settings/ldap` 始终将已保存的 `manager_password` 脱敏，仅返回 `has_manager_password: bool`；管理员更新非密码字段时若密码留空则自动保留原绑定密码。
+- **登录与自动落库授权流**：
+  - 内置 `admin` 与 `auth_source = 'local'` 账号优先走本地 Argon2id 校验；当启用 LDAP 且目标账号为 `ldap` 来源或本地未命中时，执行异步 LDAPv3 子树检索（解析真实条目 DN，如 `cn=...,ou=users,dc=cangling,dc=cn` 及 `uid`、`displayName`/`cn`、`mail`）并使用用户口令对条目 DN 执行 Simple Bind（强制拦截空口令防止 RFC 4513 Unauthenticated Bind 绕过）。
+  - 验证通过后幂等 Upsert 至 `admin_users`（`auth_source = 'ldap'`，首次创建按 `default_role` 赋权，后续登录保留管理员在控制台对该账号的角色升降级与 `is_disabled` 停用控制），签发统一的 `HttpOnly; SameSite=Strict` 会话 Cookie。
+
+### 3.13 数据集协作者权限（可读/可写）与数据集级 AccessToken 授权体系（迁移 `0014`）
+
+```sql
+CREATE TABLE dataset_collaborators (
+    dataset_id  UUID NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+    username    VARCHAR(64) NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    permission  VARCHAR(16) NOT NULL CHECK (permission IN ('read', 'write')),
+    added_by    VARCHAR(64),
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (dataset_id, username)
+);
+
+CREATE TABLE dataset_access_tokens (
+    token_id     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    dataset_id   UUID NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+    name         VARCHAR(64) NOT NULL,
+    token_prefix VARCHAR(24) NOT NULL,
+    token_hash   VARCHAR(64) NOT NULL UNIQUE, -- SHA-256 十六进制摘要（明文仅创建瞬间返回一次）
+    permission   VARCHAR(16) NOT NULL CHECK (permission IN ('read', 'write')),
+    expires_at   TIMESTAMPTZ,
+    last_used_at TIMESTAMPTZ,
+    created_by   VARCHAR(64) NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+- **协作者分级授权（`read` / `write`）**：
+  - **`read`（可读）**：即使数据集为私有（`is_public = FALSE`），协作者也可在数据集列表中查看并预览其三维镶嵌、下载 `manifest` 及拉取动态镶嵌瓦片。
+  - **`write`（可写）**：除可读权限外，支持在检索页将该数据集作为「加入已有数据集」目标追加影像，支持打开数据集编辑窗口修改参数、移除单景影像及锁定/解锁版本；**删除整个数据集、修改开放共享范围、管理协作者与管理 AccessToken** 仍严格限制为数据集创建人（`created_by`）或系统管理员（`admin`）。
+- **数据集级 `AccessToken`（`clds_<32hex>`，区分 `read` / `write`）**：
+  - 数据库仅存储 `SHA-256(token)` 摘要与掩码前缀 `token_prefix`，明文仅在创建时一次性返回。
+  - 支持通过 `Authorization: Bearer clds_...`、`X-Access-Token: clds_...`（或 `X-Dataset-Token`）请求头以及 `?access_token=clds_...` URL 查询参数鉴权（兼容 QGIS / Cesium / OpenLayers 瓦片模板与 AI 训练集群拉取 Manifest）；`write` 级别令牌还可通过 `PATCH /api/v1/model/datasets/{code}`、`/freeze`、`/unfreeze` 编程写入或固化数据集，每次命中自动刷新 `last_used_at`。

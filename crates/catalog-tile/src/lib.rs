@@ -21,7 +21,7 @@ use catalog_core::{CatalogError, hex_encode};
 use catalog_geo::xyz_tile_bounds_3857;
 use gdal::{
     Dataset, DriverManager, GeoTransformEx as _,
-    raster::{Buffer, ColorInterpretation, GdalDataType, RasterCreationOptions},
+    raster::{Buffer, ColorInterpretation, GdalDataType, RasterCreationOptions, ResampleAlg},
     spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
     vsi::{get_vsi_mem_file_bytes_owned, unlink_mem_file},
 };
@@ -310,6 +310,7 @@ pub struct CanglingTileCacheConfig {
 #[derive(Debug, Clone)]
 pub struct CatalogTileService {
     http: reqwest::Client,
+    earth_http: reqwest::Client,
     remote_cache: Option<CanglingTileCacheConfig>,
 }
 
@@ -335,7 +336,83 @@ impl CatalogTileService {
             .timeout(Duration::from_secs(3))
             .build()
             .unwrap_or_default();
-        Self { http, remote_cache }
+        let earth_http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .user_agent("cangling-catalog/0.1 (EarthTileCache; +https://agri.cangling.cn)")
+            .build()
+            .unwrap_or_default();
+        Self {
+            http,
+            earth_http,
+            remote_cache,
+        }
+    }
+
+    /// 针对内嵌苍灵三维地球的全球底图、高程 DEM、地名与行政区瓦片提供服务端本地磁盘 Read-Through 持久化缓存。
+    /// 严格白名单限制仅允许 `https://agri.cangling.cn:22002/` 与 `https://tile.openstreetmap.org/`，彻底杜绝 SSRF。
+    pub async fn get_or_fetch_earth_resource(
+        &self,
+        data_root: &Path,
+        upstream_url: &str,
+    ) -> Result<(Vec<u8>, bool), CatalogError> {
+        let url = upstream_url.trim();
+        let allowed = url.starts_with("https://agri.cangling.cn:22002/")
+            || url.starts_with("https://tile.openstreetmap.org/");
+        if !allowed
+            || url.len() > 512
+            || url.contains("..")
+            || url.contains('@')
+            || url.chars().any(char::is_whitespace)
+        {
+            return Err(CatalogError::InvalidInput(
+                "仅允许缓存苍灵三维地球官方底图与高程服务域名资源".into(),
+            ));
+        }
+
+        let sha = hex_encode(&Sha256::digest(url.as_bytes()));
+        let bucket_dir = data_root.join("earth_cache").join(&sha[..2]);
+        let cache_file = bucket_dir.join(format!("{sha}.bin"));
+
+        if let Ok(bytes) = tokio::fs::read(&cache_file).await
+            && !bytes.is_empty()
+        {
+            return Ok((bytes, true));
+        }
+
+        let resp = self.earth_http.get(url).send().await.map_err(|e| {
+            CatalogError::Internal(format!("拉取三维地球上游瓦片失败 ({url}): {e}"))
+        })?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Err(CatalogError::NotFound(format!("上游地球瓦片不存在: {url}")));
+        }
+        if !status.is_success() {
+            return Err(CatalogError::Internal(format!(
+                "上游地球瓦片返回 HTTP {}: {url}",
+                status.as_u16()
+            )));
+        }
+
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("读取三维地球上游瓦片响应体失败: {e}")))?;
+        if bytes.is_empty() || bytes.len() > 8 * 1024 * 1024 {
+            return Err(CatalogError::InvalidInput(
+                "三维地球上游瓦片体积异常，拒绝写入缓存".into(),
+            ));
+        }
+        let vec = bytes.to_vec();
+
+        if tokio::fs::create_dir_all(&bucket_dir).await.is_ok() {
+            let seq = NEXT_VSI_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_path = bucket_dir.join(format!(".{sha}.{}.{seq}.tmp", std::process::id()));
+            if tokio::fs::write(&tmp_path, &vec).await.is_ok() {
+                let _ = tokio::fs::rename(&tmp_path, &cache_file).await;
+            }
+        }
+
+        Ok((vec, false))
     }
 
     pub fn remote_cache_enabled(&self) -> bool {
@@ -805,7 +882,21 @@ fn composite_single_scene_onto_canvas(
                     .ok()
                     .map(|b| b.into_shape_and_vec().1)
             } else {
-                None
+                // 无同尺寸金字塔时直接从原分辨率按最邻近重采样到同一窗口（云掩膜等离散 Alpha 不可插值）
+                let fx0 = ((win_x0 as f64) / scale_x).floor() as isize;
+                let fy0 = ((win_y0 as f64) / scale_y).floor() as isize;
+                let fx1 =
+                    (((win_x1 as f64) / scale_x).ceil() as isize).clamp(fx0 + 1, src_w as isize);
+                let fy1 =
+                    (((win_y1 as f64) / scale_y).ceil() as isize).clamp(fy0 + 1, src_h as isize);
+                ab.read_as::<u8>(
+                    (fx0.max(0), fy0.max(0)),
+                    ((fx1 - fx0.max(0)) as usize, (fy1 - fy0.max(0)) as usize),
+                    (win_w, win_h),
+                    Some(ResampleAlg::NearestNeighbour),
+                )
+                .ok()
+                .map(|b| b.into_shape_and_vec().1)
             }
         } else {
             None

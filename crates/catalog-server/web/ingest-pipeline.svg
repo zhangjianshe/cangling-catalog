@@ -1,0 +1,153 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="216" viewBox="0 0 660 216" role="img" aria-labelledby="pipe-title pipe-desc">
+  <title id="pipe-title">自动化数据入库与异常分流流水线</title>
+  <desc id="pipe-desc">展示多源影像自动接入、空间信息预检、标准 COG 金字塔与透明快视图转码入库，以及缺少空间参考时自动转人工审核补全回流的闭环流程。</desc>
+  <defs>
+    <style>
+      .bg-panel { fill: #f6f8fa; stroke: #d1d9e0; stroke-width: 1; }
+      .node-box { fill: #ffffff; stroke: #c8d1da; stroke-width: 1.25; }
+      .node-box-ok { fill: #f0fdf4; stroke: #2da44e; stroke-width: 1.4; }
+      .node-box-warn { fill: #fffbdd; stroke: #d4a72c; stroke-width: 1.4; }
+      .badge-blue { fill: #0969da; }
+      .badge-green { fill: #1f883d; }
+      .badge-amber { fill: #bf8700; }
+      .badge-txt { fill: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 11px; font-weight: 700; }
+      .node-title { fill: #1f2328; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 12.5px; font-weight: 700; }
+      .node-item { fill: #4d5560; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 11px; }
+      .chip { fill: #eef2f6; stroke: #d8dee4; stroke-width: 1; }
+      .chip-ok { fill: #dafbe1; stroke: #82e596; stroke-width: 1; }
+      .chip-warn { fill: #fff2b2; stroke: #eac54f; stroke-width: 1; }
+      .edge-label-ok { fill: #1a7f37; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 10.5px; font-weight: 700; }
+      .edge-label-warn { fill: #9a6700; font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", sans-serif; font-size: 10.5px; font-weight: 700; }
+      .flow-blue { stroke: #0969da; stroke-width: 1.8; fill: none; }
+      .flow-green { stroke: #1f883d; stroke-width: 1.9; fill: none; }
+      .flow-amber { stroke: #bf8700; stroke-width: 1.8; stroke-dasharray: 4 3; fill: none; }
+      @media (prefers-color-scheme: dark) {
+        .bg-panel { fill: #0d1117; stroke: #30363d; }
+      }
+    </style>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0969da" />
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#1f883d" />
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#bf8700" />
+    </marker>
+  </defs>
+
+  <!-- 画布浅色网格衬底（在深色与浅色主题下均保持高对比度清晰可读） -->
+  <rect x="1" y="1" width="658" height="214" rx="4" fill="#f8fafc" stroke="#d0d7de" stroke-width="1" />
+  <g stroke="#e8eef4" stroke-width="1">
+    <line x1="0" y1="54" x2="660" y2="54" />
+    <line x1="0" y1="108" x2="660" y2="108" />
+    <line x1="0" y1="162" x2="660" y2="162" />
+    <line x1="165" y1="0" x2="165" y2="216" />
+    <line x1="330" y1="0" x2="330" y2="216" />
+    <line x1="495" y1="0" x2="495" y2="216" />
+  </g>
+
+  <!-- ==================== 阶段 1：多源自动监听接入 ==================== -->
+  <g transform="translate(12, 16)">
+    <rect class="node-box" x="0" y="0" width="134" height="122" rx="4" />
+    <rect class="badge-blue" x="8" y="8" width="20" height="18" rx="3" />
+    <text class="badge-txt" x="18" y="21" text-anchor="middle">1</text>
+    <text class="node-title" x="34" y="21">自动监听接入</text>
+
+    <rect class="chip" x="8" y="34" width="118" height="22" rx="3" />
+    <circle cx="19" cy="45" r="3.5" fill="#1f883d" />
+    <text class="node-item" x="28" y="49">后台目录自动盯盘</text>
+
+    <rect class="chip" x="8" y="62" width="118" height="22" rx="3" />
+    <circle cx="19" cy="73" r="3.5" fill="#0969da" />
+    <text class="node-item" x="28" y="77">客户端断点分片推送</text>
+
+    <rect class="chip" x="8" y="90" width="118" height="22" rx="3" />
+    <circle cx="19" cy="101" r="3.5" fill="#0969da" />
+    <text class="node-item" x="28" y="105">外部目录原图拉取</text>
+  </g>
+
+  <!-- 连线 1 -> 2 -->
+  <path class="flow-blue" d="M 146 77 L 172 77" marker-end="url(#arr-blue)" />
+
+  <!-- ==================== 阶段 2：指纹与空间信息预检 ==================== -->
+  <g transform="translate(176, 16)">
+    <rect class="node-box" x="0" y="0" width="140" height="122" rx="4" />
+    <rect class="badge-blue" x="8" y="8" width="20" height="18" rx="3" />
+    <text class="badge-txt" x="18" y="21" text-anchor="middle">2</text>
+    <text class="node-title" x="34" y="21">空间信息预检</text>
+
+    <rect class="chip" x="8" y="34" width="124" height="22" rx="3" />
+    <text class="node-item" x="16" y="49">✓ SHA-256 幂等查重</text>
+
+    <rect class="chip" x="8" y="62" width="124" height="22" rx="3" />
+    <text class="node-item" x="16" y="77">✓ 空间参考系 (CRS)</text>
+
+    <rect class="chip" x="8" y="90" width="124" height="22" rx="3" />
+    <text class="node-item" x="16" y="105">✓ 四至仿射地理范围</text>
+  </g>
+
+  <!-- 连线 2 -> 3（完备自动主干流） -->
+  <path class="flow-green" d="M 316 68 L 356 68" marker-end="url(#arr-green)" />
+  <rect class="chip-ok" x="321" y="44" width="32" height="17" rx="3" />
+  <text class="edge-label-ok" x="337" y="56" text-anchor="middle">完备</text>
+
+  <!-- ==================== 阶段 3：统一清洗与切片转码 ==================== -->
+  <g transform="translate(360, 16)">
+    <rect class="node-box" x="0" y="0" width="144" height="114" rx="4" />
+    <rect class="badge-blue" x="8" y="8" width="20" height="18" rx="3" />
+    <text class="badge-txt" x="18" y="21" text-anchor="middle">3</text>
+    <text class="node-title" x="34" y="21">统一转码切片</text>
+
+    <rect class="chip" x="8" y="33" width="128" height="21" rx="3" />
+    <text class="node-item" x="15" y="47">WGS84 椭球边界校正</text>
+
+    <rect class="chip" x="8" y="59" width="128" height="21" rx="3" />
+    <text class="node-item" x="15" y="73">标准 COG 金字塔原图</text>
+
+    <rect class="chip" x="8" y="85" width="128" height="21" rx="3" />
+    <text class="node-item" x="15" y="99">去黑边透明快视图</text>
+  </g>
+
+  <!-- 连线 3 -> 4 -->
+  <path class="flow-green" d="M 504 68 L 530 68" marker-end="url(#arr-green)" />
+
+  <!-- ==================== 阶段 4：正式归档上架 ==================== -->
+  <g transform="translate(534, 16)">
+    <rect class="node-box-ok" x="0" y="0" width="114" height="114" rx="4" />
+    <rect class="badge-green" x="8" y="8" width="20" height="18" rx="3" />
+    <text class="badge-txt" x="18" y="21" text-anchor="middle">4</text>
+    <text class="node-title" x="34" y="21" fill="#1a7f37">标准化入库</text>
+
+    <!-- 数据库与对象存储图标 -->
+    <g transform="translate(42, 34)" stroke="#1f883d" stroke-width="1.5" fill="#dafbe1">
+      <ellipse cx="15" cy="6" rx="13" ry="4.5" />
+      <path d="M 2 6 v 12 c 0 2.5 5.8 4.5 13 4.5 s 13 -2 13 -4.5 V 6" />
+      <path d="M 2 12 c 0 2.5 5.8 4.5 13 4.5 s 13 -2 13 -4.5" fill="none" />
+    </g>
+
+    <text class="node-item" x="57" y="76" text-anchor="middle" fill="#1a7f37" font-weight="600">S3 / 本地双归档</text>
+    <text class="node-item" x="57" y="94" text-anchor="middle">三维地球即刻可查</text>
+    <text class="node-item" x="57" y="108" text-anchor="middle">可加入模型样本集</text>
+  </g>
+
+  <!-- ==================== 异常分支：缺信息自动转待人工审核 -> 补全回流 ==================== -->
+  <!-- 从阶段 2 底部引出至待人工审核节点 -->
+  <path class="flow-amber" d="M 246 138 L 246 177 L 314 177" marker-end="url(#arr-amber)" />
+  <rect class="chip-warn" x="186" y="149" width="116" height="18" rx="3" />
+  <text class="edge-label-warn" x="244" y="162" text-anchor="middle">缺坐标系 / 四至范围</text>
+
+  <!-- 待人工审核节点 -->
+  <g transform="translate(316, 150)">
+    <rect class="node-box-warn" x="0" y="0" width="224" height="52" rx="4" />
+    <rect class="badge-amber" x="8" y="8" width="66" height="17" rx="3" />
+    <text class="badge-txt" x="41" y="20" text-anchor="middle">待人工审核</text>
+    <text class="node-title" x="80" y="20" fill="#7d4e00">暂停入库 · 保留原始文件</text>
+    <text class="node-item" x="10" y="40" fill="#7d4e00">人工补全坐标系与四至（或一键驳回）</text>
+  </g>
+
+  <!-- 补全后回流至阶段 3 统一转码切片 -->
+  <path class="flow-green" d="M 540 176 L 556 176 L 556 140 L 432 140 L 432 131" marker-end="url(#arr-green)" />
+  <rect class="chip-ok" x="564" y="166" width="84" height="19" rx="3" />
+  <text class="edge-label-ok" x="606" y="179" text-anchor="middle">补全回流转码</text>
+</svg>

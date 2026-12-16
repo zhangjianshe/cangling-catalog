@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>苍灵三维地球 · Cangling Earth</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #090e14;
+      }
+      canvas {
+        display: block;
+        width: 100vw !important;
+        height: 100vh !important;
+        outline: none;
+      }
+      #status {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        padding: 2rem;
+        color: #8b949e;
+        background: #090e14;
+        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+        text-align: center;
+        white-space: pre-wrap;
+        pointer-events: none;
+      }
+      #runtime-error {
+        position: fixed;
+        z-index: 25;
+        top: 56px;
+        left: 52px;
+        right: 16px;
+        max-width: 520px;
+        padding: 10px 14px;
+        border-radius: 4px;
+        border: 1px solid rgba(248, 81, 73, 0.45);
+        color: #ffdcd7;
+        background: rgba(68, 19, 19, 0.92);
+        font: 12px/1.5 system-ui, sans-serif;
+        white-space: pre-wrap;
+        overflow-wrap: anywhere;
+      }
+      .earth-navigation-mode {
+        position: fixed;
+        z-index: 6;
+        left: 14px;
+        top: 52px;
+        width: 30px;
+        height: 30px;
+        padding: 5px;
+        border-radius: 4px;
+        border: 1px solid rgba(139, 148, 158, 0.28);
+        background: rgba(13, 17, 23, 0.92);
+        color: #c9d1d9;
+        box-sizing: border-box;
+      }
+      .earth-navigation-mode[data-mode="first"],
+      .earth-navigation-mode[data-mode="third"] {
+        color: #58a6ff;
+        border-color: rgba(88, 166, 255, 0.55);
+      }
+      .earth-navigation-mode[data-blocked="true"] {
+        color: #d29922;
+      }
+      .earth-navigation-mode svg {
+        width: 100%;
+        height: 100%;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.7;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+    </style>
+    <link rel="stylesheet" href="./weather.css" />
+    <style>
+      .earth-weather-toggle {
+        left: 14px;
+        right: auto;
+        top: 88px;
+        width: 30px;
+        height: 30px;
+        border-radius: 4px;
+        border: 1px solid rgba(139, 148, 158, 0.28);
+        background: rgba(13, 17, 23, 0.92);
+        color: #c9d1d9;
+      }
+      .earth-weather-toggle:hover,
+      .earth-weather-toggle[aria-expanded="true"] {
+        color: #58a6ff;
+        background: rgba(22, 27, 34, 0.95);
+      }
+      .earth-weather-panel {
+        left: 52px;
+        right: auto;
+        top: 52px;
+        border-radius: 4px;
+        max-height: calc(100vh - 96px);
+      }
+    </style>
+  </head>
+  <body>
+    <div id="status" role="status">正在加载苍灵三维地球 (WASM)…</div>
+    <script type="module" src="./navigation-mode.js"></script>
+    <script type="module" src="./catalog-bridge.js"></script>
+    <script type="module">
+      window.addEventListener(
+        "keydown",
+        (event) => {
+          if (event.key === "F1") event.preventDefault();
+        },
+        { capture: true }
+      );
+      let backend = "webgl2";
+      const showError = (message) => {
+        const element =
+          document.getElementById("runtime-error") || document.createElement("div");
+        element.id = "runtime-error";
+        element.textContent = message;
+        document.body.append(element);
+      };
+      window.addEventListener(
+        "cangling-gpu-error",
+        () => {
+          const message = window.canglingLastGpuError || "GPU render failed";
+          if (backend === "webgpu") {
+            const fallback = new URL(document.baseURI);
+            fallback.searchParams.set("backend", "webgl2");
+            showError(`WebGPU 绘制失败，正在自动切换至 WebGL2…\n${message}`);
+            location.replace(fallback);
+          } else {
+            showError(`三维地球图形渲染失败：${message}`);
+          }
+        },
+        { once: true }
+      );
+
+      function detectWebGl2RendererName() {
+        try {
+          const probeCanvas = document.createElement("canvas");
+          const gl = probeCanvas.getContext("webgl2");
+          if (!gl) return "WebGL2 unavailable";
+          const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+          const renderer = dbg
+            ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL)
+            : gl.getParameter(gl.RENDERER);
+          gl.getExtension("WEBGL_lose_context")?.loseContext();
+          return String(renderer || "WebGL2");
+        } catch {
+          return "WebGL2";
+        }
+      }
+
+      try {
+        const { startDataWorker } = await import("./data-worker-client.js");
+        startDataWorker();
+        const { default: init, start } = await import("./pkg/cangling_desktop.js");
+        await init({ module_or_path: "./pkg/cangling_desktop_bg.wasm?v=3" });
+        const requested = new URL(document.baseURI).searchParams.get("backend");
+        if (requested === "webgpu" && navigator.gpu) {
+          const adapter = await navigator.gpu.requestAdapter({
+            powerPreference: "high-performance",
+          });
+          backend = adapter ? "webgpu" : "webgl2";
+        } else {
+          // Linux Chrome 内嵌 iframe 下 WebGPU/Vulkan 交换链分配易出现黑屏（同 cangling-keeper），默认稳定走 WebGL2
+          backend = "webgl2";
+        }
+        const gpuName = backend === "webgl2" ? detectWebGl2RendererName() : "WebGPU";
+        window.catalogEarth?.setBackendName?.(backend, gpuName);
+        console.info(`[CanglingEarth] backend=${backend}, renderer=${gpuName}`);
+        start(backend);
+      } catch (error) {
+        showError(`三维地球启动失败：${error}`);
+        console.error(error);
+      }
+    </script>
+    <script type="module" src="./weather.js"></script>
+  </body>
+</html>

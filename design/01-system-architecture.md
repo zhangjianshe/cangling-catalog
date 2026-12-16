@@ -12,7 +12,7 @@
    - **可配置挂载 `cangling-tile`**：当配置了 `CANGLING_TILE_URL`（及写入令牌 `CANGLING_TILE_AUTH_TOKEN`）时，自动将 `cangling-tile` 作为分布式持久化瓦片缓存层（Read-Through / Write-Back）；未配置时退化为进程内字节级 LRU + 实时渲染，保证单机极简运行。
 3. **桌面端能力集成至 `cangling-keeper`**：
    - 不单独维护臃肿的独立 GUI 客户端框架；重型本地数据的**扫描预检、分片断点续传导入、按选景清单批量导出、Agent 对话选景与三维地球（`@cangling/earth`）预览联动**统一集成到跨平台（Windows/Linux）工作站 **`cangling-keeper`** 中。
-   - `cangling-catalog` 服务端同时内置轻量管理 **WebUI**（`rust-embed` 原生模块化 HTML/ESM + 离线 OpenLayers），用于编目运维、字典配置、采集任务监控与权限管理。
+   - `cangling-catalog` 服务端同时内置轻量管理 **WebUI**（`rust-embed` 原生模块化 HTML/ESM + 内嵌 **`cangling-desktop` WebAssembly/wgpu 三维地球引擎**），用于空间资产三维可视化检索、编目运维、字典配置、采集任务监控与权限管理。
 4. **极简中间件依赖**：
    - 主数据库复用 `PostgreSQL 17 + PostGIS`（如 `cis-postgis`）；
    - 多实例 Master 租约选举、异步入库任务分发与进度事件广播对接 **`cangling-broker`**（不引入 Redis / Kafka / ZooKeeper）；
@@ -25,7 +25,7 @@
 ```mermaid
 flowchart TB
     subgraph Clients["交互与消费层"]
-        WEB["内置管理 WebUI\n(rust-embed 原生ESM + 离线OpenLayers)"]
+        WEB["内置管理 WebUI\n(rust-embed 原生ESM + cangling-desktop WASM 三维地球)"]
         KEEPER["Cangling Keeper 桌面工作站\n(本地大文件I/O同步 + ReAct Agent + 内嵌三维地球)"]
         MODEL["cangling-daemon & AI 训练集群\n(Ascend / Hygon / NVIDIA 遥感模型推理与训练)"]
     end

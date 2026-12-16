@@ -400,3 +400,178 @@
 - **日期**：2026-12-15
 - **议题**：为地图左下角的经纬度快速定位输入框也增加最近 5 条历史记录弹出选择能力
 - **结论与产出**：已在 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css) 与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 中为 `#form-map-goto` 新增向上弹出的“历史定位位置”浮窗（基于 `localStorage` 键 `cangling_catalog_goto_history_v1` 去重保留最近 5 条坐标，支持获焦弹出、单击一键飞抵打点、单条 `×` 删除及“清空历史”）。
+
+### #057 — 使用自研 `cangling-desktop` WebAssembly 三维地球替换 WebUI 中的 OpenLayers
+- **日期**：2026-12-15
+- **议题**：移除内置 WebUI 中的第三方 2D OpenLayers 依赖，统一升级为团队自研 `cangling-desktop` 原生 Rust/wgpu WebAssembly 三维地球引擎
+- **结论与产出**：
+  1. **三维地球运行时内嵌**：移除 `crates/catalog-server/web/vendor/openlayers/`，将 `cangling-desktop` 编译产出的 WebAssembly 运行时（`pkg/cangling_desktop.js`、`pkg/cangling_desktop_bg.wasm`、`data-worker*.js`、`navigation-mode.js`、`weather*.js` 及字体许可证）内嵌至 `crates/catalog-server/web/earth/`，以同源 `<iframe src="/ui/earth/index.html">` 隔离 `winit` 全屏画布与全局键盘快捷键监听，默认优先采用跨环境高兼容的 `webgl2` 后端（支持 `?backend=webgpu` 切换与自动降级）。
+  2. **三维矢量与多光谱贴图桥接**：通过 `keeper_command`（`get_view` / `set_view` / `pick` / `layers` / `set_background` / `vector_scene` / `vector_pick` / `image_scene`）与 `keeper_image` 完整承接原有全部交互能力——包括行政区划精确边界与景框线框贴地绘制（含 `20,000` 顶点预算自适应抽稀）、球面单击 `vector_pick` 选景、屏幕框选射线求交转 WGS84 包络框、当前地球视野范围自动提取、左下角经纬度历史飞抵定位、经纬网格与明暗主题背景同步、以及 `LOCAL_ARCHIVE` 16-bit 多光谱波段重组/数据集动态镶嵌（新增 `GET /api/v1/model/datasets/{code_or_id}/earth-overlay.png`）与 `REMOTE_CATALOG` 透明去黑边快视图的三维地形贴合叠加。
+
+### #058 — 空间检索“分辨率 ≤ (米)”缺省值设为 12 米
+- **日期**：2026-12-15
+- **议题**：将检索过滤栏中“分辨率 ≤ (米)”的默认上限设为 `12` 米（既完整涵盖 `10m` Sentinel-2 及亚米/米级高分商业影像，又默认过滤低分辨率粗略影像）
+- **结论与产出**：已将 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html) 中 `#f-gsd` 输入框的默认值更新为 `value="12"`（`placeholder="如 12"`），页面初始化与自动检索即默认携带 `max_gsd: 12`。
+
+### #059 — 三维地球渲染帧率（FPS）优化（从 ~10 FPS 提升至满帧流畅渲染）
+- **日期**：2026-12-15
+- **议题**：排查并解决切换三维地球后画布帧率仅约 10 FPS 的性能瓶颈
+- **结论与产出**：定位并消除了五处叠加的每帧 CPU/GPU 瓶颈：
+  1. **保留稳定 `WebGL2` 内嵌默认后端 + 无条件后台 Worker 拉流**：实测 Linux Chrome 内嵌 `<iframe>` 下全屏 `WebGPU/Vulkan` 交换链分配会出现黑屏（与 `cangling-keeper` 记录一致），因此在 [earth/index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/index.html) 中保持 `webgl2` 为默认稳定后端（输出 `WEBGL_debug_renderer_info` 硬件型号），同时无条件启用 `startDataWorker()` 将瓦片与 DEM 网络 I/O 移出主渲染线程。
+  2. **按需单层栅格叠加**：`ImageLayerRenderer::update` 每帧会遍历球面四叉树为每个可见图层创建 `wgpu::BindGroup`；现改为仅在用户点击选中某景影像或开启样本集拼接时挂载 1 层贴图，日常浏览零 `ImageLayer` 开销。
+  3. **默认关闭全国多级县乡白线重绘（保留地名注记）**：对齐 `cangling-keeper` 默认 `{ boundaries: false }`（省市县地名注记照常显示，避免 DEM 载入时全屏县界网格反复重建，顶部“行政疆界”可随时手动勾选）。
+  4. **矢量顶点预算压缩 10 倍**：`VectorLayerRenderer::update` 每帧在 WASM 单线程对所有顶点采样 DEM 并调用 `queue.write_buffer`；将区划边界抽稀上限从 `3200` 降至 `320`、选中景框降至 `160`、结果景框总上限降至 `900`，每帧 CPU 投影与缓冲区写入量下降 90% 以上。
+  5. **移除全屏 GPU 画布上方的 5 处 CSS `backdrop-filter: blur(...)`**：消除浏览器合成器每帧对三维 `<iframe>` 帧缓冲区的多次高斯模糊回读。
+
+### #060 — 移除地图左上角 `+ / − / 3D / N` 按钮并将图层色彩控制面板改为地图上方独立 Topbar
+- **日期**：2026-12-15
+- **议题**：去掉地图左上角冗余的 `+ / − / 3D / N` 按钮（地球右下角已内置原生三维罗盘与视角操控），并将地图顶部的悬浮图层与色彩模式面板提取为位于地图上方的独立 Topbar
+- **结论与产出**：已重构 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[earth/index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/index.html) 与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)：移除 `.earth-nav-toolbar`，将右侧 `.map-stage` 改为“顶部独立 `.map-hud-top` 操作顶栏 + 中间无遮挡 `.map-canvas-area` 三维地球视口 + 底部独立 `.map-statusbar` 状态栏”三段式纵向布局，不再遮挡地球左上角标识与底部比例尺/缓存信息。
+
+### #061 — 移除全局顶栏右侧状态胶囊标签（`数据库正常` / `切片缓存已启用` / `访客只读`）
+- **日期**：2026-12-15
+- **议题**：精简全局顶栏右侧区域，去掉“数据库正常”“切片缓存已启用”“访客只读”三个状态标签（对应详情已统一归口在“更多 ▾ -> 系统信息”中）
+- **结论与产出**：已从 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html) 与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 中移除 `#status-pill`、`#tile-pill`、`#auth-badge` 及其 DOM 更新逻辑，顶栏右侧仅保留干净的“管理员登录”与“更多 ▾”操作按钮。
+
+### #062 — 三维地球多级持久化瓦片缓存与 WASM `ETag/304` 秒开加速
+- **日期**：2026-12-15
+- **议题**：解决每次打开页面时三维地球底图图片没有缓存、重复从外网加载导致启动较慢的问题
+- **结论与产出**：定位到原 `cangling-desktop` 的 `data-worker.js` 对 `cangling-imagery-agri-*` 卫星影像瓦片显式禁用了 `CacheStorage` 且强制附加了 `{ cache: "no-cache" }`，同时 `serve_embedded_file` 未下发 `ETag` 导致刷新时重复传输并重编译 `13.16 MB` WASM；现已构建三级持久化加速体系：
+  1. **L1 浏览器持久化缓存（`CacheStorage` + `IndexedDB` 双引擎 + 24h SWR）**：重写 [data-worker.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/data-worker.js)，将 `cangling-imagery-agri-*` 全球卫星底图、OSM 底图、DEM 高程与地名区划全部纳入 `CacheStorage` 秒级命中（24 小时后台静默异步刷新），并在局域网 HTTP IP 访问（浏览器禁用 `CacheStorage`）时自动降级到 `IndexedDB` 持久化缓存。
+  2. **L2 服务端本地磁盘 Read-Through 缓存（`GET /api/v1/earth-cache`）**：在 [crates/catalog-tile/src/lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/lib.rs) 与 [crates/catalog-server/src/main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs) 中新增严格域名白名单（仅限 `agri.cangling.cn:22002` 与 `tile.openstreetmap.org`）的服务端磁盘穿透缓存（`{CATALOG_DATA_DIR}/earth_cache/`），即便新浏览器首次打开或按 `Ctrl+Shift+R` 强刷也直接命中本机 SSD。
+  3. **编译期 `ETag` + `304 Not Modified`**：`serve_embedded_file` 基于 `rust-embed` 编译期 SHA-256 输出强 `ETag`，二次打开/刷新页面时 `13.16 MB` WASM 直接返回 `0` 字节 `304` 并复用 V8 已编译机器码缓存。
+
+### #063 — 解决近地放大选景时矢量贴地自适应细分爆炸导致的帧率骤降（WASM 脏状态保留缓冲 + 视口裁剪）
+- **日期**：2026-12-15
+- **议题**：近距离放大查看单景预览图（如相机高度 `5~20 km`）且静止无操作时，帧率从 ~110 FPS 骤降至 9~22 FPS
+- **结论与产出**：通过对照实验分离确认单景 `ImageLayer` 贴图本身帧率高达 **110 FPS**，全部瓶颈来自 `VectorLayerRenderer::update`（即使相机完全静止也每帧重新按 `1~7m` 步长调用数万次多级 `TerrainLayer::sample` 并执行 `glBufferSubData` 全量上传）。现已双层根治：
+  1. **WASM 引擎层（`crates/catalog-server/web/earth/pkg/cangling_desktop_bg.wasm`）**：为 `VectorLayerRenderer::update` 增加 `(view_projection, eye_m, viewport, terrain_dirty)` 脏状态缓存（相机静止且无新 DEM 到达时零 CPU 采样、零缓冲区上传，直接复用 GPU 保留顶点缓冲）、复用相邻细分端点投影消除 2 倍重复 DEM 采样，并将细分下限对齐 30m DEM 真实分辨率（`>= 35m` / `18px` 屏幕弦长）；
+  2. **前端桥接层（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：新增 Liang-Barsky 视口缓冲区线段裁剪与完全重合景框去重，剔除视野外冗余线框。
+
+### #064 — 数据入库自动化流水线、缺失信息转人工审核（`NEEDS_REVIEW`）与按天任务统计看板
+- **日期**：2026-12-15
+- **议题**：重构优化“数据入库”页面，直观呈现自动化入库全流程（含内置自动盯盘监听），对缺少空间参考（CRS）或地理坐标范围（GeoTransform）等无法自动归一化的影像自动转入“待人工审核”队列支持补全重入库，并支持待处理/正在处理/待审核统计与按天任务趋势统计
+- **结论与产出**：
+  1. **Schema 迁移（[0007_ingest_jobs_review_and_watch.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0007_ingest_jobs_review_and_watch.sql)）**：扩展 `ingest_jobs.source_kind` 新增 `AUTO_WATCH_DIR`，`status` 新增 `PENDING`、`NEEDS_REVIEW`、`REJECTED`，并增加 `review_context JSONB` 记录实测像素宽高、波段、暂存归档路径及缺失元数据字段明细。
+  2. **自动盯盘与智能分流流水线（`catalog-ingest`）**：内置后台自动目录巡检器（`CATALOG_WATCH_DIR` / Web 在线启停与一键巡检）；当 GDAL 打开栅格成功但缺少合法 CRS、缺少仿射地理变换（如无坐标纯 TIFF）或投影越界时，自动保留原文件并转入 `NEEDS_REVIEW`，管理员在页面弹窗补全坐标系/四至经纬度与卫星信息后即可调用 `POST /api/v1/ingest/jobs/{job_id}/resolve-review` 原地盖章重走标准 COG + 透明快视图入库（或一键驳回忽略）。
+  3. **实时队列指标与按天统计看板（`GET /api/v1/ingest/stats` + 新版 `#tab-ingest`）**：展示四阶段自动化流水线、实时统计卡片（待处理、正在处理、待人工审核、已完成/失败）、最近 14 天按日分段柱状图及状态分类过滤工作台。
+
+### #065 — 数据入库页面重构为“上部三列总览 + 下部左三标签右地球”分屏结构并绘制流水线示意图
+- **日期**：2026-12-15
+- **议题**：将数据入库页面重新布局为上下结构：上部横排 3 列（1. 处理信息、2. 自动流水线图示、3. 按天任务统计），下部左右结构（左侧为 `任务队列 / 手动扫描 / 卫星目录同步` 三标签页，右侧为三维地球）
+- **结论与产出**：
+  1. **自动化流水线矢量示意图（[ingest-pipeline.svg](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/ingest-pipeline.svg)）**：专门绘制高对比度四阶段流水线与异常分流回流图（`① 自动监听接入 → ② 空间信息预检 → ③ 统一转码切片 → ④ 标准化入库`，以及“缺坐标系/四至范围 → 待人工审核 → 补全回流转码”闭环路径）。
+  2. **零地球重载的 CSS Grid 上下+左右复合布局（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：通过 `.shell.mode-ingest` 双行网格在不移动 `#earth-frame` DOM 节点的前提下切换为“上部全宽三列总览带 + 下部左三标签工作区与右侧苍灵三维地球”，切换标签页时三维地球零重载平滑自适应视口。
+
+### #066 — 自动盯盘动态雷达监控图标迁入自动流水线卡片 & 处理信息四区域拟物化大图标与内部直角边框
+- **日期**：2026-12-15
+- **议题**：将“处理信息”面板中的自动盯盘状态与控制迁移至“自动流水线”卡片中并用动态监控图标表示；“处理信息”四个统计区域采用无机器人的 2.5D 拟物化空间业务大图标，内部边框统一改为直角（`0px` 圆角）
+- **结论与产出**：已更新 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 并生成 4 张透明通道 2.5D 空间业务大图标（`crates/catalog-server/web/icons/kpi-*.png`：地图卷轴包裹+沙漏、地球仪+转码齿轮、放大镜+等高线图纸、多层切片归档立方体+完成对勾，`66×66px`）；自动盯盘控制迁入“自动流水线”标题栏并以带旋转扫描束与扩散脉冲波纹的动态雷达监控图标呈现；“处理信息”四个统计区域内部统一采用纯直角边框（`border-radius: 0`）。
+
+### #067 — 修复混合/跨区域模型样本集（如 `dataset-2026-12-14`）三维地球拼接预览高清原图无法清晰显示问题
+- **日期**：2026-12-15
+- **议题**：修复“郑州训练数据集 (`dataset-2026-12-14`)”点击“在地图拼接预览”时右侧三维地球上看不到高清原图的问题
+- **根因定位**：`dataset-2026-12-14` 同时包含 2 景 `9.5×9.5 km` 本地已归档 4 波段高清 COG 原图（郑州东与开封）以及 2 景尚未下载原图的 `110×110 km` `REMOTE_CATALOG` 外部目录景；原 `get_dataset_mosaic_extent` 取全部 4 景并集外接框（约 `195×113 km`）渲染单张 `1024×591` 贴图，导致两景本地高清 COG 被压缩至仅 `49×49` 像素（仅占画面 `0.85%`）且相机被拉高至 `390 km` 高空无法看清。
+- **结论与产出**：
+  1. **仓储与接口层（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：新增 `list_dataset_mosaic_scenes` 返回数据集内每景条目的 `has_local_cog` 状态与独立边界，`get_dataset_mosaic_extent` 优先采用具备本地归档 COG 的紧凑包络框。
+  2. **三维地球逐景满分辨率贴图与图块快切（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：当数据集内本地 COG `<= 8` 景时，为每景本地 COG 独立挂载满分辨率 `1280px` 动态渲染层（彻底消除跨区空白间隔的像素稀释）并绘制高亮金色边界框；跨区域分散样本集自动飞抵首景高清原图视野，并在顶部拼接横幅提供 **`全景 / 原图1 / 原图2`** 一键飞行切换。
+
+### #068 — 模型样本集列表化极简重设计与右侧拼接信息面板联动
+- **日期**：2026-12-15
+- **议题**：重新设计“模型样本集”条目：采用底部横线分隔的极简列表样式（第一行：标题 + 版本锁定状态图标；第二行：用途 + 景数；移除冗余校验码与“样本清单/拼接预览”按钮），点击选择后直接在右侧地图加载拼接画面并展示完整拼接信息面板
+- **结论与产出**：已更新 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js) 与 [main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)：左侧 `#datasets-list` 改为底边横线分隔的两行列表（锁图标区分已锁定/未锁定草稿）；点击列表项即激活右侧三维地球高清拼接渲染并展开 `#dataset-inspector-card` 拼接信息抽屉（展示样本集编码、业务用途、高清原图/未下载组成、训练切片规格、拼接四至范围、SHA-256 校验码及逐景定位列表）。
+
+### #069 — “数据集”页签更名、顶部检索索引与底部分页、左置无背景图标化列表
+- **日期**：2026-12-15
+- **议题**：将“模型样本集”更名为“数据集”；去掉左侧列表上方标题栏，改为顶部检索索引框并在列表底部增加分页；列表项第一行将锁定图标移至标题文字左侧，第二行用途与影像景数改用无背景纯矢量图标展示
+- **结论与产出**：已更新 [index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css) 与 [app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)：顶栏及相关交互文案统一更名为“数据集”；左侧顶部改为即时检索过滤框（支持按名称、编码、用途检索），底部新增紧凑分页导航；列表项所有图标（左置版本锁图标、第二行用途标签图标与影像图层图标）均去除背景框与边框。
+
+### #070 — Sentinel-2 SCL 像素级云掩膜与拼接逐像素去云补齐
+- **日期**：2026-12-15
+- **议题**：拼接时对有云区域做掩膜，由下一景晴空像素补齐
+- **结论与产出**：
+  1. **拉取阶段（[remote_pull.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/remote_pull.rs)）**：多光谱拉取时自动获取同景 `SCL` 场景分类波段（优先 `scl` 资产，历史条目按 `sentinel-cogs` 同目录约定推导 `SCL.tif`），按最邻近重采样到输出网格，将云阴影(3)/中高概率云(8/9)/薄卷云(10)/坏像元(1)/无数据(0) 写入第 5 波段 Alpha=0；原始反射率值完整保留。SCL 失败时降级为不掩膜。条目 `properties` 记录 `cangling:cloud_mask_source=SCL` 与 `cangling:cloud_masked_pct`。
+  2. **渲染阶段（[catalog-tile](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/lib.rs)）**：Alpha 通道在无同尺寸金字塔时也按最邻近读取原分辨率，云像素视为透明，多景拼接时自动由下一优先级景补齐。
+  3. **目录同步（[stac_sync.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/stac_sync.rs)）**：新同步条目收录 `scl` 资产。
+  4. **实测**：`S2C_49SGU_20261127`（整景云量 44.6%）郑州东裁切窗口掩膜 95.1%；与同区晴空 `S2A_49SGU_20261129` 拼接后有效覆盖 84.2%，云区全部由晴空景补齐。
+- **已知限制**：已入库的旧条目无 Alpha 掩膜，需重新拉取；8-bit 单文件（如 TCI）与非 Sentinel-2 数据暂不掩膜。
+
+### #071 — 多用户账号体系、数据集归属（创建人/锁定人）与数据集删除
+- **日期**：2026-12-15
+- **议题**：数据集需记录用户信息并支持删除；用户体系扩展为多账号，各用户管理自己的数据集
+- **结论**：
+  1. 迁移 `0008`：`admin_users` 增加 `role/display_name/is_disabled/created_at`；`model_datasets` 增加 `created_by/locked_by/locked_at/description`，历史数据归属 `admin`。
+  2. 角色 `admin` / `user`；普通用户只看到并管理自己的数据集，管理员看全部并负责入库、系统设置与用户管理；机器 Token 视同管理员（记为 `machine`）。
+  3. 删除只移除数据集及成员关联，不动影像与原图；已锁定版本须输入数据集编码二次确认。
+  4. 设计细节见 [02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md) §3.9。
+
+### #072 — 拼接面板去 AI 味重构、参与影像分页与数据集编辑对话框（参数修改 / 状态切换 / 追加新影像）
+- **日期**：2026-12-16
+- **议题**：引入开源前端设计规范（`impeccable` + `web-design-guidelines`）消除拼接面板 AI 模板感，补充多景分页，并支持编辑数据集参数、切换锁定/草稿状态与添加新影像
+- **结论与产出**：
+  1. **属性面板极简重构**：移除顶部彩色胶囊眉标、多色折行按钮与嵌套灰卡片，改为单行静默工具栏、`<dl>` 水平对齐属性表（`tabular-nums` 等宽数字 + 内联 SHA-256 复制）及扁平细线影像列表（每页 5 景自动分页）。
+  2. **数据集编辑与状态流转 API**：新增 `GET / PATCH /api/v1/model/datasets/{code_or_id}` 与 `POST .../unfreeze`，支持创建人或管理员修改名称/用途/备注/切片规格、在“草稿可编辑”与“已锁定版本”间切换状态、幂等追加/移除关联影像（`ON CONFLICT DO NOTHING`），并在重新锁定时自动重算确定性 `manifest_sha256`。
+  3. **双入口添加新影像**：既可在「编辑数据集」对话框内切换为草稿后直接检索添加/移除影像，也可在「影像检索」勾选影像后通过「加入数据集 → 加入已有数据集」一键追加。
+
+### #073 — 数据集「私有 / 开放共享」权限与「加入已有数据集」可搜索选择器
+- **日期**：2026-12-16
+- **议题**：加入数据集选择目标数据集时支持关键字搜索，且搜索范围严格限定为“当前登录用户自己的数据集”以及“其他用户设为开放共享的数据集”
+- **结论与产出**：
+  1. **迁移 `0009`（[0009_dataset_open_sharing.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0009_dataset_open_sharing.sql)）**：`model_datasets` 新增 `is_public BOOLEAN NOT NULL DEFAULT FALSE`（默认私有，创建或编辑数据集时可随时切换为“开放共享”）。
+  2. **检索隔离与协作边界**：新增 `GET /api/v1/model/datasets?scope=appendable&q=...`，无论普通用户还是管理员，均严格查询 `(created_by = 当前用户 OR is_public = TRUE)` 并按 `q` 检索名称/编码/用途/创建人，杜绝把其他用户的私有数据集混入加图候选；开放共享数据集在未锁定（`is_frozen = FALSE`）状态下允许其他已登录用户协作追加新影像，而参数修改、状态/权限切换与删除仍仅限创建人或管理员。
+  3. **可搜索目标选择器**：将「加入已有数据集」中的原生下拉框替换为支持实时关键字过滤与键盘导航的扁平搜索选择列表，清晰标注数据集归属（`我的` / `开放 · 创建人`）、景数与锁定状态。
+
+### #074 — 公开卫星数据源可视化配置（含全局/分源在线搜索开关）与远程下载任务实时进度条展示
+- **日期**：2026-12-16
+- **议题**：
+  1. 在「卫星与接口」页面增加公开卫星数据源（免费 STAC 资源）配置面板以及是否允许在线搜索开关；
+  2. 在「数据入库 → 任务队列」中为正在下载/处理的任务补充总进度百分比、阶段说明与进度条展示（不再仅显示已下载字节数）。
+- **结论与产出**：
+  1. **公开数据源持久化与管理接口**：基于 `catalog_system_settings`（`setting_key = 'public_stac_sources'` 及 `'online_search_enabled'`）持久化多套公开 STAC 1.0+ 数据源（名称、渠道编码、`search_url`、默认检索集合、单源启用状态），新增 `POST /api/v1/settings/public-sources`（新增/编辑，强制 HTTPS 与 SSRF 安全校验）与 `DELETE /api/v1/settings/public-sources/{id}`，在「卫星与接口」页提供全局在线搜索开关与公开数据源增删改启停界面，并与「卫星目录同步」快捷填充联动。
+  2. **远程拉取与分片上传细粒度进度**：`CatalogRepository::update_ingest_job_progress` 实时同步 `received_bytes`、预估/总计 `expected_bytes` 及 `review_context` 中的 `progress_pct`（`0~100`）、`progress_stage`、`bands_done/bands_total`；`REMOTE_PULL` 支持按 `512` 行条带与逐波段推进确定性百分比并动态收敛压缩体积预估，前端在「任务队列」与右侧详情面板同步展示进度条、百分比、当前波段/转码阶段、已下载/预估总量及实时速率。
+
+### #075 — 「卫星与接口」左右结构重构与卫星实时轨道预报
+- **日期**：2026-12-16
+- **议题**：「卫星与接口」改为左侧三子标签（支持的卫星 / 公开数据源 / 对外服务）+ 右侧三维地球；点击卫星时在地球上显示实时轨道位置
+- **结论与产出**：
+  1. **迁移 `0010`**：`satellites` 增加 TLE 缓存列；校正 5 颗商业卫星的错误 NORAD 编号（原值实际指向 Starlink 等其它卫星），补充 S2C。详见 [02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md) §3.10。
+  2. **轨道预报**：自研 SGP4 近地分支（`catalog-geo::orbit`，与 Vallado 参考向量误差 < 1 m），新增 `GET /api/v1/satellites/{id}/orbit` 与离线手工导入 `POST /api/v1/satellites/{id}/tle`；联网获取受全局在线开关约束。
+  3. **界面**：左侧按星座分组的卫星列表（可搜索）；右侧地球绘制已过轨迹（灰虚）、未来轨迹（金色）、未来约 8 分钟成像幅宽带与卫星当前位置标记，信息面板每秒刷新星下点、高度、速度、周期、倾角与根数历元，支持“跟随 / 定位 / 导入 TLE”。
+
+### #076 — 删除无 NORAD 编号卫星，`cangling-desktop` 支持高空矢量绘制
+- **日期**：2026-12-16
+- **议题**：删除未找到编号的卫星；修改 `cangling-desktop` 让卫星轨道画在真实高度而不是贴地
+- **结论与产出**：
+  1. **迁移 `0011`**：删除 PSSCENE / SV1-01 / CAPELLA-10 卫星字典条目（历史影像不受影响）；`catalog-storage` 新增 `build.rs` 监听 `migrations/`，避免新迁移未被编译期嵌入而静默跳过。
+  2. **`cangling-desktop` 矢量层（`src/vector_layer.rs`）**：顶点显式高度上限由 100 km 提高到 50 000 km；`> 10 km` 的顶点改用“视线是否穿过地球椭球”剔除，越过地平线的轨道仍可在太空背景上显示；新增高度范围与遮挡单元测试。同时把此前只存在于临时构建目录中的 #063 矢量脏状态缓存性能补丁正式合入 `cangling-desktop` 并修正其 `adaptive_step` 测试，避免引擎源码与 WebUI 内嵌产物分叉（162 项测试全部通过）。
+  3. **WebUI**：轨道按真实高度绘制（已过/未来），另画贴地星下点轨迹、卫星到星下点的垂线与准星、幅宽带；选星时镜头倾斜约 38° 以显示高度差。
+
+### #077 — 服务重启后入库任务自动恢复
+- **日期**：2026-12-16
+- **议题**：服务重启后，正在进行的远程拉取任务一直停在“正在拉取原图”，不会重新启动
+- **原因**：拉取流水线是服务进程内的后台任务，进程退出即消失，数据库状态却仍为进行中，且旧任务没有记录拉取参数，无法重建。
+- **结论与产出**：拉取请求参数写入 `review_context.pull_request`；运行中每 20 秒心跳；服务启动及每 30 秒原子认领心跳超时 90 秒的拉取任务并按原参数重新拉取（最多自动恢复 3 次，多实例安全）；其他无心跳的服务端处理任务超过 30 分钟无进展标记失败。详见 [02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md) “服务重启后的任务恢复”。
+
+### #078 — 数据集关联行政区划、椭球覆盖度/重叠度持久化与数据集内单景直接移除
+- **日期**：2026-12-16
+- **议题**：数据集支持关联行政区划，加入或变更影像后自动计算并持久化覆盖度（`coverage_pct`）与重叠度（`overlap_pct`）；同时确认并强化数据集中单景数据的移除交互
+- **结论与产出**：
+  1. **迁移 `0012`（[0012_dataset_region_coverage_overlap.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0012_dataset_region_coverage_overlap.sql)）**：`model_datasets` 新增 `region_code`、`region_name`、`region_area_km2`、`coverage_pct`、`overlap_pct` 五列，并对存量数据集完成椭球指标回填。
+  2. **PostGIS 椭球空间指标自动重算（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)）**：严格基于 `::geography` 计算真实椭球平方公里数——`coverage_pct` 为成员影像并集覆盖目标行政区划面积的百分比（`0~100%`），`overlap_pct` 为 `≥2` 景重复叠加并集面积占已覆盖总并集面积的百分比（`0~100%`）；在创建数据集、追加影像、移除影像或修改行政区划时自动重算并落库。
+  3. **行政区划选择器与右侧面板单景移除（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：在「新建数据集」（自动带入检索页当前所选行政区划）与「编辑数据集」中提供可搜索行政区划选择器，三维地球预览时同步叠加行政区划蓝色边界；在右侧拼接面板「参与影像」每行直接提供单景移除按钮（已锁定数据集点击移除时支持确认转为草稿并移除，仅解除数据集关联，保留编目原图），移除后即时刷新覆盖度与重叠度。
+
+### #079 — LDAP 企业目录统一认证配置与双模登录接入（参考 `ldap.cangling.cn` / `gwt-template`）
+- **日期**：2026-12-16
+- **议题**：为系统添加 LDAP 配置管理界面与连通性测试，支持使用企业 LDAP（如 `ldap.cangling.cn`）账号或邮箱登录
+- **结论与产出**：
+  1. **对齐 `gwt-template` 与 `ldap.cangling.cn` 目录结构**：核实 `ldap.cangling.cn`（开放 `389` 与 Let's Encrypt `TLSv1.3 636` 端口，`RootDSE namingContexts = dc=cangling,dc=cn`，用户条目位于 `cn=*,ou=users,dc=cangling,dc=cn`，含 `uid`、`displayName`、`mail`、`cn` 属性）及 `gwt-template` `LdapSettings` 模型（`url`、`baseDn`、`searchPattern = (&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))`、`managerDn`、`managerPassword`）。
+  2. **迁移 `0013` 与无外部新增依赖的纯 Rust 异步 LDAPv3/LDAPS 客户端（[0013_ldap_user_auth_source.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0013_ldap_user_auth_source.sql)、[ldap.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/ldap.rs)）**：`admin_users` 新增 `auth_source`（`local`/`ldap`）、`email`、`ldap_dn`；基于 `tokio` + `tokio-rustls` 实现完整 RFC 4511 BER 编解码与 RFC 4515 过滤器编译/防注入转义、5 秒超时保护与空口令防绕过校验。
+  3. **配置 API 与前端交互（[auth.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/auth.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：提供 `GET/POST /api/v1/settings/ldap`（密码脱敏存储于 `catalog_system_settings`）与 `POST /api/v1/settings/ldap/test` 实时连通性/RootDSE 探测；在右上角设置菜单与用户管理中新增「LDAP 认证设置」弹窗（含一键填入 `ldap.cangling.cn` 预设与「测试连接」），登录弹窗实时展示 LDAP 启用状态并支持域账号 `uid` / 邮箱登录自动建号与角色治理。
+
+### #080 — TAB 式数据集编辑弹窗、共享用户选择器协作者授权与数据集级读写 AccessToken
+- **日期**：2026-12-16
+- **议题**：将数据集编辑弹窗重构为多 TAB 结构，新增「协作者」TAB（通过可复用的共享用户选择对话框添加协作者并设置可读/可写权限）与「AccessToken」TAB（签发区分可读/可写权限的数据集访问令牌并支持编程访问）
+- **结论与产出**：
+  1. **迁移 `0014`（[0014_dataset_collaborators_and_access_tokens.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0014_dataset_collaborators_and_access_tokens.sql)）**：新增 `dataset_collaborators`（`read`/`write`）与 `dataset_access_tokens`（`clds_<32hex>` SHA-256 哈希落库、`read`/`write` 权限、可选过期时间与 `last_used_at` 追踪）。
+  2. **统一数据集访问控制与外部 Token 鉴权（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：新增面向登录用户的活跃账号目录检索接口 `GET /api/v1/users/directory`、协作者管理接口 `GET/POST/DELETE /api/v1/model/datasets/{code}/collaborators` 与令牌管理接口 `GET/POST/DELETE /api/v1/model/datasets/{code}/tokens`；所有数据集读写接口及动态镶嵌瓦片 `/tiles/dataset/...` 统一接入会话角色 + 协作者权限 + `Bearer / X-Access-Token / ?access_token=` 校验。
+  3. **前端三 TAB 编辑对话框与共享用户选择组件（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：`#modal-edit-dataset` 重构为「基本信息」「协作者」「AccessToken」三个 TAB；封装通用共享用户选择弹窗 `#modal-user-picker`（`openSharedUserPicker`）供协作者批量挑选与赋权；令牌创建后一次性展示明文并提供一键复制 Token 及带 Token 的 Manifest / XYZ 瓦片地址。

@@ -389,6 +389,8 @@ fn mercator_tile_y_to_lat(y: f64, n: f64) -> f64 {
     rad.to_degrees()
 }
 
+pub mod orbit;
+
 #[cfg(test)]
 mod tests {
     use super::*;
