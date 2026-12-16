@@ -281,14 +281,20 @@ function currentTheme() {
 
 function syncEarthThemeBackground() {
   const isLight = currentTheme() === "light";
-  getEarth()?.setBackground(isLight ? "#dce6f2" : "#090e14");
+  getEarth()?.setBackground(isLight ? "#dce6f2" : "#081924");
 }
 
 function renderThemeButton() {
-  const btn = $("theme-toggle");
-  if (btn) {
-    btn.textContent = currentTheme() === "dark" ? "浅色" : "深色";
+  const isDark = currentTheme() === "dark";
+  const lbl = $("theme-toggle-label");
+  if (lbl) {
+    lbl.textContent = isDark ? "浅色" : "深色";
+  } else {
+    const btn = $("theme-toggle");
+    if (btn) btn.textContent = isDark ? "浅色" : "深色";
   }
+  $("theme-icon-sun")?.classList.toggle("hidden", !isDark);
+  $("theme-icon-moon")?.classList.toggle("hidden", isDark);
 }
 
 function toggleTheme() {
@@ -1739,8 +1745,7 @@ async function refreshHealthAndAuth() {
     state.health = h;
 
     const verLabel = `v${h.version}`;
-    $("app-ver").textContent = verLabel;
-    $("user-menu-ver").textContent = verLabel;
+    if ($("app-ver")) $("app-ver").textContent = verLabel;
 
     if (aResp.ok) {
       const auth = await aResp.json();
@@ -1785,6 +1790,7 @@ function applyAuthState(auth) {
   state.username = auth.username || null;
   state.role = state.authenticated ? auth.role || "admin" : null;
   state.displayName = state.authenticated ? auth.display_name || null : null;
+  state.email = state.authenticated ? auth.email || null : null;
   state.authSource = state.authenticated ? auth.auth_source || "local" : null;
   state.ldapEnabled = Boolean(auth.ldap_enabled);
   state.ldapServerHint = auth.ldap_server_hint || null;
@@ -1793,9 +1799,12 @@ function applyAuthState(auth) {
   const headerLoginBtn = $("btn-header-login");
   const headerUserPill = $("header-user-pill");
   const menuAuthBtn = $("btn-auth-action");
+  const userProfileBtn = $("btn-user-profile");
   const passBtn = $("btn-pass");
+  const myTokensBtn = $("btn-my-tokens");
   const usersMgmtBtn = $("btn-users-mgmt");
   const ldapSettingsBtn = $("btn-ldap-settings");
+  const whoBox = $("user-menu-who-box");
   const whoEl = $("who");
   const notice = $("ingest-auth-notice");
   const noticeText = $("ingest-auth-notice-text");
@@ -1805,22 +1814,32 @@ function applyAuthState(auth) {
   if (state.authenticated) {
     headerLoginBtn.classList.add("hidden");
     const roleLabel = isAdminUser() ? "管理员" : "普通用户";
-    const displayLabel = state.displayName
-      ? `${state.displayName} (${state.username})`
-      : state.username;
+    const displayLabel =
+      state.displayName && state.displayName !== state.username
+        ? `${state.displayName} (${state.username})`
+        : state.username;
     const srcSuffix = state.authSource === "ldap" ? " · LDAP" : "";
     whoEl.textContent = `${displayLabel} · ${roleLabel}${srcSuffix}`;
+    if (whoBox) {
+      whoBox.classList.add("is-clickable");
+      whoBox.title = "点击打开用户信息与 Token 管理";
+    }
     if (headerUserPill) {
       headerUserPill.classList.remove("hidden");
       headerUserPill.innerHTML = `${escapeHtml(
         state.displayName || state.username
       )}<span class="role-badge${isAdminUser() ? " is-admin" : ""}">${roleLabel}</span>`;
     }
-    passBtn.hidden = state.authSource === "ldap";
+    if (userProfileBtn) userProfileBtn.hidden = false;
+    passBtn.hidden = false;
+    if (myTokensBtn) myTokensBtn.hidden = false;
     if (usersMgmtBtn) usersMgmtBtn.hidden = !isAdminUser();
     if (ldapSettingsBtn) ldapSettingsBtn.hidden = !isAdminUser();
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.remove("hidden");
-    menuAuthBtn.textContent = "退出";
+    if ($("auth-action-label")) $("auth-action-label").textContent = "退出";
+    else menuAuthBtn.textContent = "退出";
+    $("auth-icon-login")?.classList.add("hidden");
+    $("auth-icon-logout")?.classList.remove("hidden");
     menuAuthBtn.classList.add("danger");
     if (isAdminUser()) {
       notice.classList.add("hidden");
@@ -1839,11 +1858,20 @@ function applyAuthState(auth) {
       headerUserPill.innerHTML = "";
     }
     whoEl.textContent = "访客只读";
+    if (whoBox) {
+      whoBox.classList.remove("is-clickable");
+      whoBox.removeAttribute("title");
+    }
+    if (userProfileBtn) userProfileBtn.hidden = true;
     passBtn.hidden = true;
+    if (myTokensBtn) myTokensBtn.hidden = true;
     if (usersMgmtBtn) usersMgmtBtn.hidden = true;
     if (ldapSettingsBtn) ldapSettingsBtn.hidden = true;
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.add("hidden");
-    menuAuthBtn.textContent = "账号登录";
+    if ($("auth-action-label")) $("auth-action-label").textContent = "账号登录";
+    else menuAuthBtn.textContent = "账号登录";
+    $("auth-icon-login")?.classList.remove("hidden");
+    $("auth-icon-logout")?.classList.add("hidden");
     menuAuthBtn.classList.remove("danger");
     notice.classList.remove("hidden");
     if (noticeText) {
@@ -1946,6 +1974,396 @@ async function handleLogout() {
   refreshIngestDashboard({ silent: true });
   loadModelDatasets({ preservePage: false });
   showToast("已安全退出当前账号会话");
+}
+
+// ---------------- 用户信息中心（个人资料 / 修改密码 / 我的 Token） ----------------
+
+function setFlashBanner(el, msg, isOk) {
+  if (!el) return;
+  if (!msg) {
+    el.classList.add("hidden");
+    el.textContent = "";
+    return;
+  }
+  el.textContent = msg;
+  el.className = isOk ? "flash ok" : "flash err";
+}
+
+function updateProfilePasswordBanner(authSource) {
+  const banner = $("prof-pwd-source-banner");
+  const dot = $("prof-pwd-source-dot");
+  const txt = $("prof-pwd-source-text");
+  if (!banner || !txt) return;
+  if (authSource === "ldap") {
+    banner.classList.add("is-enabled");
+    if (dot) dot.className = "insp-dot ok";
+    const hostHint = state.ldapServerHint ? ` (${state.ldapServerHint})` : "";
+    txt.textContent = `当前为 LDAP 企业目录账号${hostHint}，核验原密码后将通过 RFC 3062 协议直接同步更新企业目录口令。`;
+  } else {
+    banner.classList.remove("is-enabled");
+    if (dot) dot.className = "insp-dot ok";
+    txt.textContent =
+      "当前为本地账号，新密码采用 Argon2id 哈希加密存储；更新后其他终端旧会话将自动失效。";
+  }
+}
+
+function switchUserProfileTab(tabName) {
+  const valid = ["profile", "password", "tokens"].includes(tabName) ? tabName : "profile";
+  state.activeProfileTab = valid;
+  document.querySelectorAll("#modal-user-profile [data-profile-tab]").forEach((btn) => {
+    const active = btn.dataset.profileTab === valid;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const paneMap = {
+    profile: $("profile-tab-profile"),
+    password: $("profile-tab-password"),
+    tokens: $("profile-tab-tokens"),
+  };
+  Object.entries(paneMap).forEach(([k, el]) => {
+    if (el) el.hidden = k !== valid;
+  });
+}
+
+async function openUserProfileModal(initialTab = "profile") {
+  if (!state.authenticated) {
+    openModal("modal-login");
+    return;
+  }
+  setFlashBanner($("prof-save-feedback"), "", true);
+  setFlashBanner($("prof-pass-feedback"), "", true);
+  setFlashBanner($("pat-token-error"), "", false);
+  $("pat-token-created-box")?.classList.add("hidden");
+  if ($("prof-pass-current")) $("prof-pass-current").value = "";
+  if ($("prof-pass-new")) $("prof-pass-new").value = "";
+  if ($("prof-pass-confirm")) $("prof-pass-confirm").value = "";
+
+  updateProfilePasswordBanner(state.authSource);
+  switchUserProfileTab(initialTab);
+  openModal("modal-user-profile");
+
+  await Promise.all([loadMyUserProfile(), loadMyPersonalAndDatasetTokens()]);
+}
+
+async function loadMyUserProfile() {
+  try {
+    const resp = await fetch("/api/v1/auth/profile");
+    const data = await resp.json();
+    if (!resp.ok) {
+      setFlashBanner($("prof-save-feedback"), data.error || "读取个人资料失败", false);
+      return;
+    }
+    state.userProfileCache = data;
+    if ($("prof-meta-username")) $("prof-meta-username").textContent = data.username || "--";
+    if ($("prof-meta-role")) {
+      $("prof-meta-role").textContent = data.role === "admin" ? "管理员 (admin)" : "普通用户 (user)";
+    }
+    const isLdap = data.auth_source === "ldap";
+    if ($("prof-meta-source")) {
+      $("prof-meta-source").textContent = isLdap ? "LDAP 企业目录" : "本地账号";
+    }
+    if ($("prof-meta-created")) {
+      $("prof-meta-created").textContent = data.created_at ? formatDsDate(data.created_at) : "--";
+    }
+    const dnRow = $("prof-meta-dn-row");
+    if (dnRow) {
+      if (isLdap && data.ldap_dn) {
+        dnRow.classList.remove("hidden");
+        if ($("prof-meta-dn")) $("prof-meta-dn").textContent = data.ldap_dn;
+      } else {
+        dnRow.classList.add("hidden");
+      }
+    }
+    $("prof-ldap-lock-hint")?.classList.toggle("hidden", !isLdap);
+    if ($("prof-display-name")) $("prof-display-name").value = data.display_name || "";
+    if ($("prof-email")) $("prof-email").value = data.email || "";
+    updateProfilePasswordBanner(data.auth_source);
+  } catch (err) {
+    setFlashBanner($("prof-save-feedback"), `读取个人资料异常: ${err}`, false);
+  }
+}
+
+async function handleSaveUserProfile(evt) {
+  evt.preventDefault();
+  const fb = $("prof-save-feedback");
+  setFlashBanner(fb, "", true);
+  const display_name = ($("prof-display-name")?.value || "").trim();
+  const email = ($("prof-email")?.value || "").trim();
+  const btn = $("btn-save-user-profile");
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/v1/auth/profile", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        display_name: display_name || null,
+        email: email || null,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setFlashBanner(fb, data.error || `保存个人资料失败 (HTTP ${resp.status})`, false);
+      return;
+    }
+    setFlashBanner(fb, "个人资料已保存并实时生效", true);
+    showToast("个人资料已更新");
+    await refreshHealthAndAuth();
+  } catch (err) {
+    setFlashBanner(fb, `保存异常: ${err}`, false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleProfilePasswordSubmit(evt) {
+  evt.preventDefault();
+  const fb = $("prof-pass-feedback");
+  setFlashBanner(fb, "", true);
+
+  const current_password = $("prof-pass-current")?.value || "";
+  const new_password = $("prof-pass-new")?.value || "";
+  const confirm_password = $("prof-pass-confirm")?.value || "";
+
+  if (new_password.length < 8) {
+    setFlashBanner(fb, "新密码长度不得少于 8 个字符", false);
+    return;
+  }
+  if (new_password !== confirm_password) {
+    setFlashBanner(fb, "两次输入的新密码不一致", false);
+    return;
+  }
+
+  const btn = $("btn-save-profile-password");
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/v1/auth/change-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ current_password, new_password }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setFlashBanner(fb, data.error || `更新密码失败 (HTTP ${resp.status})`, false);
+      return;
+    }
+    if ($("prof-pass-current")) $("prof-pass-current").value = "";
+    if ($("prof-pass-new")) $("prof-pass-new").value = "";
+    if ($("prof-pass-confirm")) $("prof-pass-confirm").value = "";
+    const msg =
+      state.authSource === "ldap"
+        ? "LDAP 企业目录密码已同步更新，当前会话已自动续期"
+        : "账号密码已更新并重新签发安全会话";
+    setFlashBanner(fb, msg, true);
+    showToast(msg);
+  } catch (err) {
+    setFlashBanner(fb, `更新密码异常: ${err}`, false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function loadMyPersonalAndDatasetTokens() {
+  const patListEl = $("pat-tokens-list");
+  const dsSecEl = $("my-ds-tokens-section");
+  const dsListEl = $("my-ds-tokens-list");
+  if (!patListEl) return;
+
+  try {
+    const resp = await fetch("/api/v1/auth/tokens");
+    const data = await resp.json();
+    if (!resp.ok) {
+      patListEl.innerHTML = `<div class="insp-empty-row">${escapeHtml(
+        data.error || "加载我的 Token 失败"
+      )}</div>`;
+      return;
+    }
+    const patTokens = Array.isArray(data.personal_tokens) ? data.personal_tokens : [];
+    const dsTokens = Array.isArray(data.dataset_tokens) ? data.dataset_tokens : [];
+    const totalCount = patTokens.length + dsTokens.length;
+    if ($("prof-tokens-count")) {
+      $("prof-tokens-count").textContent = String(totalCount);
+    }
+    if ($("pat-list-meta")) {
+      $("pat-list-meta").textContent = patTokens.length ? `共 ${patTokens.length} 个` : "";
+    }
+
+    if (!patTokens.length) {
+      patListEl.innerHTML = `<div class="insp-empty-row">暂无个人访问令牌，可在上方按可读 / 可写权限签发。</div>`;
+    } else {
+      patListEl.innerHTML = patTokens
+        .map((t) => {
+          const isWrite = t.permission === "write";
+          const expText = t.expires_at ? `过期: ${formatDsDate(t.expires_at)}` : "永不过期";
+          const usedText = t.last_used_at
+            ? `最近使用: ${formatDsDate(t.last_used_at)}`
+            : "尚未使用";
+          return `
+            <div class="ds-token-row">
+              <div class="ds-token-info">
+                <div class="ds-token-primary">
+                  <strong>${escapeHtml(t.name)}</strong>
+                  <span class="ds-perm-tag ${isWrite ? "is-write" : ""}">${
+                    isWrite ? "可写" : "可读"
+                  }</span>
+                  <code class="insp-code-token" translate="no">${escapeHtml(t.token_prefix)}</code>
+                </div>
+                <div class="ds-token-sub">${escapeHtml(
+                  `创建: ${formatDsDate(t.created_at)} · ${expText} · ${usedText}`
+                )}</div>
+              </div>
+              <button type="button" class="btn btn-xs danger-outline btn-revoke-my-pat" data-token-id="${escapeHtml(
+                t.token_id
+              )}" data-token-name="${escapeHtml(t.name)}">吊销</button>
+            </div>
+          `;
+        })
+        .join("");
+
+      patListEl.querySelectorAll(".btn-revoke-my-pat").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const tid = btn.dataset.tokenId;
+          const tname = btn.dataset.tokenName || tid;
+          if (!window.confirm(`确定立即吊销个人访问令牌「${tname}」？吊销后携带该令牌的调用将立即失效。`)) {
+            return;
+          }
+          await revokeMyPersonalToken(tid, tname);
+        });
+      });
+    }
+
+    if (dsSecEl && dsListEl) {
+      if (!dsTokens.length) {
+        dsSecEl.classList.add("hidden");
+        dsListEl.innerHTML = "";
+      } else {
+        dsSecEl.classList.remove("hidden");
+        if ($("my-ds-tokens-meta")) {
+          $("my-ds-tokens-meta").textContent = `共 ${dsTokens.length} 个`;
+        }
+        dsListEl.innerHTML = dsTokens
+          .map((t) => {
+            const isWrite = t.permission === "write";
+            const expText = t.expires_at ? `过期: ${formatDsDate(t.expires_at)}` : "永不过期";
+            const usedText = t.last_used_at
+              ? `最近使用: ${formatDsDate(t.last_used_at)}`
+              : "尚未使用";
+            return `
+              <div class="ds-token-row">
+                <div class="ds-token-info">
+                  <div class="ds-token-primary">
+                    <strong>${escapeHtml(t.name)}</strong>
+                    <span class="ds-perm-tag ${isWrite ? "is-write" : ""}">${
+                      isWrite ? "可写" : "可读"
+                    }</span>
+                    <code class="insp-code-token" translate="no">${escapeHtml(t.token_prefix)}</code>
+                  </div>
+                  <div class="ds-token-sub">${escapeHtml(
+                    `所属数据集: ${t.dataset_name} (${t.dataset_code}) · ${expText} · ${usedText}`
+                  )}</div>
+                </div>
+                <button type="button" class="btn btn-xs danger-outline btn-revoke-my-ds-tok" data-token-id="${escapeHtml(
+                  t.token_id
+                )}" data-token-name="${escapeHtml(t.name)}">吊销</button>
+              </div>
+            `;
+          })
+          .join("");
+
+        dsListEl.querySelectorAll(".btn-revoke-my-ds-tok").forEach((btn) => {
+          btn.addEventListener("click", async () => {
+            const tid = btn.dataset.tokenId;
+            const tname = btn.dataset.tokenName || tid;
+            if (!window.confirm(`确定立即吊销数据集专属令牌「${tname}」？`)) {
+              return;
+            }
+            await revokeMyIssuedDatasetToken(tid, tname);
+          });
+        });
+      }
+    }
+  } catch (err) {
+    patListEl.innerHTML = `<div class="insp-empty-row">加载 Token 异常: ${escapeHtml(err)}</div>`;
+  }
+}
+
+async function handleCreatePersonalToken(evt) {
+  evt.preventDefault();
+  const errEl = $("pat-token-error");
+  setFlashBanner(errEl, "", false);
+  const name = ($("pat-token-name")?.value || "").trim();
+  const permission = $("pat-token-perm")?.value === "write" ? "write" : "read";
+  const expDays = Number($("pat-token-ttl")?.value || "0");
+  if (!name) {
+    setFlashBanner(errEl, "请输入个人 Token 名称 / 用途", false);
+    $("pat-token-name")?.focus();
+    return;
+  }
+  const btn = $("btn-create-personal-token");
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/v1/auth/tokens", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name,
+        permission,
+        expires_in_days: expDays > 0 ? expDays : null,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setFlashBanner(errEl, data.error || `生成个人 Token 失败 (HTTP ${resp.status})`, false);
+      return;
+    }
+    if ($("pat-token-name")) $("pat-token-name").value = "";
+    state.lastCreatedPersonalToken = data.plainToken || "";
+    if ($("pat-token-plain-val")) {
+      $("pat-token-plain-val").textContent = state.lastCreatedPersonalToken;
+    }
+    $("pat-token-created-box")?.classList.remove("hidden");
+    showToast(`已签发${permission === "write" ? "可写" : "可读"}个人访问令牌`);
+    await loadMyPersonalAndDatasetTokens();
+  } catch (err) {
+    setFlashBanner(errEl, `生成个人 Token 异常: ${err}`, false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function revokeMyPersonalToken(tokenId, tokenName) {
+  if (!tokenId) return;
+  try {
+    const resp = await fetch(`/api/v1/auth/tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast(data.error || "吊销个人访问令牌失败");
+      return;
+    }
+    showToast(`已吊销个人访问令牌「${tokenName}」`);
+    await loadMyPersonalAndDatasetTokens();
+  } catch (err) {
+    showToast(`吊销个人访问令牌异常: ${err}`);
+  }
+}
+
+async function revokeMyIssuedDatasetToken(tokenId, tokenName) {
+  if (!tokenId) return;
+  try {
+    const resp = await fetch(`/api/v1/auth/dataset-tokens/${encodeURIComponent(tokenId)}`, {
+      method: "DELETE",
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      showToast(data.error || "吊销数据集令牌失败");
+      return;
+    }
+    showToast(`已吊销数据集令牌「${tokenName}」`);
+    await loadMyPersonalAndDatasetTokens();
+  } catch (err) {
+    showToast(`吊销数据集令牌异常: ${err}`);
+  }
 }
 
 // ---------------- 多用户账号管理（管理员专属） ----------------
@@ -8699,10 +9117,49 @@ function bindEvents() {
     setUserMenuOpen(false);
   });
 
+  $("header-user-pill")?.addEventListener("click", () => {
+    setUserMenuOpen(false);
+    openUserProfileModal("profile");
+  });
+
+  $("user-menu-who-box")?.addEventListener("click", () => {
+    if (!state.authenticated) return;
+    setUserMenuOpen(false);
+    openUserProfileModal("profile");
+  });
+
+  $("btn-user-profile")?.addEventListener("click", () => {
+    setUserMenuOpen(false);
+    openUserProfileModal("profile");
+  });
+
   $("btn-pass").addEventListener("click", () => {
     setUserMenuOpen(false);
-    $("pass-error").classList.add("hidden");
-    openModal("modal-password");
+    openUserProfileModal("password");
+  });
+
+  $("btn-my-tokens")?.addEventListener("click", () => {
+    setUserMenuOpen(false);
+    openUserProfileModal("tokens");
+  });
+
+  document.querySelectorAll("#modal-user-profile [data-profile-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => switchUserProfileTab(btn.dataset.profileTab));
+  });
+  $("form-user-profile")?.addEventListener("submit", handleSaveUserProfile);
+  $("form-profile-password")?.addEventListener("submit", handleProfilePasswordSubmit);
+  $("form-create-personal-token")?.addEventListener("submit", handleCreatePersonalToken);
+  $("btn-copy-pat-plain")?.addEventListener("click", async () => {
+    if (state.lastCreatedPersonalToken) {
+      await navigator.clipboard.writeText(state.lastCreatedPersonalToken);
+      showToast("已复制个人访问令牌明文");
+    }
+  });
+  $("btn-copy-pat-header")?.addEventListener("click", async () => {
+    if (state.lastCreatedPersonalToken) {
+      await navigator.clipboard.writeText(`Authorization: Bearer ${state.lastCreatedPersonalToken}`);
+      showToast("已复制 Authorization 请求头");
+    }
   });
 
   $("btn-users-mgmt")?.addEventListener("click", () => {
@@ -8849,6 +9306,7 @@ function bindEvents() {
         "modal-delete-dataset",
         "modal-users",
         "modal-ldap-settings",
+        "modal-user-profile",
       ].forEach(closeModal);
     }
   });

@@ -11,7 +11,7 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
-use crate::ldap::{LdapAuthConfig, authenticate_ldap_user};
+use crate::ldap::{LdapAuthConfig, authenticate_ldap_user, change_ldap_user_password};
 
 pub const ADMIN_USERNAME: &str = "admin";
 pub const MACHINE_PRINCIPAL: &str = "machine";
@@ -19,18 +19,24 @@ pub const SESSION_COOKIE_NAME: &str = "cangling_catalog_session";
 pub const SESSION_TTL_SECS: i64 = 2 * 60 * 60;
 pub const LDAP_CONFIG_SETTING_KEY: &str = "ldap_auth_config";
 
-/// 当前请求的操作主体（控制台登录账号或机器 Token）
+/// 当前请求的操作主体（控制台登录账号、个人访问令牌 PAT 或机器 Token）
 #[derive(Debug, Clone)]
 pub struct Principal {
     pub username: String,
     pub role: String,
     pub display_name: Option<String>,
     pub auth_source: String,
+    /// 若通过用户个人访问令牌（`clpat_...`）认证，记录该令牌的读写范围（`"read"` | `"write"`）；Cookie / 机器 Token 为 `None`。
+    pub token_permission: Option<String>,
 }
 
 impl Principal {
     pub fn is_admin(&self) -> bool {
         self.role == "admin"
+    }
+
+    pub fn allows_write(&self) -> bool {
+        self.token_permission.as_deref() != Some("read")
     }
 
     pub fn machine() -> Self {
@@ -39,6 +45,7 @@ impl Principal {
             role: "admin".into(),
             display_name: Some("机器接口".into()),
             auth_source: "machine".into(),
+            token_permission: None,
         }
     }
 }
@@ -226,6 +233,7 @@ impl AdminAuthService {
                             role,
                             display_name,
                             auth_source: "local".into(),
+                            token_permission: None,
                         },
                     )));
                 }
@@ -273,6 +281,7 @@ impl AdminAuthService {
                             role,
                             display_name,
                             auth_source: "ldap".into(),
+                            token_permission: None,
                         },
                     )));
                 }
@@ -304,7 +313,7 @@ impl AdminAuthService {
         Ok(token)
     }
 
-    /// 修改当前登录账号自己的密码。
+    /// 修改当前登录账号自己的密码（本地账号更新 Argon2id 哈希；LDAP 账号通过 Simple Bind + RFC 3062 同步更新企业目录口令）。
     pub async fn change_password(
         &self,
         username: &str,
@@ -320,10 +329,27 @@ impl AdminAuthService {
 
         let stored_hash = if let Some(ref repo) = self.repo {
             match repo.get_console_user_credential(username).await? {
+                Some((_, _, _, is_disabled, _)) if is_disabled => {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    return Ok(None);
+                }
                 Some((_, _, _, _, src)) if src == "ldap" => {
-                    return Err(CatalogError::Conflict(
-                        "LDAP 统一认证账号的密码由企业目录管理，不支持在此处修改本地密码".into(),
-                    ));
+                    let known_dn = repo.get_console_user_ldap_dn(username).await?;
+                    let ldap_cfg = self.ldap_cfg.read().await.clone();
+                    let ok = change_ldap_user_password(
+                        &ldap_cfg,
+                        username,
+                        known_dn.as_deref(),
+                        current_password,
+                        new_password,
+                    )
+                    .await?;
+                    if !ok {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                        return Ok(None);
+                    }
+                    repo.clear_user_sessions(username).await?;
+                    return self.issue_session(username).await.map(Some);
                 }
                 Some((h, _, _, _, _)) => Some(h),
                 None => None,
@@ -444,6 +470,7 @@ impl AdminAuthService {
                     role,
                     display_name,
                     auth_source,
+                    token_permission: None,
                 }))
         } else {
             let mut guard = self.mem.write().await;
@@ -457,6 +484,7 @@ impl AdminAuthService {
                     role: "admin".into(),
                     display_name: None,
                     auth_source: "local".into(),
+                    token_permission: None,
                 }));
             }
             guard.sessions.remove(token);

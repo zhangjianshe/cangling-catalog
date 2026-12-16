@@ -459,6 +459,50 @@ pub struct DatasetAccessTokenView {
     pub created_at: DateTime<Utc>,
 }
 
+/// 当前登录用户个人资料视图（不含密码哈希）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserProfileView {
+    pub username: String,
+    pub role: String,
+    pub display_name: Option<String>,
+    pub email: Option<String>,
+    pub auth_source: String,
+    pub ldap_dn: Option<String>,
+    #[serde(default)]
+    pub profile_customized: bool,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+/// 用户个人访问令牌（Personal Access Token，`clpat_...`，脱敏视图）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserPersonalTokenView {
+    pub token_id: Uuid,
+    pub username: String,
+    pub name: String,
+    pub token_prefix: String,
+    /// `"read"`（可读）或 `"write"`（可写）
+    pub permission: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 当前用户自己签发的数据集专属 AccessToken 汇总项（供“我的 Token”统一盘点与吊销）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserIssuedDatasetTokenView {
+    pub token_id: Uuid,
+    pub dataset_id: Uuid,
+    pub dataset_code: String,
+    pub dataset_name: String,
+    pub name: String,
+    pub token_prefix: String,
+    pub permission: String,
+    pub expires_at: Option<DateTime<Utc>>,
+    pub last_used_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+}
+
 /// 控制台账号摘要（不含密码哈希）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConsoleUser {

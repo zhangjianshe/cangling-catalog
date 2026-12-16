@@ -57,7 +57,7 @@ use uuid::Uuid;
 
 mod auth;
 mod ldap;
-use auth::{ADMIN_USERNAME, AdminAuthService, Principal};
+use auth::{ADMIN_USERNAME, AdminAuthService, MACHINE_PRINCIPAL, Principal};
 use ldap::{DEFAULT_SEARCH_PATTERN, LdapAuthConfig, LdapAuthPublicView, test_ldap_connection};
 
 #[derive(Embed)]
@@ -830,13 +830,29 @@ pub fn build_router(state: AppState) -> Router {
         .route("/", get(ui_index))
         .route("/ui/{*path}", get(ui_asset))
         .route("/health", get(health_handler))
-        // Web 管理控制台多用户会话鉴权与账号管理 API
+        // Web 管理控制台多用户会话鉴权、个人资料、自管 Token 与账号管理 API
         .route("/api/v1/auth/status", get(api_auth_status))
         .route("/api/v1/auth/login", post(api_auth_login))
         .route("/api/v1/auth/logout", post(api_auth_logout))
         .route(
             "/api/v1/auth/change-password",
             post(api_auth_change_password),
+        )
+        .route(
+            "/api/v1/auth/profile",
+            get(api_get_my_profile).patch(api_update_my_profile),
+        )
+        .route(
+            "/api/v1/auth/tokens",
+            get(api_list_my_tokens).post(api_create_my_personal_token),
+        )
+        .route(
+            "/api/v1/auth/tokens/{token_id}",
+            delete(api_revoke_my_personal_token),
+        )
+        .route(
+            "/api/v1/auth/dataset-tokens/{token_id}",
+            delete(api_revoke_my_issued_dataset_token),
         )
         .route("/api/v1/users", get(api_list_users).post(api_create_user))
         .route("/api/v1/users/directory", get(api_search_user_directory))
@@ -1178,16 +1194,32 @@ async fn api_auth_status(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let configured = state.admin_auth.is_configured().await?;
-    let principal = state.admin_auth.validate_request_cookie(&headers).await?;
+    let principal = try_resolve_request_principal(&headers, &state).await?;
+    let profile = match (principal.as_ref(), state.repo.as_ref()) {
+        (Some(p), Some(repo)) if p.username != MACHINE_PRINCIPAL => {
+            repo.get_user_profile(&p.username).await.ok().flatten()
+        }
+        _ => None,
+    };
     let ldap_cfg = state.admin_auth.get_ldap_config().await;
     let ldap_enabled = ldap_cfg.enabled && !ldap_cfg.url.trim().is_empty();
+    let display_name = profile
+        .as_ref()
+        .and_then(|pr| pr.display_name.as_deref())
+        .or_else(|| principal.as_ref().and_then(|p| p.display_name.as_deref()));
+    let auth_source = profile
+        .as_ref()
+        .map(|pr| pr.auth_source.as_str())
+        .or_else(|| principal.as_ref().map(|p| p.auth_source.as_str()));
     Ok(Json(json!({
         "configured": configured,
         "authenticated": principal.is_some(),
         "username": principal.as_ref().map(|p| p.username.as_str()),
         "role": principal.as_ref().map(|p| p.role.as_str()),
-        "display_name": principal.as_ref().and_then(|p| p.display_name.as_deref()),
-        "auth_source": principal.as_ref().map(|p| p.auth_source.as_str()),
+        "display_name": display_name,
+        "email": profile.as_ref().and_then(|pr| pr.email.as_deref()),
+        "auth_source": auth_source,
+        "token_permission": principal.as_ref().and_then(|p| p.token_permission.as_deref()),
         "ldap_enabled": ldap_enabled,
         "ldap_server_hint": if ldap_enabled { ldap_cfg.server_host_hint() } else { None },
     })))
@@ -1253,7 +1285,7 @@ async fn api_get_ldap_setting(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    verify_machine_or_admin_read(&headers, &state).await?;
     let cfg = state.admin_auth.get_ldap_config().await;
     Ok(Json(LdapAuthPublicView::from(&cfg)))
 }
@@ -1379,6 +1411,155 @@ async fn api_auth_logout(
         .into_response())
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct UpdateMyProfileRequest {
+    #[serde(default)]
+    display_name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+async fn api_get_my_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    if principal.username == MACHINE_PRINCIPAL {
+        return Err(CatalogError::Conflict("机器 Bearer Token 不关联个人用户资料".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    let profile = repo
+        .get_user_profile(&principal.username)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound("当前登录用户不存在或已被停用".into()))?;
+    Ok(Json(profile))
+}
+
+async fn api_update_my_profile(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateMyProfileRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    if principal.username == MACHINE_PRINCIPAL {
+        return Err(CatalogError::Conflict("机器 Bearer Token 不关联个人用户资料".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    let updated = repo
+        .update_user_profile(
+            &principal.username,
+            req.display_name.as_deref(),
+            req.email.as_deref(),
+        )
+        .await?;
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreatePersonalTokenRequest {
+    name: String,
+    permission: String,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+async fn api_list_my_tokens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_user(&headers, &state).await?;
+    if principal.username == MACHINE_PRINCIPAL {
+        return Err(
+            CatalogError::Conflict("机器 Bearer Token 不关联个人用户令牌列表".into()).into(),
+        );
+    }
+    let repo = require_repo(&state)?;
+    let personal_tokens = repo.list_user_personal_tokens(&principal.username).await?;
+    let dataset_tokens = repo
+        .list_user_issued_dataset_tokens(&principal.username)
+        .await?;
+    Ok(Json(json!({
+        "personal_tokens": personal_tokens,
+        "dataset_tokens": dataset_tokens,
+    })))
+}
+
+async fn api_create_my_personal_token(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePersonalTokenRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    if principal.username == MACHINE_PRINCIPAL {
+        return Err(CatalogError::Conflict("请使用个人账号会话创建个人访问令牌".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    let perm = req.permission.trim().to_ascii_lowercase();
+    let expires_at = match req.expires_in_days {
+        Some(days) if days > 0 => {
+            if days > 3650 {
+                return Err(CatalogError::InvalidInput(
+                    "个人访问令牌有效期最长不超过 3650 天".into(),
+                )
+                .into());
+            }
+            Some(Utc::now() + chrono::Duration::days(days))
+        }
+        _ => None,
+    };
+    let u1 = Uuid::new_v4().simple().to_string();
+    let u2 = Uuid::new_v4().simple().to_string();
+    let raw_token = format!("clpat_{u1}{}", &u2[..12]);
+    let token_prefix = format!(
+        "{}...{}",
+        &raw_token[..13],
+        &raw_token[raw_token.len() - 4..]
+    );
+    let token_hash = hex_encode(&Sha256::digest(raw_token.as_bytes()));
+
+    let view = repo
+        .create_user_personal_token(
+            &principal.username,
+            &req.name,
+            &token_prefix,
+            &token_hash,
+            &perm,
+            expires_at,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "token": view,
+            "plainToken": raw_token,
+        })),
+    ))
+}
+
+async fn api_revoke_my_personal_token(
+    State(state): State<AppState>,
+    Path(token_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    repo.revoke_user_personal_token(&principal.username, token_id)
+        .await?;
+    Ok(Json(json!({ "revoked": true, "tokenId": token_id })))
+}
+
+async fn api_revoke_my_issued_dataset_token(
+    State(state): State<AppState>,
+    Path(token_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    repo.revoke_user_issued_dataset_token(&principal.username, principal.is_admin(), token_id)
+        .await?;
+    Ok(Json(json!({ "revoked": true, "tokenId": token_id })))
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateConsoleUserRequest {
     username: String,
@@ -1396,7 +1577,7 @@ async fn api_list_users(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    verify_machine_or_admin_read(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let users = repo.list_console_users().await?;
     Ok(Json(users))
@@ -3099,7 +3280,7 @@ async fn api_get_ingest_stats(
             daily: Vec::new(),
         }
     };
-    let is_priv = verify_machine_or_admin(&headers, &state).await.is_ok();
+    let is_priv = verify_machine_or_admin_read(&headers, &state).await.is_ok();
     let auto_watch = build_auto_watch_status_json(&state, is_priv).await;
     Ok(Json(json!({
         "summary": stats.summary,
@@ -3112,7 +3293,7 @@ async fn api_get_auto_watch_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let is_priv = verify_machine_or_admin(&headers, &state).await.is_ok();
+    let is_priv = verify_machine_or_admin_read(&headers, &state).await.is_ok();
     Ok(Json(build_auto_watch_status_json(&state, is_priv).await))
 }
 
@@ -3157,7 +3338,7 @@ async fn api_list_ingest_jobs(
     headers: HeaderMap,
     Query(q): Query<JobsListQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    verify_machine_or_admin_read(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let jobs = repo
         .list_recent_ingest_jobs_filtered(q.limit.unwrap_or(60), q.status.as_deref())
@@ -3170,7 +3351,7 @@ async fn api_get_ingest_job(
     Path(job_id): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    verify_machine_or_admin_read(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let job = repo
         .get_ingest_job(job_id)
@@ -3616,13 +3797,38 @@ struct DatasetAccessGrant {
     can_manage_security: bool,
 }
 
+fn extract_user_personal_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
+    if let Some(auth_hdr) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        && let Some(bearer) = auth_hdr.strip_prefix("Bearer ").map(str::trim)
+        && bearer.starts_with("clpat_")
+    {
+        return Some(bearer.to_string());
+    }
+    for hdr_name in ["x-personal-token", "x-access-token"] {
+        if let Some(val) = headers
+            .get(hdr_name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| s.starts_with("clpat_"))
+        {
+            return Some(val.to_string());
+        }
+    }
+    query_token
+        .map(str::trim)
+        .filter(|s| s.starts_with("clpat_"))
+        .map(str::to_string)
+}
+
 fn extract_dataset_access_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
     for hdr_name in ["x-dataset-token", "x-access-token"] {
         if let Some(val) = headers
             .get(hdr_name)
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !s.starts_with("clpat_"))
         {
             return Some(val.to_string());
         }
@@ -3637,7 +3843,7 @@ fn extract_dataset_access_token(headers: &HeaderMap, query_token: Option<&str>) 
     }
     query_token
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_empty() && !s.starts_with("clpat_"))
         .map(str::to_string)
 }
 
@@ -3671,19 +3877,27 @@ async fn authorize_dataset_access(
         });
     }
 
-    if let Some(principal) = try_resolve_request_principal(headers, state).await? {
+    if let Some(principal) =
+        try_resolve_request_principal_with_query(headers, query_token, state).await?
+    {
+        if need_write && !principal.allows_write() {
+            return Err(CatalogError::Forbidden(
+                "当前个人访问令牌仅为可读权限 (read)，无权执行数据集修改或锁定操作".into(),
+            ));
+        }
+        let pat_can_write = principal.allows_write();
         if principal.is_admin() || ds.created_by.as_deref() == Some(principal.username.as_str()) {
             return Ok(DatasetAccessGrant {
                 actor_username: principal.username,
-                effective_permission: "owner",
-                can_manage_security: true,
+                effective_permission: if pat_can_write { "owner" } else { "read" },
+                can_manage_security: pat_can_write,
             });
         }
         if let Some(collab_perm) = repo
             .get_dataset_collaborator_permission(ds.dataset_id, &principal.username)
             .await?
         {
-            if collab_perm == "write" {
+            if collab_perm == "write" && pat_can_write {
                 return Ok(DatasetAccessGrant {
                     actor_username: principal.username,
                     effective_permission: "write",
@@ -3764,7 +3978,7 @@ async fn api_create_model_dataset(
     headers: HeaderMap,
     Json(mut req): Json<CreateModelDatasetRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let principal = verify_authenticated_user(&headers, &state).await?;
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     if req.aoi_geojson.is_none()
         && let Some(rid) = req.region_id
@@ -3944,7 +4158,7 @@ async fn api_delete_model_dataset(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<impl IntoResponse, ApiError> {
-    let principal = verify_authenticated_user(&headers, &state).await?;
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let ds = repo
         .get_model_dataset(&code_or_id)
@@ -4017,7 +4231,7 @@ async fn api_upsert_dataset_collaborators(
     headers: HeaderMap,
     Json(req): Json<UpsertDatasetCollaboratorsRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let principal = verify_authenticated_user(&headers, &state).await?;
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let ds = repo
         .get_model_dataset(&code_or_id)
@@ -4055,7 +4269,7 @@ async fn api_remove_dataset_collaborator(
     Path((code_or_id, username)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let principal = verify_authenticated_user(&headers, &state).await?;
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let ds = repo
         .get_model_dataset(&code_or_id)
@@ -4104,7 +4318,7 @@ async fn api_create_dataset_token(
     headers: HeaderMap,
     Json(req): Json<CreateDatasetTokenRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let principal = verify_authenticated_user(&headers, &state).await?;
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let ds = repo
         .get_model_dataset(&code_or_id)
@@ -4166,7 +4380,7 @@ async fn api_revoke_dataset_token(
     Path((code_or_id, token_id)): Path<(String, Uuid)>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let principal = verify_authenticated_user(&headers, &state).await?;
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let ds = repo
         .get_model_dataset(&code_or_id)
@@ -4477,12 +4691,41 @@ async fn try_resolve_request_principal(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<Option<Principal>, CatalogError> {
+    try_resolve_request_principal_with_query(headers, None, state).await
+}
+
+async fn try_resolve_request_principal_with_query(
+    headers: &HeaderMap,
+    query_token: Option<&str>,
+    state: &AppState,
+) -> Result<Option<Principal>, CatalogError> {
     // 1. 优先校验 Web 控制台 HttpOnly Cookie 会话（管理员或普通账号）
     if let Some(principal) = state.admin_auth.validate_request_cookie(headers).await? {
         return Ok(Some(principal));
     }
 
-    // 2. 校验机器间 / 守护进程 Bearer Token
+    // 2. 校验用户个人访问令牌（Personal Access Token，`clpat_...`）
+    if let Some(raw_pat) = extract_user_personal_token(headers, query_token) {
+        let repo = require_repo(state)?;
+        let token_hash = hex_encode(&Sha256::digest(raw_pat.as_bytes()));
+        let Some((username, role, display_name, perm)) = repo
+            .verify_and_touch_user_personal_token(&token_hash)
+            .await?
+        else {
+            return Err(CatalogError::Unauthorized(
+                "个人访问令牌 (PAT) 无效、已吊销或已过期".into(),
+            ));
+        };
+        return Ok(Some(Principal {
+            username,
+            role,
+            display_name,
+            auth_source: "pat".into(),
+            token_permission: Some(perm),
+        }));
+    }
+
+    // 3. 校验机器间 / 守护进程 Bearer Token
     let expected = state.auth_token.trim();
     if !expected.is_empty() {
         let auth_hdr = headers
@@ -4501,6 +4744,7 @@ async fn try_resolve_request_principal(
             role: "admin".into(),
             display_name: None,
             auth_source: "local".into(),
+            token_permission: None,
         }));
     }
 
@@ -4514,11 +4758,26 @@ async fn verify_authenticated_user(
     try_resolve_request_principal(headers, state)
         .await?
         .ok_or_else(|| {
-            CatalogError::Unauthorized("需要有效的登录会话 (Cookie) 或机器 Bearer Token".into())
+            CatalogError::Unauthorized(
+                "需要有效的登录会话 (Cookie)、个人访问令牌 (PAT) 或机器 Bearer Token".into(),
+            )
         })
 }
 
-async fn verify_machine_or_admin(
+async fn verify_authenticated_write_user(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Principal, CatalogError> {
+    let principal = verify_authenticated_user(headers, state).await?;
+    if !principal.allows_write() {
+        return Err(CatalogError::Forbidden(
+            "当前个人访问令牌仅为可读权限 (read)，无权执行创建、修改或删除操作".into(),
+        ));
+    }
+    Ok(principal)
+}
+
+async fn verify_machine_or_admin_read(
     headers: &HeaderMap,
     state: &AppState,
 ) -> Result<Principal, CatalogError> {
@@ -4526,6 +4785,19 @@ async fn verify_machine_or_admin(
     if !principal.is_admin() {
         return Err(CatalogError::Forbidden(
             "当前账号为普通用户，仅管理员可执行此操作".into(),
+        ));
+    }
+    Ok(principal)
+}
+
+async fn verify_machine_or_admin(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<Principal, CatalogError> {
+    let principal = verify_machine_or_admin_read(headers, state).await?;
+    if !principal.allows_write() {
+        return Err(CatalogError::Forbidden(
+            "当前个人访问令牌仅为可读权限 (read)，无权执行管理员写入或配置变更操作".into(),
         ));
     }
     Ok(principal)

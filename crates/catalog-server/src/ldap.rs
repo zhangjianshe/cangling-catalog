@@ -543,6 +543,38 @@ impl LdapClient {
         Ok(entries)
     }
 
+    /// RFC 3062 LDAP Password Modify Extended Operation (`OID 1.3.6.1.4.1.1466.20037`)
+    async fn password_modify_ext(
+        &mut self,
+        user_dn: &str,
+        old_pw: Option<&str>,
+        new_pw: &str,
+    ) -> Result<(i32, String), CatalogError> {
+        let msg_id = self.alloc_msg_id();
+        let mut val_seq_inner = Vec::new();
+        if !user_dn.is_empty() {
+            val_seq_inner.extend_from_slice(&encode_ber_tlv(0x80, user_dn.as_bytes()));
+        }
+        if let Some(old) = old_pw {
+            val_seq_inner.extend_from_slice(&encode_ber_tlv(0x81, old.as_bytes()));
+        }
+        val_seq_inner.extend_from_slice(&encode_ber_tlv(0x82, new_pw.as_bytes()));
+        let val_seq = encode_ber_tlv(0x30, &val_seq_inner);
+
+        let mut ext_body = encode_ber_tlv(0x80, b"1.3.6.1.4.1.1466.20037");
+        ext_body.extend_from_slice(&encode_ber_tlv(0x81, &val_seq));
+        let ext_req = encode_ber_tlv(0x77, &ext_body);
+
+        self.send_op(msg_id, ext_req).await?;
+        let (resp_id, op_tag, op_bytes) = self.recv_message().await?;
+        if resp_id != msg_id || op_tag != 0x78 {
+            return Err(CatalogError::Internal(format!(
+                "LDAP PasswordModify 响应异常 (msg_id={resp_id}, tag=0x{op_tag:02x})"
+            )));
+        }
+        parse_ldap_result(&op_bytes)
+    }
+
     async fn unbind(mut self) {
         let msg_id = self.alloc_msg_id();
         let unbind_op = encode_ber_tlv(0x42, &[]);
@@ -792,6 +824,124 @@ pub async fn authenticate_ldap_user(
         email,
         dn: entry.dn.clone(),
     }))
+}
+
+/// 自助修改 LDAP 用户口令：先使用当前密码执行用户 DN Simple Bind 核验本人身份，
+/// 随后发送 RFC 3062 Password Modify 扩展操作（`1.3.6.1.4.1.1466.20037`）更新目录口令。
+/// 返回 `Ok(false)` 表示当前密码校验不通过；`Ok(true)` 表示修改成功。
+pub async fn change_ldap_user_password(
+    cfg: &LdapAuthConfig,
+    username: &str,
+    known_dn: Option<&str>,
+    current_password: &str,
+    new_password: &str,
+) -> Result<bool, CatalogError> {
+    let clean_user = username.trim();
+    if clean_user.is_empty() || current_password.is_empty() || new_password.is_empty() {
+        return Ok(false);
+    }
+    if !cfg.enabled || cfg.url.trim().is_empty() {
+        return Err(CatalogError::Conflict(
+            "当前系统未启用 LDAP 目录服务，无法修改 LDAP 账号密码".into(),
+        ));
+    }
+    let ep = parse_ldap_endpoint(&cfg.url)?;
+
+    let user_dn = if let Some(dn) = known_dn.map(str::trim).filter(|s| !s.is_empty()) {
+        dn.to_string()
+    } else {
+        let base_dn = cfg.base_dn.trim();
+        if base_dn.is_empty() {
+            return Err(CatalogError::InvalidInput("LDAP Base DN 未配置".into()));
+        }
+        let pat = if cfg.search_pattern.trim().is_empty() {
+            DEFAULT_SEARCH_PATTERN
+        } else {
+            cfg.search_pattern.trim()
+        };
+        let mut search_client = LdapClient::connect(&ep, cfg.skip_tls_verify).await?;
+        if !cfg.manager_dn.trim().is_empty() {
+            let code = search_client
+                .simple_bind(cfg.manager_dn.trim(), &cfg.manager_password)
+                .await?;
+            if code != 0 {
+                search_client.unbind().await;
+                return Err(CatalogError::Internal(format!(
+                    "LDAP 管理账号 ({}) 绑定失败 (code={code})",
+                    cfg.manager_dn.trim()
+                )));
+            }
+        }
+        let escaped = escape_ldap_filter_value(clean_user);
+        let filter_str = pat.replace("{0}", &escaped);
+        let filter_ber = compile_ldap_filter(&filter_str)?;
+        let hits = search_client
+            .search(base_dn, 2, 2, &filter_ber, &["uid", "cn"])
+            .await?;
+        search_client.unbind().await;
+        let Some(entry) = hits.first() else {
+            return Ok(false);
+        };
+        if entry.dn.trim().is_empty() {
+            return Ok(false);
+        }
+        entry.dn.clone()
+    };
+
+    // 1. 使用用户本人 DN + 当前密码执行 Simple Bind 强校验
+    let mut user_client = LdapClient::connect(&ep, cfg.skip_tls_verify).await?;
+    let bind_code = user_client.simple_bind(&user_dn, current_password).await?;
+    if bind_code != 0 {
+        user_client.unbind().await;
+        return Ok(false);
+    }
+
+    // 2. 在已认证连接上发起 RFC 3062 Password Modify
+    let (ext_code, ext_diag) = user_client
+        .password_modify_ext(&user_dn, Some(current_password), new_password)
+        .await?;
+    user_client.unbind().await;
+    if ext_code == 0 {
+        return Ok(true);
+    }
+    if ext_code == 49 {
+        return Ok(false);
+    }
+
+    // 3. 若目录 ACL 限制普通用户自改 userPassword（code=50 insufficientAccessRights），且配置了管理 DN，则在已核验旧密码前提下由管理 DN 代执更新
+    if (ext_code == 50 || ext_code == 8) && !cfg.manager_dn.trim().is_empty() {
+        let mut mgr_client = LdapClient::connect(&ep, cfg.skip_tls_verify).await?;
+        let mgr_bind = mgr_client
+            .simple_bind(cfg.manager_dn.trim(), &cfg.manager_password)
+            .await?;
+        if mgr_bind == 0 {
+            let (m_code, m_diag) = mgr_client
+                .password_modify_ext(&user_dn, None, new_password)
+                .await?;
+            mgr_client.unbind().await;
+            if m_code == 0 {
+                return Ok(true);
+            }
+            return Err(CatalogError::Conflict(format!(
+                "LDAP 目录拒绝修改密码 (code={m_code}){}",
+                if m_diag.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {m_diag}")
+                }
+            )));
+        }
+        mgr_client.unbind().await;
+    }
+
+    Err(CatalogError::Conflict(format!(
+        "LDAP 目录拒绝修改密码 (code={ext_code}){}",
+        if ext_diag.is_empty() {
+            String::new()
+        } else {
+            format!(": {ext_diag}")
+        }
+    )))
 }
 
 fn sanitize_ldap_username(raw: &str) -> Result<String, CatalogError> {
@@ -1258,5 +1408,101 @@ mod tests {
         assert_eq!(user.display_name.as_deref(), Some("张三"));
         assert_eq!(user.email.as_deref(), Some("zs@cangling.cn"));
         assert_eq!(user.dn, "cn=张三,ou=users,dc=cangling,dc=cn");
+    }
+
+    #[tokio::test]
+    async fn changes_ldap_password_via_rfc3062_extended_operation() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock rfc3062 ldap");
+        let port = listener.local_addr().expect("local addr").port();
+
+        tokio::spawn(async move {
+            // Connection 1: wrong password bind -> 49
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let bind_resp = encode_ber_tlv(
+                    0x61,
+                    &[
+                        encode_ber_enum(49),
+                        encode_ber_octet_str(b""),
+                        encode_ber_octet_str(b"invalid credentials"),
+                    ]
+                    .concat(),
+                );
+                let msg = encode_ber_tlv(0x30, &[encode_ber_int(1), bind_resp].concat());
+                let _ = sock.write_all(&msg).await;
+            }
+
+            // Connection 2: valid bind (msgId=1) + RFC 3062 ExtendedRequest 0x77 (msgId=2)
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let bind_resp = encode_ber_tlv(
+                    0x61,
+                    &[
+                        encode_ber_enum(0),
+                        encode_ber_octet_str(b""),
+                        encode_ber_octet_str(b""),
+                    ]
+                    .concat(),
+                );
+                let msg1 = encode_ber_tlv(0x30, &[encode_ber_int(1), bind_resp].concat());
+                let _ = sock.write_all(&msg1).await;
+
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let has_oid = buf[..n]
+                    .windows(b"1.3.6.1.4.1.1466.20037".len())
+                    .any(|w| w == b"1.3.6.1.4.1.1466.20037");
+                let has_new_pw = buf[..n]
+                    .windows(b"NewSecret2027!".len())
+                    .any(|w| w == b"NewSecret2027!");
+                let ext_resp = encode_ber_tlv(
+                    0x78,
+                    &[
+                        encode_ber_enum(if has_oid && has_new_pw { 0 } else { 53 }),
+                        encode_ber_octet_str(b""),
+                        encode_ber_octet_str(b""),
+                    ]
+                    .concat(),
+                );
+                let msg2 = encode_ber_tlv(0x30, &[encode_ber_int(2), ext_resp].concat());
+                let _ = sock.write_all(&msg2).await;
+            }
+        });
+
+        let cfg = LdapAuthConfig {
+            enabled: true,
+            url: format!("ldap://127.0.0.1:{port}"),
+            base_dn: "dc=cangling,dc=cn".into(),
+            search_pattern: DEFAULT_SEARCH_PATTERN.into(),
+            manager_dn: String::new(),
+            manager_password: String::new(),
+            default_role: "user".into(),
+            skip_tls_verify: false,
+        };
+
+        let bad = change_ldap_user_password(
+            &cfg,
+            "zhangsan",
+            Some("cn=张三,ou=users,dc=cangling,dc=cn"),
+            "WrongOldPwd",
+            "NewSecret2027!",
+        )
+        .await
+        .expect("wrong password check");
+        assert!(!bad);
+
+        let ok = change_ldap_user_password(
+            &cfg,
+            "zhangsan",
+            Some("cn=张三,ou=users,dc=cangling,dc=cn"),
+            "Secret2026!",
+            "NewSecret2027!",
+        )
+        .await
+        .expect("rfc3062 password modify");
+        assert!(ok);
     }
 }

@@ -480,3 +480,29 @@ CREATE TABLE dataset_access_tokens (
 - **数据集级 `AccessToken`（`clds_<32hex>`，区分 `read` / `write`）**：
   - 数据库仅存储 `SHA-256(token)` 摘要与掩码前缀 `token_prefix`，明文仅在创建时一次性返回。
   - 支持通过 `Authorization: Bearer clds_...`、`X-Access-Token: clds_...`（或 `X-Dataset-Token`）请求头以及 `?access_token=clds_...` URL 查询参数鉴权（兼容 QGIS / Cesium / OpenLayers 瓦片模板与 AI 训练集群拉取 Manifest）；`write` 级别令牌还可通过 `PATCH /api/v1/model/datasets/{code}`、`/freeze`、`/unfreeze` 编程写入或固化数据集，每次命中自动刷新 `last_used_at`。
+
+### 3.14 个人中心（用户资料编辑、本地/LDAP 自助改密与个人访问令牌 PAT）（迁移 `0015`）
+
+```sql
+ALTER TABLE admin_users
+    ADD COLUMN profile_customized BOOLEAN NOT NULL DEFAULT FALSE;
+
+CREATE TABLE user_access_tokens (
+    token_id     UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    username     VARCHAR(64) NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    name         VARCHAR(64) NOT NULL,
+    token_prefix VARCHAR(24) NOT NULL,
+    token_hash   VARCHAR(64) NOT NULL UNIQUE, -- SHA-256 十六进制摘要
+    permission   VARCHAR(16) NOT NULL CHECK (permission IN ('read', 'write')),
+    expires_at   TIMESTAMPTZ,
+    last_used_at TIMESTAMPTZ,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+- **个人资料自助编辑**：登录用户（本地与 LDAP 账号）均可编辑本人的 `display_name`（显示姓名）与 `email`（联系邮箱），保存时将 `profile_customized` 置为 `TRUE`，使后续 LDAP 登录不再覆盖用户自定义的姓名与邮箱。
+- **双模自助修改密码（含 RFC 3062 LDAP Password Modify）**：
+  - `auth_source = 'local'`：使用 Argon2id 校验当前密码并更新哈希；
+  - `auth_source = 'ldap'`：使用用户当前口令对自身 `ldap_dn` 执行 Simple Bind 核验身份后，发起 **RFC 3062 LDAP Password Modify 扩展操作（OID `1.3.6.1.4.1.1466.20037`）** 直接在企业 OpenLDAP 目录（如 `ldap.cangling.cn`）中更新口令，并轮换当前 Web 会话 Cookie。
+- **个人访问令牌（Personal Access Token，`clpat_<44hex>`）**：
+  - 区分 `read`（只读检索与读取本人可见数据集/瓦片/清单）与 `write`（在本人角色权限范围内执行数据集创建、编辑、入库等写操作），同样仅存 `SHA-256` 哈希，支持 `Authorization: Bearer clpat_...`、`X-Access-Token: clpat_...` 或 `?access_token=clpat_...` 鉴权；个人中心同时汇总展示本人签发的数据集令牌以便集中管理与吊销。

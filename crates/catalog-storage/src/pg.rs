@@ -5,7 +5,8 @@ use catalog_core::{
     ImageryOffering, IngestJob, IngestJobQueueSummary, IngestJobStatus, IngestStatsResponse,
     ModelDataset, ModelDatasetManifest, ModelDatasetManifestItem, RasterMeta, Satellite,
     SatelliteTleRecord, SensorType, StorageBackendKind, UpdateModelDatasetRequest,
-    UserDirectoryEntry, hex_encode,
+    UserDirectoryEntry, UserIssuedDatasetTokenView, UserPersonalTokenView, UserProfileView,
+    hex_encode,
 };
 use catalog_geo::NormalizedFootprint;
 use chrono::{DateTime, Utc};
@@ -2913,7 +2914,7 @@ impl CatalogRepository {
             .collect())
     }
 
-    /// LDAP 登录成功后幂等建号或更新展示名/邮箱/DN（严格保护已有本地账号不被覆盖，保留管理员调整后的角色与停用状态）。
+    /// LDAP 登录成功后幂等建号或更新展示名/邮箱/DN（严格保护已有本地账号不被覆盖，保留管理员调整后的角色、停用状态以及用户手动编辑过的个人资料）。
     pub async fn upsert_ldap_console_user(
         &self,
         username: &str,
@@ -2926,8 +2927,14 @@ impl CatalogRepository {
             "INSERT INTO admin_users (username, password_hash, role, display_name, is_disabled, auth_source, email, ldap_dn, updated_at)
              VALUES ($1, '!ldap-external!', $2, $3, FALSE, 'ldap', $4, $5, NOW())
              ON CONFLICT (username) DO UPDATE
-               SET display_name = COALESCE($3, admin_users.display_name),
-                   email = COALESCE($4, admin_users.email),
+               SET display_name = CASE
+                     WHEN admin_users.profile_customized THEN admin_users.display_name
+                     ELSE COALESCE($3, admin_users.display_name)
+                   END,
+                   email = CASE
+                     WHEN admin_users.profile_customized THEN admin_users.email
+                     ELSE COALESCE($4, admin_users.email)
+                   END,
                    ldap_dn = $5,
                    updated_at = NOW()
              WHERE admin_users.auth_source = 'ldap'
@@ -2948,6 +2955,315 @@ impl CatalogRepository {
             )));
         };
         Ok((r.get("role"), r.get("display_name"), r.get("is_disabled")))
+    }
+
+    pub async fn get_console_user_ldap_dn(
+        &self,
+        username: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        let dn: Option<Option<String>> =
+            sqlx::query_scalar("SELECT ldap_dn FROM admin_users WHERE username = $1")
+                .bind(username)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("查询用户 LDAP DN 失败: {e}")))?;
+        Ok(dn.flatten())
+    }
+
+    pub async fn clear_user_sessions(&self, username: &str) -> Result<(), CatalogError> {
+        sqlx::query("DELETE FROM admin_sessions WHERE username = $1")
+            .bind(username)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("清理用户历史会话失败: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn get_user_profile(
+        &self,
+        username: &str,
+    ) -> Result<Option<UserProfileView>, CatalogError> {
+        let row = sqlx::query(
+            "SELECT username, role, display_name, email, auth_source, ldap_dn,
+                    profile_customized, created_at, updated_at
+             FROM admin_users
+             WHERE username = $1 AND is_disabled = FALSE",
+        )
+        .bind(username)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("读取用户个人资料失败: {e}")))?;
+
+        Ok(row.map(|r| UserProfileView {
+            username: r.get("username"),
+            role: r.get("role"),
+            display_name: r.get("display_name"),
+            email: r.get("email"),
+            auth_source: r.get("auth_source"),
+            ldap_dn: r.get("ldap_dn"),
+            profile_customized: r.get("profile_customized"),
+            created_at: r.get("created_at"),
+            updated_at: r.get("updated_at"),
+        }))
+    }
+
+    pub async fn update_user_profile(
+        &self,
+        username: &str,
+        display_name: Option<&str>,
+        email: Option<&str>,
+    ) -> Result<UserProfileView, CatalogError> {
+        let clean_disp = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref d) = clean_disp
+            && d.chars().count() > 64
+        {
+            return Err(CatalogError::InvalidInput(
+                "显示姓名长度不能超过 64 个字符".into(),
+            ));
+        }
+        let clean_email = email
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref em) = clean_email
+            && (em.chars().count() > 128
+                || !em.contains('@')
+                || em.starts_with('@')
+                || em.ends_with('@')
+                || em.chars().any(char::is_whitespace))
+        {
+            return Err(CatalogError::InvalidInput(
+                "请输入有效的联系邮箱地址".into(),
+            ));
+        }
+
+        let row = sqlx::query(
+            "UPDATE admin_users
+             SET display_name = $2,
+                 email = $3,
+                 profile_customized = TRUE,
+                 updated_at = NOW()
+             WHERE username = $1 AND is_disabled = FALSE
+             RETURNING username, role, display_name, email, auth_source, ldap_dn,
+                       profile_customized, created_at, updated_at",
+        )
+        .bind(username)
+        .bind(clean_disp)
+        .bind(clean_email)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("更新用户个人资料失败: {e}")))?;
+
+        let Some(r) = row else {
+            return Err(CatalogError::NotFound(format!(
+                "未找到活跃用户: {username}"
+            )));
+        };
+        Ok(UserProfileView {
+            username: r.get("username"),
+            role: r.get("role"),
+            display_name: r.get("display_name"),
+            email: r.get("email"),
+            auth_source: r.get("auth_source"),
+            ldap_dn: r.get("ldap_dn"),
+            profile_customized: r.get("profile_customized"),
+            created_at: r.get("created_at"),
+            updated_at: r.get("updated_at"),
+        })
+    }
+
+    pub async fn list_user_personal_tokens(
+        &self,
+        username: &str,
+    ) -> Result<Vec<UserPersonalTokenView>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT token_id, username, name, token_prefix, permission,
+                    expires_at, last_used_at, created_at
+             FROM user_access_tokens
+             WHERE username = $1
+             ORDER BY created_at DESC",
+        )
+        .bind(username)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询用户个人 Token 列表失败: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| UserPersonalTokenView {
+                token_id: r.get("token_id"),
+                username: r.get("username"),
+                name: r.get("name"),
+                token_prefix: r.get("token_prefix"),
+                permission: r.get("permission"),
+                expires_at: r.get("expires_at"),
+                last_used_at: r.get("last_used_at"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn create_user_personal_token(
+        &self,
+        username: &str,
+        name: &str,
+        token_prefix: &str,
+        token_hash: &str,
+        permission: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<UserPersonalTokenView, CatalogError> {
+        if permission != "read" && permission != "write" {
+            return Err(CatalogError::InvalidInput(
+                "个人访问令牌权限仅支持 read（可读）或 write（可写）".into(),
+            ));
+        }
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.chars().count() > 64 {
+            return Err(CatalogError::InvalidInput(
+                "Token 名称长度须在 1~64 个字符之间".into(),
+            ));
+        }
+        let row = sqlx::query(
+            "INSERT INTO user_access_tokens
+                (username, name, token_prefix, token_hash, permission, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             RETURNING token_id, username, name, token_prefix, permission,
+                       expires_at, last_used_at, created_at",
+        )
+        .bind(username)
+        .bind(clean_name)
+        .bind(token_prefix)
+        .bind(token_hash)
+        .bind(permission)
+        .bind(expires_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("创建用户个人访问令牌失败: {e}")))?;
+
+        Ok(UserPersonalTokenView {
+            token_id: row.get("token_id"),
+            username: row.get("username"),
+            name: row.get("name"),
+            token_prefix: row.get("token_prefix"),
+            permission: row.get("permission"),
+            expires_at: row.get("expires_at"),
+            last_used_at: row.get("last_used_at"),
+            created_at: row.get("created_at"),
+        })
+    }
+
+    pub async fn revoke_user_personal_token(
+        &self,
+        username: &str,
+        token_id: Uuid,
+    ) -> Result<(), CatalogError> {
+        let res =
+            sqlx::query("DELETE FROM user_access_tokens WHERE username = $1 AND token_id = $2")
+                .bind(username)
+                .bind(token_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("吊销个人访问令牌失败: {e}")))?;
+        if res.rows_affected() == 0 {
+            return Err(CatalogError::NotFound(
+                "未找到属于当前账号的指定个人访问令牌".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 校验用户个人访问令牌（`clpat_...`）并刷新 `last_used_at`，返回 `(username, role, display_name, permission)`。
+    pub async fn verify_and_touch_user_personal_token(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<(String, String, Option<String>, String)>, CatalogError> {
+        let row = sqlx::query(
+            "UPDATE user_access_tokens t
+             SET last_used_at = NOW()
+             FROM admin_users u
+             WHERE t.token_hash = $1
+               AND (t.expires_at IS NULL OR t.expires_at > NOW())
+               AND u.username = t.username
+               AND u.is_disabled = FALSE
+             RETURNING t.username, u.role, u.display_name, t.permission",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("校验个人访问令牌失败: {e}")))?;
+
+        Ok(row.map(|r| {
+            (
+                r.get("username"),
+                r.get("role"),
+                r.get("display_name"),
+                r.get("permission"),
+            )
+        }))
+    }
+
+    pub async fn list_user_issued_dataset_tokens(
+        &self,
+        username: &str,
+    ) -> Result<Vec<UserIssuedDatasetTokenView>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT t.token_id, t.dataset_id, md.code AS dataset_code, md.name AS dataset_name,
+                    t.name, t.token_prefix, t.permission, t.expires_at, t.last_used_at, t.created_at
+             FROM dataset_access_tokens t
+             JOIN model_datasets md ON md.dataset_id = t.dataset_id
+             WHERE t.created_by = $1 OR md.created_by = $1
+             ORDER BY t.created_at DESC",
+        )
+        .bind(username)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询用户签发的数据集 Token 失败: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| UserIssuedDatasetTokenView {
+                token_id: r.get("token_id"),
+                dataset_id: r.get("dataset_id"),
+                dataset_code: r.get("dataset_code"),
+                dataset_name: r.get("dataset_name"),
+                name: r.get("name"),
+                token_prefix: r.get("token_prefix"),
+                permission: r.get("permission"),
+                expires_at: r.get("expires_at"),
+                last_used_at: r.get("last_used_at"),
+                created_at: r.get("created_at"),
+            })
+            .collect())
+    }
+
+    pub async fn revoke_user_issued_dataset_token(
+        &self,
+        username: &str,
+        is_admin: bool,
+        token_id: Uuid,
+    ) -> Result<(), CatalogError> {
+        let res = sqlx::query(
+            "DELETE FROM dataset_access_tokens t
+             USING model_datasets md
+             WHERE t.dataset_id = md.dataset_id
+               AND t.token_id = $1
+               AND ($3 OR t.created_by = $2 OR md.created_by = $2)",
+        )
+        .bind(token_id)
+        .bind(username)
+        .bind(is_admin)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("吊销数据集 AccessToken 失败: {e}")))?;
+        if res.rows_affected() == 0 {
+            return Err(CatalogError::NotFound(
+                "未找到属于您或您所创建数据集的指定 AccessToken".into(),
+            ));
+        }
+        Ok(())
     }
 
     pub async fn create_console_user(
