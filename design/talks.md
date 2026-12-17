@@ -583,3 +583,56 @@
   1. **迁移 `0015`（[0015_user_profile_and_personal_tokens.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0015_user_profile_and_personal_tokens.sql)）**：`admin_users` 新增 `profile_customized`（保护用户修改后的姓名/邮箱不被下次 LDAP 登录覆盖），新增 `user_access_tokens` 表存储个人访问令牌（`clpat_<44hex>`，`SHA-256` 哈希落库，区分 `read`/`write`）。
   2. **RFC 3062 LDAP 自助改密与个人令牌全局鉴权（[ldap.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/ldap.rs)、[auth.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/auth.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：基于 `ldap.cangling.cn` 支持的 `1.3.6.1.4.1.1466.20037` 扩展操作实现 LDAP 用户自助改密；新增 `GET/PATCH /api/v1/auth/profile` 与 `GET/POST/DELETE /api/v1/auth/tokens`；全局主体解析支持 `Bearer clpat_...` / `X-Access-Token` / `?access_token=` 并对只读个人令牌拦截写请求。
   3. **前端恒定尺寸三 TAB「用户信息」弹窗（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：点击顶栏用户胶囊或右上角菜单「用户信息 / 修改密码 / 我的 Token」直接打开对应 TAB，同时消除 `displayName === username` 时的重复括号显示。
+
+---
+
+## #082 — 2026-12-17：地球相机位置持久化恢复与加入数据集自动整景拉取原图
+
+- **议题**：
+  1. 地球初始化时恢复用户上次浏览停留的相机位置；左上角版本号去掉边框置于“数据资产”下方。
+  2. 将外部公开目录影像（`REMOTE_CATALOG`）新建或追加到数据集时，自动派发**整景**原图后台下载与标准 COG 转码入库任务。
+- **核心结论与变更**：
+  1. **地球视角持久化**：`catalog-bridge.js` 防抖 + `visibilitychange`/`pagehide` 即时保存相机四元姿态（`longitude, latitude, height, tilt, heading`）至 `localStorage`（`cangling_catalog_earth_camera_v1`），刷新后直接恢复至上次视野并同步空间范围查询。
+  2. **加入数据集自动整景下载（幂等 + 并发限流）**：
+     - `CatalogRepository::find_active_remote_pull_job` 与 `start_remote_pull_job` 增加单景活动 `REMOTE_PULL` 任务幂等去重，避免重复拉取同一景；`REMOTE_PULL_SLOTS`（`Semaphore(2)`）控制批量整景拉取并发度。
+     - `POST /api/v1/model/datasets` 与 `PATCH /api/v1/model/datasets/{code}` 在关联条目入库后，自动对其中状态为 `REMOTE_CATALOG` 的影像派发整景多光谱（`crop_bbox: None, prefer_multispectral: true`）后台拉取任务，完成后原地升级为 `LOCAL_ARCHIVE`，数据集动态拼接切片与总大小自动实时就绪。
+
+
+---
+
+## #083（2026-12-17）
+
+- **议题**：数据集预览模式下地图点击单景影像保持全集边框可见，点击空白区域恢复当前数据集面板
+- **核心结论与变更**：
+  1. **保留数据集全量边框与镶嵌图层**：在数据集激活状态下（`state.activeMosaicDatasetCode`），于三维地球点选该数据集内某景影像边框或足迹内部时，`selectAndInspectScene(..., { preserveDatasetMosaic: true })` 保留当前数据集镶嵌上下文及全部参与影像矢量边框、行政区划边界与原图图层，仅将该被点选影像以青色高亮边框（`#22d3ee`）叠加并切换右侧详情卡片为单景详情。
+  2. **点击其他位置或关闭单景详情自动恢复数据集面板**：在地球上点击数据集景范围之外的地面、地球外太空空白处（`emptyClick`），或点击单景详情面板右上角关闭按钮时，自动清除单景高亮并重新展开当前选中数据集的右侧信息面板（`#dataset-inspector-card`）。
+
+
+---
+
+## #084（2026-12-17）
+
+- **议题**：数据集右侧检查器快捷切换“共享/私有”与“锁定/解锁”，以及数据集全生命周期历史记录审计
+- **核心结论与变更**：
+  1. **可写用户快捷操作**：对数据集拥有写权限（创建人、管理员、可写协作者或可写令牌）的用户，在数据集检查器“创建信息”行右侧提供右对齐快捷按钮切换“开放共享 / 私有”，在“版本状态”行右侧提供右对齐快捷按钮切换“锁定 / 解锁”，无需打开完整编辑弹窗即可一键完成状态变更。
+  2. **数据集历史记录（迁移 `0016_dataset_activity_logs.sql`）**：新增 `dataset_activity_logs` 表，对存量数据集幂等回填初始记录，并在创建数据集、增删关联影像（精确记录实际新增/移除景数）、锁定/解锁版本、切换私有/开放共享及修改元数据时自动写入结构化审计流水，按时间倒序在数据集右侧面板实时展示。
+
+
+---
+
+## #085（2026-12-17）
+
+- **议题**：数据集右侧面板重构为「基本信息 / 影像 / 历史记录」三标签页结构，简化操作栏为纯图标并移除“关闭预览”按钮
+- **核心结论与变更**：
+  1. **三 TAB 恒定尺寸面板**：将 `#dataset-inspector-card` 拆分为 `基本信息`、`影像`、`历史记录` 三个固定高度滚动标签页（切换标签页保持面板宽高恒定不跳变），并将原副标题中的数据集编码（支持一键复制）与任务分类迁移至 `基本信息` 标签页顶部属性表。
+  2. **纯图标操作栏**：将数据集操作按钮（全景定位、复制动态拼接切片地址、编辑数据集、删除数据集）精简为无文字纯图标按钮与标签栏同行右侧排布，移除冗余的“关闭预览”文字按钮。
+
+
+---
+
+## #086（2026-12-17）
+
+- **议题**：数据入库「任务队列」列表去 AI 化设计重构
+- **核心结论与变更**：
+  1. **去除嵌套卡片、胶囊标签与圆圈编号步骤链**：移除每条入库任务的外框圆角卡片、彩色背景状态胶囊以及冗余的 `① → ② → ③ → ④` 气泡步骤条，统一改用与「影像检索」「数据集」一致的通栏底边细分割线扁平列表（前导状态圆点 + 等宽文件名 + 无背景状态文本 + 紧凑图标定位按钮）。
+  2. **平直下划线筛选栏与分页**：将顶部 5 个圆角筛选胶囊按钮重构为平直直角下划线筛选标签（`全部 / 待审核 / 进行中 / 已入库 / 失败`），待人工审核项去除双层黄框嵌套改为同行内联提示与紧凑操作按钮，并补充每页 10 条底部分页导航。

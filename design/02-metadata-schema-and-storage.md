@@ -476,7 +476,7 @@ CREATE TABLE dataset_access_tokens (
 
 - **协作者分级授权（`read` / `write`）**：
   - **`read`（可读）**：即使数据集为私有（`is_public = FALSE`），协作者也可在数据集列表中查看并预览其三维镶嵌、下载 `manifest` 及拉取动态镶嵌瓦片。
-  - **`write`（可写）**：除可读权限外，支持在检索页将该数据集作为「加入已有数据集」目标追加影像，支持打开数据集编辑窗口修改参数、移除单景影像及锁定/解锁版本；**删除整个数据集、修改开放共享范围、管理协作者与管理 AccessToken** 仍严格限制为数据集创建人（`created_by`）或系统管理员（`admin`）。
+  - **`write`（可写）**：除可读权限外，支持在检索页将该数据集作为「加入已有数据集」目标追加影像，支持打开数据集编辑窗口修改参数、移除单景影像、切换开放共享/私有状态以及锁定/解锁版本；**删除整个数据集、管理协作者与管理 AccessToken** 仍严格限制为数据集创建人（`created_by`）或系统管理员（`admin`）。
 - **数据集级 `AccessToken`（`clds_<32hex>`，区分 `read` / `write`）**：
   - 数据库仅存储 `SHA-256(token)` 摘要与掩码前缀 `token_prefix`，明文仅在创建时一次性返回。
   - 支持通过 `Authorization: Bearer clds_...`、`X-Access-Token: clds_...`（或 `X-Dataset-Token`）请求头以及 `?access_token=clds_...` URL 查询参数鉴权（兼容 QGIS / Cesium / OpenLayers 瓦片模板与 AI 训练集群拉取 Manifest）；`write` 级别令牌还可通过 `PATCH /api/v1/model/datasets/{code}`、`/freeze`、`/unfreeze` 编程写入或固化数据集，每次命中自动刷新 `last_used_at`。
@@ -506,3 +506,38 @@ CREATE TABLE user_access_tokens (
   - `auth_source = 'ldap'`：使用用户当前口令对自身 `ldap_dn` 执行 Simple Bind 核验身份后，发起 **RFC 3062 LDAP Password Modify 扩展操作（OID `1.3.6.1.4.1.1466.20037`）** 直接在企业 OpenLDAP 目录（如 `ldap.cangling.cn`）中更新口令，并轮换当前 Web 会话 Cookie。
 - **个人访问令牌（Personal Access Token，`clpat_<44hex>`）**：
   - 区分 `read`（只读检索与读取本人可见数据集/瓦片/清单）与 `write`（在本人角色权限范围内执行数据集创建、编辑、入库等写操作），同样仅存 `SHA-256` 哈希，支持 `Authorization: Bearer clpat_...`、`X-Access-Token: clpat_...` 或 `?access_token=clpat_...` 鉴权；个人中心同时汇总展示本人签发的数据集令牌以便集中管理与吊销。
+
+### 3.15 数据集变更历史审计表（`dataset_activity_logs`，迁移 `0016`）
+
+```sql
+CREATE TABLE dataset_activity_logs (
+    log_id      UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
+    dataset_id  UUID        NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+    action_type VARCHAR(32) NOT NULL CHECK (action_type IN (
+        'CREATE',
+        'ADD_ITEMS',
+        'REMOVE_ITEMS',
+        'LOCK',
+        'UNLOCK',
+        'SET_PUBLIC',
+        'SET_PRIVATE',
+        'UPDATE_META'
+    )),
+    actor       VARCHAR(64) NOT NULL,
+    item_delta  INTEGER     NOT NULL DEFAULT 0,
+    summary     TEXT        NOT NULL,
+    details     JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX idx_dataset_activity_logs_dataset_created
+    ON dataset_activity_logs (dataset_id, created_at DESC, log_id DESC);
+```
+
+- **覆盖事件类型**：
+  - `CREATE`：创建数据集（记录初始关联影像景数与初始私有/开放共享状态）；
+  - `ADD_ITEMS` / `REMOVE_ITEMS`：追加或移除数据集影像（`item_delta` 记录本次实际新增 `+N` 或移除 `-N` 的精确景数，避免重复入集虚增计数）；
+  - `LOCK` / `UNLOCK`：版本固化锁定（记录 `manifest_sha256` 前缀）与解锁转为草稿；
+  - `SET_PUBLIC` / `SET_PRIVATE`：在开放共享与私有状态之间切换；
+  - `UPDATE_META`：修改名称、任务用途、切片规格、行政区划或备注等参数。
+- **查询与级联清理**：随 `GET /api/v1/model/datasets/{code}/mosaic-info` 及独立接口 `GET /api/v1/model/datasets/{code}/logs` 按时间倒序返回；删除数据集时通过 `ON DELETE CASCADE` 自动清理关联历史记录。

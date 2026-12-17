@@ -23,7 +23,8 @@
         <a class="brand" href="./" title="苍灵卫星影像管理与检索中心">
           <img class="topbar-logo" src="/ui/image-bot.svg" width="80" height="50" alt="IMAGE·BOT" />
           <div class="brand-copy">
-            <h1>数据资产<span id="app-ver" class="app-ver">v0.1.8</span></h1>
+            <h1>数据资产</h1>
+            <span id="app-ver" class="app-ver">v0.1.9</span>
           </div>
         </a>
 
@@ -54,10 +55,13 @@
             数据集
           </button>
           <button type="button" class="btn tab" data-tab="dict" title="查看支持的卫星名录与外部程序对接地址">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <ellipse cx="12" cy="5" rx="9" ry="3" />
-              <path d="M3 5v7c0 1.7 4 3 9 3s9-1.3 9-3V5" />
-              <path d="M3 12v7c0 1.7 4 3 9 3s9-1.3 9-3v-7" />
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M13 7 9 3 5 7l4 4" />
+              <path d="m17 11 4 4-4 4-4-4" />
+              <path d="m8 12 4 4 6-6-4-4Z" />
+              <path d="m16 8 3-3" />
+              <path d="M9 21a6 6 0 0 0-6-6" />
+              <path d="M5.5 21A2.5 2.5 0 0 0 3 18.5" />
             </svg>
             卫星与接口
           </button>
@@ -438,20 +442,24 @@
             <button id="btn-ingest-login" type="button" class="btn btn-xs primary">账号登录</button>
           </div>
 
-          <!-- 子标签 1：任务队列 -->
+          <!-- 子标签 1：任务队列（去 AI 化扁平分割线列表） -->
           <div id="ingest-subpane-queue" class="ingest-subpane active">
             <div class="ingest-queue-toolbar">
               <div class="job-filter-pills" role="tablist" aria-label="任务状态筛选">
-                <button type="button" class="job-filter-pill active" data-job-filter="">全部</button>
-                <button type="button" class="job-filter-pill" data-job-filter="NEEDS_REVIEW">待人工审核</button>
-                <button type="button" class="job-filter-pill" data-job-filter="ACTIVE">待处理·进行中</button>
-                <button type="button" class="job-filter-pill" data-job-filter="COMPLETED">已入库</button>
-                <button type="button" class="job-filter-pill" data-job-filter="FAILED">失败·驳回</button>
+                <button type="button" class="job-filter-pill active" role="tab" aria-selected="true" data-job-filter="">全部</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="NEEDS_REVIEW">待审核</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="ACTIVE">进行中</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="COMPLETED">已入库</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="FAILED">失败</button>
               </div>
-              <span id="jobs-queue-count-label" class="muted-text" style="font-size:11px;white-space:nowrap"></span>
+              <span id="jobs-queue-count-label" class="job-queue-count"></span>
             </div>
             <div id="jobs-list" class="jobs-list ingest-jobs-panel-list">
               <div class="empty-hint">登录后可查看与审核入库任务明细。</div>
+            </div>
+            <div id="jobs-pagination" class="ds-pagination hidden" aria-label="入库任务队列分页">
+              <span id="jobs-page-info" class="ds-page-info"></span>
+              <div id="jobs-page-controls" class="ds-page-controls"></div>
             </div>
           </div>
 
@@ -749,32 +757,49 @@
             </div>
           </div>
 
-          <!-- 选中数据集拼接信息面板（专业 GIS 属性检查器风格，无嵌套卡片与胶囊堆砌） -->
+          <!-- 选中数据集拼接信息面板（3-TAB 专业 GIS 属性检查器风格） -->
           <aside id="dataset-inspector-card" class="inspector-card hidden" aria-label="数据集拼接信息">
-            <div class="inspector-header">
+            <div class="inspector-header ds-inspector-header">
               <div class="inspector-heading">
                 <div class="insp-title-row">
                   <span id="ds-insp-lock-icon" class="insp-lead-icon" aria-hidden="true"></span>
                   <h3 id="ds-insp-title">数据集拼接信息</h3>
                 </div>
-                <div id="ds-insp-subline" class="insp-subline"></div>
               </div>
               <button id="btn-close-ds-inspector" type="button" class="close-btn" aria-label="收起拼接信息面板" title="收起面板">
                 <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
               </button>
             </div>
-            <div id="ds-insp-links" class="insp-toolbar" role="toolbar" aria-label="数据集预览操作"></div>
-            <div class="inspector-scroll">
-              <dl id="ds-insp-meta-grid" class="insp-props"></dl>
-              <div class="insp-list-section">
-                <div class="insp-section-head">
-                  <h4 id="ds-insp-scenes-heading">参与影像</h4>
+            <div class="ds-insp-tabbar">
+              <div class="ds-insp-tabs" role="tablist" aria-label="数据集详情标签页">
+                <button type="button" class="ds-insp-tab active" role="tab" aria-selected="true" data-ds-insp-tab="info">基本信息</button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="scenes">影像<span id="ds-insp-tab-scenes-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="history">历史记录<span id="ds-insp-tab-history-count" class="ds-insp-tab-count"></span></button>
+              </div>
+              <div id="ds-insp-links" class="ds-insp-icon-actions" role="toolbar" aria-label="数据集操作"></div>
+            </div>
+            <div class="inspector-scroll ds-inspector-scroll">
+              <div id="ds-insp-pane-info" class="ds-insp-pane" role="tabpanel">
+                <dl id="ds-insp-meta-grid" class="insp-props ds-insp-props"></dl>
+              </div>
+              <div id="ds-insp-pane-scenes" class="ds-insp-pane" role="tabpanel" hidden>
+                <div class="ds-insp-pane-head">
                   <span id="ds-insp-scenes-summary" class="insp-section-meta"></span>
                 </div>
                 <div id="ds-insp-scenes-list" class="insp-flat-list"></div>
                 <div id="ds-insp-scenes-pagination" class="ds-pagination insp-scenes-pagination hidden" aria-label="参与影像分页导航">
                   <span id="ds-insp-page-info" class="ds-page-info"></span>
                   <div id="ds-insp-page-controls" class="ds-page-controls"></div>
+                </div>
+              </div>
+              <div id="ds-insp-pane-history" class="ds-insp-pane" role="tabpanel" hidden>
+                <div class="ds-insp-pane-head">
+                  <span id="ds-insp-history-summary" class="insp-section-meta"></span>
+                </div>
+                <div id="ds-insp-history-list" class="ds-history-list"></div>
+                <div id="ds-insp-history-pagination" class="ds-pagination insp-scenes-pagination hidden" aria-label="历史记录分页导航">
+                  <span id="ds-insp-history-page-info" class="ds-page-info"></span>
+                  <div id="ds-insp-history-page-controls" class="ds-page-controls"></div>
                 </div>
               </div>
             </div>

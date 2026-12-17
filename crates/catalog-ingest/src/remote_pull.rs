@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     path::Path,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
@@ -37,7 +37,7 @@ use tokio::{
     fs,
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, oneshot},
+    sync::{Mutex, Semaphore, oneshot},
 };
 use uuid::Uuid;
 
@@ -46,6 +46,9 @@ use crate::{LocalRasterIngestOptions, stac_sync::validate_stac_search_url};
 const RANGE_SLICE_BYTES: u64 = 131_072; // 128 KiB 单次 Range 请求上限
 const MAX_CROP_SIDE_PX: usize = 4096;
 const MAX_FULL_SCENE_SIDE_PX: usize = 3072;
+
+/// 全局并发整景/区域远程拉取限流器（最多同时执行 2 个大体积栅格拉取与 COG 转码，超出任务自动排队等待，防止批量加入数据集时打满带宽与内存）
+static REMOTE_PULL_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemotePullRequest {
@@ -244,6 +247,11 @@ pub async fn start_remote_pull_job(
         ));
     }
 
+    // 幂等保护：若该景当前已有排队或进行中的 REMOTE_PULL 任务，直接复用现有任务，避免重复下载
+    if let Some(existing) = repo.find_active_remote_pull_job(item.id).await? {
+        return Ok(existing);
+    }
+
     if let Some([w, s, e, n]) = req.crop_bbox
         && (!(-180.0..=180.0).contains(&w)
             || !(-180.0..=180.0).contains(&e)
@@ -339,6 +347,7 @@ fn spawn_remote_pull_pipeline(
                 let _ = repo_hb.touch_ingest_job(job_id).await;
             }
         });
+        let _permit = REMOTE_PULL_SLOTS.acquire().await;
         let res =
             run_remote_pull_pipeline(&repo, &storage, job_id, &item, plan, scl_source, crop_bbox)
                 .await;

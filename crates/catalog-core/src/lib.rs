@@ -419,6 +419,26 @@ pub struct ModelDataset {
     /// 当前请求用户对该数据集的直接归属/协作权限：`"owner"` | `"write"` | `"read"` | `None`
     #[serde(default)]
     pub my_permission: Option<String>,
+    /// 本次创建或更新数据集时自动派发的后台整景原图下载任务数
+    #[serde(default)]
+    pub auto_pull_queued: usize,
+    /// 本次加入的外部影像中已在后台下载队列进行中的任务数
+    #[serde(default)]
+    pub auto_pull_active: usize,
+}
+
+/// 数据集生命周期历史变更记录
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DatasetActivityLog {
+    pub log_id: Uuid,
+    pub dataset_id: Uuid,
+    /// `'CREATE' | 'ADD_ITEMS' | 'REMOVE_ITEMS' | 'LOCK' | 'UNLOCK' | 'SET_PUBLIC' | 'SET_PRIVATE' | 'UPDATE_META'`
+    pub action_type: String,
+    pub actor: String,
+    pub item_delta: i32,
+    pub summary: String,
+    pub details: Value,
+    pub created_at: DateTime<Utc>,
 }
 
 /// 面向共享用户选择器的活跃用户目录项（脱敏，不含禁用账号）
@@ -639,6 +659,12 @@ pub struct DatasetMosaicSceneEntry {
     pub gsd: f64,
     #[serde(default)]
     pub file_size_bytes: Option<i64>,
+    /// 若该景当前正在后台自动拉取原图，返回任务状态（如 `"UPLOADING"` / `"NORMALIZING"`）
+    #[serde(default)]
+    pub pull_job_status: Option<String>,
+    /// 若正在后台拉取原图，返回进度百分比（0..=100）
+    #[serde(default)]
+    pub pull_progress_pct: Option<i32>,
 }
 
 /// 共享目录批量递归扫描入库汇总报告

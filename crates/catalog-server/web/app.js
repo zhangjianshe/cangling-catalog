@@ -37,6 +37,8 @@ const state = {
   ingestJobFilter: "",
   ingestStats: null,
   ingestJobsCache: [],
+  ingestJobsPage: 1,
+  ingestJobsPageSize: 10,
   reviewTargetJob: null,
   selectedStatsDay: null,
   searchHits: [],
@@ -55,8 +57,11 @@ const state = {
   activeMosaicDatasetBbox: null,
   activeMosaicInfo: null,
   activeMosaicScenes: [],
+  mosaicInspectorTab: "info",
   mosaicScenesPage: 1,
   mosaicScenesPageSize: 5,
+  mosaicHistoryPage: 1,
+  mosaicHistoryPageSize: 5,
   datasetsAll: [],
   datasetsQuery: "",
   datasetsScope: "all",
@@ -944,6 +949,9 @@ function syncEarthVectorScene() {
     const mosaicLocalFeats = [];
     const mosaicRemoteFeats = [];
     for (const sc of state.activeMosaicScenes) {
+      if (!sc || (sc.id === state.activeItemId && state.activeItemFootprintFc)) {
+        continue;
+      }
       if (!Array.isArray(sc.bbox) || sc.bbox.length !== 4 || sc.bbox[2] - sc.bbox[0] > 180) {
         continue;
       }
@@ -1047,11 +1055,12 @@ function syncEarthVectorScene() {
       })
       .filter(Boolean);
     if (hlFeatures.length > 0) {
+      const highlightColor = state.activeMosaicDatasetCode ? "#22d3ee" : "#f0b429";
       layers.push({
         path: "selected-scene",
         visible: true,
         style: {
-          strokeColor: "#f0b429",
+          strokeColor: highlightColor,
           strokeOpacity: 1.0,
           fillColor: "#000000",
           fillOpacity: 0.0,
@@ -1198,14 +1207,39 @@ function updateEarthStatusBarFromCamera(cam) {
   }
 }
 
+function restoreActiveDatasetInspector() {
+  if (!state.activeMosaicDatasetCode) return false;
+  const hadSelectedScene = Boolean(state.activeItemId);
+  state.activeItemId = null;
+  state.activeItemHasLocalCog = false;
+  state.activeItemHasQuicklook = false;
+  state.activeItemBbox = null;
+  state.activeItemFootprintFc = null;
+  $("inspector-card")?.classList.add("hidden");
+  $("mosaic-active-banner")?.classList.add("hidden");
+  if (state.activeMosaicInfo) {
+    renderDatasetMosaicInspector(state.activeMosaicInfo);
+  } else {
+    $("dataset-inspector-card")?.classList.remove("hidden");
+  }
+  if (hadSelectedScene) {
+    applyActiveRasterLayers();
+    syncEarthVectorScene();
+  }
+  return true;
+}
+
 function handleEarthScenePickByItemId(itemId) {
   if (!itemId || state.drawAoiActive) return;
+  closeFloatingPopoversOnEarthClick();
   if (state.activeMosaicDatasetCode && state.activeMosaicScenes.length > 0) {
-    const mosaicHit = state.activeMosaicScenes.find((s) => s.id === itemId && s.has_local_cog);
-    if (mosaicHit && Array.isArray(mosaicHit.bbox)) {
-      flyEarthToBbox(mosaicHit.bbox, { padFactor: 1.55 });
-      return;
+    const mosaicHit = state.activeMosaicScenes.find((s) => s && s.id === itemId);
+    if (mosaicHit) {
+      selectAndInspectScene(mosaicHit.id, { flyTo: false, preserveDatasetMosaic: true });
+    } else {
+      restoreActiveDatasetInspector();
     }
+    return;
   }
   if (
     state.searchCompleted &&
@@ -1218,16 +1252,57 @@ function handleEarthScenePickByItemId(itemId) {
 }
 
 function handleEarthGroundClick(pt) {
-  if (!pt || state.drawAoiActive || !state.searchHits.length) return;
+  if (!pt || state.drawAoiActive) return;
+  closeFloatingPopoversOnEarthClick();
+  const lon = Number(pt.longitude);
+  const lat = Number(pt.latitude);
+  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
+
   const showAnyScene =
     Boolean($("chk-layer-mvt")?.checked) ||
     Boolean($("chk-layer-quicklook")?.checked) ||
     Boolean($("chk-layer-cog")?.checked);
-  if (!showAnyScene) return;
 
-  const lon = Number(pt.longitude);
-  const lat = Number(pt.latitude);
-  if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
+  if (state.activeMosaicDatasetCode) {
+    if (showAnyScene && state.activeMosaicScenes.length > 0) {
+      let bestMosaic = null;
+      let bestMosaicScore = Infinity;
+      for (const sc of state.activeMosaicScenes) {
+        if (!sc) continue;
+        const [w, s, e, n] = sc.bbox || [];
+        if (
+          Array.isArray(sc.bbox) &&
+          e - w <= 180 &&
+          (lon < w - 0.02 || lon > e + 0.02 || lat < s - 0.02 || lat > n + 0.02)
+        ) {
+          continue;
+        }
+        const inside =
+          sc.footprint_geojson && sc.footprint_geojson.type
+            ? pointInGeojsonGeometry(lon, lat, sc.footprint_geojson)
+            : Array.isArray(sc.bbox) && lon >= w && lon <= e && lat >= s && lat <= n;
+        if (!inside) continue;
+        const localBonus = sc.has_local_cog ? 0.5 : 1.0;
+        const approxArea =
+          Array.isArray(sc.bbox) && sc.bbox.length === 4
+            ? Math.max(1e-6, Math.abs((e - w) * (n - s)))
+            : 100;
+        const score = approxArea * localBonus;
+        if (score < bestMosaicScore) {
+          bestMosaicScore = score;
+          bestMosaic = sc;
+        }
+      }
+      if (bestMosaic) {
+        selectAndInspectScene(bestMosaic.id, { flyTo: false, preserveDatasetMosaic: true });
+        return;
+      }
+    }
+    restoreActiveDatasetInspector();
+    return;
+  }
+
+  if (!state.searchHits.length || !showAnyScene) return;
 
   let bestHit = null;
   let bestScore = Infinity;
@@ -1405,6 +1480,15 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
     updateEarthStatusBarFromCamera(cam);
     syncEarthVectorScene();
     applyActiveRasterLayers();
+    if (
+      !state.initialEarthViewportSearchDone &&
+      state.activeMainTab === "search" &&
+      !$("f-bbox")?.value.trim() &&
+      Number(cam?.height) < 12_500_000
+    ) {
+      state.initialEarthViewportSearchDone = true;
+      runSearch({ isInitialLoad: true });
+    }
   });
 
   bridge.on("camera", (cam) => {
@@ -1435,6 +1519,12 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
 
   bridge.on("groundClick", (pt) => {
     handleEarthGroundClick(pt);
+  });
+
+  bridge.on("emptyClick", () => {
+    if (state.drawAoiActive) return;
+    closeFloatingPopoversOnEarthClick();
+    restoreActiveDatasetInspector();
   });
 }
 
@@ -4385,6 +4475,33 @@ function applyActiveRasterLayers() {
       }
     }
 
+    if (
+      state.activeItemId &&
+      Array.isArray(state.activeItemBbox) &&
+      state.activeItemBbox[2] - state.activeItemBbox[0] <= 180
+    ) {
+      const alreadyHasActiveCog = localScenes.some(
+        (sc) => sc.id === state.activeItemId && localScenes.length <= 8 && showCog
+      );
+      if (!alreadyHasActiveCog) {
+        if (state.activeItemHasLocalCog && showCog) {
+          overlays.push({
+            id: `cog-${state.activeItemId.slice(0, 18)}-${styleKey}`.slice(0, 60),
+            visible: true,
+            polygon: bboxToEarthQuad(state.activeItemBbox),
+            url: `/api/v1/items/${encodeURIComponent(state.activeItemId)}/earth-overlay.png?max_side=1024${ampStyle}`,
+          });
+        } else if (state.activeItemHasQuicklook && showQuicklook) {
+          overlays.push({
+            id: `ql-act-${state.activeItemId}`,
+            visible: true,
+            polygon: bboxToEarthQuad(state.activeItemBbox),
+            url: `/api/v1/items/${encodeURIComponent(state.activeItemId)}/quicklook.webp`,
+          });
+        }
+      }
+    }
+
     earth.setImageOverlays(overlays);
     return;
   }
@@ -4414,9 +4531,44 @@ function applyActiveRasterLayers() {
   earth.setImageOverlays(overlays);
 }
 
+let activeDatasetPullPollTimer = null;
+
+function clearActiveDatasetPullPoll() {
+  if (activeDatasetPullPollTimer) {
+    clearTimeout(activeDatasetPullPollTimer);
+    activeDatasetPullPollTimer = null;
+  }
+}
+
+function scheduleActiveDatasetPullPoll(code, hasPulling) {
+  clearActiveDatasetPullPoll();
+  if (!hasPulling || !code) return;
+  activeDatasetPullPollTimer = setTimeout(async () => {
+    activeDatasetPullPollTimer = null;
+    if (state.activeMosaicDatasetCode !== code || document.hidden) return;
+    await activateDatasetMosaic(code, { preserveCamera: true, silent: true });
+    loadIngestStats({ silent: true });
+  }, 4000);
+}
+
+function formatDatasetAutoPullToastSuffix(ds) {
+  const queued = Number(ds?.auto_pull_queued) || 0;
+  const active = Number(ds?.auto_pull_active) || 0;
+  if (queued > 0 && active > 0) {
+    return ` · 已自动派发 ${queued} 景整景原图后台下载（另有 ${active} 景正在下载中）`;
+  }
+  if (queued > 0) {
+    return ` · 已自动派发 ${queued} 景整景原图后台下载`;
+  }
+  if (active > 0) {
+    return ` · ${active} 景原图正在后台下载队列中`;
+  }
+  return "";
+}
+
 async function activateDatasetMosaic(
   code,
-  { toggleIfSame = false, preserveCamera = false } = {}
+  { toggleIfSame = false, preserveCamera = false, silent = false } = {}
 ) {
   if (toggleIfSame && state.activeMosaicDatasetCode === code) {
     exitDatasetMosaic();
@@ -4429,13 +4581,21 @@ async function activateDatasetMosaic(
       showToast(info.error || "获取数据集镶嵌范围失败");
       return;
     }
-    state.activeItemId = null;
-    state.activeItemHasLocalCog = false;
-    state.activeItemHasQuicklook = false;
-    state.activeItemBbox = null;
-    state.activeItemFootprintFc = null;
-    $("inspector-card").classList.add("hidden");
-    document.querySelectorAll(".scene-card").forEach((el) => el.classList.remove("selected"));
+    const isSwitchingDataset = state.activeMosaicDatasetCode !== info.code;
+    const keepInspectedSceneOnSilentPoll =
+      silent &&
+      !isSwitchingDataset &&
+      Boolean(state.activeItemId) &&
+      !$("inspector-card")?.classList.contains("hidden");
+    if (!keepInspectedSceneOnSilentPoll) {
+      state.activeItemId = null;
+      state.activeItemHasLocalCog = false;
+      state.activeItemHasQuicklook = false;
+      state.activeItemBbox = null;
+      state.activeItemFootprintFc = null;
+      $("inspector-card").classList.add("hidden");
+      document.querySelectorAll(".scene-card").forEach((el) => el.classList.remove("selected"));
+    }
 
     // 确保“高清原图”图层勾选开启，避免用户之前手动取消勾选导致看不见原图
     if ($("chk-layer-cog") && !$("chk-layer-cog").checked) {
@@ -4446,21 +4606,35 @@ async function activateDatasetMosaic(
     const localScenes = scenes.filter((s) => s && s.has_local_cog);
     const localCount = Number(info.localCogCount ?? localScenes.length) || 0;
     const remoteOnlyCount = Number(info.remoteOnlyCount) || 0;
+    const pullingCount =
+      Number(
+        info.pullingCount ??
+          scenes.filter((s) => s && !s.has_local_cog && Boolean(s.pull_job_status)).length
+      ) || 0;
+    const prevLocalCount = (state.activeMosaicScenes || []).filter(
+      (s) => s && s.has_local_cog
+    ).length;
 
-    const isSwitchingDataset = state.activeMosaicDatasetCode !== info.code;
     state.activeMosaicDatasetCode = info.code;
     state.activeMosaicDatasetName = info.name;
     state.activeMosaicDatasetBbox = Array.isArray(info.bbox) ? info.bbox : null;
     state.activeMosaicInfo = info;
     state.activeMosaicScenes = scenes;
     if (isSwitchingDataset) {
+      state.mosaicInspectorTab = "info";
       state.mosaicScenesPage = 1;
+      state.mosaicHistoryPage = 1;
     }
 
     if (localCount > 0 && remoteOnlyCount > 0) {
-      $("mosaic-banner-text").textContent = `${info.name}（高清原图 ${localCount} 景 · 未下载外部 ${remoteOnlyCount} 景）`;
+      $("mosaic-banner-text").textContent =
+        pullingCount > 0
+          ? `${info.name}（高清原图 ${localCount} 景 · 后台整景下载中 ${pullingCount} 景）`
+          : `${info.name}（高清原图 ${localCount} 景 · 未下载外部 ${remoteOnlyCount} 景）`;
     } else if (localCount > 0) {
       $("mosaic-banner-text").textContent = `${info.name}（高清原图 ${localCount} 景拼接中）`;
+    } else if (pullingCount > 0) {
+      $("mosaic-banner-text").textContent = `${info.name}（正在后台自动拉取 ${pullingCount} 景整景原图…）`;
     } else {
       $("mosaic-banner-text").textContent = `${info.name}（共 ${info.itemCount} 景均为未下载外部目录，仅展示缩略预览图）`;
     }
@@ -4495,12 +4669,17 @@ async function activateDatasetMosaic(
       }
     }
 
-    renderDatasetMosaicInspector(info);
+    if (!keepInspectedSceneOnSilentPoll) {
+      renderDatasetMosaicInspector(info);
+    }
     // 右侧拼接信息抽屉已完整展示拼接详情与逐景定位，抽屉展开时隐藏左上角横幅避免重叠遮挡
     $("mosaic-active-banner").classList.add("hidden");
-    applyActiveRasterLayers();
-    syncEarthVectorScene();
-    loadModelDatasets();
+    if (!silent || isSwitchingDataset || localCount !== prevLocalCount) {
+      applyActiveRasterLayers();
+      syncEarthVectorScene();
+      loadModelDatasets({ preservePage: true });
+    }
+    scheduleActiveDatasetPullPoll(info.code, pullingCount > 0);
 
     // 当多景高清原图彼此相距较远（跨度远大于单景尺寸）时，优先定位到第 1 景高清原图清晰展示细节，并保留顶部“全景 / 原图1 / 原图2”一键切换
     if (!preserveCamera) {
@@ -4520,7 +4699,9 @@ async function activateDatasetMosaic(
       }
     }
   } catch (err) {
-    showToast(`加载数据集镶嵌失败: ${err}`);
+    if (!silent) {
+      showToast(`加载数据集镶嵌失败: ${err}`);
+    }
   }
 }
 
@@ -4533,15 +4714,38 @@ const INSP_DOWNLOAD_ICON =
 const DS_EDIT_ICON =
   '<svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.9 2.6a1.4 1.4 0 0 1 2 2l-7.2 7.2-2.7.7.7-2.7 7.2-7.2Z"/><path d="M9.7 3.8l2 2"/></svg>';
 
+function switchDatasetInspectorTab(tabName) {
+  const validTab =
+    tabName === "scenes" || tabName === "history" ? tabName : "info";
+  state.mosaicInspectorTab = validTab;
+  document.querySelectorAll("[data-ds-insp-tab]").forEach((btn) => {
+    const active = btn.dataset.dsInspTab === validTab;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const paneInfo = $("ds-insp-pane-info");
+  const paneScenes = $("ds-insp-pane-scenes");
+  const paneHist = $("ds-insp-pane-history");
+  if (paneInfo) paneInfo.hidden = validTab !== "info";
+  if (paneScenes) paneScenes.hidden = validTab !== "scenes";
+  if (paneHist) paneHist.hidden = validTab !== "history";
+}
+
 function renderDatasetMosaicInspector(info) {
   const card = $("dataset-inspector-card");
   if (!card || !info) return;
   card.classList.remove("hidden");
 
   const scenes = Array.isArray(info.scenes) ? info.scenes : [];
+  const activityLogs = Array.isArray(info.activityLogs) ? info.activityLogs : [];
   const localScenes = scenes.filter((s) => s && s.has_local_cog);
   const localCount = Number(info.localCogCount ?? localScenes.length) || 0;
   const remoteOnlyCount = Number(info.remoteOnlyCount) || 0;
+  const pullingCount =
+    Number(
+      info.pullingCount ??
+        scenes.filter((s) => s && !s.has_local_cog && Boolean(s.pull_job_status)).length
+    ) || 0;
 
   const lockIconEl = $("ds-insp-lock-icon");
   if (lockIconEl) {
@@ -4555,14 +4759,14 @@ function renderDatasetMosaicInspector(info) {
     titleEl.title = info.name || info.code;
   }
 
-  const sublineEl = $("ds-insp-subline");
-  if (sublineEl) {
-    sublineEl.innerHTML = `
-      <span class="insp-code-token" translate="no" title="${escapeHtml(info.code)}">${escapeHtml(info.code)}</span>
-      <span class="insp-sep" aria-hidden="true">·</span>
-      <span style="white-space:nowrap">${escapeHtml(labelTaskType(info.taskType))}</span>
-    `;
+  if ($("ds-insp-tab-scenes-count")) {
+    $("ds-insp-tab-scenes-count").textContent = scenes.length > 0 ? String(scenes.length) : "0";
   }
+  if ($("ds-insp-tab-history-count")) {
+    $("ds-insp-tab-history-count").textContent =
+      activityLogs.length > 0 ? String(activityLogs.length) : "";
+  }
+  switchDatasetInspectorTab(state.mosaicInspectorTab || "info");
 
   const ps = info.patchSpec || {};
   const tileSize = ps.tile_size || 512;
@@ -4576,23 +4780,44 @@ function renderDatasetMosaicInspector(info) {
         )}</span>`
       : `<span class="insp-dim">暂无空间范围</span>`;
 
+  const canEditDataset =
+    isAdminUser() ||
+    info.myPermission === "owner" ||
+    info.myPermission === "write" ||
+    (state.authenticated && info.createdBy === state.username);
+  const canDeleteDataset =
+    isAdminUser() ||
+    info.myPermission === "owner" ||
+    Boolean(info.canManageSecurity) ||
+    (state.authenticated && info.createdBy === state.username);
+
   const creatorText = info.createdBy || "admin";
   const createdAtText = formatDsDate(info.createdAt) || "";
   const visBadgeHtml = info.isPublic
     ? ` <span class="ds-open-mark">· 开放共享</span>`
     : ` <span class="insp-dim">· 私有</span>`;
-  const createdHtml = createdAtText
+  const createdMainHtml = createdAtText
     ? `${escapeHtml(creatorText)}${visBadgeHtml} <span class="insp-dim insp-mono-num">${escapeHtml(createdAtText)}</span>`
     : `${escapeHtml(creatorText)}${visBadgeHtml}`;
+  const togglePublicBtnHtml = canEditDataset
+    ? `<button type="button" id="btn-ds-quick-toggle-public" class="insp-row-toggle-btn" title="${
+        info.isPublic ? "切换为私有数据集" : "切换为开放共享数据集"
+      }">${info.isPublic ? "设为私有" : "设为共享"}</button>`
+    : "";
 
   const shaCopyHtml = info.manifestSha256
     ? ` <button type="button" id="btn-ds-copy-sha" class="insp-inline-copy" translate="no" title="点击复制完整版本校验码 (${escapeHtml(
         info.manifestSha256
       )})">${escapeHtml(info.manifestSha256.slice(0, 10))}… ${INSP_COPY_ICON}</button>`
     : "";
-  const lockStatusHtml = info.isFrozen
+  const lockStatusMainHtml = info.isFrozen
     ? `${escapeHtml(info.lockedBy ? `已锁定 · ${info.lockedBy}` : "已锁定版本")}${shaCopyHtml}`
     : `<span class="insp-dim">草稿未锁定</span>`;
+  const toggleLockBtnHtml = canEditDataset
+    ? `<button type="button" id="btn-ds-quick-toggle-lock" class="insp-row-toggle-btn" title="${
+        info.isFrozen ? "解锁为草稿以便编辑或增删影像" : "锁定当前版本并生成确定性校验码"
+      }">${info.isFrozen ? "解锁" : "锁定"}</button>`
+    : "";
 
   const descRowHtml = info.description
     ? `<dt>备注</dt><dd>${escapeHtml(info.description)}</dd>`
@@ -4621,12 +4846,24 @@ function renderDatasetMosaicInspector(info) {
   const totalBytes = Number(info.totalSizeBytes) || 0;
   const totalSizeHtml =
     totalBytes > 0
-      ? `<strong class="insp-mono-num">${escapeHtml(formatBytes(totalBytes))}</strong>`
-      : Number(info.itemCount) > 0
-        ? `<span class="insp-dim">0 B（外部目录未拉取原图）</span>`
-        : `<span class="insp-dim">0 B</span>`;
+      ? `<strong class="insp-mono-num">${escapeHtml(formatBytes(totalBytes))}${
+          pullingCount > 0 ? `（另有 ${pullingCount} 景整景下载中…）` : ""
+        }</strong>`
+      : pullingCount > 0
+        ? `<span class="insp-dim">正在后台自动拉取 ${pullingCount} 景整景原图…</span>`
+        : Number(info.itemCount) > 0
+          ? `<span class="insp-dim">0 B（外部目录未拉取原图）</span>`
+          : `<span class="insp-dim">0 B</span>`;
+
+  const codeCopyHtml = `<button type="button" id="btn-ds-copy-code" class="insp-inline-copy" translate="no" title="点击复制数据集编码 (${escapeHtml(
+    info.code
+  )})">${escapeHtml(info.code)} ${INSP_COPY_ICON}</button>`;
 
   $("ds-insp-meta-grid").innerHTML = `
+    <dt>编码</dt>
+    <dd>${codeCopyHtml}</dd>
+    <dt>分类</dt>
+    <dd>${escapeHtml(labelTaskType(info.taskType))}</dd>
     <dt>行政区划</dt>
     <dd>${regionHtml}</dd>
     <dt>覆盖 / 重叠</dt>
@@ -4636,13 +4873,18 @@ function renderDatasetMosaicInspector(info) {
     <dt>切片规格</dt>
     <dd>${escapeHtml(`${tileSize} × ${tileSize} px`)} <span class="insp-dim">（重叠 ${escapeHtml(String(overlap))} px）</span></dd>
     <dt>创建信息</dt>
-    <dd>${createdHtml}</dd>
+    <dd class="insp-dd-row"><span class="insp-dd-row-main">${createdMainHtml}</span>${togglePublicBtnHtml}</dd>
     <dt>版本状态</dt>
-    <dd>${lockStatusHtml}</dd>
+    <dd class="insp-dd-row"><span class="insp-dd-row-main">${lockStatusMainHtml}</span>${toggleLockBtnHtml}</dd>
     <dt>空间四至</dt>
     <dd>${bboxHtml}</dd>
     ${descRowHtml}
   `;
+
+  $("btn-ds-copy-code")?.addEventListener("click", async () => {
+    await navigator.clipboard.writeText(info.code);
+    showToast("已复制数据集编码");
+  });
 
   if (info.manifestSha256) {
     $("btn-ds-copy-sha")?.addEventListener("click", async () => {
@@ -4651,40 +4893,39 @@ function renderDatasetMosaicInspector(info) {
     });
   }
 
+  $("btn-ds-quick-toggle-public")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    await quickToggleDatasetVisibility(info.code, !info.isPublic, btn);
+  });
+
+  $("btn-ds-quick-toggle-lock")?.addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    if (btn) btn.disabled = true;
+    await quickToggleDatasetLock(info.code, !info.isFrozen, btn);
+  });
+
   const origin = window.location.origin;
   const qs = getCurrentRasterStyleQuery();
   const mosaicTileUrl = `${origin}/tiles/dataset/${info.code}/{z}/{x}/{y}.webp${qs}`;
-  const canEditDataset =
-    isAdminUser() ||
-    info.myPermission === "owner" ||
-    info.myPermission === "write" ||
-    (state.authenticated && info.createdBy === state.username);
-  const canDeleteDataset =
-    isAdminUser() ||
-    info.myPermission === "owner" ||
-    Boolean(info.canManageSecurity) ||
-    (state.authenticated && info.createdBy === state.username);
 
   $("ds-insp-links").innerHTML = `
     ${
       Array.isArray(info.bbox)
-        ? `<button type="button" class="insp-tool-btn is-primary" id="btn-ds-insp-fit" title="缩放视角至拼接全景范围">${INSP_CROSSHAIR_ICON}<span>全景</span></button>`
+        ? `<button type="button" class="insp-icon-btn" id="btn-ds-insp-fit" aria-label="缩放视角至全景" title="缩放视角至拼接全景范围">${INSP_CROSSHAIR_ICON}</button>`
         : ""
     }
-    <button type="button" class="insp-tool-btn" id="btn-ds-insp-copy-tile" title="复制动态拼接 XYZ 瓦片地址">${INSP_COPY_ICON}<span>复制切片</span></button>
+    <button type="button" class="insp-icon-btn" id="btn-ds-insp-copy-tile" aria-label="复制动态拼接切片地址" title="复制动态拼接 XYZ 瓦片地址">${INSP_COPY_ICON}</button>
     ${
       canEditDataset
-        ? `<button type="button" class="insp-tool-btn" id="btn-ds-insp-edit" title="修改数据集参数、协作者与 AccessToken">${DS_EDIT_ICON}<span>编辑</span></button>`
+        ? `<button type="button" class="insp-icon-btn" id="btn-ds-insp-edit" aria-label="编辑数据集" title="修改数据集参数、协作者与 AccessToken">${DS_EDIT_ICON}</button>`
         : ""
     }
-    <button type="button" class="insp-tool-btn" id="btn-ds-insp-exit" title="关闭拼接预览并清除矢量边界"><span>关闭预览</span></button>
-    <span class="insp-tool-end">
-      ${
-        canDeleteDataset
-          ? `<button type="button" class="insp-icon-btn is-danger" id="btn-ds-insp-delete" aria-label="删除数据集" title="删除数据集">${DS_TRASH_ICON}</button>`
-          : ""
-      }
-    </span>
+    ${
+      canDeleteDataset
+        ? `<button type="button" class="insp-icon-btn is-danger" id="btn-ds-insp-delete" aria-label="删除数据集" title="删除数据集">${DS_TRASH_ICON}</button>`
+        : ""
+    }
   `;
 
   $("btn-ds-insp-fit")?.addEventListener("click", () => {
@@ -4708,20 +4949,218 @@ function renderDatasetMosaicInspector(info) {
       created_by: info.createdBy || "admin",
     });
   });
-  $("btn-ds-insp-exit")?.addEventListener("click", () => {
-    exitDatasetMosaic();
-  });
 
-  if ($("ds-insp-scenes-heading")) {
-    $("ds-insp-scenes-heading").textContent = "参与影像";
-  }
   if ($("ds-insp-scenes-summary")) {
-    $("ds-insp-scenes-summary").textContent =
-      remoteOnlyCount > 0
-        ? `共 ${scenes.length} 景（${localCount} 原图 · ${remoteOnlyCount} 未下载）`
-        : `${scenes.length} 景`;
+    if (pullingCount > 0) {
+      const restUnpulled = Math.max(0, remoteOnlyCount - pullingCount);
+      const restPart = restUnpulled > 0 ? ` · ${restUnpulled} 未下载` : "";
+      $("ds-insp-scenes-summary").textContent = `共 ${scenes.length} 景（${localCount} 原图 · ${pullingCount} 整景下载中${restPart}）`;
+    } else {
+      $("ds-insp-scenes-summary").textContent =
+        remoteOnlyCount > 0
+          ? `共 ${scenes.length} 景（${localCount} 原图 · ${remoteOnlyCount} 未下载）`
+          : `共 ${scenes.length} 景本地高清原图`;
+    }
   }
   renderDatasetInspectorScenesPage(scenes);
+  renderDatasetInspectorHistoryPage(activityLogs);
+}
+
+async function quickToggleDatasetVisibility(code, targetPublic, btn) {
+  try {
+    const resp = await fetch(`/api/v1/model/datasets/${encodeURIComponent(code)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ is_public: Boolean(targetPublic) }),
+    });
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      if (resp.status === 401) {
+        openModal("modal-login");
+      }
+      showToast(data.error || "切换共享/私有状态失败");
+      if (btn) btn.disabled = false;
+      return;
+    }
+    showToast(targetPublic ? "已切换为开放共享数据集" : "已切换为私有数据集");
+    await activateDatasetMosaic(code, { preserveCamera: true });
+    await loadModelDatasets({ preservePage: true });
+  } catch (err) {
+    showToast(`切换共享状态异常: ${err}`);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function quickToggleDatasetLock(code, targetFrozen, btn) {
+  const endpoint = targetFrozen ? "freeze" : "unfreeze";
+  try {
+    const resp = await fetch(
+      `/api/v1/model/datasets/${encodeURIComponent(code)}/${endpoint}`,
+      {
+        method: "POST",
+      }
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      if (resp.status === 401) {
+        openModal("modal-login");
+      }
+      showToast(data.error || (targetFrozen ? "锁定数据集失败" : "解锁数据集失败"));
+      if (btn) btn.disabled = false;
+      return;
+    }
+    showToast(targetFrozen ? "数据集已锁定版本" : "数据集已解锁为草稿");
+    await activateDatasetMosaic(code, { preserveCamera: true });
+    await loadModelDatasets({ preservePage: true });
+  } catch (err) {
+    showToast(`${targetFrozen ? "锁定" : "解锁"}数据集异常: ${err}`);
+    if (btn) btn.disabled = false;
+  }
+}
+
+function getDatasetHistoryActionIcon(actionType) {
+  switch (actionType) {
+    case "CREATE":
+      return {
+        cls: "is-create",
+        svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M8 5.2v5.6M5.2 8h5.6"/></svg>',
+      };
+    case "ADD_ITEMS":
+      return {
+        cls: "is-add",
+        svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.4"/><path d="M8 5.4v5.2M5.4 8h5.2"/></svg>',
+      };
+    case "REMOVE_ITEMS":
+      return {
+        cls: "is-remove",
+        svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.4"/><path d="M5.4 8h5.2"/></svg>',
+      };
+    case "LOCK":
+      return {
+        cls: "is-lock",
+        svg: LOCKED_VERSION_ICON,
+      };
+    case "UNLOCK":
+      return {
+        cls: "is-unlock",
+        svg: UNLOCKED_VERSION_ICON,
+      };
+    case "SET_PUBLIC":
+      return {
+        cls: "is-public",
+        svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.8"/><path d="M2.4 8h11.2M8 2.2c1.7 1.6 2.5 3.6 2.5 5.8S9.7 12.2 8 13.8c-1.7-1.6-2.5-3.6-2.5-5.8S6.3 3.8 8 2.2Z"/></svg>',
+      };
+    case "SET_PRIVATE":
+      return {
+        cls: "is-private",
+        svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 3.2 4.2v3.6c0 3.2 2 5.4 4.8 6.2 2.8-.8 4.8-3 4.8-6.2V4.2L8 2.2Z"/></svg>',
+      };
+    default:
+      return {
+        cls: "is-meta",
+        svg: DS_EDIT_ICON,
+      };
+  }
+}
+
+function formatHistoryCompactTime(iso) {
+  if (!iso) return "";
+  const full = formatDsDate(iso);
+  // 简化为 MM-DD HH:mm（跨年保留 YYYY-MM-DD HH:mm）
+  const curYear = String(new Date().getFullYear());
+  return full.startsWith(`${curYear}-`) ? full.slice(5) : full;
+}
+
+function renderDatasetInspectorHistoryPage(logs) {
+  const listEl = $("ds-insp-history-list");
+  const sumEl = $("ds-insp-history-summary");
+  const pagWrap = $("ds-insp-history-pagination");
+  const pageInfoEl = $("ds-insp-history-page-info");
+  const pageCtrlEl = $("ds-insp-history-page-controls");
+  if (!listEl) return;
+
+  if (sumEl) {
+    sumEl.textContent = logs.length > 0 ? `共 ${logs.length} 条` : "";
+  }
+
+  if (!logs.length) {
+    listEl.innerHTML = `<div class="insp-empty-row">暂无历史变更记录</div>`;
+    pagWrap?.classList.add("hidden");
+    return;
+  }
+
+  const pageSize = state.mosaicHistoryPageSize || 5;
+  const totalPages = Math.max(1, Math.ceil(logs.length / pageSize));
+  if (state.mosaicHistoryPage > totalPages) state.mosaicHistoryPage = totalPages;
+  if (state.mosaicHistoryPage < 1) state.mosaicHistoryPage = 1;
+
+  const startIdx = (state.mosaicHistoryPage - 1) * pageSize;
+  const slice = logs.slice(startIdx, startIdx + pageSize);
+
+  listEl.innerHTML = slice
+    .map((item) => {
+      const icon = getDatasetHistoryActionIcon(item.action_type);
+      const actor = item.actor || "admin";
+      const timeStr = formatHistoryCompactTime(item.created_at);
+      const metaStr = timeStr ? `${actor} · ${timeStr}` : actor;
+      return `
+        <div class="ds-history-row">
+          <span class="ds-history-icon ${icon.cls}" aria-hidden="true">${icon.svg}</span>
+          <div class="ds-history-body">
+            <span class="ds-history-summary">${escapeHtml(item.summary || "")}</span>
+            <span class="ds-history-meta" translate="no">${escapeHtml(metaStr)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  if (!pagWrap || !pageInfoEl || !pageCtrlEl) return;
+  if (totalPages <= 1) {
+    pagWrap.classList.add("hidden");
+    return;
+  }
+
+  pagWrap.classList.remove("hidden");
+  pageInfoEl.textContent = `第 ${state.mosaicHistoryPage}/${totalPages} 页`;
+  const btns = [];
+  btns.push(
+    `<button type="button" class="ds-page-btn" data-insp-hist-page="${state.mosaicHistoryPage - 1}" ${
+      state.mosaicHistoryPage <= 1 ? "disabled" : ""
+    } title="上一页" aria-label="上一页">‹</button>`
+  );
+  let pStart = Math.max(1, state.mosaicHistoryPage - 2);
+  let pEnd = Math.min(totalPages, pStart + 4);
+  if (pEnd - pStart < 4) {
+    pStart = Math.max(1, pEnd - 4);
+  }
+  for (let p = pStart; p <= pEnd; p += 1) {
+    btns.push(
+      `<button type="button" class="ds-page-btn${
+        p === state.mosaicHistoryPage ? " active" : ""
+      }" data-insp-hist-page="${p}">${p}</button>`
+    );
+  }
+  btns.push(
+    `<button type="button" class="ds-page-btn" data-insp-hist-page="${state.mosaicHistoryPage + 1}" ${
+      state.mosaicHistoryPage >= totalPages ? "disabled" : ""
+    } title="下一页" aria-label="下一页">›</button>`
+  );
+  pageCtrlEl.innerHTML = btns.join("");
+  pageCtrlEl.querySelectorAll(".ds-page-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      const nextP = Number(b.dataset.inspHistPage);
+      if (
+        Number.isFinite(nextP) &&
+        nextP >= 1 &&
+        nextP <= totalPages &&
+        nextP !== state.mosaicHistoryPage
+      ) {
+        state.mosaicHistoryPage = nextP;
+        renderDatasetInspectorHistoryPage(logs);
+      }
+    });
+  });
 }
 
 function renderDatasetInspectorScenesPage(scenes) {
@@ -4755,17 +5194,33 @@ function renderDatasetInspectorScenesPage(scenes) {
     .map((sc, relIdx) => {
       const globalIdx = startIdx + relIdx;
       const gsdStr = sc.gsd != null ? `${Number(sc.gsd).toFixed(2)} m` : "-";
+      const isPulling = !sc.has_local_cog && Boolean(sc.pull_job_status);
+      const pullPctText =
+        isPulling && Number.isFinite(Number(sc.pull_progress_pct))
+          ? ` · 下载中 ${Math.max(1, Math.min(99, Number(sc.pull_progress_pct)))}%`
+          : isPulling
+            ? " · 整景下载中"
+            : "";
       const sizePart =
         sc.file_size_bytes != null && sc.file_size_bytes > 0
           ? ` · ${formatCompactBytes(sc.file_size_bytes)}`
-          : "";
+          : pullPctText;
       const rowMetricStr = `${gsdStr}${sizePart}`;
       const bboxStr = Array.isArray(sc.bbox)
         ? `${Number(sc.bbox[0]).toFixed(3)}, ${Number(sc.bbox[1]).toFixed(3)} – ${Number(
             sc.bbox[2]
           ).toFixed(3)}, ${Number(sc.bbox[3]).toFixed(3)}`
         : "";
-      const statusTitle = sc.has_local_cog ? "本地高清原图" : "外部目录（未下载原图）";
+      const statusTitle = sc.has_local_cog
+        ? "本地高清原图"
+        : isPulling
+          ? "正在后台自动拉取整景高清原图（可在“数据入库 → 任务队列”查看详情）"
+          : "外部目录（未下载原图）";
+      const dotClass = sc.has_local_cog
+        ? "is-local"
+        : isPulling
+          ? "is-pulling"
+          : "is-remote";
       const removeBtnHtml = canManageScenes
         ? `<button type="button" class="scene-icon-btn ds-scene-remove-btn btn-ds-scene-remove" data-scene-id="${escapeHtml(
             sc.id
@@ -4778,7 +5233,7 @@ function renderDatasetInspectorScenesPage(scenes) {
       return `
         <div class="insp-flat-row ds-scene-row-wrap">
           <button type="button" class="ds-scene-fly-hit btn-ds-scene-fly" data-idx="${globalIdx}" title="点击定位至 ${escapeHtml(sc.stac_id)}（${statusTitle}）">
-            <span class="insp-dot ${sc.has_local_cog ? "is-local" : "is-remote"}" title="${statusTitle}"></span>
+            <span class="insp-dot ${dotClass}" title="${statusTitle}"></span>
             <span class="insp-row-body">
               <span class="insp-row-top">
                 <span class="insp-row-title is-mono" translate="no">${escapeHtml(sc.stac_id)}</span>
@@ -4863,6 +5318,7 @@ function renderDatasetInspectorScenesPage(scenes) {
 }
 
 function exitDatasetMosaic() {
+  clearActiveDatasetPullPoll();
   state.activeMosaicDatasetCode = null;
   state.activeMosaicDatasetName = null;
   state.activeMosaicDatasetBbox = null;
@@ -4899,8 +5355,12 @@ function updateSelectionToolbar() {
   }
 }
 
-async function selectAndInspectScene(itemId, { flyTo = true } = {}) {
-  if (state.activeMosaicDatasetCode) {
+async function selectAndInspectScene(
+  itemId,
+  { flyTo = true, preserveDatasetMosaic = false } = {}
+) {
+  if (state.activeMosaicDatasetCode && !preserveDatasetMosaic) {
+    clearActiveDatasetPullPoll();
     state.activeMosaicDatasetCode = null;
     state.activeMosaicDatasetName = null;
     state.activeMosaicDatasetBbox = null;
@@ -4908,6 +5368,8 @@ async function selectAndInspectScene(itemId, { flyTo = true } = {}) {
     state.activeMosaicScenes = [];
     if ($("mosaic-scene-jumps")) $("mosaic-scene-jumps").innerHTML = "";
     $("mosaic-active-banner").classList.add("hidden");
+  } else if (state.activeMosaicDatasetCode && preserveDatasetMosaic) {
+    $("mosaic-active-banner")?.classList.add("hidden");
   }
   $("dataset-inspector-card")?.classList.add("hidden");
   state.activeItemId = itemId;
@@ -5536,9 +5998,16 @@ async function refreshIngestDashboard({ silent = false } = {}) {
 
 function setJobFilterAndReload(filterVal) {
   state.ingestJobFilter = filterVal || "";
+  state.ingestJobsPage = 1;
   switchIngestSubtab("queue");
   document.querySelectorAll(".job-filter-pill").forEach((b) => {
-    b.classList.toggle("active", (b.dataset.jobFilter || "") === state.ingestJobFilter);
+    const bf = b.dataset.jobFilter || "";
+    const isActive =
+      bf === state.ingestJobFilter ||
+      (bf === "ACTIVE" &&
+        (state.ingestJobFilter === "PENDING" || state.ingestJobFilter === "NORMALIZING"));
+    b.classList.toggle("active", isActive);
+    b.setAttribute("aria-selected", isActive ? "true" : "false");
   });
   document.querySelectorAll(".ingest-kpi-card").forEach((card) => {
     card.classList.toggle(
@@ -5926,6 +6395,7 @@ function buildJobStageTrailHtml(job) {
 async function loadIngestJobs({ silent = false } = {}) {
   const wrap = $("jobs-list");
   const countLbl = $("jobs-queue-count-label");
+  const pagWrap = $("jobs-pagination");
   if (!isAdminUser()) {
     state.ingestJobsCache = [];
     if (!silent && wrap) {
@@ -5934,6 +6404,7 @@ async function loadIngestJobs({ silent = false } = {}) {
         : `<div class="empty-hint">请先登录管理员账号查看与审核入库任务明细（上方实时统计与按天趋势无需登录即可查看）。</div>`;
     }
     if (countLbl) countLbl.textContent = "";
+    pagWrap?.classList.add("hidden");
     stopJobsPolling();
     return;
   }
@@ -5941,7 +6412,7 @@ async function loadIngestJobs({ silent = false } = {}) {
     const filterParam = state.ingestJobFilter
       ? `&status=${encodeURIComponent(state.ingestJobFilter)}`
       : "";
-    const resp = await fetch(`/api/v1/ingest/jobs?limit=60${filterParam}`);
+    const resp = await fetch(`/api/v1/ingest/jobs?limit=100${filterParam}`);
     if (resp.status === 401 || resp.status === 403) {
       if (!silent) {
         wrap.innerHTML =
@@ -5950,6 +6421,7 @@ async function loadIngestJobs({ silent = false } = {}) {
             : `<div class="empty-hint">请先登录管理员账号查看与审核入库任务明细（上方实时统计与按天趋势无需登录即可查看）。</div>`;
       }
       if (countLbl) countLbl.textContent = "";
+      pagWrap?.classList.add("hidden");
       stopJobsPolling();
       return;
     }
@@ -5957,7 +6429,7 @@ async function loadIngestJobs({ silent = false } = {}) {
     state.ingestJobsCache = Array.isArray(jobs) ? jobs : [];
     if (countLbl) {
       countLbl.textContent = state.ingestJobsCache.length
-        ? `显示 ${state.ingestJobsCache.length} 条`
+        ? `${state.ingestJobsCache.length} 条`
         : "";
     }
 
@@ -5965,6 +6437,7 @@ async function loadIngestJobs({ silent = false } = {}) {
       wrap.innerHTML = `<div class="empty-hint">${
         state.ingestJobFilter ? "当前筛选条件下暂无任务记录。" : "暂无入库任务记录。"
       }</div>`;
+      pagWrap?.classList.add("hidden");
       stopJobsPolling();
       return;
     }
@@ -6020,88 +6493,195 @@ async function loadIngestJobs({ silent = false } = {}) {
       stopJobsPolling();
     }
 
-    wrap.innerHTML = state.ingestJobsCache
-      .map((j) => {
-        const st = String(j.status || "").toUpperCase();
-        const ok = st === "COMPLETED";
-        const needsReview = st === "NEEDS_REVIEW";
-        const failed = st === "FAILED" || st === "REJECTED";
-        const running = isJobRunningStatus(st);
-        const tagCls = ok
-          ? "tag-archive"
-          : needsReview
-            ? "tag-review"
-            : failed
-              ? "tag-err"
-              : running
-                ? "tag-running"
-                : "";
-        const prog = computeJobProgressTelemetry(j);
-        const sizeLabel = prog.sizeText;
-
-        const ctx = j.review_context || {};
-        const dimsText =
-          ctx.detected_width && ctx.detected_height
-            ? `已识别栅格: ${ctx.detected_width} × ${ctx.detected_height} 像素 · ${ctx.detected_bands || "?"} 波段`
-            : "";
-
-        return `
-          <div class="job-row${needsReview ? " job-needs-review" : ""}">
-            <div class="scene-top">
-              <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${escapeHtml(j.file_name)}">${escapeHtml(j.file_name)}</strong>
-              <span class="tag ${tagCls}">${escapeHtml(labelJobStatus(st, j.source_kind))}</span>
-            </div>
-            <div class="scene-metrics">
-              <span>${escapeHtml(labelJobSource(j.source_kind))}</span>
-              <span>· ${escapeHtml(sizeLabel)}</span>
-              <span>· ${escapeHtml((j.updated_at || "").slice(0, 19).replace("T", " "))}</span>
-            </div>
-            ${buildJobProgressBarHtml(prog)}
-            ${buildJobStageTrailHtml(j)}
-            ${
-              needsReview
-                ? `<div class="job-review-box">
-                     <div class="job-review-reason">${escapeHtml(j.error_message || "缺少空间坐标或四至范围信息，需人工补全")}</div>
-                     ${dimsText ? `<div class="job-review-specs">${escapeHtml(dimsText)}</div>` : ""}
-                     <div class="btn-row" style="margin-top:3px">
-                       <button type="button" class="btn btn-xs warn-emphasis btn-open-review" data-job-id="${escapeHtml(j.job_id)}">人工审核补全</button>
-                       <button type="button" class="btn btn-xs danger-outline btn-quick-reject" data-job-id="${escapeHtml(j.job_id)}">驳回</button>
-                     </div>
-                   </div>`
-                : ""
-            }
-            ${
-              failed && j.error_message
-                ? `<div class="job-err-msg">${escapeHtml(j.error_message)}</div>`
-                : ""
-            }
-            ${
-              j.target_item_id && ok
-                ? `<div><button type="button" class="btn btn-xs btn-jump-item" data-id="${escapeHtml(j.target_item_id)}">在三维地球上查看</button></div>`
-                : ""
-            }
-          </div>
-        `;
-      })
-      .join("");
-
-    wrap.querySelectorAll(".btn-jump-item").forEach((b) => {
-      b.addEventListener("click", () => selectAndInspectScene(b.dataset.id, { flyTo: true }));
-    });
-    wrap.querySelectorAll(".btn-open-review").forEach((b) => {
-      b.addEventListener("click", () => {
-        const target = state.ingestJobsCache.find((x) => x.job_id === b.dataset.jobId);
-        if (target) openReviewJobModal(target);
-      });
-    });
-    wrap.querySelectorAll(".btn-quick-reject").forEach((b) => {
-      b.addEventListener("click", () => quickRejectReviewJob(b.dataset.jobId));
-    });
+    renderIngestJobsListAndPagination();
   } catch (err) {
     if (!silent) {
       wrap.innerHTML = `<div class="empty-hint">读取记录失败: ${escapeHtml(err)}</div>`;
+      pagWrap?.classList.add("hidden");
     }
   }
+}
+
+function formatJobCompactTime(iso) {
+  if (!iso) return "";
+  const full = String(iso).slice(0, 19).replace("T", " ");
+  const curYear = String(new Date().getFullYear());
+  return full.startsWith(`${curYear}-`) ? full.slice(5, 16) : full.slice(0, 16);
+}
+
+function renderIngestJobsListAndPagination() {
+  const wrap = $("jobs-list");
+  const pagWrap = $("jobs-pagination");
+  const pageInfoEl = $("jobs-page-info");
+  const pageCtrlEl = $("jobs-page-controls");
+  if (!wrap) return;
+
+  const jobs = state.ingestJobsCache || [];
+  const pageSize = state.ingestJobsPageSize || 10;
+  const totalPages = Math.max(1, Math.ceil(jobs.length / pageSize));
+  if (state.ingestJobsPage > totalPages) state.ingestJobsPage = totalPages;
+  if (state.ingestJobsPage < 1) state.ingestJobsPage = 1;
+
+  const startIdx = (state.ingestJobsPage - 1) * pageSize;
+  const pageJobs = jobs.slice(startIdx, startIdx + pageSize);
+
+  wrap.innerHTML = pageJobs
+    .map((j) => {
+      const st = String(j.status || "").toUpperCase();
+      const ok = st === "COMPLETED";
+      const needsReview = st === "NEEDS_REVIEW";
+      const failed = st === "FAILED" || st === "REJECTED";
+      const running = isJobRunningStatus(st);
+      const stateModifier = ok
+        ? "is-ok"
+        : needsReview
+          ? "is-review"
+          : failed
+            ? "is-err"
+            : running
+              ? "is-running"
+              : "";
+      const prog = computeJobProgressTelemetry(j);
+      const sizeLabel = prog.sizeText;
+      const canLocate = Boolean(ok && j.target_item_id);
+
+      const ctx = j.review_context || {};
+      const dimsText =
+        ctx.detected_width && ctx.detected_height
+          ? `${ctx.detected_width} × ${ctx.detected_height} px · ${ctx.detected_bands || "?"} 波段`
+          : "";
+      const timeStr = formatJobCompactTime(j.updated_at);
+
+      return `
+        <div class="job-row${canLocate ? " is-clickable" : ""}" ${
+          canLocate ? `data-jump-id="${escapeHtml(j.target_item_id)}"` : ""
+        }>
+          <div class="job-row-head">
+            <div class="job-row-title-wrap">
+              <span class="job-status-dot ${stateModifier}" aria-hidden="true"></span>
+              <span class="job-row-name" translate="no" title="${escapeHtml(j.file_name)}">${escapeHtml(
+                j.file_name
+              )}</span>
+            </div>
+            <div class="job-row-right">
+              <span class="job-status-text ${stateModifier}">${escapeHtml(
+                labelJobStatus(st, j.source_kind)
+              )}</span>
+              ${
+                canLocate
+                  ? `<button type="button" class="job-locate-btn btn-jump-item" data-id="${escapeHtml(
+                      j.target_item_id
+                    )}" title="在三维地球上定位查看" aria-label="在三维地球上定位查看">${INSP_CROSSHAIR_ICON}</button>`
+                  : ""
+              }
+            </div>
+          </div>
+          <div class="job-row-meta">
+            <span class="job-row-meta-left">${escapeHtml(labelJobSource(j.source_kind))} · ${escapeHtml(
+              sizeLabel
+            )}</span>
+            <span class="job-row-time" translate="no">${escapeHtml(timeStr)}</span>
+          </div>
+          ${running ? `<div class="job-row-indent">${buildJobProgressBarHtml(prog)}</div>` : ""}
+          ${
+            needsReview
+              ? `<div class="job-review-inline">
+                   <div class="job-review-info">
+                     <span class="job-review-reason">${escapeHtml(
+                       j.error_message || "缺少空间坐标或四至范围，需人工补全"
+                     )}</span>
+                     ${dimsText ? `<span class="job-review-specs" translate="no">${escapeHtml(dimsText)}</span>` : ""}
+                   </div>
+                   <div class="job-review-actions">
+                     <button type="button" class="job-inline-btn is-warn btn-open-review" data-job-id="${escapeHtml(
+                       j.job_id
+                     )}">审核补全</button>
+                     <button type="button" class="job-inline-btn is-danger btn-quick-reject" data-job-id="${escapeHtml(
+                       j.job_id
+                     )}">驳回</button>
+                   </div>
+                 </div>`
+              : ""
+          }
+          ${
+            failed && j.error_message
+              ? `<div class="job-err-inline">${escapeHtml(j.error_message)}</div>`
+              : ""
+          }
+        </div>
+      `;
+    })
+    .join("");
+
+  wrap.querySelectorAll(".job-row[data-jump-id]").forEach((row) => {
+    row.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      selectAndInspectScene(row.dataset.jumpId, { flyTo: true });
+    });
+  });
+  wrap.querySelectorAll(".btn-jump-item").forEach((b) => {
+    b.addEventListener("click", (e) => {
+      e.stopPropagation();
+      selectAndInspectScene(b.dataset.id, { flyTo: true });
+    });
+  });
+  wrap.querySelectorAll(".btn-open-review").forEach((b) => {
+    b.addEventListener("click", () => {
+      const target = state.ingestJobsCache.find((x) => x.job_id === b.dataset.jobId);
+      if (target) openReviewJobModal(target);
+    });
+  });
+  wrap.querySelectorAll(".btn-quick-reject").forEach((b) => {
+    b.addEventListener("click", () => quickRejectReviewJob(b.dataset.jobId));
+  });
+
+  if (!pagWrap || !pageInfoEl || !pageCtrlEl) return;
+  if (totalPages <= 1) {
+    pagWrap.classList.add("hidden");
+    return;
+  }
+
+  pagWrap.classList.remove("hidden");
+  pageInfoEl.textContent = `共 ${jobs.length} 条 · 第 ${state.ingestJobsPage}/${totalPages} 页`;
+
+  const btns = [];
+  btns.push(
+    `<button type="button" class="ds-page-btn" data-job-page="${state.ingestJobsPage - 1}" ${
+      state.ingestJobsPage <= 1 ? "disabled" : ""
+    } title="上一页" aria-label="上一页">‹</button>`
+  );
+  let pStart = Math.max(1, state.ingestJobsPage - 2);
+  let pEnd = Math.min(totalPages, pStart + 4);
+  if (pEnd - pStart < 4) {
+    pStart = Math.max(1, pEnd - 4);
+  }
+  for (let p = pStart; p <= pEnd; p += 1) {
+    btns.push(
+      `<button type="button" class="ds-page-btn${
+        p === state.ingestJobsPage ? " active" : ""
+      }" data-job-page="${p}">${p}</button>`
+    );
+  }
+  btns.push(
+    `<button type="button" class="ds-page-btn" data-job-page="${state.ingestJobsPage + 1}" ${
+      state.ingestJobsPage >= totalPages ? "disabled" : ""
+    } title="下一页" aria-label="下一页">›</button>`
+  );
+  pageCtrlEl.innerHTML = btns.join("");
+  pageCtrlEl.querySelectorAll(".ds-page-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      const nextP = Number(b.dataset.jobPage);
+      if (
+        Number.isFinite(nextP) &&
+        nextP >= 1 &&
+        nextP <= totalPages &&
+        nextP !== state.ingestJobsPage
+      ) {
+        state.ingestJobsPage = nextP;
+        renderIngestJobsListAndPagination();
+      }
+    });
+  });
 }
 
 function openReviewJobModal(job) {
@@ -6915,7 +7495,17 @@ async function openAddToDatasetModal() {
     return;
   }
   $("ds-create-error")?.classList.add("hidden");
-  $("ds-selected-preview").textContent = `已勾选 ${state.selectedIds.size} 景空间影像`;
+  let remoteSelectedCount = 0;
+  for (const sid of state.selectedIds) {
+    const hit = (state.searchHits || []).find((h) => String(h.item?.id) === String(sid));
+    if (hit && hit.item?.availability_status !== "LOCAL_ARCHIVE") {
+      remoteSelectedCount += 1;
+    }
+  }
+  $("ds-selected-preview").textContent =
+    remoteSelectedCount > 0
+      ? `已勾选 ${state.selectedIds.size} 景空间影像（含 ${remoteSelectedCount} 景外部目录影像，确认加入后将自动在后台拉取整景原图）`
+      : `已勾选 ${state.selectedIds.size} 景空间影像`;
   if (!$("ds-code").value) {
     $("ds-code").value = `dataset-${new Date().toISOString().slice(0, 10)}`;
   }
@@ -7001,7 +7591,13 @@ async function handleCreateDatasetSubmit(evt) {
         return;
       }
       closeModal("modal-dataset");
-      showToast(`已将所选影像加入数据集「${data.name || data.code}」（当前共 ${data.item_count} 景）`);
+      const pullHint = formatDatasetAutoPullToastSuffix(data);
+      showToast(
+        `已将所选影像加入数据集「${data.name || data.code}」（当前共 ${data.item_count} 景${pullHint}）`
+      );
+      if (data.auto_pull_queued > 0) {
+        loadIngestStats({ silent: true });
+      }
       switchTab("datasets");
       await loadModelDatasets({ preservePage: true });
       await activateDatasetMosaic(data.code);
@@ -7059,7 +7655,11 @@ async function handleCreateDatasetSubmit(evt) {
             data.overlap_pct ?? 0
           ).toFixed(1)}%`
         : "";
-    showToast(`数据集 ${data.code} 创建成功（共 ${data.item_count} 景${covToast}）`);
+    const pullHint = formatDatasetAutoPullToastSuffix(data);
+    showToast(`数据集 ${data.code} 创建成功（共 ${data.item_count} 景${covToast}${pullHint}）`);
+    if (data.auto_pull_queued > 0) {
+      loadIngestStats({ silent: true });
+    }
     switchTab("datasets");
     await loadModelDatasets({ preservePage: false });
     await activateDatasetMosaic(data.code);
@@ -7353,8 +7953,12 @@ async function openEditDatasetModal(code, initialTab = "general") {
       setEditDatasetPickedRegion(null);
     }
 
-    if ($("edit-vis-private")) $("edit-vis-private").disabled = !canManageSecurity;
-    if ($("edit-vis-public")) $("edit-vis-public").disabled = !canManageSecurity;
+    const canWriteDataset =
+      canManageSecurity ||
+      detail.myPermission === "owner" ||
+      detail.myPermission === "write";
+    if ($("edit-vis-private")) $("edit-vis-private").disabled = !canWriteDataset;
+    if ($("edit-vis-public")) $("edit-vis-public").disabled = !canWriteDataset;
 
     if ($("edit-ds-collab-badge")) $("edit-ds-collab-badge").textContent = "0";
     if ($("edit-ds-token-badge")) $("edit-ds-token-badge").textContent = "0";
@@ -8136,11 +8740,15 @@ async function handleEditDatasetSubmit(evt) {
     }
     closeModal("modal-edit-dataset");
     state.editDatasetState = null;
+    const pullHint = formatDatasetAutoPullToastSuffix(updated);
     showToast(
       `数据集「${updated.name || updated.code}」已更新（${
         updated.is_frozen ? "已锁定版本" : "草稿未锁定"
-      } · 共 ${updated.item_count} 景）`
+      } · 共 ${updated.item_count} 景${pullHint}）`
     );
+    if (updated.auto_pull_queued > 0) {
+      loadIngestStats({ silent: true });
+    }
     await loadModelDatasets({ preservePage: true });
     if (state.activeMosaicDatasetCode === updated.code) {
       await activateDatasetMosaic(updated.code);
@@ -9818,6 +10426,9 @@ function bindEvents() {
   });
 
   $("btn-close-inspector").addEventListener("click", () => {
+    if (restoreActiveDatasetInspector()) {
+      return;
+    }
     $("inspector-card").classList.add("hidden");
   });
   $("btn-close-ds-inspector")?.addEventListener("click", () => {
@@ -9831,6 +10442,11 @@ function bindEvents() {
       renderDatasetMosaicInspector(state.activeMosaicInfo);
       $("mosaic-active-banner").classList.add("hidden");
     }
+  });
+  document.querySelectorAll("[data-ds-insp-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchDatasetInspectorTab(btn.dataset.dsInspTab);
+    });
   });
 
   $("btn-copy-modal-json").addEventListener("click", async () => {

@@ -1006,6 +1006,10 @@ pub fn build_router(state: AppState) -> Router {
             get(api_get_dataset_mosaic_info),
         )
         .route(
+            "/api/v1/model/datasets/{code_or_id}/logs",
+            get(api_list_dataset_activity_logs),
+        )
+        .route(
             "/api/v1/model/datasets/{code_or_id}/earth-overlay.png",
             get(api_get_dataset_earth_overlay_png),
         )
@@ -3973,6 +3977,89 @@ async fn api_list_model_datasets(
     ))
 }
 
+/// 当创建数据集或向数据集追加影像时，自动检测其中尚未下载原图的外部目录影像（`REMOTE_CATALOG`），
+/// 在后台幂等派发**整景**（`crop_bbox: None`）远程原图下载与标准 COG 转码入库任务。
+/// 返回 `(新派发任务数, 已在队列进行中的任务数)`。
+async fn auto_enqueue_dataset_full_scene_pulls(
+    state: &AppState,
+    item_ids: &[String],
+) -> (usize, usize) {
+    if !state.online_policy.deployment_allowed || item_ids.is_empty() {
+        return (0, 0);
+    }
+    let Some(repo) = state.repo.clone() else {
+        return (0, 0);
+    };
+    let allow_loopback = std::env::var("CATALOG_ALLOW_LOOPBACK_REMOTE_PULL")
+        .ok()
+        .as_deref()
+        == Some("1");
+
+    let mut seen = std::collections::HashSet::with_capacity(item_ids.len());
+    let mut queued_count = 0_usize;
+    let mut already_active_count = 0_usize;
+
+    for raw_id in item_ids {
+        let clean_id = raw_id.trim();
+        if clean_id.is_empty() || !seen.insert(clean_id.to_string()) {
+            continue;
+        }
+        let Ok(Some(item)) = repo.get_item(clean_id).await else {
+            continue;
+        };
+        if item.availability_status == AvailabilityStatus::LocalArchive {
+            continue;
+        }
+        match repo.find_active_remote_pull_job(item.id).await {
+            Ok(Some(_)) => {
+                already_active_count += 1;
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(item_id = %item.id, error = %err, "检查活动远程拉取任务失败");
+                continue;
+            }
+        }
+        let Ok(assets) = repo.list_assets(item.id).await else {
+            continue;
+        };
+        match start_remote_pull_job(
+            repo.clone(),
+            state.storage.clone(),
+            item.clone(),
+            assets,
+            RemotePullRequest {
+                crop_bbox: None,
+                prefer_multispectral: true,
+            },
+            allow_loopback,
+        )
+        .await
+        {
+            Ok(job) => {
+                tracing::info!(
+                    item_id = %item.id,
+                    stac_id = %item.stac_id,
+                    job_id = %job.job_id,
+                    "影像加入数据集，已自动派发整景原图后台拉取与 COG 转码任务"
+                );
+                queued_count += 1;
+            }
+            Err(err) => {
+                tracing::info!(
+                    item_id = %item.id,
+                    stac_id = %item.stac_id,
+                    reason = %err,
+                    "影像加入数据集，跳过自动远程拉取（无公开直链或已是本地原图）"
+                );
+            }
+        }
+    }
+
+    (queued_count, already_active_count)
+}
+
 async fn api_create_model_dataset(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -3995,7 +4082,10 @@ async fn api_create_model_dataset(
         }
         req.aoi_geojson = Some(b.geometry);
     }
-    let ds = repo.create_model_dataset(&req, &principal.username).await?;
+    let mut ds = repo.create_model_dataset(&req, &principal.username).await?;
+    let (queued, active) = auto_enqueue_dataset_full_scene_pulls(&state, &req.item_ids).await;
+    ds.auto_pull_queued = queued;
+    ds.auto_pull_active = active;
     Ok((StatusCode::CREATED, Json(ds)))
 }
 
@@ -4011,10 +4101,15 @@ async fn api_get_model_dataset_detail(
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     let grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
     ds.my_permission = Some(grant.effective_permission.to_string());
+    let activity_logs = repo
+        .list_dataset_activity_logs(ds.dataset_id, 60)
+        .await
+        .unwrap_or_default();
     Ok(Json(json!({
         "dataset": ds,
         "bbox": local_cog_bbox.or(full_bbox),
         "scenes": scenes,
+        "activityLogs": activity_logs,
         "myPermission": grant.effective_permission,
         "canManageSecurity": grant.can_manage_security,
     })))
@@ -4035,42 +4130,31 @@ async fn api_update_model_dataset(
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
 
-    if !grant.can_manage_security {
-        if grant.effective_permission == "write" {
-            if let Some(req_pub) = req.is_public
-                && req_pub != existing.is_public
-            {
-                return Err(CatalogError::Forbidden(
-                    "仅数据集创建人或管理员可修改开放共享范围".into(),
-                )
-                .into());
-            }
-        } else {
-            let has_restricted_edit = req.name.is_some()
-                || req.task_type.is_some()
-                || req.description.is_some()
-                || req.patch_spec.is_some()
-                || req.is_public.is_some()
-                || req.region_code.is_some()
-                || req.region_name.is_some()
-                || req.region_id.is_some()
-                || req.aoi_geojson.is_some()
-                || req.clear_region
-                || !req.remove_item_ids.is_empty()
-                || req.is_frozen == Some(true);
-            if has_restricted_edit {
-                return Err(CatalogError::Forbidden(
-                    "开放共享数据集仅允许非协作用户追加新影像，修改参数、移除影像或锁定版本需创建人或可写协作者操作"
-                        .into(),
-                )
-                .into());
-            }
-            if existing.is_frozen {
-                return Err(CatalogError::Conflict(
-                    "该开放共享数据集已锁定版本，需切换为草稿后方可加入新影像".into(),
-                )
-                .into());
-            }
+    if !grant.can_manage_security && grant.effective_permission != "write" {
+        let has_restricted_edit = req.name.is_some()
+            || req.task_type.is_some()
+            || req.description.is_some()
+            || req.patch_spec.is_some()
+            || req.is_public.is_some()
+            || req.region_code.is_some()
+            || req.region_name.is_some()
+            || req.region_id.is_some()
+            || req.aoi_geojson.is_some()
+            || req.clear_region
+            || !req.remove_item_ids.is_empty()
+            || req.is_frozen == Some(true);
+        if has_restricted_edit {
+            return Err(CatalogError::Forbidden(
+                "开放共享数据集仅允许非协作用户追加新影像，修改参数、移除影像、切换共享状态或锁定版本需创建人或可写协作者操作"
+                    .into(),
+            )
+            .into());
+        }
+        if existing.is_frozen {
+            return Err(CatalogError::Conflict(
+                "该开放共享数据集已锁定版本，需切换为草稿后方可加入新影像".into(),
+            )
+            .into());
         }
     }
     if !req.clear_region
@@ -4092,6 +4176,9 @@ async fn api_update_model_dataset(
     let mut updated = repo
         .update_model_dataset(&code_or_id, &req, &grant.actor_username)
         .await?;
+    let (queued, active) = auto_enqueue_dataset_full_scene_pulls(&state, &req.add_item_ids).await;
+    updated.auto_pull_queued = queued;
+    updated.auto_pull_active = active;
     updated.my_permission = Some(grant.effective_permission.to_string());
     Ok(Json(updated))
 }
@@ -4141,7 +4228,9 @@ async fn api_unfreeze_model_dataset(
         )
         .into());
     }
-    let mut ds = repo.unfreeze_model_dataset(&code_or_id).await?;
+    let mut ds = repo
+        .unfreeze_model_dataset(&code_or_id, Some(&grant.actor_username))
+        .await?;
     ds.my_permission = Some(grant.effective_permission.to_string());
     Ok(Json(ds))
 }
@@ -4452,6 +4541,10 @@ async fn api_get_dataset_mosaic_info(
     let bbox = local_cog_bbox.or(full_bbox);
     let local_cog_count = scenes.iter().filter(|s| s.has_local_cog).count();
     let remote_only_count = scenes.len().saturating_sub(local_cog_count);
+    let pulling_count = scenes
+        .iter()
+        .filter(|s| !s.has_local_cog && s.pull_job_status.is_some())
+        .count();
     let base = state.public_base_url.trim_end_matches('/');
     let earth_polygon = bbox.and_then(|[w, s, e, n]| {
         if (e - w) <= 180.0 {
@@ -4464,6 +4557,10 @@ async fn api_get_dataset_mosaic_info(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|t| format!("?access_token={t}"))
+        .unwrap_or_default();
+    let activity_logs = repo
+        .list_dataset_activity_logs(ds.dataset_id, 60)
+        .await
         .unwrap_or_default();
     Ok(Json(json!({
         "datasetId": ds.dataset_id,
@@ -4494,10 +4591,42 @@ async fn api_get_dataset_mosaic_info(
         "fullBbox": full_bbox,
         "localCogCount": local_cog_count,
         "remoteOnlyCount": remote_only_count,
+        "pullingCount": pulling_count,
         "scenes": scenes,
+        "activityLogs": activity_logs,
         "earthImagePolygon": earth_polygon,
         "earthOverlayPngUrl": format!("{base}/api/v1/model/datasets/{}/earth-overlay.png{tok_suffix}", ds.code),
         "mosaicTileUrlTemplate": format!("{base}/tiles/dataset/{}/{{z}}/{{x}}/{{y}}.webp{tok_suffix}", ds.code)
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DatasetActivityLogQuery {
+    limit: Option<i64>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_list_dataset_activity_logs(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetActivityLogQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+    let logs = repo
+        .list_dataset_activity_logs(ds.dataset_id, q.limit.unwrap_or(100))
+        .await?;
+    Ok(Json(json!({
+        "datasetId": ds.dataset_id,
+        "code": ds.code,
+        "logs": logs,
     })))
 }
 

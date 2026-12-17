@@ -16,10 +16,8 @@ let measuredFps = 0;
 const uploadedImages = new Map();
 const activeFetchControllers = new Set();
 let imageGeneration = 0;
-let pendingVectorScene = null;
-let pendingLayersConfig = { boundaries: false, graticule: false, source: 0 };
-let pendingBackground = "#090e14";
-let pendingInitialCamera = {
+const EARTH_CAMERA_STORAGE_KEY = "cangling_catalog_earth_camera_v1";
+const DEFAULT_INITIAL_CAMERA = {
   longitude: 105.0,
   latitude: 33.5,
   height: 8_800_000,
@@ -27,12 +25,87 @@ let pendingInitialCamera = {
   heading: 0,
 };
 
+function sanitizeCameraView(raw, fallback = DEFAULT_INITIAL_CAMERA) {
+  if (!raw || typeof raw !== "object") {
+    return { ...fallback };
+  }
+  const lonRaw = Number(raw.longitude);
+  const latRaw = Number(raw.latitude);
+  const heightRaw = Number(raw.height);
+  const tiltRaw = Number(raw.tilt);
+  const headingRaw = Number(raw.heading);
+
+  const longitude = Number.isFinite(lonRaw)
+    ? ((((lonRaw + 180) % 360) + 360) % 360) - 180
+    : fallback.longitude;
+  const latitude = Number.isFinite(latRaw)
+    ? Math.min(89.999, Math.max(-89.999, latRaw))
+    : fallback.latitude;
+  const height = Number.isFinite(heightRaw)
+    ? Math.min(40_000_000, Math.max(30, heightRaw))
+    : fallback.height;
+  const tilt = Number.isFinite(tiltRaw) ? Math.min(75, Math.max(0, tiltRaw)) : fallback.tilt;
+  const heading = Number.isFinite(headingRaw)
+    ? ((headingRaw % 360) + 360) % 360
+    : fallback.heading;
+
+  return { longitude, latitude, height, tilt, heading };
+}
+
+function loadSavedInitialCamera() {
+  try {
+    const raw = localStorage.getItem(EARTH_CAMERA_STORAGE_KEY);
+    if (!raw) return { ...DEFAULT_INITIAL_CAMERA };
+    return sanitizeCameraView(JSON.parse(raw), DEFAULT_INITIAL_CAMERA);
+  } catch {
+    return { ...DEFAULT_INITIAL_CAMERA };
+  }
+}
+
+let cameraPersistTimer = null;
+let latestUnpersistedCamera = null;
+
+function persistCameraViewNow(view) {
+  if (cameraPersistTimer) {
+    clearTimeout(cameraPersistTimer);
+    cameraPersistTimer = null;
+  }
+  const target = view || latestUnpersistedCamera;
+  if (!target) return;
+  latestUnpersistedCamera = null;
+  const clean = sanitizeCameraView(target, pendingInitialCamera);
+  pendingInitialCamera = clean;
+  try {
+    localStorage.setItem(EARTH_CAMERA_STORAGE_KEY, JSON.stringify(clean));
+  } catch {
+    // ignore storage quota / privacy mode errors
+  }
+}
+
+function schedulePersistCameraView(view) {
+  if (!view) return;
+  const clean = sanitizeCameraView(view, pendingInitialCamera);
+  pendingInitialCamera = clean;
+  latestUnpersistedCamera = clean;
+  if (cameraPersistTimer) return;
+  cameraPersistTimer = setTimeout(() => {
+    cameraPersistTimer = null;
+    persistCameraViewNow(latestUnpersistedCamera);
+  }, 350);
+}
+
+let pendingVectorScene = null;
+let pendingLayersConfig = { boundaries: false, graticule: false, source: 0 };
+let pendingBackground = "#090e14";
+let pendingInitialCamera = loadSavedInitialCamera();
+
 const listeners = {
   ready: new Set(),
   camera: new Set(),
   pointer: new Set(),
   vectorPick: new Set(),
   groundClick: new Set(),
+  emptyClick: new Set(),
   dblclickLocation: new Set(),
 };
 
@@ -187,9 +260,11 @@ const catalogEarth = {
       heading: Number.isFinite(partial.heading) ? partial.heading : base.heading,
     };
     pendingInitialCamera = next;
+    schedulePersistCameraView(next);
     if (!ready) return next;
     const applied = callNative("set_view", next);
     lastViewJson = JSON.stringify(applied);
+    schedulePersistCameraView(applied);
     emit("camera", applied);
     return applied;
   },
@@ -313,6 +388,7 @@ window.addEventListener("cangling-earth-frame", () => {
       if (encoded !== lastViewJson) {
         lastViewJson = encoded;
         lastCameraMoveTs = performance.now();
+        schedulePersistCameraView(view);
         emit("camera", view);
       }
     } catch {
@@ -323,10 +399,29 @@ window.addEventListener("cangling-earth-frame", () => {
 
 document.addEventListener("visibilitychange", () => {
   if (!ready) return;
+  if (document.hidden) {
+    try {
+      persistCameraViewNow(callNative("get_view"));
+    } catch {
+      persistCameraViewNow();
+    }
+  }
   try {
     callNative("pause", document.hidden);
   } catch {
     // ignore
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  if (!ready) {
+    persistCameraViewNow();
+    return;
+  }
+  try {
+    persistCameraViewNow(callNative("get_view"));
+  } catch {
+    persistCameraViewNow();
   }
 });
 
@@ -357,13 +452,15 @@ window.addEventListener("click", (e) => {
     const nx = e.clientX / window.innerWidth;
     const ny = e.clientY / window.innerHeight;
     const picked = callNative("vector_pick", { x: nx, y: ny });
-    if (picked) {
+    if (picked && (picked.properties?.itemId || picked.properties?.id)) {
       emit("vectorPick", picked);
       return;
     }
     const ground = catalogEarth.pickNormalized(nx, ny);
     if (ground) {
       emit("groundClick", ground);
+    } else {
+      emit("emptyClick", null);
     }
   } catch {
     // ignore

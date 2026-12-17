@@ -1,7 +1,8 @@
 use catalog_core::{
     AvailabilityStatus, CatalogError, CatalogSearchFilter, CatalogSearchHit, ConsoleUser,
     Constellation, CreateModelDatasetRequest, DailyIngestStatRow, DatasetAccessTokenView,
-    DatasetCollaborator, DatasetMosaicSceneEntry, GeometryGranularity, ImageryAsset, ImageryItem,
+    DatasetActivityLog, DatasetCollaborator, DatasetMosaicSceneEntry, GeometryGranularity,
+    ImageryAsset, ImageryItem,
     ImageryOffering, IngestJob, IngestJobQueueSummary, IngestJobStatus, IngestStatsResponse,
     ModelDataset, ModelDatasetManifest, ModelDatasetManifestItem, RasterMeta, Satellite,
     SatelliteTleRecord, SensorType, StorageBackendKind, UpdateModelDatasetRequest,
@@ -799,6 +800,53 @@ impl CatalogRepository {
         .transpose()
     }
 
+    /// 查询指定影像条目当前是否已有处于排队或进行中的 `REMOTE_PULL` 下载任务（防止重复派发同一景下载）。
+    pub async fn find_active_remote_pull_job(
+        &self,
+        item_id: Uuid,
+    ) -> Result<Option<IngestJob>, CatalogError> {
+        let row = sqlx::query(
+            "SELECT job_id, source_kind, source_ref, file_name, expected_bytes,
+                    received_bytes, expected_sha256, staging_path, status,
+                    target_item_id, error_message, review_context, lease_expires_at,
+                    created_at, updated_at
+             FROM ingest_jobs
+             WHERE target_item_id = $1
+               AND source_kind = 'REMOTE_PULL'
+               AND status IN ('PENDING', 'UPLOADING', 'VALIDATING', 'NORMALIZING', 'INDEXING')
+             ORDER BY created_at DESC
+             LIMIT 1",
+        )
+        .bind(item_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询影像活动拉取任务失败: {e}")))?;
+
+        row.map(|r| {
+            let status_str: String = r.get("status");
+            Ok(IngestJob {
+                job_id: r.get("job_id"),
+                source_kind: r.get("source_kind"),
+                source_ref: r.get("source_ref"),
+                file_name: r.get("file_name"),
+                expected_bytes: r.get("expected_bytes"),
+                received_bytes: r.get("received_bytes"),
+                expected_sha256: r.get("expected_sha256"),
+                staging_path: r.get("staging_path"),
+                status: IngestJobStatus::parse_db(&status_str)?,
+                target_item_id: r.get("target_item_id"),
+                error_message: r.get("error_message"),
+                review_context: r
+                    .try_get::<Value, _>("review_context")
+                    .unwrap_or_else(|_| json!({})),
+                lease_expires_at: r.get("lease_expires_at"),
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+        })
+        .transpose()
+    }
+
     /// 刷新运行中任务的心跳（仅在仍处于进行中状态时）
     pub async fn touch_ingest_job(&self, job_id: Uuid) -> Result<(), CatalogError> {
         sqlx::query(
@@ -1409,6 +1457,28 @@ impl CatalogRepository {
             .map_err(|e| CatalogError::Internal(format!("写入 model_dataset_items 失败: {e}")))?;
         }
 
+        let init_count = resolved_items.len() as i32;
+        let vis_label = if req.is_public { "开放共享" } else { "私有" };
+        let create_summary = format!("创建数据集（初始 {init_count} 景 · {vis_label}）");
+        let create_details = json!({
+            "item_count": init_count,
+            "is_public": req.is_public,
+            "task_type": req.task_type.trim(),
+        });
+        sqlx::query(
+            "INSERT INTO dataset_activity_logs (
+                dataset_id, action_type, actor, item_delta, summary, details
+             ) VALUES ($1, 'CREATE', $2, $3, $4, $5)",
+        )
+        .bind(dataset_id)
+        .bind(created_by)
+        .bind(init_count)
+        .bind(&create_summary)
+        .bind(&create_details)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入数据集创建历史记录失败: {e}")))?;
+
         tx.commit()
             .await
             .map_err(|e| CatalogError::Internal(format!("提交数据集事务失败: {e}")))?;
@@ -1465,6 +1535,8 @@ impl CatalogRepository {
                             SELECT ia.file_size_bytes
                             FROM imagery_assets ia
                             WHERE ia.item_id = mdi.item_id
+                              AND ia.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')
+                              AND ia.asset_key IN ('analytic_cog', 'visual_cog', 'raw_archive')
                               AND ia.file_size_bytes IS NOT NULL
                             ORDER BY CASE ia.asset_key
                                 WHEN 'analytic_cog' THEN 1
@@ -1840,6 +1912,8 @@ impl CatalogRepository {
                                 SELECT ia.file_size_bytes
                                 FROM imagery_assets ia
                                 WHERE ia.item_id = mdi.item_id
+                                  AND ia.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')
+                                  AND ia.asset_key IN ('analytic_cog', 'visual_cog', 'raw_archive')
                                   AND ia.file_size_bytes IS NOT NULL
                                 ORDER BY CASE ia.asset_key
                                     WHEN 'analytic_cog' THEN 1
@@ -1875,6 +1949,8 @@ impl CatalogRepository {
                                 SELECT ia.file_size_bytes
                                 FROM imagery_assets ia
                                 WHERE ia.item_id = mdi.item_id
+                                  AND ia.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')
+                                  AND ia.asset_key IN ('analytic_cog', 'visual_cog', 'raw_archive')
                                   AND ia.file_size_bytes IS NOT NULL
                                 ORDER BY CASE ia.asset_key
                                     WHEN 'analytic_cog' THEN 1
@@ -1905,7 +1981,11 @@ impl CatalogRepository {
         code_or_id: &str,
         locked_by: Option<&str>,
     ) -> Result<ModelDataset, CatalogError> {
+        let prev = self.get_model_dataset(code_or_id).await?;
         let manifest = self.get_model_dataset_manifest(code_or_id).await?;
+        let was_same_lock = prev.as_ref().is_some_and(|d| {
+            d.is_frozen && d.manifest_sha256.as_deref() == Some(manifest.manifest_sha256.as_str())
+        });
         sqlx::query(
             "UPDATE model_datasets
              SET is_frozen = TRUE, manifest_sha256 = $2,
@@ -1920,6 +2000,28 @@ impl CatalogRepository {
         .await
         .map_err(|e| CatalogError::Internal(format!("冻结模型数据集失败: {e}")))?;
 
+        if !was_same_lock {
+            let actor_name = locked_by
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| prev.as_ref().and_then(|d| d.created_by.as_deref()))
+                .unwrap_or("admin");
+            let sha_short = &manifest.manifest_sha256[..10.min(manifest.manifest_sha256.len())];
+            let summary = format!("锁定数据集版本（{sha_short}…）");
+            let details = json!({
+                "manifest_sha256": manifest.manifest_sha256,
+                "item_count": manifest.items.len(),
+            });
+            self.append_dataset_activity_log(
+                manifest.dataset_id,
+                "LOCK",
+                actor_name,
+                0,
+                &summary,
+                &details,
+            )
+            .await?;
+        }
+
         self.get_model_dataset(&manifest.dataset_id.to_string())
             .await?
             .ok_or_else(|| CatalogError::NotFound("冻结后未找到数据集".into()))
@@ -1929,6 +2031,7 @@ impl CatalogRepository {
     pub async fn unfreeze_model_dataset(
         &self,
         code_or_id: &str,
+        unlocked_by: Option<&str>,
     ) -> Result<ModelDataset, CatalogError> {
         let ds = self
             .get_model_dataset(code_or_id)
@@ -1943,6 +2046,25 @@ impl CatalogRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| CatalogError::Internal(format!("解锁数据集失败: {e}")))?;
+
+        if ds.is_frozen {
+            let actor_name = unlocked_by
+                .filter(|s| !s.trim().is_empty())
+                .or(ds.created_by.as_deref())
+                .unwrap_or("admin");
+            let details = json!({
+                "previous_manifest_sha256": ds.manifest_sha256,
+            });
+            self.append_dataset_activity_log(
+                ds.dataset_id,
+                "UNLOCK",
+                actor_name,
+                0,
+                "解锁数据集版本（转为草稿可编辑）",
+                &details,
+            )
+            .await?;
+        }
 
         self.get_model_dataset(&ds.dataset_id.to_string())
             .await?
@@ -2135,15 +2257,19 @@ impl CatalogRepository {
             .map_err(|e| CatalogError::Internal(format!("更新数据集行政区划名称失败: {e}")))?;
         }
 
+        let mut actual_removed: u64 = 0;
         for rem_id in &resolved_remove_ids {
-            sqlx::query("DELETE FROM model_dataset_items WHERE dataset_id = $1 AND item_id = $2")
-                .bind(ds.dataset_id)
-                .bind(rem_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| CatalogError::Internal(format!("移除数据集关联影像失败: {e}")))?;
+            let res =
+                sqlx::query("DELETE FROM model_dataset_items WHERE dataset_id = $1 AND item_id = $2")
+                    .bind(ds.dataset_id)
+                    .bind(rem_id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|e| CatalogError::Internal(format!("移除数据集关联影像失败: {e}")))?;
+            actual_removed += res.rows_affected();
         }
 
+        let mut actual_added: u64 = 0;
         for (item_id, acq_time) in &resolved_add_items {
             let label_asset_id: Option<Uuid> = sqlx::query_scalar(
                 "SELECT asset_id FROM imagery_assets
@@ -2155,7 +2281,7 @@ impl CatalogRepository {
             .await
             .map_err(|e| CatalogError::Internal(format!("查询关联标注资产失败: {e}")))?;
 
-            sqlx::query(
+            let res = sqlx::query(
                 "INSERT INTO model_dataset_items (
                     dataset_id, item_id, item_acq_time, role, label_asset_id
                 ) VALUES ($1, $2, $3, $4, $5)
@@ -2169,6 +2295,7 @@ impl CatalogRepository {
             .execute(&mut *tx)
             .await
             .map_err(|e| CatalogError::Internal(format!("追加数据集关联影像失败: {e}")))?;
+            actual_added += res.rows_affected();
         }
 
         if need_reset_lock {
@@ -2214,6 +2341,138 @@ impl CatalogRepository {
             .map_err(|e| CatalogError::Internal(format!("更新数据集描述信息失败: {e}")))?;
         }
 
+        let final_item_count: i32 = sqlx::query_scalar(
+            "SELECT item_count FROM model_datasets WHERE dataset_id = $1",
+        )
+        .bind(ds.dataset_id)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("读取更新后数据集景数失败: {e}")))?;
+
+        let actor_clean = if actor.trim().is_empty() {
+            "admin"
+        } else {
+            actor.trim()
+        };
+
+        if actual_added > 0 {
+            let summary = format!("添加 {actual_added} 景影像（共 {final_item_count} 景）");
+            let details = json!({
+                "added_count": actual_added,
+                "item_count": final_item_count,
+            });
+            sqlx::query(
+                "INSERT INTO dataset_activity_logs (
+                    dataset_id, action_type, actor, item_delta, summary, details
+                 ) VALUES ($1, 'ADD_ITEMS', $2, $3, $4, $5)",
+            )
+            .bind(ds.dataset_id)
+            .bind(actor_clean)
+            .bind(actual_added as i32)
+            .bind(&summary)
+            .bind(&details)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入添加影像历史记录失败: {e}")))?;
+        }
+
+        if actual_removed > 0 {
+            let summary = format!("移除 {actual_removed} 景影像（剩余 {final_item_count} 景）");
+            let details = json!({
+                "removed_count": actual_removed,
+                "item_count": final_item_count,
+            });
+            sqlx::query(
+                "INSERT INTO dataset_activity_logs (
+                    dataset_id, action_type, actor, item_delta, summary, details
+                 ) VALUES ($1, 'REMOVE_ITEMS', $2, $3, $4, $5)",
+            )
+            .bind(ds.dataset_id)
+            .bind(actor_clean)
+            .bind(-(actual_removed as i32))
+            .bind(&summary)
+            .bind(&details)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入移除影像历史记录失败: {e}")))?;
+        }
+
+        if next_public != ds.is_public {
+            let (act_type, summary) = if next_public {
+                ("SET_PUBLIC", "切换为开放共享")
+            } else {
+                ("SET_PRIVATE", "切换为私有")
+            };
+            let details = json!({ "is_public": next_public });
+            sqlx::query(
+                "INSERT INTO dataset_activity_logs (
+                    dataset_id, action_type, actor, item_delta, summary, details
+                 ) VALUES ($1, $2, $3, 0, $4, $5)",
+            )
+            .bind(ds.dataset_id)
+            .bind(act_type)
+            .bind(actor_clean)
+            .bind(summary)
+            .bind(&details)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入共享状态变更历史记录失败: {e}")))?;
+        }
+
+        let mut changed_fields: Vec<&str> = Vec::new();
+        if next_name != ds.name {
+            changed_fields.push("名称");
+        }
+        if next_task != ds.task_type {
+            changed_fields.push("用途");
+        }
+        if next_desc != ds.description {
+            changed_fields.push("备注");
+        }
+        if next_patch != ds.patch_spec {
+            changed_fields.push("切片规格");
+        }
+        if req.clear_region
+            || new_aoi_norm_str.is_some()
+            || next_region_code != ds.region_code
+            || next_region_name != ds.region_name
+        {
+            changed_fields.push("行政区划");
+        }
+        if !changed_fields.is_empty() {
+            let summary = format!("更新数据集参数（{}）", changed_fields.join("、"));
+            let details = json!({ "fields": changed_fields });
+            sqlx::query(
+                "INSERT INTO dataset_activity_logs (
+                    dataset_id, action_type, actor, item_delta, summary, details
+                 ) VALUES ($1, 'UPDATE_META', $2, 0, $3, $4)",
+            )
+            .bind(ds.dataset_id)
+            .bind(actor_clean)
+            .bind(&summary)
+            .bind(&details)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入参数变更历史记录失败: {e}")))?;
+        }
+
+        if ds.is_frozen && !target_frozen {
+            let details = json!({
+                "previous_manifest_sha256": ds.manifest_sha256,
+            });
+            sqlx::query(
+                "INSERT INTO dataset_activity_logs (
+                    dataset_id, action_type, actor, item_delta, summary, details
+                 ) VALUES ($1, 'UNLOCK', $2, 0, '解锁数据集版本（转为草稿可编辑）', $3)",
+            )
+            .bind(ds.dataset_id)
+            .bind(actor_clean)
+            .bind(&details)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入解锁历史记录失败: {e}")))?;
+        }
+
         tx.commit()
             .await
             .map_err(|e| CatalogError::Internal(format!("提交数据集更新事务失败: {e}")))?;
@@ -2236,6 +2495,69 @@ impl CatalogRepository {
                 .await?
                 .ok_or_else(|| CatalogError::Internal("更新后未能读取数据集".into()))
         }
+    }
+
+    /// 追加单条数据集变更历史记录
+    pub async fn append_dataset_activity_log(
+        &self,
+        dataset_id: Uuid,
+        action_type: &str,
+        actor: &str,
+        item_delta: i32,
+        summary: &str,
+        details: &Value,
+    ) -> Result<(), CatalogError> {
+        sqlx::query(
+            "INSERT INTO dataset_activity_logs (
+                dataset_id, action_type, actor, item_delta, summary, details
+             ) VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(dataset_id)
+        .bind(action_type)
+        .bind(actor)
+        .bind(item_delta)
+        .bind(summary)
+        .bind(details)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入数据集变更历史记录失败: {e}")))?;
+        Ok(())
+    }
+
+    /// 按时间倒序查询指定数据集的历史变更记录
+    pub async fn list_dataset_activity_logs(
+        &self,
+        dataset_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<DatasetActivityLog>, CatalogError> {
+        let clamped = limit.clamp(1, 200);
+        let rows = sqlx::query(
+            "SELECT log_id, dataset_id, action_type, actor, item_delta, summary, details, created_at
+             FROM dataset_activity_logs
+             WHERE dataset_id = $1
+             ORDER BY created_at DESC, log_id DESC
+             LIMIT $2",
+        )
+        .bind(dataset_id)
+        .bind(clamped)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集历史记录失败: {e}")))?;
+
+        let mut logs = Vec::with_capacity(rows.len());
+        for row in rows {
+            logs.push(DatasetActivityLog {
+                log_id: row.get("log_id"),
+                dataset_id: row.get("dataset_id"),
+                action_type: row.get("action_type"),
+                actor: row.get("actor"),
+                item_delta: row.get("item_delta"),
+                summary: row.get("summary"),
+                details: row.get("details"),
+                created_at: row.get("created_at"),
+            });
+        }
+        Ok(logs)
     }
 
     /// 基于 PostGIS `::geography` 椭球坐标系计算并持久化数据集的区域覆盖度（`coverage_pct`）与多景重叠度（`overlap_pct`）。
@@ -2498,6 +2820,8 @@ impl CatalogRepository {
                     SELECT ia.file_size_bytes
                     FROM imagery_assets ia
                     WHERE ia.item_id = i.id
+                      AND ia.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')
+                      AND ia.asset_key IN ('analytic_cog', 'visual_cog', 'raw_archive')
                       AND ia.file_size_bytes IS NOT NULL
                     ORDER BY CASE ia.asset_key
                         WHEN 'analytic_cog' THEN 1
@@ -2514,9 +2838,25 @@ impl CatalogRepository {
                     WHERE ia.item_id = i.id
                       AND ia.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')
                       AND ia.asset_key IN ('visual_cog', 'analytic_cog', 'raw_archive')
-                ) AS has_local_cog
+                ) AS has_local_cog,
+                aj.status AS pull_job_status,
+                CASE
+                    WHEN aj.review_context IS NOT NULL
+                     AND jsonb_typeof(aj.review_context->'progress_pct') = 'number'
+                    THEN (aj.review_context->>'progress_pct')::int4
+                    ELSE NULL
+                END AS pull_progress_pct
              FROM model_dataset_items di
              JOIN imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+             LEFT JOIN LATERAL (
+                 SELECT ij.status, ij.review_context
+                 FROM ingest_jobs ij
+                 WHERE ij.target_item_id = i.id
+                   AND ij.source_kind = 'REMOTE_PULL'
+                   AND ij.status IN ('PENDING', 'UPLOADING', 'VALIDATING', 'NORMALIZING', 'INDEXING')
+                 ORDER BY ij.created_at DESC
+                 LIMIT 1
+             ) aj ON TRUE
              WHERE di.dataset_id = $1 AND i.is_visible = TRUE
              ORDER BY has_local_cog DESC, i.cloud_cover ASC NULLS LAST, i.acquisition_time DESC",
         )
@@ -2568,6 +2908,16 @@ impl CatalogRepository {
                 has_quicklook: r.get("has_quicklook"),
                 gsd: r.get("gsd"),
                 file_size_bytes: r.try_get("file_size_bytes").ok().flatten(),
+                pull_job_status: if has_local_cog {
+                    None
+                } else {
+                    r.try_get("pull_job_status").ok().flatten()
+                },
+                pull_progress_pct: if has_local_cog {
+                    None
+                } else {
+                    r.try_get("pull_progress_pct").ok().flatten()
+                },
             });
         }
 
@@ -3550,5 +3900,7 @@ fn map_model_dataset_row(row: sqlx::postgres::PgRow) -> ModelDataset {
         overlap_pct: row.try_get("overlap_pct").ok().flatten(),
         total_size_bytes: row.try_get("total_size_bytes").ok().unwrap_or(0),
         my_permission: row.try_get("my_permission").ok().flatten(),
+        auto_pull_queued: 0,
+        auto_pull_active: 0,
     }
 }
