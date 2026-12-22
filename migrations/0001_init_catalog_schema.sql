@@ -6,7 +6,7 @@ CREATE EXTENSION IF NOT EXISTS postgis;
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 -- 1. 星座与运营商字典表
-CREATE TABLE IF NOT EXISTS constellations (
+CREATE TABLE IF NOT EXISTS cc_constellations (
     code            VARCHAR(32) PRIMARY KEY,
     name            VARCHAR(128) NOT NULL,
     operator        VARCHAR(128) NOT NULL,
@@ -16,9 +16,9 @@ CREATE TABLE IF NOT EXISTS constellations (
 );
 
 -- 2. 卫星与主载荷参数表
-CREATE TABLE IF NOT EXISTS satellites (
+CREATE TABLE IF NOT EXISTS cc_satellites (
     satellite_id    VARCHAR(32) PRIMARY KEY,
-    constellation   VARCHAR(32) NOT NULL REFERENCES constellations(code),
+    constellation   VARCHAR(32) NOT NULL REFERENCES cc_constellations(code),
     norad_id        INTEGER,
     sensor_type     VARCHAR(16) NOT NULL CHECK (sensor_type IN ('OPTICAL', 'SAR', 'HYPERSPECTRAL', 'VIDEO', 'THERMAL')),
     native_gsd_m    NUMERIC(6,3),
@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS satellites (
 );
 
 -- 3. 影像核心元数据声明式范围分区主表
-CREATE TABLE IF NOT EXISTS imagery_items (
+CREATE TABLE IF NOT EXISTS cc_imagery_items (
     id                   UUID NOT NULL DEFAULT gen_random_uuid(),
     stac_id              VARCHAR(160) NOT NULL,
     canonical_hash       VARCHAR(64),
@@ -75,47 +75,47 @@ CREATE TABLE IF NOT EXISTS imagery_items (
 ) PARTITION BY RANGE (acquisition_time);
 
 -- 初始化历史归档分区、年度范围分区及默认兜底分区
-CREATE TABLE IF NOT EXISTS imagery_items_pre2020 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_pre2020 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('1970-01-01 00:00:00+00') TO ('2020-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2020 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2020 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2020-01-01 00:00:00+00') TO ('2021-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2021 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2021 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2021-01-01 00:00:00+00') TO ('2022-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2022 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2022 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2022-01-01 00:00:00+00') TO ('2023-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2023 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2023 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2023-01-01 00:00:00+00') TO ('2024-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2024 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2024 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2024-01-01 00:00:00+00') TO ('2025-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2025 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2025 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2025-01-01 00:00:00+00') TO ('2026-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2026 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2026 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2027-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_2027 PARTITION OF imagery_items
+CREATE TABLE IF NOT EXISTS cc_imagery_items_2027 PARTITION OF cc_imagery_items
     FOR VALUES FROM ('2027-01-01 00:00:00+00') TO ('2028-01-01 00:00:00+00');
-CREATE TABLE IF NOT EXISTS imagery_items_default PARTITION OF imagery_items DEFAULT;
+CREATE TABLE IF NOT EXISTS cc_imagery_items_default PARTITION OF cc_imagery_items DEFAULT;
 
 -- 核心空间、属性与 JSONB 索引（自动级联至各子分区）
-CREATE INDEX IF NOT EXISTS idx_imagery_items_footprint
-    ON imagery_items USING GIST (footprint);
-CREATE INDEX IF NOT EXISTS idx_imagery_items_core_filter
-    ON imagery_items (acquisition_time DESC, sensor_type, gsd, cloud_cover)
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_items_footprint
+    ON cc_imagery_items USING GIST (footprint);
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_items_core_filter
+    ON cc_imagery_items (acquisition_time DESC, sensor_type, gsd, cloud_cover)
     WHERE is_visible = TRUE;
-CREATE INDEX IF NOT EXISTS idx_imagery_items_sat_acq
-    ON imagery_items (satellite_id, acquisition_time DESC);
-CREATE INDEX IF NOT EXISTS idx_imagery_items_strip
-    ON imagery_items (parent_strip_id)
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_items_sat_acq
+    ON cc_imagery_items (satellite_id, acquisition_time DESC);
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_items_strip
+    ON cc_imagery_items (parent_strip_id)
     WHERE parent_strip_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_imagery_items_stac_id
-    ON imagery_items (stac_id);
-CREATE INDEX IF NOT EXISTS idx_imagery_items_canonical_hash
-    ON imagery_items (canonical_hash)
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_items_stac_id
+    ON cc_imagery_items (stac_id);
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_items_canonical_hash
+    ON cc_imagery_items (canonical_hash)
     WHERE canonical_hash IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_imagery_items_props_gin
-    ON imagery_items USING GIN (properties jsonb_path_ops);
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_items_props_gin
+    ON cc_imagery_items USING GIN (properties jsonb_path_ops);
 
 -- 4. 影像资产文件明细表
-CREATE TABLE IF NOT EXISTS imagery_assets (
+CREATE TABLE IF NOT EXISTS cc_imagery_assets (
     asset_id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     item_id             UUID NOT NULL,
     item_acq_time       TIMESTAMPTZ NOT NULL,
@@ -133,11 +133,11 @@ CREATE TABLE IF NOT EXISTS imagery_assets (
     UNIQUE (item_id, asset_key)
 );
 
-CREATE INDEX IF NOT EXISTS idx_imagery_assets_item ON imagery_assets (item_id);
-CREATE INDEX IF NOT EXISTS idx_imagery_assets_sha256 ON imagery_assets (checksum_sha256) WHERE checksum_sha256 IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_assets_item ON cc_imagery_assets (item_id);
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_assets_sha256 ON cc_imagery_assets (checksum_sha256) WHERE checksum_sha256 IS NOT NULL;
 
 -- 5. 商业渠道编目映射与计价规则表
-CREATE TABLE IF NOT EXISTS imagery_offerings (
+CREATE TABLE IF NOT EXISTS cc_imagery_offerings (
     offering_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     item_id             UUID NOT NULL,
     vendor_code         VARCHAR(32) NOT NULL,
@@ -153,10 +153,10 @@ CREATE TABLE IF NOT EXISTS imagery_offerings (
     UNIQUE (vendor_code, vendor_scene_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_imagery_offerings_item ON imagery_offerings (item_id);
+CREATE INDEX IF NOT EXISTS idx_cc_imagery_offerings_item ON cc_imagery_offerings (item_id);
 
 -- 6. 数据导入与分片传输任务表（对接 cangling-keeper 断点续传与共享目录扫描）
-CREATE TABLE IF NOT EXISTS ingest_jobs (
+CREATE TABLE IF NOT EXISTS cc_ingest_jobs (
     job_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     source_kind         VARCHAR(32) NOT NULL CHECK (source_kind IN ('KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST')),
     source_ref          VARCHAR(256),
@@ -174,10 +174,10 @@ CREATE TABLE IF NOT EXISTS ingest_jobs (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX IF NOT EXISTS idx_ingest_jobs_status ON ingest_jobs (status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cc_ingest_jobs_status ON cc_ingest_jobs (status, created_at DESC);
 
 -- 7. 模型数据集版本快照与关联表（对接训练采样与 cangling-daemon 推理流水线）
-CREATE TABLE IF NOT EXISTS model_datasets (
+CREATE TABLE IF NOT EXISTS cc_model_datasets (
     dataset_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     code                VARCHAR(64) NOT NULL UNIQUE,
     name                VARCHAR(128) NOT NULL,
@@ -191,8 +191,8 @@ CREATE TABLE IF NOT EXISTS model_datasets (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE IF NOT EXISTS model_dataset_items (
-    dataset_id          UUID NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+CREATE TABLE IF NOT EXISTS cc_model_dataset_items (
+    dataset_id          UUID NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
     item_id             UUID NOT NULL,
     item_acq_time       TIMESTAMPTZ NOT NULL,
     role                VARCHAR(24) NOT NULL DEFAULT 'train'

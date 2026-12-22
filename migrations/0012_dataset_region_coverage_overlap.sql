@@ -1,7 +1,7 @@
 -- 0012_dataset_region_coverage_overlap.sql
--- 为 model_datasets 增加关联行政区划元数据及椭球覆盖度 (coverage_pct) / 多景重叠度 (overlap_pct) 持久化字段，并回填存量数据集指标
+-- 为 cc_model_datasets 增加关联行政区划元数据及椭球覆盖度 (coverage_pct) / 多景重叠度 (overlap_pct) 持久化字段，并回填存量数据集指标
 
-ALTER TABLE model_datasets
+ALTER TABLE cc_model_datasets
     ADD COLUMN IF NOT EXISTS region_code     VARCHAR(32),
     ADD COLUMN IF NOT EXISTS region_name     VARCHAR(128),
     ADD COLUMN IF NOT EXISTS region_area_km2 NUMERIC(12, 3),
@@ -9,7 +9,7 @@ ALTER TABLE model_datasets
     ADD COLUMN IF NOT EXISTS overlap_pct     NUMERIC(6, 2);
 
 -- 为存量数据集基于 PostGIS ::geography 椭球面积回填 region_area_km2、coverage_pct 与 overlap_pct
-UPDATE model_datasets d
+UPDATE cc_model_datasets d
 SET
     region_area_km2 = CASE
         WHEN d.aoi_geom IS NOT NULL AND NOT ST_IsEmpty(d.aoi_geom)
@@ -63,7 +63,7 @@ FROM (
                 )
             )
         END AS ovl_pct
-    FROM model_datasets ds
+    FROM cc_model_datasets ds
     LEFT JOIN LATERAL (
         SELECT ST_CollectionExtract(
             ST_MakeValid(
@@ -80,8 +80,8 @@ FROM (
             ),
             3
         ) AS ugeom
-        FROM model_dataset_items di
-        JOIN imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+        FROM cc_model_dataset_items di
+        JOIN cc_imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
         WHERE di.dataset_id = ds.dataset_id AND i.is_visible = TRUE
     ) u ON TRUE
     LEFT JOIN LATERAL (
@@ -94,8 +94,8 @@ FROM (
                     ELSE
                         i.footprint
                 END AS geom
-            FROM model_dataset_items di
-            JOIN imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+            FROM cc_model_dataset_items di
+            JOIN cc_imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
             WHERE di.dataset_id = ds.dataset_id AND i.is_visible = TRUE
         ),
         valid_c AS (

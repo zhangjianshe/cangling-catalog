@@ -658,6 +658,10 @@ pub struct DatasetMosaicSceneEntry {
     pub has_quicklook: bool,
     pub gsd: f64,
     #[serde(default)]
+    pub acquisition_time: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub satellite_id: Option<String>,
+    #[serde(default)]
     pub file_size_bytes: Option<i64>,
     /// 若该景当前正在后台自动拉取原图，返回任务状态（如 `"UPLOADING"` / `"NORMALIZING"`）
     #[serde(default)]
@@ -674,6 +678,10 @@ pub struct DirectoryScanReport {
     pub scanned_files: usize,
     pub ingested_count: usize,
     pub deduplicated_count: usize,
+    #[serde(default)]
+    pub moved_processed_count: usize,
+    #[serde(default)]
+    pub skipped_transferring_count: usize,
     #[serde(default)]
     pub needs_review_count: usize,
     pub failed_count: usize,

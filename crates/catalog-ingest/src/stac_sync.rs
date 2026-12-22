@@ -247,10 +247,26 @@ pub fn normalize_external_stac_feature(
     Ok((item, assets, offering))
 }
 
-/// 调用外部 STAC API `/search` 端点并将命中的影像元数据幂等同步至本地编目库（`REMOTE_CATALOG` + `imagery_offerings`）。
+/// 调用外部 STAC API `/search` 端点并将命中的影像元数据幂等同步至本地编目库（`REMOTE_CATALOG` + `imagery_offerings`），同时登记 `VENDOR_HARVEST` 入库任务。
 pub async fn sync_external_stac_search(
     repo: &CatalogRepository,
     req: &StacSyncRequest,
+) -> Result<StacSyncReport, CatalogError> {
+    sync_external_stac_search_inner(repo, req, true).await
+}
+
+/// 面向前端交互式按需在线检索的静默元数据缓存同步：不写入 `cc_ingest_jobs` 任务表，避免高频地图检索冲刷入库任务队列与统计。
+pub async fn sync_external_stac_search_quiet(
+    repo: &CatalogRepository,
+    req: &StacSyncRequest,
+) -> Result<StacSyncReport, CatalogError> {
+    sync_external_stac_search_inner(repo, req, false).await
+}
+
+async fn sync_external_stac_search_inner(
+    repo: &CatalogRepository,
+    req: &StacSyncRequest,
+    record_ingest_job: bool,
 ) -> Result<StacSyncReport, CatalogError> {
     let url = validate_stac_search_url(&req.search_url)?;
     let vendor_code = normalize_vendor_code(&req.vendor_code);
@@ -350,26 +366,31 @@ pub async fn sync_external_stac_search(
             CatalogError::InvalidInput("外部 STAC 响应缺少 FeatureCollection.features 数组".into())
         })?;
 
-    let job_id = Uuid::new_v4();
-    let now = Utc::now();
-    let harvest_job = IngestJob {
-        job_id,
-        source_kind: "VENDOR_HARVEST".into(),
-        source_ref: Some(url.to_string()),
-        file_name: format!("{vendor_code}:{}", collections.join(",")),
-        expected_bytes: Some(raw_bytes.len() as i64),
-        received_bytes: raw_bytes.len() as i64,
-        expected_sha256: None,
-        staging_path: None,
-        status: IngestJobStatus::Normalizing,
-        target_item_id: None,
-        error_message: None,
-        review_context: json!({}),
-        lease_expires_at: None,
-        created_at: now,
-        updated_at: now,
+    let job_id = if record_ingest_job {
+        let jid = Uuid::new_v4();
+        let now = Utc::now();
+        let harvest_job = IngestJob {
+            job_id: jid,
+            source_kind: "VENDOR_HARVEST".into(),
+            source_ref: Some(url.to_string()),
+            file_name: format!("{vendor_code}:{}", collections.join(",")),
+            expected_bytes: Some(raw_bytes.len() as i64),
+            received_bytes: raw_bytes.len() as i64,
+            expected_sha256: None,
+            staging_path: None,
+            status: IngestJobStatus::Normalizing,
+            target_item_id: None,
+            error_message: None,
+            review_context: json!({}),
+            lease_expires_at: None,
+            created_at: now,
+            updated_at: now,
+        };
+        repo.create_ingest_job(&harvest_job).await?;
+        Some(jid)
+    } else {
+        None
     };
-    repo.create_ingest_job(&harvest_job).await?;
 
     let mut items = Vec::with_capacity(features.len());
     let mut errors = Vec::new();
@@ -420,19 +441,21 @@ pub async fn sync_external_stac_search(
         }
     }
 
-    let first_item = items.first().map(|e| e.item_id);
-    let job_status = if items.is_empty() && !errors.is_empty() {
-        IngestJobStatus::Failed
-    } else {
-        IngestJobStatus::Completed
-    };
-    let err_summary = if errors.is_empty() {
-        None
-    } else {
-        Some(format!("部分条目失败 ({} 条)", errors.len()))
-    };
-    repo.update_ingest_job_status(job_id, job_status, first_item, err_summary.as_deref())
-        .await?;
+    if let Some(jid) = job_id {
+        let first_item = items.first().map(|e| e.item_id);
+        let job_status = if items.is_empty() && !errors.is_empty() {
+            IngestJobStatus::Failed
+        } else {
+            IngestJobStatus::Completed
+        };
+        let err_summary = if errors.is_empty() {
+            None
+        } else {
+            Some(format!("部分条目失败 ({} 条)", errors.len()))
+        };
+        repo.update_ingest_job_status(jid, job_status, first_item, err_summary.as_deref())
+            .await?;
+    }
 
     Ok(StacSyncReport {
         search_url: url.to_string(),
@@ -516,7 +539,7 @@ fn parse_opt_rfc3339(val: Option<&Value>) -> Result<Option<DateTime<Utc>>, Catal
     Ok(Some(dt.with_timezone(&Utc)))
 }
 
-fn classify_platform(
+pub(crate) fn classify_platform(
     collection: &str,
     constellation_prop: &str,
     platform_prop: &str,
@@ -730,6 +753,14 @@ fn extract_remote_stac_assets(
             StorageBackendKind::VendorProxy
         };
 
+        let mut extra = serde_json::Map::new();
+        if let Some(eo_b) = obj.get("eo:bands") {
+            extra.insert("eo:bands".into(), eo_b.clone());
+        }
+        if let Some(ras_b) = obj.get("raster:bands") {
+            extra.insert("raster:bands".into(), ras_b.clone());
+        }
+
         out.push(ImageryAsset {
             asset_id: Uuid::new_v4(),
             item_id,
@@ -742,7 +773,7 @@ fn extract_remote_stac_assets(
             file_size_bytes: obj.get("file:size").and_then(Value::as_i64),
             checksum_sha256: None,
             raster_meta: None,
-            extra_metadata: json!({}),
+            extra_metadata: Value::Object(extra),
         });
     }
 

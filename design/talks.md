@@ -636,3 +636,586 @@
 - **核心结论与变更**：
   1. **去除嵌套卡片、胶囊标签与圆圈编号步骤链**：移除每条入库任务的外框圆角卡片、彩色背景状态胶囊以及冗余的 `① → ② → ③ → ④` 气泡步骤条，统一改用与「影像检索」「数据集」一致的通栏底边细分割线扁平列表（前导状态圆点 + 等宽文件名 + 无背景状态文本 + 紧凑图标定位按钮）。
   2. **平直下划线筛选栏与分页**：将顶部 5 个圆角筛选胶囊按钮重构为平直直角下划线筛选标签（`全部 / 待审核 / 进行中 / 已入库 / 失败`），待人工审核项去除双层黄框嵌套改为同行内联提示与紧凑操作按钮，并补充每页 10 条底部分页导航。
+
+
+---
+
+## #087（2026-12-17）
+
+- **议题**：高分系列原始影像（GF-1/2/6/7 L1A）GPU 加速单景预处理与多机分布式扩展架构设计及 `cangling-data-gf` 实现
+- **核心结论与变更**：
+  1. **独立预处理引擎 `cangling-data-gf`**：在 `/zjs/satway/dev/cangling-data-gf` 建立独立 Rust 工程，支持输入原始目录或 `.tar.gz` 景包，融合完成 RPC00B + DEM 地形正射纠正、基于参考底图（`--ref-raster`）的 Sobel+ZNCC+亚像素抛物面+RANSAC 自动位置校准、4 波段 NIR 补偿 Gram-Schmidt/Brovey 全色锐化、以及全景 Auto-DOS 暗目标去雾辐射增强。
+  2. **GPU (`wgpu` WGSL) 与多机并行接入契约**：采用 `wgpu` Vulkan/Metal/DX12 计算着色器（无 GPU 节点自动回退 `rayon` 多核 CPU），单景命令行通过 `run --json-progress` 输出实时流式 JSON 进度并产物化 `analytic_cog.tif`、`visual_cog.tif`、`quicklook.webp`、`stac_item.json` 与 `preprocess_report.json`；同时内置无状态 `worker` 子命令支持多台 GPU 机器并发拉取入库预处理任务。
+
+
+---
+
+## #088（2026-12-17）
+
+- **议题**：高分 GPU 预处理引擎 `ZSTD` + GPU 金字塔单次 COG 写出加速，以及与 `cangling-catalog` 本地/分布式多机入库流程正式对接
+- **核心结论与变更**：
+  1. **GPU 金字塔多级下采样 + `ZSTD` 单次 COG 写出（提速 `3.75×`）**：在 `cangling-data-gf` 中新增 `downsample.wgsl` 计算着色器，在显存内链式生成 `1/2, 1/4, 1/8, 1/16, 1/32` 全套金字塔 Overview 并免读盘直出 `quicklook.webp`，通过 `build_overviews("NONE")` + `COMPRESS=ZSTD` + `OVERVIEWS=FORCE_USE_EXISTING` 单次写出双 COG。`1.24 亿像素` 整景 COG 阶段耗时由 `30.26 s` 降至 **`7.28 s`（提速 `4.16×`）**，整景总耗时由 `32.40 s` 降至 **`8.64 s`**。
+  2. **`cangling-catalog` 入库无缝衔接（`0017_seed_gaofen_satellites.sql` + `gf_preproc.rs`）**：
+     - 补全 `GF1` / `GF2` / `GF6` / `GF7` 卫星字典及真实 NORAD 轨道编号；
+     - 在分片上传完成、共享目录扫描与自动盯盘中自动识别高分 `.tar.gz`/`.tgz`/`.tar` 压缩包及含 `.rpb` 的解包景目录（自动合并同景 `MSS` + `PAN`），同时归档 `16-bit analytic_cog`（供模型训练切片）与 `8-bit visual_cog`（供三维地球高清渲染）及透明 `quicklook.webp`；
+     - 新增 `/api/v1/ingest/gf-preproc/{enqueue,claim,{job_id}/progress,{job_id}/complete,workers}` 五个多机分布式协调接口，基于 PostgreSQL `FOR UPDATE SKIP LOCKED` 支持多台 GPU 节点并发运行 `cangling-data-gf worker` 水平扩展。
+
+
+---
+
+## #089（2026-12-17）
+
+- **议题**：数据入库「处理信息」面板展示 Worker 数量与直角小方框状态矩阵，以及无常驻 Worker 节点时自动拉起本机子进程兜底处理
+- **核心结论与变更**：
+  1. **Worker 实时心跳注册表（`GfWorkerRegistry`）**：在 `cangling-catalog` 内存中维护所有通过 `/api/v1/ingest/gf-preproc/claim`（含队列为空返回 `204` 的空闲轮询心跳）、`/progress` 与 `/complete` 上报的 Worker 节点状态（`IDLE` 空闲待命、`BUSY` 处理中、`OFFLINE` 离线超时），并通过 `GET /api/v1/ingest/stats` 的 `gf_workers` 字段随统计接口零额外开销同步输出。
+  2. **无常驻 Worker 自动拉起本机进程兜底（`ensure_gf_fallback_processor`）**：当任务通过分片上传、共享目录扫描或 `/enqueue` 进入高分预处理队列且检测到当前在线外部常驻 Worker 数量为 `0` 时，服务端自动按需拉起本机 `cangling-data-gf` 子进程（注册为 `local-auto-proc` 虚拟节点）排空待处理队列，队列清空或外部常驻 Worker 上线后立即退出释放进程，保持空闲态零额外内存/显存占用。
+  3. **「处理信息」直角小方框状态矩阵 UI**：在「数据入库 → 处理信息」面板底部新增严格直角的 Worker 状态栏（`border-radius: 0 !important`），显示在线 Worker 数量、状态摘要及每个 Worker 对应的 `13×13 px` 直角小方框（绿色空闲、青蓝脉冲处理中、灰色离线、无常驻节点时显示虚线框代表本机按需待命，悬停可查看节点 ID、主机、GPU 型号与当前任务进度）。
+
+
+---
+
+## #090（2026-12-17）
+
+- **议题**：自动流水线卡片新增「配置」按钮与配置弹窗（监听目录、监听处理间隔、只读数据处理 Worker URL）
+- **核心结论与变更**：
+  1. **动态热更新与持久化监听配置（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：`AutoWatchState` 升级为 `RwLock<Option<PathBuf>>` + `AtomicU64` + `Notify` 即时唤醒机制，管理员通过 `POST /api/v1/ingest/auto-watch` 修改 `watch_dir`（严格校验白名单根目录并自动创建尚不存在的子目录）与 `interval_secs`（`5 ~ 86400` 秒）后立即生效，并持久化至 `catalog_system_settings`（`auto_watch_config`）跨重启保留。
+  2. **只读数据处理 Worker URL 与 CLI 双向兼容（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[worker.rs](file:///zjs/satway/dev/cangling-data-gf/src/worker.rs)）**：流水线配置弹窗提供只读的「数据处理 Worker URL」（`<origin>/api/v1/ingest/gf-preproc`）与一键复制按钮；同时更新 `cangling-data-gf worker --coordinator-url` 自动兼容传入根地址或完整 `/api/v1/ingest/gf-preproc` 地址。
+  3. **前端「自动流水线配置」弹窗（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：在「自动流水线」卡片右上角新增「配置」按钮，支持编辑监听目录、监听处理的间隔（秒）、定时开关及一键复制只读 Worker URL。
+
+
+---
+
+## #091（2026-12-17）
+
+- **议题**：解除管理员配置自动流水线监听目录时误用 `CATALOG_SCAN_ALLOWED_ROOTS` 导致的 `401` 拦截，并为 `cangling-data-gf` 全量参数与无子命令启动支持环境变量
+- **核心结论与变更**：
+  1. **监听目录配置路径解耦与错误码修正（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：管理员在「自动流水线配置」中设置 `watch_dir` 不再受手动扫描白名单 `CATALOG_SCAN_ALLOWED_ROOTS` 限制（仅在显式配置专用 `CATALOG_WATCH_ALLOWED_ROOTS` 时才限制前缀，默认允许管理员配置任意常规服务端目录并支持 `~/...` 自动展开，仅拦截 `/etc`、`/proc`、`/sys` 等操作系统敏感目录），且所有路径校验错误统一返回 `400 InvalidInput` 而非误报“鉴权失败或租约已失效”。
+  2. **`cangling-data-gf` 全量环境变量支持（[main.rs](file:///zjs/satway/dev/cangling-data-gf/src/main.rs)、[README.md](file:///zjs/satway/dev/cangling-data-gf/README.md)）**：为 `devices`、`probe`、`gen-sample`、`run`、`worker` 全部命令行参数绑定 `GF_*` 环境变量（同时兼容 `CANGLING_GF_*` 与 `CATALOG_AUTH_TOKEN`），并支持无子命令纯环境变量启动（根据 `GF_MODE` 或 `GF_COORDINATOR_URL` / `GF_INPUT` 自动进入 `worker` 或 `run` 模式），便于容器与多机服务编排。
+
+
+---
+
+## #092（2026-12-17）
+
+- **议题**：自动监听入库（`AUTO_WATCH_DIR`）拷贝传输中文件的三层写入稳定性防误扫保护
+- **核心结论与变更**：
+  1. **三层传输稳定性保护（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)）**：
+     - **第一层（临时标记与静默冷却窗口）**：自动识别 `0` 字节占位文件、同目录关联临时文件（`.part` / `.tmp` / `.filepart` / `rsync` 隐藏文件，含解包高分景目录内尚未传完的伴随 `PAN/MSS` 子文件），并对 `mtime` 距当前不足 `CATALOG_WATCH_SETTLE_SECS`（默认 `8` 秒）的新近写入文件/目录直接静默暂缓；
+     - **第二层（批量 `500 ms` 双次快照比对）**：针对 `cp -p` / `tar` 等保留历史 `mtime` 的持续写入流，单轮批量采样前后比对文件字节总数、目录子文件数及最新 `mtime`，变化者自动暂缓；
+     - **第三层（SHA-256 哈希后一致性复核）**：大文件计算哈希完毕、建单入库前再次核对元数据快照，若哈希期间发生追加写入则在创建 `IngestJob` 前静默跳过，彻底杜绝半截文件产生 `FAILED` 脏记录。
+  2. **可观测性反馈（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-core/src/lib.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：`DirectoryScanReport` 与 `AutoWatchLastRun` 新增 `skipped_transferring_count`，在「自动流水线」底部状态栏与「立即巡检」提示中实时显示“传输中暂缓 N”，待拷贝完成后下一轮巡检自动无损入库。
+
+
+---
+
+## #093（2026-12-17）
+
+- **议题**：数据入库「任务队列」缺省筛选为「进行中」
+- **核心结论与变更**：
+  1. 将 `state.ingestJobFilter` 初始默认值设为 `"ACTIVE"`，并将任务队列筛选栏默认激活项由「全部」切换为「进行中」（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）；同时保证在「进行中」默认视图下，后台远程原图拉取任务完成移出活动列表时仍能精准触发完成提示与地图刷新。
+
+
+---
+
+## #094（2026-12-17）
+
+- **议题**：自动流水线巡检时间与任务队列时间的本地时区转换显示修正
+- **核心结论与变更**：
+  1. 后端按规范统一输出带 `Z` 的 UTC ISO-8601 时间（如 `08:11:09Z`），此前前端直接截取字符串 `slice(11, 19)` 导致未转换本地时区；现更新 `formatLocalHms` 与 `formatJobCompactTime`（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）统一通过 `new Date(iso)` 转换为浏览器当前本地时区（东八区显示为 `16:11:09`）。
+
+
+---
+
+## #095（2026-12-17）
+
+- **议题**：Sentinel-2 与 Landsat 分波段（Multi-File Single-Band）整景目录自动识别与 4 波段多光谱合成入库
+- **核心结论与变更**：
+  1. **整景目录自动识别与子波段免拆分（[multiband_scene.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/multiband_scene.rs)、[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)）**：在目录递归扫描与自动监听（`AUTO_WATCH_DIR`）中新增 `detect_multiband_scene_dir`，自动识别三类公开卫星分波段整景目录：
+     - STAC 本地归档分波段目录（含 `metadata.json` / `stac_item.json` + `source/*` 分波段文件）；
+     - ESA Sentinel-2 `.SAFE` 标准解包目录（含 `MTD_MSIL*.xml` + `GRANULE/*/IMG_DATA/R10m/*.jp2`）；
+     - 平铺分波段目录（同目录存放 `B02/B03/B04/B08` 或 `LC08/LC09 *_SR_B2..B5`）。
+     命中后将整个景目录作为 **1 条整景任务**处理，不再向下递归拆分 `B01..B12`、`SCL`、`WVP`、`AOT`、`ST_*`、`QA_*` 等单波段与辅助文件。
+  2. **流式 4 波段 + SCL 云掩膜合成与元数据继承**：按 `[Red, Green, Blue, NIR]`（并在存在 Sentinel-2 `SCL` 分类波段时附加第 5 波段像素级云/云阴影 `Alpha` 掩膜）流式合并输出单景 `ZSTD` 标准 COG 与透明 WebP 快视图，完整保留官方景号（`stac_id`）、卫星平台（`S2A/S2B/S2C`、`LANDSAT-8/9`）、云量、采集时间与产品级别，并以核心波段组合 `SHA-256` 保证重复巡检 100% 幂等。
+
+
+---
+
+## #096（2026-12-17）
+
+- **议题**：自动监听目录中处理完毕（或已归档查重命中）的数据自动移动到「已完成目录」（`processed/`）
+- **核心结论与变更**：
+  1. **入库后自动移入已完成目录与扫描隔离（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 默认启用 `move_to_processed = true`，目标目录缺省为 `<监听目录>/processed`（亦支持管理员在「自动流水线配置」中自定义独立已完成目录路径）；
+     - 当文件或分波段/高分整景目录完成标准化入库（`COMPLETED`，含分布式高分 Worker 回调完成与待人工审核补全通过）或经 `SHA-256` 确认为库内已归档条目时，自动将其移动至已完成目录，保留相对于监听目录的子目录结构、同名冲突自动附加时间戳后缀防覆盖、跨分区挂载自动回退复制并清理腾空后的空子目录；
+     - 目录递归扫描器显式跳过 `<监听目录>/processed` 及自定义已完成目录，后续每轮巡检不再重复读取已移出文件计算哈希（空闲巡检 `0` 磁盘读开销）。
+  2. **配置弹窗与状态栏展示（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：「自动流水线配置」弹窗新增「入库完成后源文件处理（移动到已完成目录 / 保留在原监听目录）」与「已完成目录（可选自定义）」配置项并持久化至 `auto_watch_config`，底部状态栏同步展示 `已归档移出 N`。
+
+
+---
+
+## #097（2026-12-17）
+
+- **议题**：全库数据表、分区表、索引与迁移记录表统一增加 `cc_` 命名空间前缀，支持多服务共享同一 PostgreSQL 数据库实例
+- **核心结论与变更**：
+  1. **全量表名与索引 `cc_` 前缀规范化（[02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md)、[AGENTS.md](file:///zjs/satway/dev/cangling-catalog/AGENTS.md)）**：
+     - 全部 15 张业务表与 10 张年份分区子表统一收敛至 `cc_*` 前缀：`cc_constellations`、`cc_satellites`、`cc_imagery_items`（及 `cc_imagery_items_*` 分区）、`cc_imagery_assets`、`cc_imagery_offerings`、`cc_ingest_jobs`、`cc_system_settings`（原 `catalog_system_settings`）、`cc_admin_users`、`cc_admin_sessions`、`cc_user_access_tokens`、`cc_model_datasets`、`cc_model_dataset_items`、`cc_dataset_collaborators`、`cc_dataset_access_tokens`、`cc_dataset_activity_logs`；所有索引统一前缀 `idx_cc_*`。
+     - 迁移历史表独立为 **`cc_schema_migrations`**（并使用专属会话咨询锁），彻底避免与其他基于 `sqlx` 的苍灵微服务共用同一库时在 `_sqlx_migrations` 上发生冲突。
+  2. **新库零污染建表 + 存量库事务级原地无损升级（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、`migrations/0001..0018`）**：
+     - `migrations/0001..0018` 全部直接创建与操作 `cc_*` 表，确保接入全新库或已有其他服务表的共享库时绝不触碰任何无前缀表名；
+     - `CatalogRepository::migrate()` 内置存量库自动识别与单事务原地升级逻辑：若检测到旧版 `cangling-catalog` 无前缀表（`imagery_items` + `imagery_assets` + `_sqlx_migrations`）且尚未迁移为 `cc_*`，则在单个事务内原子执行全部表、分区、索引与检查约束重命名并同步迁移历史至 `cc_schema_migrations`，实现存量数据零丢失平滑过渡。
+
+
+---
+
+## #098（2026-12-17）
+
+- **议题**：将 `cc_` 数据库命名规范正式写入 `AGENTS.md` 工程红线；数据集详情面板禁止手动关闭并移除顶部拼接状态条
+- **核心结论与变更**：
+  1. **`AGENTS.md` 固化 `cc_` 数据库命名规范（[AGENTS.md](file:///zjs/satway/dev/cangling-catalog/AGENTS.md)）**：在「3. 数据建模与数据库演进规范」中单列强制规范，明确所有业务主表（`cc_*`）、声明式分区子表（`cc_imagery_items_*`）、迁移版本记录表（`cc_schema_migrations`）、索引（`idx_cc_*`）与表级命名约束（`cc_*`）均须严格使用 `cc_` 命名空间前缀，严禁新建无前缀表或写入默认 `_sqlx_migrations`。
+  2. **数据集详情面板常驻不可关闭并移除顶部拼接状态条（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 移除右侧数据集属性面板（`#dataset-inspector-card`）右上角的 `×` 收起按钮（`#btn-close-ds-inspector`），选中数据集后右侧 3-TAB 面板（基本信息 / 分页影像列表 / 历史记录）保持常驻展示；在地球上点选单景边框查看单景详情后关闭单景弹窗或点击空白地球区域仍自动恢复当前数据集面板。
+     - 彻底移除地球左上角数据集拼接状态横幅（`#mosaic-active-banner`、`.mosaic-banner` 及 `全景 / 原图1 / 原图2 / 拼接信息 / 关闭预览` DOM 与事件逻辑），避免多景原图数据集收起面板后顶部横幅拥挤难展示的问题。
+
+
+---
+
+## #099（2026-12-17）
+
+- **议题**：数据集列表顶部移除刷新按钮，替换为收起左侧列表按钮，并在地图顶栏最左侧提供展开列表入口
+- **核心结论与变更**：
+  1. **左侧数据集列表收起与展开双态布局（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 移除数据集检索栏右侧低频的「刷新」图标按钮（`#btn-refresh-datasets`），原位替换为经典分栏收起图标按钮（`#btn-collapse-datasets`，`收起左侧数据集列表`）；
+     - 收起后工作区网格切换为全宽地图画布（`.shell.workspace.datasets-sidebar-collapsed`），同时在地图上方图层工具栏（`.map-hud-top`）最左端（与原列表检索栏同一水平视觉带、完全不遮挡三维地球任何画布或内置控件）呈现配对的「`展开列表`」按钮（`#btn-expand-datasets`）；
+     - 点击「`展开列表`」、再次点击顶部导航栏「`数据集`」或切换到其他一级导航标签页时，均自动恢复展开左侧栏并触发三维地球画布自适应重绘（`resize`）。
+
+
+---
+
+## #100（2026-12-17）
+
+- **议题**：自动监听目录与子目录新增 `.zip` 影像压缩包自动识别、智能分流解包与入库支持
+- **核心结论与变更**：
+  1. **高分 GPU 预处理引擎 `cangling-data-gf` 原生支持 `.zip` 输入（[package.rs](file:///zjs/satway/dev/cangling-data-gf/src/package.rs)、[main.rs](file:///zjs/satway/dev/cangling-data-gf/src/main.rs)）**：在 `.tar.gz` / `.tgz` / `.tar` 基础上新增 `safe_unpack_zip`（支持 `Deflate` / `Deflate64` / `ZIP64`，内置 Zip-Slip 路径越界防护、符号链接拦截与 64 GiB 解压容量上限保护）。
+  2. **编目中心 `catalog-ingest` 递归扫描 `.zip` 并按包内结构智能路由（[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)）**：
+     - 递归扫描监听目录及各级子目录中的 `.zip` 文件，并享受完整三层传输稳定性保护、基于 `.zip` 原包 `SHA-256` 的幂等查重及完成后移入 `processed/<相对子目录>/`；
+     - 先仅读取 `.zip` 中央目录（亚毫秒级，不解压像素）：若含 `.rpb` / `.rpc` / `_rpc.txt` 几何模型文件则直接路由至 `cangling-data-gf`（本地或分布式 GPU Worker）；
+     - 若不含外部 `.rpb` 文件，则安全解压至受管临时目录并自动剥离单层外壳目录（忽略 `__MACOSX` 与隐藏元数据），自动识别并分流处理：① Sentinel-2 `.SAFE.zip` / Landsat / STAC 分波段包（合并为 4 波段 `ZSTD` COG）、② 内嵌 GDAL `RPC` 域的 L1A 原始景（转交 `cangling-data-gf`）、③ 标准正射 GeoTIFF / JP2 单景包（空间预检与标准化 COG 入库）。
+
+
+---
+
+## #101（2026-12-17）
+
+- **议题**：修复新任务进入处理过程后「任务队列 -> 进行中」列表仍显示为空的前后端竞态与延迟登记问题
+- **核心结论与变更**：
+  1. **前端消除轮询停止竞态并保持「数据入库」页盯盘心跳（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 定位根因：此前任务队列默认筛选为「进行中」（`ACTIVE`）且初始无活动任务时，`loadIngestJobs` 立即调用了 `stopJobsPolling()`（甚至在 `Promise.all([loadIngestStats, loadIngestJobs])` 中覆盖了 `loadIngestStats` 检测到 `running_sweep: true` 后刚启动的轮询定时器），且点击「立即巡检」/「手动扫描」等待服务端返回期间未提前开启轮询，导致后台新任务启动后列表不再自动刷新。
+     - 统一由 `syncIngestPollingMode()` 管理轮询速率：只要存在活动任务、目录巡检扫描中（`running_sweep` / `manualScanInFlight`）或 Worker 忙碌即保持 `1s` 高频进度刷新；停留在「数据入库」页且空闲时保持 `3s` 轻量心跳，新任务一进入处理立即自动切入高频刷新并渲染进度条。
+  2. **后端大文件与压缩包在计算 `SHA-256` 前即刻预登记 `VERIFYING` 任务（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)）**：
+     - 此前 2 GB 级 `.tar.gz` / `.zip` 需先读完磁盘算完 `SHA-256`（耗时数十秒）及归档对象存储后才写入 `cc_ingest_jobs`，导致流水线虽已显示“正在扫描处理中”，数据库“进行中”队列在前一分钟内仍无记录。
+     - 新增路径级活动任务快筛（`find_active_or_review_job_by_source_ref`）与 `create_ingest_job` 幂等 `ON CONFLICT (job_id) DO UPDATE`：对 `>= 16 MB` 文件、压缩包及整景目录在读取 `SHA-256` 前即刻写入 `VERIFYING` 任务单（若复核发现仍在拷贝或命中库内查重则自动清理临时 `VERIFYING` 单，不留脏记录），使任务从第 1 秒起即可在「进行中」队列实时看到阶段进度。
+
+
+---
+
+## #102（2026-12-17）
+
+- **议题**：「自动流水线配置」弹窗升级为双 TAB 对话框（`目录监听` | `GF系列`），支持禁止 `visual-cog` 输出以节省存储与归档耗时
+- **核心结论与变更**：
+  1. **固定尺寸双 TAB 配置弹窗与 `visual-cog` 开关（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 将 `#modal-pipeline-config` 改造为固定宽高、直角底线的双 TAB 对话框（切换标签页弹窗大小不变）：第 1 页「`目录监听`」（监听目录、处理间隔、定时开关、完成后移入已完成目录策略），第 2 页「`GF系列`」（允许/禁止输出 8-bit `visual_cog.tif`、COG 压缩算法 `ZSTD/LZW/DEFLATE`、全色锐化融合模式、以及只读高分数据处理 Worker URL）；
+     - 勾选状态变更时说明文字同步联动提示。
+  2. **后端持久化联动与单 `analytic_cog` 自然真彩色波段自适应（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[cog_writer.rs](file:///zjs/satway/dev/cangling-data-gf/src/cog_writer.rs)、[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/lib.rs)）**：
+     - `gf_emit_visual_cog`、`gf_cog_compress`、`gf_pan_sharpen` 统一持久化至 `cc_system_settings`（`auto_watch_config`），同步作用于本机 `cangling-data-gf run`（自动传递 `--no-visual-cog`）及分布式 Worker 任务认领载荷；
+     - 在 `cangling-data-gf` 写出 4 波段 16-bit `analytic_cog.tif`（`[B1=Blue, B2=Green, B3=Red, B4=NIR]`）时写入 GDAL `ColorInterpretation` 波段色彩标记，并在 `catalog-tile` 的 `AutoRgb` 渲染器中自动识别 `[RedBand, GreenBand, BlueBand]`（`[3, 2, 1]`），确保禁止 `visual-cog` 后地球动态瓦片依然呈现准确自然真彩色而不会红蓝通道颠倒。
+
+
+---
+
+## #103（2026-12-18）
+
+- **议题**：真实 `GF-1B`（15.84 亿像素）CPU vs GPU 基准对比报告与混合流水线性能优化（显存缓冲池复用 + 双缓冲异步分块 I/O + 零 PCIe 往返混合金字塔 + 单 COG 快视图直出）
+- **核心结论与变更**：
+  1. **混合加速流水线优化（[gpu.rs](file:///zjs/satway/dev/cangling-data-gf/src/gpu.rs)、[pipeline.rs](file:///zjs/satway/dev/cangling-data-gf/src/pipeline.rs)、[cog_writer.rs](file:///zjs/satway/dev/cangling-data-gf/src/cog_writer.rs)）**：
+     - `GpuPreprocessor` 引入持久化 `GpuTileBufferPool` 与零拷贝 `padded_u16_cow`，消除每景 `2,000` 次 Vulkan 显存分配/释放与 `~10 GB` 临时字节克隆；
+     - 正射融合阶段改造为 `sync_channel(2)` 双缓冲异步预读/GPU 计算/直方图写盘重叠流水线，使 `GF1B` 15.84 亿像素的核心正射与全色融合阶段从 `44.38 s` 降至 **`19.17 s`（`82.66 MPix/s`，比 24 核 32 线程 `i9-14900HX` 的 `42.00 s` 快 `2.19 倍`）**；
+     - Level-1 `2×2` 低算术强度金字塔下采样改为主机 DDR5 内存原地并行与异步读盘重叠，消除 `~24 GB` 跨 PCIe `x8` 往返搬运，并在 `--no-visual-cog` 模式下直接从 `16-bit` 概览层极速渲染 `quicklook.webp`（省去 `15.84 亿`像素全尺寸 8-bit 渲染与 `1.58 GB` 内存）。
+  2. **真实 `GF1B`（2.05 GB 原包，`39,904 × 39,706 × 4`）实测提速与零损验证**：
+     - **GPU 双 COG 全流程**：`193.70 s` → **`128.55 s`（`2m 08.5s`，提速 `-33.6%`，反超 32 线程 `i9-14900HX` 的 `148.63 s` 达 `20.1 秒`，且主机 CPU 核时仅 `436.8 CPU·s` vs 纯 CPU `934.0 CPU·s`）**；
+     - **GPU 单 COG（`--no-visual-cog`）全流程**：`167.61 s` → **`91.75 s`（`1m 31.8s`，提速 `-45.3%`，峰值内存降至 `8.14 GiB`，主机 CPU 核时仅 `281.4 CPU·s`，输出体积减少 `4.07 GB`）**；
+     - **严格无损等价**：优化前后生成的 `7.01 GB` `analytic_cog.tif` 文件 `SHA-256`（`ff5fca88...`）**100% 逐字节完全一致**。
+
+
+---
+
+## #104（2026-12-18）
+
+- **议题**：高分预处理与自动流水线配置新增「目标投影坐标系（Target CRS）」参数，缺省为国家 2000 大地坐标系 `CGCS2000 (EPSG:4490)`
+- **核心结论与变更**：
+  1. **`cangling-data-gf` 原生支持 `--target-crs` / `GF_TARGET_CRS`（[kernel_types.rs](file:///zjs/satway/dev/cangling-data-gf/src/kernel_types.rs)、[cog_writer.rs](file:///zjs/satway/dev/cangling-data-gf/src/cog_writer.rs)、[pipeline.rs](file:///zjs/satway/dev/cangling-data-gf/src/pipeline.rs)、[main.rs](file:///zjs/satway/dev/cangling-data-gf/src/main.rs)、[worker.rs](file:///zjs/satway/dev/cangling-data-gf/src/worker.rs)）**：
+     - 缺省输出 **`EPSG:4490`（CGCS2000 国家 2000 经纬度）**，同时支持 `CGCS2000_GK3`（CGCS2000 3度带高斯-克吕格按景中心经度自动选带 `EPSG:4534..4554`）、`CGCS2000_GK6`（6度带 `EPSG:4502..4512`）、`EPSG:4326`（WGS84）、`WGS84_UTM`（自动分带）、`EPSG:3857`（Web Mercator）及任意自定义 `EPSG:<code>`；
+     - `EPSG:4490` / `EPSG:4326` 零重采样开销单遍直出 COG；平面投影目标（高斯-克吕格 / UTM / Web Mercator）通过多线程 `gdalwarp -of COG` 自动按真实米级 GSD 重投影写出，并保持 STAC / 数据库 `footprint` 与 `bbox` 严格遵循 `EPSG:4326` 空间红线。
+  2. **`cangling-catalog` 持久化配置与「GF系列」UI 选项（[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在「自动流水线配置 → `GF系列`」新增「目标投影坐标系」下拉框（缺省 `CGCS2000 经纬度 (EPSG:4490)`）与自定义 EPSG 输入框，持久化至 `cc_system_settings`（`auto_watch_config.gf_target_crs`），同步传递给本机 `cangling-data-gf` 与分布式 Worker 节点；入库时自动将实际输出 CRS 写入 `cangling:native_crs`。
+
+
+---
+
+## #105（2026-12-18）
+
+- **议题**：高分影像预处理输出影像的同时同步生成精度与溯源报告（明确记录基准参考影像与高程模型 DEM），并在编目入库与前端资产列表归档展示
+- **核心结论与变更**：
+  1. **高分预处理引擎同步产出双格式精度报告（[accuracy_report.rs](file:///zjs/satway/dev/cangling-data-gf/src/accuracy_report.rs)、[dem.rs](file:///zjs/satway/dev/cangling-data-gf/src/dem.rs)、[pipeline.rs](file:///zjs/satway/dev/cangling-data-gf/src/pipeline.rs)、[cog_writer.rs](file:///zjs/satway/dev/cangling-data-gf/src/cog_writer.rs)）**：
+     - 每次输出 COG 影像时同步在输出目录生成人类可读的中文 `accuracy_report.md` 与机器可读的 `accuracy_report.json`，并挂载至 `stac_item.json` 与 `preprocess_report.json`；
+     - 报告完整记录：① **目标空间参考系（如 `EPSG:4490` CGCS2000）、目标分辨率、栅格尺寸与覆盖面积**；② **高程模型（DEM）使用说明**（是否加载外部 DEM、文件名与路径、原始坐标系、估算分辨率、景内最小/均值/最大高程统计，未提供外部 DEM 时明确说明采用 RPC 常高程面）；③ **基准参考影像与几何精校正精度**（是否使用基准参考影像、文件名与路径、原始坐标系与分辨率、候选/匹配/RANSAC 内点数量、校正前后平面中误差 RMSE（米/像元）、仿射补偿系数与自动精度评定等级，未配置基准底图时明确标注为星载原始 RPC 定位）；④ 融合、辐射校正与压缩配置。
+  2. **编目入库归档与前端展示（[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `finalize_gf_output_dir_to_bundle` 自动将 `accuracy_report.md` 与 `accuracy_report.json` 归档至受管存储 `reports/{date_prefix}/` 并挂载为 `cc_imagery_assets` 的 `accuracy_report` / `accuracy_report_json` 资产，同时将 `cangling:dem_source`、`cangling:reference_imagery`、`cangling:accuracy_grade` 写入 `cc_imagery_items.properties`；
+     - 前端景详情资产列表新增「精度与溯源报告 (Markdown)」与「精度报告数据 (JSON)」中文标签，支持直接下载查看。
+
+
+---
+
+## #106（2026-12-18）
+
+- **议题**：为 `cangling-data-gf run` 增加独立目录批处理能力（自动递归发现压缩包与已解压景目录，逐景处理并输出汇总报告）
+- **核心结论与变更**：
+  1. **批处理目录发现与顺序执行引擎（[batch.rs](file:///zjs/satway/dev/cangling-data-gf/src/batch.rs)、[main.rs](file:///zjs/satway/dev/cangling-data-gf/src/main.rs)）**：
+     - 当 `cangling-data-gf run -i <PATH> -o <OUT>` 传入单个文件或单景已解压目录（直接含 `*.tif` + `*.rpb/.rpc`）时，保持原有单景直出模式 100% 兼容；
+     - 当 `--input` 指向包含多个压缩包（`.tar.gz` / `.tgz` / `.tar` / `.zip`）或已解压景子目录的文件夹时，自动递归发现所有待处理景，按相对子路径分别输出至 `<output-dir>/<相对路径>/`（含每景 COG、快视图与 `accuracy_report.{md,json}`），并在输出根目录生成批处理汇总报告 `batch_report.json` 与 `batch_report.md`；
+     - 新增 `--skip-existing`（`GF_SKIP_EXISTING`）断点续跑跳过已完成景，以及 `--fail-fast`（`GF_FAIL_FAST`）遇错即停开关（默认单景失败记录错误并继续处理后续景）。
+  2. **端到端验证（[e2e_pipeline.rs](file:///zjs/satway/dev/cangling-data-gf/tests/e2e_pipeline.rs)）**：新增 `batch_directory_discovers_archives_and_subdirs_and_supports_skip_existing` 端到端测试验证混合压缩包/嵌套子目录扫描、汇总报告写出与断点跳过逻辑。
+
+
+---
+
+## #107（2026-12-18）
+
+- **议题**：将预处理引擎工程 `cangling-data-gf` 正式更名为 `cangling-data`，为多格式遥感与空间数据扩展、独立源码仓库管理及 GitHub Actions Docker 镜像构建做准备
+- **核心结论与变更**：
+  1. **工程目录、Crate 与二进制全面更名（`/zjs/satway/dev/cangling-data`）**：
+     - 目录由 `cangling-data-gf` 重命名为 `cangling-data`，`Cargo.toml` 包名及可执行文件名变更为 `cangling-data`（库名 `cangling_data`），同步更新 `AGENTS.md`、`README.md`、CLI 帮助信息、STAC `cangling:processor`、精度报告引擎标识、WGSL Shader 标签、测试与示例程序。
+  2. **`cangling-catalog` 适配与向后兼容（[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)）**：
+     - 默认自动探测路径切换为 `cangling-data`（优先 `/zjs/satway/dev/cangling-data/target/release/cangling-data` 与 `/usr/local/bin/cangling-data`），同时支持 `CATALOG_DATA_PREPROC_BIN` 与旧环境变量 `CATALOG_GF_PREPROC_BIN`。
+
+
+---
+
+## #108（2026-12-18）
+
+- **议题**：为 `cangling-data` 增加原生 `cangling-broker` gRPC 进度与结果上报模块，支持 K3s 一次性容器任务模式
+- **核心结论与变更**：
+  1. **原生 gRPC 协议与工作流契约对齐（[broker_reporter.rs](file:///zjs/satway/dev/cangling-data/src/broker_reporter.rs)）**：
+     - 对照 `cangling-broker/proto/queue.proto`（`dispatcher.v1.MessageQueue/AcceptMessages`）、`cangling-broker/python` 与 `cangling-ai/cangling/workflow/workflow.py`，采用 `tonic` + `prost` 零 `protoc` 依赖直接实现 gRPC 客户端（支持 `CL_BROKER_AUTH_TOKEN` Bearer 鉴权、`x-client-version` / `x-client-host` 元数据头、HTTP/2 Keepalive、断线指数退避重试与进程退出前可靠 `flush()`）；
+     - 环境变量自动感知：仅当 `CL_BROKER_ADDR`（兼容 `KAFKA_SERVER_IP_PORT`）与 `CL_BROKER_TOPIC`（兼容 `KAFKA_TOPIC`）同时配置时自动建立连接，未配置时零网络开销静默跳过；
+     - 完整发送与 `ImageBotEngine` 一致的生命周期消息：`node_begin` → `step_begin` / `step_progress` / `node_progress` / `step_end` → `output` → `node_end`；当配置 `NODE_OUTPUT` 时同步将输出产物路径与精度等级写入 `<NODE_OUTPUT>/output.json`。
+  2. **单景与批处理全接入（[main.rs](file:///zjs/satway/dev/cangling-data/src/main.rs)、[README.md](file:///zjs/satway/dev/cangling-data/README.md)）**：`cangling-data run`（含纯环境变量无子命令启动）单景与目录批处理模式均已接入实时进度与成功/失败结果上报。
+
+
+---
+
+## #109（2026-12-21）
+
+- **议题**：`cangling-data` 原生 `S3_*` 对象存储直连支持、`USER root` 容器镜像打包与无硬件 GPU 时自动回退原生多核引擎
+- **核心结论与变更**：
+  1. **原生 S3 输入/输出直连（[s3.rs](file:///zjs/satway/dev/cangling-data/src/s3.rs)、[main.rs](file:///zjs/satway/dev/cangling-data/src/main.rs)、[batch.rs](file:///zjs/satway/dev/cangling-data/src/batch.rs)）**：
+     - 通过 `S3_*` 环境变量（`S3_ENDPOINT`、`S3_ACCESS_KEY`、`S3_SECRET_KEY`、`S3_REGION`、`S3_BUCKET`、`S3_PATH_STYLE`、`S3_SESSION_TOKEN`、`S3_ALLOW_INSECURE`）实现纯安全 Rust AWS SigV4 对象存储客户端；
+     - `--input`（`GF_INPUT`）、`--output-dir`（`GF_OUTPUT_DIR`）、`--dem`（`GF_DEFAULT_DEM`）、`--ref-raster`（`GF_DEFAULT_REF_RASTER`）全面支持 `s3://<bucket>/<key_or_prefix>`（含单文件与批处理目录前缀拉取、本地临时目录高速 COG 构建、大于 16 MiB 自动 S3 Multipart 分片上传、S3 远端 `--skip-existing` 断点跳过），并将最终 `s3://...` 产物 URI 直接上报至 `cangling-broker` 与 `<NODE_OUTPUT>/output.json`。
+  2. **容器 `USER root` 打包与软件 Vulkan 回退优化（[Dockerfile](file:///zjs/satway/dev/cangling-data/Dockerfile)、[Dockerfile.ci](file:///zjs/satway/dev/cangling-data/Dockerfile.ci)、[pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)）**：
+     - 镜像运行时统一改为 `USER root`，消除挂载宿主机卷/K3s PVC 及直通 `/dev/dri` GPU 设备时的权限壁垒；
+     - `--device auto` 模式下若仅探测到软件模拟 Vulkan（`llvmpipe` / `DeviceType::Cpu`），自动切换至性能更高的原生 `rayon` 多核 CPU 核函数。
+
+
+---
+
+## #110（2026-12-22）
+
+- **议题**：修复入库任务队列点击「强制重新导入」后因历史任务 SHA-256 幂等拦截与扫描时序竞争导致不显示新任务的问题
+- **核心结论与变更**：
+  1. **解除已删影像与强制重导的历史任务 SHA-256 误拦截（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - `find_active_or_review_job_by_sha256` 中对 `COMPLETED` 状态增加 `AND target_item_id IS NOT NULL` 约束，避免影像被删除（`target_item_id` 置空）后仍被旧 `COMPLETED` 任务行误判去重跳过；
+     - `api_reimport_ingest_job` 新增 `find_linked_item_ids_for_reimport` 与 `purge_historical_jobs_for_reimport`，彻底清理同源旧影像、旧受管文件及历史终态任务（`COMPLETED` / `FAILED` / `REJECTED` / `NEEDS_REVIEW`）。
+  2. **消除扫描冷却延迟与前端筛选视图联动（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 强制重导改为调用 `run_immediate_watch_sweep_once`（跳过 `AUTO_WATCH_DIR` 的 `mtime` 冷却窗口与 `500ms` 双采样等待），并在接口返回前轮询等待新 `VERIFYING` 任务落库；
+     - 前端重导成功后若当前处于「已完成 / 异常」筛选标签，自动切回「进行中」（`ACTIVE`）第一页并触发高频进度刷新；
+     - 新增通用 Primer 深浅双主题二次确认模态框 `#modal-confirm-dialog`（`showConfirmDialog`），全面替换「强制重新导入」、「永久删除编目影像」、「吊销访问令牌」、「移除数据集样本」及「删除公开数据源」等全部浏览器原生 `window.confirm` 弹窗。
+
+
+---
+
+## #111（2026-12-22）
+
+- **议题**：将预处理精度与溯源报告升级为包含全部样式、快视图与结构化数据的自包含单页 HTML（`accuracy_report.html`）
+- **核心结论与变更**：
+  1. **零外部依赖自包含单页 HTML 报告（[accuracy_report.rs](file:///zjs/satway/dev/cangling-data/src/accuracy_report.rs)、[pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)）**：
+     - 新增 `render_accuracy_report_html` 与 `write_accuracy_report_html`，直接输出单个 `accuracy_report.html` 文件（内联 Primer 深/浅色双主题 CSS、`@media print` A4/PDF 打印排版、Base64 `data:image/webp` 正射透明快视图、校正前后 RMSE 对比条形图、6 参数 RPC 仿射补偿系数表、DEM 高程剖面标尺，以及 `<script id="accuracy-report-data" type="application/json">` 完整原始数据载荷与一键复制/下载 JSON 按钮）。
+  2. **编目中心单文件归档与浏览器内联沙箱预览（[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 当输出包含 `accuracy_report.html` 时，`cangling-catalog` 仅归档该自包含单页 HTML 报告资产（`accuracy_report_html`），避免资产列表出现多份散装报告文件；
+     - `/api/v1/items/{id}/assets/accuracy_report_html` 以 `Content-Disposition: inline` 配合 `Content-Security-Policy: sandbox ...` 安全沙箱头直接返回，点击资产即可在浏览器新标签页交互查阅、切换深浅色、导出 JSON 或打印 PDF。
+
+
+---
+
+## #112（2026-12-22）
+
+- **议题**：消除按需在线检索产生大量 `EARTH_SEARCH:sentinel-2-l2a`（`VENDOR_HARVEST`）刷屏任务记录的问题
+- **核心结论与变更**：
+  1. **交互式在线检索静默元数据同步（[stac_sync.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/stac_sync.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 新增 `sync_external_stac_search_quiet`，用户前端按需在线检索外部公开 STAC 目录时仅静默缓存元数据（`REMOTE_CATALOG`），不再向 `cc_ingest_jobs` 写入 `VENDOR_HARVEST` 任务单（仅显式调用管理员 `/api/v1/ingest/sync-stac` 或 CLI `sync-stac` 批量采集时才登记任务）。
+  2. **任务行操作收敛（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 移除与整行点击重复的准星「定位查看」按钮；「强制重新导入」按钮仅对本地文件入库任务开放，对 `VENDOR_HARVEST` / `REMOTE_PULL` 自动隐藏。
+
+
+---
+
+## #113（2026-12-22）
+
+- **议题**：将「强制重新导入」升级为**原地无损复用既有编目记录**（保持影像 `id`、模型数据集成员关联及外部引用不变）
+- **核心结论与变更**：
+  1. **三级身份匹配与原地原子替换 + 旧文件事务后 GC（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)）**：
+     - 新增 `upsert_item_and_assets_with_gc` 与 `upsert_item_assets_and_gc_storage`：按 `canonical_hash` → `stac_id`（兼容精配准后景中心微移跨桶）→ `raw_archive` `checksum_sha256`（兼容普通单文件 GeoTIFF）三级匹配既有 `(id, acquisition_time)`；
+     - 重导启动时**不再删除 `cc_imagery_items`**（重处理期间原影像与数据集始终在线可用，若预处理异常也不破坏旧数据）；待新产物就绪后在同一事务内原地更新几何/属性与 `cc_imagery_assets`（并自动移除旧版散装 `.md`/`.json` 报告行），事务提交后自动回收被取代的旧 S3/POSIX 物理文件。
+  2. **瓦片缓存指纹轮换（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)）**：
+     - 单景动态 XYZ 瓦片缓存前缀升级为 `{item.id}_{asset_sha8}`，数据集镶嵌缓存指纹始终混入成员资产 `href` 摘要，确保影像 `id` 不变的前提下重导完成后立即渲染最新精校正切片，绝不命中旧瓦片缓存。
+
+
+---
+
+## #114（2026-12-22）
+
+- **议题**：补齐大型高分景在多级金字塔落盘、ZSTD COG 压缩与 S3 对象存储归档阶段的细粒度实时进度提示
+- **核心结论与变更**：
+  1. **多级金字塔落盘与 COG 压缩字节实时心跳（[cog_writer.rs](file:///zjs/satway/dev/cangling-data/src/cog_writer.rs)、[pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)）**：
+     - `attach_gpu_overviews_u16_with_progress` / `attach_gpu_overviews_rgba8_with_progress` 按 `1/2..1/64` 层级逐层汇报金字塔写入进度；
+     - `transcode_staging_to_cog_with_progress` 在 GDAL `create_copy` 压缩期间通过作用域监听线程每秒采样 `.tif` / `.tif.tmp` 实时落盘字节数（如 `已写出 620 MB · 14s`），彻底消除 16 GB+ 大景在 86%~96% 阶段长时间静止无提示的现象。
+  2. **编目中心全链路子阶段透传与 S3 分片归档进度（[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)）**：
+     - `translate_gf_stage_cn` 不再丢弃子阶段详情文本；子进程进度平滑映射至 `2%~91%`，并在 S3/受管存储归档阶段按 `16-bit 分析 COG`（92%）、`8-bit 真彩色 COG`（96%）、`快视图与单页 HTML 精度报告`（98%）分步刷新数据库进度。
+
+
+---
+
+## #115（2026-12-22）
+
+- **议题**：建立外部基础空间数据库卷 `cangling-base-data`（`CANGLING_BASE_DATA_DIR` + 容器 Volume 挂载），并在 `cangling-data` 中落地多级 DEM 自动优选、EGM2008 正高→WGS84 椭球高自动归算与大底图按窗口低内存读取
+- **核心结论与变更**：
+  1. **构建本机 `/zjs/satway/cangling-base-data` 标准数据卷**：
+     - 复制全国 1,131 幅 1 角秒（~30m）Copernicus DEM GLO-30 COG 与全球 ETOPO 2022 60s 兜底高程至 `dem/`，使用 `gdalbuildvrt -resolution highest -vrtnodata -32768` 构建 `relativeToVRT="1"` 跨挂载点可移植虚拟镶嵌 `china_cop30.vrt` 与 `global_etopo2022.vrt`；
+     - 在 `geoid/` 内预置 NGA/PROJ 官方 `us_nga_egm08_25.tif`（EGM2008 2.5' 大地水准面差距格网）与 `egm96_15.gtx`；预留 `dem/custom/` 与 `ref/` 基准正射底图自动发现目录。
+  2. **外部环境变量驱动与容器镜像 Volume 解耦（[base_data.rs](file:///zjs/satway/dev/cangling-data/src/base_data.rs)、[Dockerfile](file:///zjs/satway/dev/cangling-data/Dockerfile)、[Dockerfile.ci](file:///zjs/satway/dev/cangling-data/Dockerfile.ci)）**：
+     - 新增 `CANGLING_BASE_DATA_DIR`（兼容别名 `GF_BASE_DATA_DIR` 与 CLI `--base-data-dir`，容器镜像默认 `ENV CANGLING_BASE_DATA_DIR=/cangling-base-data` 并声明 `VOLUME ["/data", "/app/work", "/cangling-base-data"]`），大体积基础数据不再打入镜像层，通过宿主机/K3s 只读 Volume 挂载即插即用；
+     - 未显式传入 `--dem` / `--ref-raster` 时，自动按待处理景 WGS84 `bbox` 优选 `dem/custom/` → `dem/china_cop30.vrt` → `dem/global_etopo2022.vrt` 多级高程链，并在 `ref/` 中自动匹配空间重叠度与分辨率最优的基准底图。
+  3. **EGM2008 正高 → WGS84/CGCS2000 椭球高基准归算与大底图窗口化读取（[dem.rs](file:///zjs/satway/dev/cangling-data/src/dem.rs)、[coregister.rs](file:///zjs/satway/dev/cangling-data/src/coregister.rs)、[accuracy_report.rs](file:///zjs/satway/dev/cangling-data/src/accuracy_report.rs)）**：
+     - 自动采样景内 EGM2008/EGM96 大地水准面差距 $N$ 将正高 $H$ 归算为星载 RPC 物理定义的椭球高 $h = H + N$（同时支持沿海/境内外多级 DEM 无值区平滑互补，避免近海无值区被山地均高污染），并在单页 HTML 精度报告与编目 STAC 属性（`cangling:dem_vertical_datum`、`cangling:geoid_undulation_m`）中完整溯源；
+     - 将投影坐标系基准底图与投影 DEM 由整幅读内存升级为**按重叠像素窗口 + 金字塔上限裁剪读取**，支持直接挂载全省/全国 TB 级高斯克吕格/UTM 投影 DOM VRT 而不发生内存暴涨。
+
+
+---
+
+## #116（2026-12-22）
+
+- **议题**：消除 76%~80% 多级金字塔下采样/1/2 大层级落盘阶段以及 91%~98% 多 GB COG 上传 S3 阶段的进度静默窗口
+- **核心结论与变更**：
+  1. **多级金字塔逐级下采样与逐波段字节加权落盘进度（[cpu_kernel.rs](file:///zjs/satway/dev/cangling-data/src/cpu_kernel.rs)、[gpu.rs](file:///zjs/satway/dev/cangling-data/src/gpu.rs)、[cog_writer.rs](file:///zjs/satway/dev/cangling-data/src/cog_writer.rs)、[pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)）**：
+     - 在 16-bit 与 8-bit 金字塔下采样循环中按 `1/4, 1/8, 1/16...` 逐层汇报尺寸与完成度；
+     - 在向暂存 GeoTIFF 注入金字塔前新增「预分配 N 级金字塔目录」提示，并对大尺寸层级（如 4.3 GB 的 16-bit `1/2` 与 2.1 GB 的 8-bit `1/2`、`1/4` 层级）细化至**逐波段/通道 + 实时已写 MB / 总 MB** 汇报，同时拆分 16-bit 与 8-bit 暂存盘刷盘提示。
+  2. **S3 大文件单遍流式哈希与分片实时 MB 进度（[s3.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/s3.rs)、[posix.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/posix.rs)、[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)）**：
+     - `put_file_streaming_with_progress` 将原先「先全文件读一遍算 SHA-256、再全文件读第二遍分片上传」合并为**单遍分片读取同步计算全文件 SHA-256**（单景 GF-7 省去约 11.6 GB 磁盘重复读取），并按每 128 MiB 实时刷新 S3 归档进度（如 `2144 / 6758 MB · 32%`）。
+
+
+---
+
+## #117（2026-12-22）
+
+- **议题**：优化单页 HTML 精度报告的 DEM 高程剖面展示，区分「本景覆盖窗口真实海拔（正高 $H$）」与「星载 RPC 归算椭球高（$h = H + N$）」
+- **核心结论与变更**：
+  1. **双基准高程统计保留（[dem.rs](file:///zjs/satway/dev/cangling-data/src/dem.rs)、[accuracy_report.rs](file:///zjs/satway/dev/cangling-data/src/accuracy_report.rs)）**：
+     - `DemGrid` 在叠加大地水准面差距 $N$ 前保留景窗口内的原始海拔正高统计 `orthometric_stats_m`（`[min_H, max_H, mean_H]`），并同步写入 `DemProvenance`（`orthometric_min_m` / `orthometric_max_m` / `orthometric_mean_m`）；
+     - HTML 报告 KPI 卡片与第 3 节高程剖面标尺明确标注 **「本景覆盖区海拔高程（正高 H）」** 与 **「仅统计当前景覆盖窗口」**，优先展示符合人眼直觉的海拔高度（如鲁北平原 `+1.5 ~ +33.5 m，平均海拔 13.3 m`），并在明细表中并列展示 **「RPC 归算椭球高范围（$h = H + N$）」**（`-5.7 ~ +26.2 m，N = -7.25 m`），彻底消除将局部窗口误认为全国 DEM 或将负椭球高误认为负海拔的歧义。
+
+
+---
+
+## #118（2026-12-22）
+
+- **议题**：基于 `cis-map` (`TileTools` `.s` 离线瓦片库规范) 从 `192.168.3.235:/mnt/cangling/sfile/google/2024` 导出 `google-base` 基准正射影像与相对路径 `.vrt`
+- **核心结论与变更**：
+  1. **对齐 `cis-map` `TileTools` `.s` 分片存储规范与导出脚本（[export_google_base.py](file:///zjs/satway/dev/cangling-data/scripts/export_google_base.py)）**：
+     - 完整适配 `vz = max(z, 9)` 目录分级（`chr('A' + vz)`）、`{dir}_{x // 256}_{y // 256}.s` SQLite 分片文件、`{chr('A' + z)}_{x // 64}_{y // 64}` 表名与 `ID = (x % 64) + 64 * (y % 64)` 瓦片主键寻址；
+     - 支持**本机/NFS 直读**与**免依赖远程 SSH 二进制流式拉取**（远端存储节点仅需 Python3 标准库 `sqlite3`，按 SQLite 表批量扫描流式回传），内置 `z -> z-1 -> ... -> min-fallback-zoom` 多级父瓦片自动补洞、大区域按经纬度格网（或直接复用 `china-cop30` 1,131 幅中国陆域格网 `--preset china-land`）分幅导出标准 COG（含无值边界自动切无损压缩）、`--skip-existing` 断点续导以及 `--from-scene` 按高分原始景自动外扩导出；
+     - 输出统一生成 `relativeToVRT="1"` 的 `<output-dir>/google_base.vrt` 及 `google-base/tiles/*.tif`，已实测通过 SSH 导出山东 GF-7 覆盖区 `z=16`（`~1.95 m` 分辨率，命中 `7128/7128`）基准底图至 `/zjs/satway/cangling-base-data/ref/google_base.vrt`。
+
+
+---
+
+## #119（2026-12-22）
+
+- **议题**：在远端 `192.168.3.235` 上基于 `harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37` 容器本地生成全国 `z=16` 自适应原级 `google-base` 基准影像并增量同步回本机
+- **核心结论与变更**：
+  1. **远端 `gdal-base` 容器化高速本地生成（[export_google_base.py](file:///zjs/satway/dev/cangling-data/scripts/export_google_base.py)、[run_remote_google_base_docker.sh](file:///zjs/satway/dev/cangling-data/scripts/run_remote_google_base_docker.sh)）**：
+     - 在 `192.168.3.235`（16 核 / 61 GiB 内存，`/mnt/cangling/sfile` 剩余 1.15 TiB）启动常驻容器 `cangling-google-base-exporter`（镜像 `harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37`），只读挂载 `/mnt/cangling/sfile/google/2024:/sfile:ro` 并使用 16 GiB `/dev/shm` 内存盘作为 `VRTRawRasterBand -> COG` 拼接暂存区，6 线程并发按中国陆域 1,131 幅格网清单（中东部核心区优先向外围扩散）执行 `z=16` 自适应原级导出（重点区 `0.5°×0.5°` 象限输出 `1.95 m`，其余区域按真实最高原级 `3.9 m / 7.8 m / 15.6 m` 输出，不虚增放大）；
+     - 本机后台同步守护进程每 20 秒通过 `rsync` 增量拉取远端已完结的分幅 COG、`export_progress.json` 与 `relativeToVRT="1"` 的 `google_base.vrt` 至 `/zjs/satway/cangling-base-data/ref/`（双端均内置最小剩余磁盘空间阈值保护）。
+
+
+---
+
+## #120（2026-12-22）
+
+- **议题**：调整顶部主导航顺序（「数据入库」置首、「影像检索」置次）并在数据集左侧检索栏「我的」按钮后新增 `+` 新建数据集入口
+- **核心结论与变更**：
+  1. **顶部主导航与首屏默认面板调整（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 顶部 `<nav class="top-nav">` 与左侧 `<aside class="sidebar">` 顺序调整为 **1. 数据入库 (`ingest`) -> 2. 影像检索 (`search`) -> 3. 数据集 (`datasets`) -> 4. 卫星与接口 (`dict`)**；
+     - 首屏默认激活「数据入库」（`#app-shell.mode-ingest` + `#ingest-top-band` 默认展开 + 启动时自动拉取入库统计、任务队列与轮询心跳），后台静默预热首屏检索缓存且不污染入库视图三维地球矢量层。
+  2. **数据集左侧边栏「我的」按钮后新增 `+` 直接新建数据集入口（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在 `#tab-datasets > .ds-index-bar` 的 `#ds-admin-scope-tabs`（「全部 | 我的」）右侧紧邻位置新增 `#btn-ds-create-new`（`+`）图标按钮；
+     - 点击后打开独立「新建数据集」弹窗（隐藏「加入已有数据集」分段切换，不消费检索页临时勾选的 `selectedIds`，默认以可继续编辑的草稿状态创建 0 景初始数据集并自动定位打开详情面板），同时修复 `.day-range-btn[data-stats-days]` 选择器隔离，避免与数据集「全部 / 我的」切换互相干扰。
+
+
+---
+
+## #121（2026-12-22）
+
+- **议题**：点击数据集列表项时，若关联有行政区划则自动定位至行政区划范围并在三维地球绘制区划边界轮廓
+- **核心结论与变更**：
+  1. **关联行政区划优先定位与视口裁剪时序修复（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 新增 `computeGeojsonBbox(geom)` 计算数据集 `aoiGeojson` 的精确经纬度包络框 `regionBbox`（并为仅存有 `regionCode` / `regionName` 的历史记录补充 `/api/v1/admin/regions` 边界几何兜底解析）；
+     - 在 `activateDatasetMosaic` 中，当数据集关联有行政区划（含 0 景空数据集如 `商河县` 以及含样本数据集如 `资阳` / `河南省`）时，优先调用 `flyEarthToBbox(regionBbox, { padFactor: 1.75 })` 定位至该行政区划，并将相机跳转前置到 `syncEarthVectorScene()` 之前执行，消除切换不同地域数据集时因旧视口 `clipBox` 裁剪导致新行政区划轮廓不显示的问题；
+     - 同步增强三维地球 `dataset-region-boundary` 高对比轮廓样式（暗色主题 `#38bdf8` / 亮色主题 `#0969da`）以及右侧详情面板「空间四至 / 定位按钮」对 0 景区划数据集的支持。
+
+
+---
+
+## #122（2026-12-22）
+
+- **议题**：精简「编辑数据集」弹窗，移除基本信息标签页底部的「关联影像」管理区块
+- **核心结论与变更**：
+  1. **职责收敛与弹窗精简（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 从 `#modal-edit-dataset`（基本信息标签页）移除 `.edit-scenes-block`（「关联影像 / 去检索页挑图 / 查找影像」区块）及其前端查找与列表状态逻辑，并将弹窗高度收敛至 `510px` 紧凑布局；
+     - 「编辑数据集」专注于元数据参数（版本状态、共享权限、名称、用途、切片规格、关联行政区划、备注）、协作者与 AccessToken 管理；样本影像的添加与移除统一通过「影像检索 -> 加入数据集」与数据集右侧详情面板「样本影像」标签页完成。
+
+
+---
+
+## #123（2026-12-22）
+
+- **议题**：重构「数据集」标签页布局——顶栏仅展示「打开数据集」与「创建数据集」按钮，数据集检索与列表收敛至选择对话框，选中数据集后将数据集卡片作为左侧边栏呈现
+- **核心结论与变更**：
+  1. **顶栏双动作入口 + 选择对话框 + 左侧卡片侧边栏（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 切换至「数据集」标签页时，上方工具栏左侧仅显示 **`打开数据集`** 与 **`创建数据集`** 两个操作按钮；未选中数据集前默认隐藏左侧边栏，释放全幅三维地球视口；
+     - 原数据集检索框、「全部 / 我的」范围切换、分页数据集列表整体移入独立的 **「打开数据集」选择对话框 (`#modal-dataset-picker`)**；
+     - 当用户在对话框中选中任意数据集（或新建数据集完成）时，自动关闭选择对话框，并将 **数据集卡片 (`#dataset-inspector-card`，含基本信息 / 影像 / 历史记录三标签与快捷操作)** 作为完整的**左侧边栏**展开呈现，不再遮挡三维地球右侧视野（且点击单景影像时右侧单景检查器可与左侧数据集边栏并排共存）。
+
+
+---
+
+## #124（2026-12-22）
+
+- **议题**：将数据集详情卡片改为地图左侧浮动面板，消除打开/切换/关闭数据集时三维地球画布重排导致的闪烁
+- **核心结论与变更**：
+  1. **全幅地球视口恒定 + 左上角浮动数据集卡片（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在「数据集」标签页下全程保持全幅三维地球视口（隐藏网格侧边栏列），不再随数据集打开或关闭改变 `#earth-frame` 的宽度与触发 `resize`；
+     - 将 `#dataset-inspector-card`（`.dataset-float-card`）作为绝对定位浮层固定悬浮于地图左上角（`left: 12px; top: 12px;`，底部预留空间避让左下角经纬度快速定位框），既保持左侧卡片交互与右侧单景详情浮层互不遮挡，又彻底消除打开/切换/关闭数据集时的 WebGL 画布闪烁。
+
+
+---
+
+## #125（2026-12-22）
+
+- **议题**：将地图左侧浮动数据集卡片底边延伸对齐至左下角经纬度定位组件正上方
+- **核心结论与变更**：
+  1. **纵向自适应贴合布局（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `#dataset-inspector-card.dataset-float-card` 由固定 `440px` 高度调整为 `top: 12px; bottom: 58px; height: auto;`（左下角 `.map-goto-box` 位于 `bottom: 12px`、高 `36px`，中间保留 `10px` 间距），并补充 `.map-goto-box:focus-within { z-index: 15 }` 确保经纬度历史候选浮层不被遮挡，同时将卡片内影像与历史记录单页条数提升至 `10` 条以充分利用纵向空间。
+
+
+---
+
+## #126（2026-12-22）
+
+- **议题**：在数据集卡片「影像」子标签页中新增 `+` 添加影像入口，支持按关联行政区划检索本地高清影像、三维地球实时预览及单景/批量加入数据集
+- **核心结论与变更**：
+  1. **区划驱动的本地影像内联检索、预览与一键入集（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在数据集卡片「影像」子标签顶部工具栏右侧新增 **`+`**（`#btn-ds-scenes-add-toggle`）按钮；点击展开内联检索面板 `#ds-scenes-add-panel`（图标旋转为 `×` 可随时收起）；
+     - 自动基于当前数据集关联的行政区划几何 `aoiGeojson` 调用 `POST /api/v1/items/search`（`availability_status = "LOCAL_ARCHIVE"`，`intersects = aoiGeojson`），按区划椭球重叠面积 `overlap_area_km2` 降序列出覆盖该行政区划的本地已入库高清影像（同时在三维地球上以琥珀色线框标出待选影像覆盖边界，支持景号/卫星即时筛选）；
+     - **实时预览**：点击候选行缩略图、标题或「预览」按钮（或直接在三维地球上点击候选线框），立即在三维地球行政区划轮廓内叠加该景高清原图贴地渲染、青色高亮边界并在右侧打开单景详情与精度报告面板；再次点击可取消预览并回到区划全景；
+     - **单景与批量加入**：支持单行 **`+ 添加`** 一键入集以及多选复选框 **`添加所选 (N)`** 批量入集（若数据集已锁定则自动弹出确认转为草稿并添加），添加后实时刷新数据集影像计数、区划覆盖度/重叠度与地球镶嵌画面。
+
+
+---
+
+## #127（2026-12-22）
+
+- **议题**：优化数据集卡片「影像」子标签页列表呈现——以影像获取日期作为标题、支持按获取日期排序、移除单行添加按钮并将「预览中」改为非按钮状态指示器
+- **核心结论与变更**：
+  1. **日期标题化与排序支持（[catalog-core/src/lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-core/src/lib.rs)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `DatasetMosaicSceneEntry` 补充返回 `acquisition_time` 与 `satellite_id`；候选检索列表与已关联影像列表统一将**影像获取日期/时间**（`YYYY-MM-DD HH:mm` / `YYYY-MM-DD`）作为主标题，副标题展示 `卫星 · 分辨率 · 区划覆盖面积 / 文件大小`（原始景号保留于悬停提示与搜索匹配中）；
+     - 新增日期排序切换按钮（候选列表支持 `日期 ↓` / `日期 ↑` / `面积 ↓` 一键切换，默认按获取日期最新优先；已关联列表支持 `日期 ↓` / `日期 ↑` 切换）。
+  2. **极简化行内操作与非按钮「预览中」状态指示（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 移除候选行右侧冗余的单行 `+ 添加` 与 `预览` 按钮；勾选左侧复选框后统一通过顶部 `添加所选 (N)` 批量入集；
+     - 点击整行即可在三维地球切换该景预览，当前正在预览的条目右侧仅以轻量化圆点状态指示 `● 预览中`（`pointer-events: none` 纯指示器）标识。
+
+
+---
+
+## #128（2026-12-23）
+
+- **议题**：修复高分影像矢量边框与正射有效图像边缘错位问题，并实现三维地球近景预览动态加载 COG 原图全分辨率窗口
+- **核心结论与变更**：
+  1. **从正射有效像素掩膜直接提取 1:1 矢量边框（[cangling-data/src/rpc.rs](file:///zjs/satway/dev/cangling-data/src/rpc.rs)、[cangling-data/src/pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)）**：
+     - 新增 `extract_valid_footprint_from_mask`（含 3×3 噪点剔除、Y 单调有效扫描行包络追踪与保拓扑 RDP 简化），在正射与金字塔构建完成后直接从输出栅格真实非零有效像素掩膜提取 `footprint`、`bbox` 与椭球面积 `area_km2`；
+     - 彻底消除 GF-7 等双相机（`PAN` 全色视场 vs `MSS` 多光谱视场存在 ~190 m 沿轨偏移）及原始 L1A 黑边导致的矢量外框与有效像素边缘错位，并同步修正现存本地高分影像库内 `footprint` 与 `bbox`。
+  2. **三维地球预览双层渐进式高清 COG 原图流式加载（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `GET /api/v1/items/{id}/earth-overlay.png` 新增 `bbox=west,south,east,north` 局部空间窗口裁切渲染支持（按 `item.gsd` 原生分辨率上限自适应像素尺寸，最高 `2048px`，超出 `3.8 MiB` 自动无损透明切换 RGBA WebP 适配地球引擎单图层 `4 MiB` 上限）；
+     - 前端采用 **「整景 1536px 基底常驻 + 近景（视角 < 35 km）按当前相机视野动态叠加 1792px 局部 COG 高分窗口」** 双层架构，并在 `catalog-bridge.js` 中保持上一帧高分块直至新窗口加载上传完成再原子切换，实现近景直接读取 COG Level-0（如 GF-7 `0.65 m`）原生清晰度且拖动缩放零闪烁。
+
+
+---
+
+## #129（2026-12-23）
+
+- **议题**：三维地球预览升级为标准 `EPSG:3857` XYZ 透明四叉树叠加瓦片层并全链路贯通 `cangling-tile` 持久化缓存
+- **核心结论与变更**：
+  1. **三维地球引擎新增原生透明 `EPSG:3857` XYZ 叠加四叉树瓦片层（[overlay_tile.rs](file:///zjs/satway/dev/cangling-desktop/src/overlay_tile.rs)、[overlay_tile.wgsl](file:///zjs/satway/dev/cangling-desktop/src/overlay_tile.wgsl)、[tile.rs](file:///zjs/satway/dev/cangling-desktop/src/tile.rs)、[keeper_renderer.rs](file:///zjs/satway/dev/cangling-desktop/src/keeper_renderer.rs)）**：
+     - 直接复用基础地球 DEM 高程地形网格 `SurfaceMesh` 并在片段着色器中按 Web Mercator `EPSG:3857` 精确仿射映射 UV，实现与地球地形 100% 贴合、零深度冲突（Z-fighting）及无双线性半透明重复混合；
+     - 支持 `bounds: [west, south, east, north]` 局部包围盒四叉树裁剪与自适应局部根节点层级（例如 `~30 km` 单景自动从 `z=9/10` 最多 4 张根瓦片起步，绝不请求范围外的全球瓦片），并在遇到全透明 `alpha == 0` 瓦片时自动标记 `NoData` 剪枝整棵子四叉树；
+     - 支持波段/拉伸切换时的 `retiring` 旧图层保持过渡，新瓦片首帧就绪前无缝兜底零闪烁，重新编译 `wasm32-unknown-unknown` 嵌入 `crates/catalog-server/web/earth/pkg/`。
+  2. **前后端全链路切换至标准 `256×256` `EPSG:3857` XYZ 切片与 `cangling-tile` 二级缓存（[crates/catalog-tile/src/lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/lib.rs)、[data-worker.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/data-worker.js)、[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 移除原先相机移动时反复裁切 `1792px` `EPSG:4326` 动态窗口的 `earth-overlay.png?bbox=...` 调度，单景本地 COG 与多景数据集动态镶嵌统一走 `/tiles/raster/{item_id}/{z}/{x}/{y}.webp` 与 `/tiles/dataset/{code}/{z}/{x}/{y}.webp`（按影像物理分辨率 `gsd` 自适应限制 `maxLevel`，避免无意义过放大碎片请求）；
+     - 完整命中后端 `cangling-tile` Read-Through / Write-Back 持久化缓存（单景缓存键绑定资产 `sha256` 前缀、数据集缓存键绑定命中景列表哈希 `rev8`，重导入或增删数据集影像自动失效更新），并在 `catalog-tile` 中对无交集空瓦片做 `OnceLock` 内存零开销短路返回，在 `data-worker.js` 中增加会话级 L1 LRU 内存缓存与同源凭据透传。
+
+
+---
+
+## #130（2026-12-23）
+
+- **议题**：消除高分正射影像矢量边框与图像边缘之间的 ~15m 间隙及顶/底拐角水平削角（恢复 1:1 真实近直角拐点）
+- **核心结论与变更**：
+  1. **根因分析**：
+     - 原先基于 `1/32` 概览层（`~21 m/px`）的逐行 Y 单调扫描线算法（`first_x[y] .. last_x[y]`）在顶行 `y_top` 与底行 `y_bot` 会将斜向条带拐角同一概览行内的左右端点直接连成一条水平线段（产生 `60～300 m` 的水平削角切口），且 `alpha > 0` 阈值把平均值下采样后仅含微量边缘像素的整块 `21 m` 概览格网全部算入外框，导致底边外扩 `~16.6 m`、右边因底角西偏而向内偏移 `~11 m`。
+  2. **像素格网有向轮廓追踪 + Level-0 原生分辨率拐点吸附（[cangling-data/src/rpc.rs](file:///zjs/satway/dev/cangling-data/src/rpc.rs)、[cangling-data/src/pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)）**：
+     - 改用 X/Y 完全对称的 `50%` 覆盖度（`alpha >= 128`）二维像素格网有向边界闭环追踪（彻底消除行扫描水平削角），并以距质心最远的真实条带角点及对角点作为闭环 RDP 锚点，使倾斜轨道矩形天然保留 4 个尖锐近直角顶点；
+     - 新增 `snap_footprint_corners_to_level0`：对每个宏观角点直接读取 Level-0（`1:1` 全分辨率，如 GF-7 `0.65 m`）局部小窗口，沿角平分线外法向精确吸附至最外侧有效像素角点（实测与 Level-0 原图 `0.65 m` 像素外角点误差 `0.0 px`），并同步更新现存库内全部高分影像 `footprint` / `bbox` 及关联数据集覆盖率指标。
+
+
+---
+
+## #131（2026-12-23）
+
+- **议题**：消除高分双相机（GF-7 `PAN` + `MSS`）左上角输出画布水平裁切（Cutting Corner）与边缘未融合低分条带
+- **核心结论与变更**：
+  1. **根因分析**：
+     - GF-7 后视全色相机（`PAN`）与多光谱相机（`MSS`）沿轨视场存在约 `190 m` 偏移（北侧 `MSS` 比 `PAN` 多伸出约 `45～190 m`）；
+     - 原先 `OrthoGridSpec` 仅按 `PAN` 相机中心高程包络框设定输出画布顶边 `origin_lat = 37.574620`（无外扩余量），而正射核在 `PAN` 无覆盖区回退输出了 `2.6 m` 未融合 `MSS` 像素，导致北侧伸出的 `MSS` 三角区在 `row = 0` 被输出 GeoTIFF 顶边水平“一刀平切”（产生约 `216 m` 宽的水平平顶切角与局部 `2.6 m` 模糊边缘）。
+  2. **严格 `PAN ∩ MSS` 有效融合域 + `DEM` 高差包络安全余量外扩（[preproc.wgsl](file:///zjs/satway/dev/cangling-data/src/shaders/preproc.wgsl)、[cpu_kernel.rs](file:///zjs/satway/dev/cangling-data/src/cpu_kernel.rs)、[pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)）**：
+     - 在 GPU（`preproc.wgsl`）与 CPU（`cpu_kernel.rs`）正射融合核中，当开启全色融合（`pan_mode != None`）时严格要求 `PAN` 与 `MSS` 同时有效（`PAN ∩ MSS`），确保全色融合产品 `100%` 像素均为真实 `0.65 m` 融合清晰度，彻底消除边缘 `2.6 m` 模糊楔形条带；
+     - 在 `pipeline.rs` 中综合场景 DEM 最低/最高椭球高程包络计算 `OrthoGridSpec` 范围，并向四周外扩 `max(32 * GSD, 25 m)` 安全透明缓冲余量，确保任何地形起伏或双相机条带的 4 个真实 `~90°` 直角拐点绝不触碰输出栅格画布边界（`row = 0` / `col = 0`），图像本身与矢量外框四角均呈现完整直角。
+
+
+---
+
+## #132（2026-12-23）
+
+- **议题**：在详情卡片「数据文件」列表项中直接展示 GeoTIFF / COG 的波段数、位深数据类型与逐波段通道顺序信息
+- **核心结论与变更**：
+  1. **GDAL 逐波段元数据自动探查与历史资产自愈回填（[crates/catalog-ingest/src/lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)、[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[stac_sync.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/stac_sync.rs)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 新增 `probe_gdal_dataset_bands` / `probe_raster_file_meta_and_bands`，在本地/高分/远端拉取入库时直接从 GDAL `RasterBand` 读取真实位深类型（`UInt16` / `UInt8` / `Float32` 等）、颜色解释、波段描述与无效值，对齐 STAC `eo:bands` / `raster:bands` 规范写入 `cc_imagery_assets.extra_metadata["bands"]`（外部 STAC 同步亦保留 `eo:bands` / `raster:bands`）；
+     - 在 `GET /api/v1/items/{id}` 中对尚未记录 `bands` 明细的历史受管 `.tif` 资产（含 `/vsis3/` 与本地目录）自动按需读取 4 KB TIFF IFD 头部补全并异步写回数据库，无需重导即可生效。
+  2. **「数据文件」列表项波段标签条展示（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 在右侧影像详情卡片「数据文件」（`#insp-assets-list`）的每个 `.tif` 文件项内直接展示像素尺寸、坐标系、压缩编码以及波段规格徽标（如 `4 波段 · UInt16` / `5 波段 · UInt16`）与带光谱色点的逐波段顺序标签（如高分分析原图 `B1 蓝光` `B2 绿光` `B3 红光` `B4 近红外`、真彩预览原图 `B1 红光` `B2 绿光` `B3 蓝光` `B4 透明`、哨兵 2 拉取原图 `B1 红光(B04) .. B5 云掩膜`）。

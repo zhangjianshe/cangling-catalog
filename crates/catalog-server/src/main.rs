@@ -5,7 +5,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -28,11 +28,15 @@ use catalog_core::{
 };
 use catalog_geo::NormalizedFootprint;
 use catalog_ingest::{
-    IngestSceneMetadata, LocalRasterIngestOptions, ManualReviewApproveRequest, RemotePullRequest,
-    configure_gdal_vsis3, fetch_and_cache_remote_quicklook_webp, normalize_scene_to_item,
-    prepare_local_raster_archive, probe_raster_review_requirement, resolve_review_job_and_ingest,
-    scan_shared_directory_and_ingest, scan_shared_directory_and_ingest_with_kind,
-    start_remote_pull_job, sync_external_stac_search, validate_stac_search_url,
+    GfDispatchMode, GfPreprocSettings, IngestSceneMetadata, LocalRasterIngestOptions,
+    ManualReviewApproveRequest, RemotePullRequest, compute_gf_input_sha256, configure_gdal_vsis3,
+    fetch_and_cache_remote_quicklook_webp, finalize_gf_output_dir_to_bundle,
+    move_completed_watch_entry, normalize_scene_to_item, prepare_local_raster_archive,
+    probe_raster_review_requirement, resolve_review_job_and_ingest,
+    run_local_gf_preproc_with_overrides, scan_shared_directory_and_ingest,
+    scan_shared_directory_and_ingest_with_reimport, should_route_to_gf_preproc,
+    start_remote_pull_job, sync_external_stac_search, sync_external_stac_search_quiet,
+    translate_gf_stage_cn, upsert_item_assets_and_gc_storage, validate_stac_search_url,
 };
 use catalog_mcp::{
     DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
@@ -403,6 +407,8 @@ pub struct AutoWatchLastRun {
     pub scanned_files: usize,
     pub ingested_count: usize,
     pub deduplicated_count: usize,
+    pub moved_processed_count: usize,
+    pub skipped_transferring_count: usize,
     pub needs_review_count: usize,
     pub failed_count: usize,
     pub last_error: Option<String>,
@@ -410,24 +416,256 @@ pub struct AutoWatchLastRun {
 
 #[derive(Clone)]
 pub struct AutoWatchState {
-    pub watch_dir: Option<PathBuf>,
-    pub interval_secs: u64,
+    pub watch_dir: Arc<std::sync::RwLock<Option<PathBuf>>>,
+    pub processed_dir: Arc<std::sync::RwLock<Option<PathBuf>>>,
+    pub move_to_processed: Arc<AtomicBool>,
+    pub interval_secs: Arc<AtomicU64>,
     pub enabled: Arc<AtomicBool>,
     pub running_sweep: Arc<AtomicBool>,
     pub last_run: Arc<RwLock<AutoWatchLastRun>>,
+    pub wake_notify: Arc<tokio::sync::Notify>,
     sweep_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl AutoWatchState {
+    pub fn current_watch_dir(&self) -> Option<PathBuf> {
+        self.watch_dir.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn custom_processed_dir(&self) -> Option<PathBuf> {
+        self.processed_dir.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn effective_processed_dir(&self) -> Option<PathBuf> {
+        self.custom_processed_dir()
+            .or_else(|| self.current_watch_dir().map(|wd| wd.join("processed")))
+    }
+
+    pub fn active_move_target_dir(&self) -> Option<PathBuf> {
+        if self.move_to_processed.load(Ordering::Relaxed) {
+            self.effective_processed_dir()
+        } else {
+            None
+        }
+    }
+
+    pub fn current_interval_secs(&self) -> u64 {
+        self.interval_secs.load(Ordering::Relaxed).max(5)
+    }
 }
 
 impl Default for AutoWatchState {
     fn default() -> Self {
         Self {
-            watch_dir: None,
-            interval_secs: 30,
+            watch_dir: Arc::new(std::sync::RwLock::new(None)),
+            processed_dir: Arc::new(std::sync::RwLock::new(None)),
+            move_to_processed: Arc::new(AtomicBool::new(true)),
+            interval_secs: Arc::new(AtomicU64::new(30)),
             enabled: Arc::new(AtomicBool::new(false)),
             running_sweep: Arc::new(AtomicBool::new(false)),
             last_run: Arc::new(RwLock::new(AutoWatchLastRun::default())),
+            wake_notify: Arc::new(tokio::sync::Notify::new()),
             sweep_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GfWorkerNodeState {
+    worker_id: String,
+    hostname: String,
+    gpu_adapters: Vec<String>,
+    is_local_fallback: bool,
+    active_job_id: Option<Uuid>,
+    active_file_name: Option<String>,
+    progress_pct: Option<u8>,
+    progress_stage: Option<String>,
+    completed_jobs: u64,
+    failed_jobs: u64,
+    last_heartbeat: std::time::Instant,
+    last_seen_at: chrono::DateTime<Utc>,
+}
+
+#[derive(Default)]
+pub struct GfWorkerRegistry {
+    nodes: std::sync::RwLock<HashMap<String, GfWorkerNodeState>>,
+    local_fallback_running: AtomicBool,
+}
+
+const GF_WORKER_IDLE_TTL_SECS: u64 = 12;
+const GF_WORKER_BUSY_TTL_SECS: u64 = 90;
+const GF_WORKER_PRUNE_SECS: u64 = 600;
+
+impl GfWorkerRegistry {
+    pub fn record_heartbeat(
+        &self,
+        worker_id: &str,
+        hostname: &str,
+        gpu_adapters: &[String],
+        claimed_job: Option<(Uuid, String)>,
+        is_local_fallback: bool,
+    ) {
+        let mut map = self.nodes.write().expect("gf_workers lock");
+        let now_inst = std::time::Instant::now();
+        let now_utc = Utc::now();
+        let entry = map
+            .entry(worker_id.to_string())
+            .or_insert_with(|| GfWorkerNodeState {
+                worker_id: worker_id.to_string(),
+                hostname: hostname.to_string(),
+                gpu_adapters: gpu_adapters.to_vec(),
+                is_local_fallback,
+                active_job_id: None,
+                active_file_name: None,
+                progress_pct: None,
+                progress_stage: None,
+                completed_jobs: 0,
+                failed_jobs: 0,
+                last_heartbeat: now_inst,
+                last_seen_at: now_utc,
+            });
+        if !hostname.trim().is_empty() {
+            entry.hostname = hostname.to_string();
+        }
+        if !gpu_adapters.is_empty() {
+            entry.gpu_adapters = gpu_adapters.to_vec();
+        }
+        entry.is_local_fallback = is_local_fallback;
+        entry.last_heartbeat = now_inst;
+        entry.last_seen_at = now_utc;
+        if let Some((jid, fname)) = claimed_job {
+            entry.active_job_id = Some(jid);
+            entry.active_file_name = Some(fname);
+            entry.progress_pct = Some(2);
+            entry.progress_stage = Some("准备解包高分原始景".into());
+        }
+    }
+
+    pub fn record_progress(&self, worker_id: &str, job_id: Uuid, pct: u8, stage: &str) {
+        let mut map = self.nodes.write().expect("gf_workers lock");
+        let now_inst = std::time::Instant::now();
+        let now_utc = Utc::now();
+        if let Some(entry) = map.get_mut(worker_id) {
+            entry.active_job_id = Some(job_id);
+            entry.progress_pct = Some(pct);
+            entry.progress_stage = Some(stage.to_string());
+            entry.last_heartbeat = now_inst;
+            entry.last_seen_at = now_utc;
+        }
+    }
+
+    pub fn record_complete(&self, worker_id: &str, success: bool) {
+        let mut map = self.nodes.write().expect("gf_workers lock");
+        let now_inst = std::time::Instant::now();
+        let now_utc = Utc::now();
+        if let Some(entry) = map.get_mut(worker_id) {
+            entry.active_job_id = None;
+            entry.active_file_name = None;
+            entry.progress_pct = None;
+            entry.progress_stage = None;
+            if success {
+                entry.completed_jobs += 1;
+            } else {
+                entry.failed_jobs += 1;
+            }
+            entry.last_heartbeat = now_inst;
+            entry.last_seen_at = now_utc;
+        }
+    }
+
+    pub fn remove_worker(&self, worker_id: &str) {
+        let mut map = self.nodes.write().expect("gf_workers lock");
+        map.remove(worker_id);
+    }
+
+    pub fn external_online_count(&self) -> usize {
+        let map = self.nodes.read().expect("gf_workers lock");
+        map.values()
+            .filter(|n| !n.is_local_fallback && Self::compute_node_status(n) != "OFFLINE")
+            .count()
+    }
+
+    fn compute_node_status(n: &GfWorkerNodeState) -> &'static str {
+        let elapsed = n.last_heartbeat.elapsed().as_secs();
+        if n.active_job_id.is_some() && elapsed <= GF_WORKER_BUSY_TTL_SECS {
+            "BUSY"
+        } else if n.active_job_id.is_none() && elapsed <= GF_WORKER_IDLE_TTL_SECS {
+            "IDLE"
+        } else {
+            "OFFLINE"
+        }
+    }
+
+    pub fn snapshot_json(&self) -> Value {
+        {
+            let mut map = self.nodes.write().expect("gf_workers lock");
+            map.retain(|_, n| n.last_heartbeat.elapsed().as_secs() <= GF_WORKER_PRUNE_SECS);
+        }
+        let map = self.nodes.read().expect("gf_workers lock");
+        let mut list: Vec<&GfWorkerNodeState> = map.values().collect();
+        list.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+
+        let mut online_count = 0usize;
+        let mut external_online_count = 0usize;
+        let mut busy_count = 0usize;
+        let mut idle_count = 0usize;
+        let mut offline_count = 0usize;
+
+        let nodes_json: Vec<Value> = list
+            .into_iter()
+            .map(|n| {
+                let status = Self::compute_node_status(n);
+                match status {
+                    "BUSY" => {
+                        online_count += 1;
+                        busy_count += 1;
+                        if !n.is_local_fallback {
+                            external_online_count += 1;
+                        }
+                    }
+                    "IDLE" => {
+                        online_count += 1;
+                        idle_count += 1;
+                        if !n.is_local_fallback {
+                            external_online_count += 1;
+                        }
+                    }
+                    _ => {
+                        offline_count += 1;
+                    }
+                }
+                json!({
+                    "worker_id": n.worker_id,
+                    "hostname": n.hostname,
+                    "gpu_adapters": n.gpu_adapters,
+                    "is_local_fallback": n.is_local_fallback,
+                    "status": status,
+                    "active_job_id": n.active_job_id,
+                    "active_file_name": n.active_file_name,
+                    "progress_pct": n.progress_pct,
+                    "progress_stage": n.progress_stage,
+                    "completed_jobs": n.completed_jobs,
+                    "failed_jobs": n.failed_jobs,
+                    "last_seen_at": n.last_seen_at.to_rfc3339(),
+                })
+            })
+            .collect();
+
+        let gf_settings = GfPreprocSettings::from_env();
+        let local_bin_ready = gf_settings.bin_path.is_file();
+
+        json!({
+            "online_count": online_count,
+            "external_online_count": external_online_count,
+            "busy_count": busy_count,
+            "idle_count": idle_count,
+            "offline_count": offline_count,
+            "total_tracked": nodes_json.len(),
+            "auto_local_fallback": true,
+            "local_fallback_running": self.local_fallback_running.load(Ordering::Relaxed),
+            "local_binary_available": local_bin_ready,
+            "nodes": nodes_json,
+        })
     }
 }
 
@@ -438,6 +676,7 @@ pub struct AppState {
     pub admin_regions: AdminRegionService,
     pub online_policy: OnlineSearchPolicy,
     pub auto_watch: AutoWatchState,
+    pub gf_workers: Arc<GfWorkerRegistry>,
     pub tiles: CatalogTileService,
     pub mcp_cfg: McpConfig,
     pub public_base_url: String,
@@ -714,11 +953,61 @@ async fn async_main(cli: Cli) -> Result<()> {
         sources: Arc::new(std::sync::RwLock::new(initial_sources)),
     };
 
-    let resolved_watch_dir: Option<PathBuf> = cli
+    let default_watch_dir: Option<PathBuf> = cli
         .watch_dir
         .clone()
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| scan_allowed_roots.first().map(|r| r.join("incoming_watch")));
+
+    let persisted_watch_cfg = if let Some(ref r) = repo {
+        r.get_system_setting_json("auto_watch_config")
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let resolved_watch_dir: Option<PathBuf> = match persisted_watch_cfg
+        .as_ref()
+        .and_then(|v| v.get("watch_dir"))
+        .and_then(Value::as_str)
+    {
+        Some(saved) if saved.trim().is_empty() => None,
+        Some(saved) => Some(PathBuf::from(saved.trim())),
+        None => default_watch_dir,
+    };
+
+    let resolved_watch_interval: u64 = persisted_watch_cfg
+        .as_ref()
+        .and_then(|v| v.get("interval_secs"))
+        .and_then(Value::as_u64)
+        .map(|v| v.clamp(5, 86_400))
+        .unwrap_or_else(|| cli.watch_interval_secs.clamp(5, 86_400));
+
+    let resolved_move_to_processed: bool = persisted_watch_cfg
+        .as_ref()
+        .and_then(|v| v.get("move_to_processed"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    let resolved_custom_processed_dir: Option<PathBuf> = persisted_watch_cfg
+        .as_ref()
+        .and_then(|v| v.get("processed_dir"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+
+    if let Some(ref cfg_val) = persisted_watch_cfg {
+        catalog_ingest::update_gf_runtime_overrides(
+            cfg_val.get("gf_emit_visual_cog").and_then(Value::as_bool),
+            cfg_val.get("gf_cog_compress").and_then(Value::as_str),
+            cfg_val.get("gf_pan_sharpen").and_then(Value::as_str),
+            cfg_val.get("gf_target_crs").and_then(Value::as_str),
+        );
+    }
+
     if let Some(ref wd) = resolved_watch_dir
         && let Err(err) = std::fs::create_dir_all(wd)
     {
@@ -740,11 +1029,14 @@ async fn async_main(cli: Cli) -> Result<()> {
         false
     };
     let auto_watch = AutoWatchState {
-        watch_dir: resolved_watch_dir,
-        interval_secs: cli.watch_interval_secs.max(5),
+        watch_dir: Arc::new(std::sync::RwLock::new(resolved_watch_dir)),
+        processed_dir: Arc::new(std::sync::RwLock::new(resolved_custom_processed_dir)),
+        move_to_processed: Arc::new(AtomicBool::new(resolved_move_to_processed)),
+        interval_secs: Arc::new(AtomicU64::new(resolved_watch_interval)),
         enabled: Arc::new(AtomicBool::new(initial_auto_watch_enabled)),
         running_sweep: Arc::new(AtomicBool::new(false)),
         last_run: Arc::new(RwLock::new(AutoWatchLastRun::default())),
+        wake_notify: Arc::new(tokio::sync::Notify::new()),
         sweep_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
@@ -754,6 +1046,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         admin_regions,
         online_policy,
         auto_watch,
+        gf_workers: Arc::new(GfWorkerRegistry::default()),
         tiles: CatalogTileService::new(remote_cache),
         mcp_cfg: McpConfig {
             public_base_url: public_base_url.clone(),
@@ -767,17 +1060,22 @@ async fn async_main(cli: Cli) -> Result<()> {
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
 
-    if state.repo.is_some() && state.auto_watch.watch_dir.is_some() {
+    if state.repo.is_some() {
         let bg_state = state.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(2)).await;
             loop {
                 if bg_state.auto_watch.enabled.load(Ordering::Relaxed)
+                    && bg_state.auto_watch.current_watch_dir().is_some()
                     && let Err(err) = run_auto_watch_sweep_once(&bg_state).await
                 {
                     tracing::warn!(error = %err, "后台自动盯盘入库巡检执行失败");
                 }
-                tokio::time::sleep(Duration::from_secs(bg_state.auto_watch.interval_secs)).await;
+                let wait_secs = bg_state.auto_watch.current_interval_secs();
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(wait_secs)) => {}
+                    _ = bg_state.auto_watch.wake_notify.notified() => {}
+                }
             }
         });
     }
@@ -789,6 +1087,16 @@ async fn async_main(cli: Cli) -> Result<()> {
             loop {
                 recover_orphaned_ingest_jobs(&bg_state).await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
+            }
+        });
+
+        // 守护巡检：当队列中存在待处理高分任务且当前无任何在线外部 Worker 时，自动拉起本机进程消费队列
+        let gf_watchdog_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            loop {
+                ensure_gf_fallback_processor(&gf_watchdog_state);
+                tokio::time::sleep(Duration::from_secs(5)).await;
             }
         });
     }
@@ -910,7 +1218,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/items/online-discover",
             post(api_online_discover_items),
         )
-        .route("/api/v1/items/{id}", get(api_get_item))
+        .route(
+            "/api/v1/items/{id}",
+            get(api_get_item).delete(api_delete_item),
+        )
         .route(
             "/api/v1/items/{id}/quicklook.webp",
             get(api_item_quicklook_webp),
@@ -953,10 +1264,35 @@ pub fn build_router(state: AppState) -> Router {
             post(api_resolve_review_ingest_job),
         )
         .route(
+            "/api/v1/ingest/jobs/{job_id}/reimport",
+            post(api_reimport_ingest_job),
+        )
+        .route(
             "/api/v1/ingest/scan-directory",
             post(api_scan_shared_directory),
         )
         .route("/api/v1/ingest/sync-stac", post(api_sync_external_stac))
+        // 高分系列原始影像 (cangling-data) 多机分布式 GPU 预处理队列与 Worker 协调接口
+        .route(
+            "/api/v1/ingest/gf-preproc/enqueue",
+            post(api_enqueue_gf_preproc),
+        )
+        .route(
+            "/api/v1/ingest/gf-preproc/claim",
+            post(api_claim_gf_preproc_job),
+        )
+        .route(
+            "/api/v1/ingest/gf-preproc/{job_id}/progress",
+            post(api_progress_gf_preproc_job),
+        )
+        .route(
+            "/api/v1/ingest/gf-preproc/{job_id}/complete",
+            post(api_complete_gf_preproc_job),
+        )
+        .route(
+            "/api/v1/ingest/gf-preproc/workers",
+            get(api_list_gf_preproc_workers),
+        )
         // 自有动态栅格瓦片、数据集动态镶嵌瓦片与 PostGIS MVT 景框瓦片
         .route(
             "/tiles/raster/{item_id}/{z}/{x}/{y_ext}",
@@ -2346,7 +2682,7 @@ async fn api_online_discover_items(
             default_satellite_id: None,
             max_cloud_cover: filter.max_cloud_cover,
         };
-        match sync_external_stac_search(repo, &stac_req).await {
+        match sync_external_stac_search_quiet(repo, &stac_req).await {
             Ok(report) => {
                 any_succeeded = true;
                 total_synced += report.synced_count;
@@ -2390,7 +2726,57 @@ async fn api_get_item(
         .get_item(&id)
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
-    let assets = repo.list_assets(item.id).await?;
+    let mut assets = repo.list_assets(item.id).await?;
+
+    // 对尚未记录逐波段元数据的历史受管 GeoTIFF / COG 资产自动探测 TIFF IFD 头部并异步回填数据库
+    for asset in &mut assets {
+        let is_managed = matches!(
+            asset.storage_backend,
+            catalog_core::StorageBackendKind::PosixShared
+                | catalog_core::StorageBackendKind::S3Internal
+        );
+        let mime_low = asset.mime_type.to_ascii_lowercase();
+        let href_low = asset.href.to_ascii_lowercase();
+        let is_tiff = mime_low.contains("tiff")
+            || href_low.ends_with(".tif")
+            || href_low.ends_with(".tiff");
+        let has_bands_detail = asset
+            .extra_metadata
+            .get("bands")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if is_managed
+            && is_tiff
+            && !has_bands_detail
+            && let Ok(gdal_path) = state.storage.resolve_gdal_dataset_path(&asset.href)
+            && let Ok(Ok((probed_rm, probed_dt, probed_bands))) =
+                tokio::task::spawn_blocking(move || {
+                    catalog_ingest::probe_raster_file_meta_and_bands(&gdal_path)
+                })
+                .await
+        {
+            if asset.raster_meta.is_none() {
+                asset.raster_meta = Some(probed_rm);
+            }
+            if !asset.extra_metadata.is_object() {
+                asset.extra_metadata = json!({});
+            }
+            if let Some(obj) = asset.extra_metadata.as_object_mut() {
+                obj.insert("data_type".into(), Value::String(probed_dt));
+                obj.insert("bands".into(), Value::Array(probed_bands));
+            }
+            let repo_bg = repo.clone();
+            let aid = asset.asset_id;
+            let rm_clone = asset.raster_meta.clone();
+            let extra_clone = asset.extra_metadata.clone();
+            tokio::spawn(async move {
+                let _ = repo_bg
+                    .update_asset_raster_and_extra_meta(aid, rm_clone.as_ref(), &extra_clone)
+                    .await;
+            });
+        }
+    }
+
     let offerings = repo.list_offerings(item.id).await?;
     Ok(Json(
         json!({"item": item, "assets": assets, "offerings": offerings}),
@@ -2399,9 +2785,11 @@ async fn api_get_item(
 
 #[derive(Debug, Deserialize, Default)]
 struct EarthOverlayPngQuery {
+    bbox: Option<String>,
     max_side: Option<u32>,
     bands: Option<String>,
     stretch: Option<String>,
+    format: Option<String>,
 }
 
 async fn api_item_earth_overlay_meta(
@@ -2473,22 +2861,57 @@ async fn api_item_earth_overlay_png(
         .get_item(&id)
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
-    let [w, s, e, n] = item.bbox;
-    if (e - w) > 180.0 {
+    let [item_w, item_s, item_e, item_n] = item.bbox;
+    if (item_e - item_w) > 180.0 {
         return Err(CatalogError::Conflict(
             "跨 ±180° 反子午线影像不支持北向上矩形贴图，请使用 footprint.geojson 矢量层".into(),
         )
         .into());
     }
+    let bbox = if let Some(raw_bbox) = q.bbox.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let parts: Vec<f64> = raw_bbox
+            .split(',')
+            .map(|p| {
+                p.trim()
+                    .parse::<f64>()
+                    .map_err(|_| CatalogError::InvalidInput(format!("非法 bbox 坐标分量: {p}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        if parts.len() != 4 || parts.iter().any(|v| !v.is_finite()) {
+            return Err(
+                CatalogError::InvalidInput("bbox 必须包含 4 个有效逗号分隔经纬度".into()).into(),
+            );
+        }
+        let w = parts[0].max(item_w);
+        let s = parts[1].max(item_s);
+        let e = parts[2].min(item_e);
+        let n = parts[3].min(item_n);
+        if e <= w || n <= s {
+            return Err(CatalogError::NotFound("请求窗口与影像空间范围无交集".into()).into());
+        }
+        [w, s, e, n]
+    } else {
+        item.bbox
+    };
+    let [w, s, e, n] = bbox;
     let assets = repo.list_assets(item.id).await?;
     let raster_asset = select_primary_raster_asset(&assets)?;
     let raster_path = state
         .storage
         .resolve_gdal_dataset_path(&raster_asset.href)?;
 
-    let max_side = q.max_side.unwrap_or(1024).clamp(128, 2048);
+    let mut max_side = q.max_side.unwrap_or(1024).clamp(128, 2048);
     let lon_span = (e - w).abs().max(1e-6);
     let lat_span = (n - s).abs().max(1e-6);
+    // 按影像原始地面分辨率上限自适应限制目标像素数，避免在极近距离无意义过采样放大
+    if item.gsd.is_finite() && item.gsd > 0.05 {
+        let gsd_m = item.gsd;
+        let center_lat_rad = (0.5 * (s + n)).to_radians();
+        let width_m = lon_span * 111_320.0 * center_lat_rad.cos().abs().max(0.15);
+        let height_m = lat_span * 111_320.0;
+        let native_max_px = ((width_m.max(height_m) / gsd_m) * 1.25).ceil() as u32;
+        max_side = max_side.min(native_max_px.max(128));
+    }
     let (width, height) = if lon_span >= lat_span {
         let h = ((max_side as f64) * (lat_span / lon_span)).round() as u32;
         (max_side, h.clamp(64, max_side))
@@ -2497,26 +2920,53 @@ async fn api_item_earth_overlay_png(
         (w_px.clamp(64, max_side), max_side)
     };
 
-    let bbox = item.bbox;
+    let want_webp = q
+        .format
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("webp"));
     let style = RasterStyleSpec::parse(q.bands.as_deref(), q.stretch.as_deref())?;
-    let png_bytes = tokio::task::spawn_blocking(move || {
-        render_mosaic_window_in_process(
-            &[raster_path],
+    let (img_bytes, content_type) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, HeaderValue), CatalogError> {
+        let primary_fmt = if want_webp {
+            OutputTileFormat::Webp
+        } else {
+            OutputTileFormat::Png
+        };
+        let bytes = render_mosaic_window_in_process(
+            &[raster_path.clone()],
             "EPSG:4326",
             bbox,
             width,
             height,
-            OutputTileFormat::Png,
+            primary_fmt,
             &style,
-        )
+        )?;
+        // cangling-earth keeper_image 单图层字节上限为 4 MiB；当 2048px PNG 超过 3.8 MiB 时自动无损透明降级为 RGBA WebP
+        if !want_webp && bytes.len() > 3_800_000 {
+            let webp_bytes = render_mosaic_window_in_process(
+                &[raster_path],
+                "EPSG:4326",
+                bbox,
+                width,
+                height,
+                OutputTileFormat::Webp,
+                &style,
+            )?;
+            return Ok((webp_bytes, HeaderValue::from_static("image/webp")));
+        }
+        let ct = if want_webp {
+            HeaderValue::from_static("image/webp")
+        } else {
+            HeaderValue::from_static("image/png")
+        };
+        Ok((bytes, ct))
     })
     .await
     .map_err(|err| CatalogError::Internal(format!("渲染 Earth 叠加贴图线程异常: {err}")))??;
 
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
-        png_bytes,
+        [(header::CONTENT_TYPE, content_type)],
+        img_bytes,
     )
         .into_response())
 }
@@ -2865,9 +3315,15 @@ async fn complete_upload_session(
         repo.update_ingest_job_status(job_id, IngestJobStatus::Verifying, None, None)
             .await?;
 
-        // 在本地暂存文件移交归档前，先做非破坏性 GDAL 空间信息预检（< 1ms），在 finalize_staging 完成 SHA-256 校验与原始文件持久化后决定自动入库或转人工审核
-        let staging_probe_res =
-            probe_raster_review_requirement(state.storage.staging_path(job_id)).await;
+        let staging_file = state.storage.staging_path(job_id);
+        let is_gf_pkg = should_route_to_gf_preproc(&staging_file, &job.file_name);
+
+        // 对非高分原始包执行非破坏性 GDAL 空间信息预检（< 1ms）
+        let staging_probe_res = if is_gf_pkg {
+            Ok(None)
+        } else {
+            probe_raster_review_requirement(staging_file).await
+        };
 
         let date_prefix = Utc::now().format("%Y/%m");
         let target_rel = format!("raw/{date_prefix}/{job_id}_{}", job.file_name);
@@ -2885,6 +3341,134 @@ async fn complete_upload_session(
                 return Err(err.into());
             }
         };
+
+        if is_gf_pkg {
+            let gf_settings = GfPreprocSettings::from_env();
+            let local_raw_path = match state.storage.resolve_gdal_dataset_path(&raw_href) {
+                Ok(p) if p.exists() => p,
+                _ => {
+                    // S3 归档模式下将原包临时落盘供 cangling-data 读取
+                    let tmp_in = state
+                        .storage
+                        .root()
+                        .join("staging")
+                        .join(format!("gf_in_{job_id}_{}", job.file_name));
+                    let bytes = state.storage.read_all(&raw_href).await?;
+                    tokio::fs::write(&tmp_in, &bytes).await.map_err(|e| {
+                        CatalogError::Internal(format!("写入高分预处理临时原包失败: {e}"))
+                    })?;
+                    tmp_in
+                }
+            };
+
+            if gf_settings.mode == GfDispatchMode::Worker
+                || state.gf_workers.external_online_count() > 0
+            {
+                let queue_ctx = json!({
+                    "gf_queue": true,
+                    "gf_input_path": local_raw_path.to_string_lossy(),
+                    "raw_href": raw_href,
+                    "raw_size_bytes": raw_size,
+                    "raw_sha256": raw_sha256,
+                    "progress_pct": 1,
+                    "progress_stage": "已加入高分 GPU 预处理队列",
+                    "ingest_opts": opts,
+                });
+                repo.update_ingest_job_progress(
+                    job_id,
+                    raw_size as i64,
+                    Some(raw_size as i64),
+                    &queue_ctx,
+                )
+                .await?;
+                repo.update_ingest_job_status(job_id, IngestJobStatus::Pending, None, None)
+                    .await?;
+                ensure_gf_fallback_processor(&state);
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "jobId": job_id,
+                        "status": "PENDING",
+                        "mode": if state.gf_workers.external_online_count() > 0 { "worker" } else { "local-fallback" },
+                        "message": "已加入高分 GPU 预处理队列",
+                    })),
+                )
+                    .into_response());
+            }
+
+            repo.update_ingest_job_status(job_id, IngestJobStatus::Normalizing, None, None)
+                .await?;
+            let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
+            state.gf_workers.record_heartbeat(
+                "local-auto-proc",
+                &host,
+                &["本机按需预处理进程".into()],
+                Some((job_id, job.file_name.clone())),
+                true,
+            );
+            let gf_reg = state.gf_workers.clone();
+            let bundle_res = run_local_gf_preproc_with_overrides(
+                Some(repo),
+                &state.storage,
+                Some(job_id),
+                &local_raw_path,
+                None,
+                None,
+                &raw_href,
+                raw_size,
+                &raw_sha256,
+                &job.file_name,
+                opts,
+                |pct, stage| {
+                    gf_reg.record_progress("local-auto-proc", job_id, pct, stage);
+                },
+            )
+            .await;
+            state.gf_workers.remove_worker("local-auto-proc");
+
+            let bundle = match bundle_res {
+                Ok(b) => b,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    return Err(err.into());
+                }
+            };
+
+            let final_item_id = upsert_item_assets_and_gc_storage(
+                repo,
+                &state.storage,
+                &bundle.item,
+                &bundle.assets,
+            )
+            .await?;
+            repo.update_ingest_job_status(
+                job_id,
+                IngestJobStatus::Completed,
+                Some(final_item_id),
+                None,
+            )
+            .await?;
+
+            let base = state.public_base_url.trim_end_matches('/');
+            return Ok((
+                StatusCode::CREATED,
+                Json(json!({
+                    "jobId": job_id,
+                    "status": "COMPLETED",
+                    "itemId": final_item_id,
+                    "stacId": bundle.item.stac_id,
+                    "areaKm2": bundle.item.area_km2,
+                    "gsdMeters": bundle.item.gsd,
+                    "bbox": bundle.item.bbox,
+                    "quicklookUrl": format!("{base}/api/v1/items/{final_item_id}/quicklook.webp"),
+                    "rasterTileUrlTemplate": format!("{base}/tiles/raster/{final_item_id}/{{z}}/{{x}}/{{y}}.webp")
+                })),
+            )
+                .into_response());
+        }
 
         match staging_probe_res {
             Ok(Some(review_req)) => {
@@ -2947,9 +3531,9 @@ async fn complete_upload_session(
             }
         };
 
-        let final_item_id = repo
-            .upsert_item_and_assets(&bundle.item, &bundle.assets)
-            .await?;
+        let final_item_id =
+            upsert_item_assets_and_gc_storage(repo, &state.storage, &bundle.item, &bundle.assets)
+                .await?;
         repo.update_ingest_job_status(
             job_id,
             IngestJobStatus::Completed,
@@ -3049,10 +3633,14 @@ async fn tile_raster_xyz(
         .resolve_gdal_dataset_path(&raster_asset.href)?;
 
     let spec = RasterStyleSpec::parse(style.bands.as_deref(), style.stretch.as_deref())?;
+    let tile_cache_prefix = match raster_asset.checksum_sha256.as_deref() {
+        Some(sha) if sha.len() >= 8 => format!("{}_{}", item.id, &sha[..8]),
+        _ => item.id.to_string(),
+    };
     let bytes = state
         .tiles
         .get_or_render_styled_xyz_tile(
-            &item.id.to_string(),
+            &tile_cache_prefix,
             raster_path,
             XyzTileCoord { z, x, y },
             fmt,
@@ -3185,7 +3773,8 @@ struct IngestStatsQuery {
 
 async fn build_auto_watch_status_json(state: &AppState, is_privileged: bool) -> Value {
     let last_run = state.auto_watch.last_run.read().await.clone();
-    let watch_dir_display = state.auto_watch.watch_dir.as_ref().map(|p| {
+    let cur_dir = state.auto_watch.current_watch_dir();
+    let watch_dir_display = cur_dir.as_ref().map(|p| {
         if is_privileged {
             p.to_string_lossy().into_owned()
         } else {
@@ -3194,41 +3783,233 @@ async fn build_auto_watch_status_json(state: &AppState, is_privileged: bool) -> 
                 .unwrap_or_else(|| "incoming_watch".into())
         }
     });
+    let worker_url = format!(
+        "{}/api/v1/ingest/gf-preproc",
+        state.public_base_url.trim_end_matches('/')
+    );
+    let watch_allowed_roots_view: Vec<String> = if is_privileged {
+        parse_watch_allowed_roots_env()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let custom_proc_view = if is_privileged {
+        state
+            .auto_watch
+            .custom_processed_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let effective_proc_view = state.auto_watch.effective_processed_dir().map(|p| {
+        if is_privileged {
+            p.to_string_lossy().into_owned()
+        } else {
+            p.file_name()
+                .map(|n| format!(".../{}", n.to_string_lossy()))
+                .unwrap_or_else(|| ".../processed".into())
+        }
+    });
+    let gf_settings = GfPreprocSettings::from_env();
     json!({
-        "configured": state.auto_watch.watch_dir.is_some() && state.repo.is_some(),
+        "configured": cur_dir.is_some() && state.repo.is_some(),
         "enabled": state.auto_watch.enabled.load(Ordering::Relaxed),
         "running_sweep": state.auto_watch.running_sweep.load(Ordering::Relaxed),
-        "interval_secs": state.auto_watch.interval_secs,
+        "interval_secs": state.auto_watch.current_interval_secs(),
         "watch_dir": watch_dir_display,
+        "move_to_processed": state.auto_watch.move_to_processed.load(Ordering::Relaxed),
+        "processed_dir": custom_proc_view,
+        "effective_processed_dir": effective_proc_view,
+        "gf_emit_visual_cog": gf_settings.emit_visual_cog,
+        "gf_cog_compress": gf_settings.cog_compress,
+        "gf_pan_sharpen": gf_settings.pan_sharpen,
+        "gf_target_crs": gf_settings.target_crs,
+        "worker_url": worker_url,
+        "allowed_roots": watch_allowed_roots_view,
         "last_run": last_run,
     })
 }
 
+fn parse_watch_allowed_roots_env() -> Vec<PathBuf> {
+    std::env::var("CATALOG_WATCH_ALLOWED_ROOTS")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn expand_server_tilde_path(raw_dir: &str) -> PathBuf {
+    let trimmed = raw_dir.trim();
+    if let Some(rest) = trimmed.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    if trimmed == "~"
+        && let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home);
+    }
+    PathBuf::from(trimmed)
+}
+
+fn is_forbidden_system_watch_dir(canon_path: &std::path::Path) -> bool {
+    if canon_path.parent().is_none() {
+        return true;
+    }
+    const FORBIDDEN_SYSTEM_PREFIXES: &[&str] = &[
+        "/etc", "/proc", "/sys", "/dev", "/boot", "/bin", "/sbin", "/usr", "/lib", "/lib64",
+        "/run", "/var/run",
+    ];
+    if FORBIDDEN_SYSTEM_PREFIXES
+        .iter()
+        .any(|p| canon_path.starts_with(p))
+    {
+        return true;
+    }
+    canon_path
+        .components()
+        .any(|c| c.as_os_str() == ".ssh" || c.as_os_str() == ".gnupg")
+}
+
+async fn resolve_and_prepare_watch_dir(
+    raw_dir: &str,
+    storage_root: &std::path::Path,
+) -> Result<PathBuf, CatalogError> {
+    let candidate = expand_server_tilde_path(raw_dir);
+    if !candidate.is_absolute() {
+        return Err(CatalogError::InvalidInput(
+            "监听目录必须填写服务端绝对路径（如 /data/incoming_watch 或 ~/data）".into(),
+        ));
+    }
+    if candidate
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CatalogError::InvalidInput(
+            "监听目录路径禁止包含上级跳转段 '..'".into(),
+        ));
+    }
+
+    // 仅当运维显式设置了 CATALOG_WATCH_ALLOWED_ROOTS 时才限制监听目录前缀；默认允许管理员指定任意常规数据目录
+    let explicit_watch_roots = parse_watch_allowed_roots_env();
+    let mut permitted_bases: Vec<PathBuf> = Vec::new();
+    if !explicit_watch_roots.is_empty() {
+        if let Ok(cs) = std::fs::canonicalize(storage_root) {
+            permitted_bases.push(cs);
+        }
+        for r in &explicit_watch_roots {
+            if let Ok(cr) = std::fs::canonicalize(r)
+                && !permitted_bases.contains(&cr)
+            {
+                permitted_bases.push(cr);
+            }
+        }
+    }
+
+    let mut anc = Some(candidate.as_path());
+    let mut canon_anc: Option<PathBuf> = None;
+    while let Some(p) = anc {
+        if p.exists() {
+            canon_anc = std::fs::canonicalize(p).ok();
+            break;
+        }
+        anc = p.parent();
+    }
+    let Some(existing_anc) = canon_anc else {
+        return Err(CatalogError::InvalidInput(
+            "监听目录的父级路径不存在或无权限访问".into(),
+        ));
+    };
+
+    if !permitted_bases.is_empty()
+        && !permitted_bases
+            .iter()
+            .any(|base| existing_anc.starts_with(base))
+    {
+        let hints = permitted_bases
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CatalogError::InvalidInput(format!(
+            "当前服务配置了 CATALOG_WATCH_ALLOWED_ROOTS，监听目录需位于以下目录内: {hints}"
+        )));
+    }
+
+    tokio::fs::create_dir_all(&candidate)
+        .await
+        .map_err(|e| CatalogError::InvalidInput(format!("创建或访问监听目录失败: {e}")))?;
+    let canon_final = std::fs::canonicalize(&candidate)
+        .map_err(|e| CatalogError::InvalidInput(format!("规范化监听目录路径失败: {e}")))?;
+
+    if is_forbidden_system_watch_dir(&canon_final) {
+        return Err(CatalogError::InvalidInput(
+            "禁止将操作系统核心目录设为自动监听入库目录".into(),
+        ));
+    }
+
+    if !permitted_bases.is_empty()
+        && !permitted_bases
+            .iter()
+            .any(|base| canon_final.starts_with(base))
+    {
+        return Err(CatalogError::InvalidInput(
+            "监听目录软链接解析后超出 CATALOG_WATCH_ALLOWED_ROOTS 允许范围".into(),
+        ));
+    }
+
+    Ok(canon_final)
+}
+
 async fn run_auto_watch_sweep_once(state: &AppState) -> Result<DirectoryScanReport, CatalogError> {
+    run_watch_sweep_with_kind(state, "AUTO_WATCH_DIR", false).await
+}
+
+async fn run_immediate_reimport_sweep_once(
+    state: &AppState,
+) -> Result<DirectoryScanReport, CatalogError> {
+    run_watch_sweep_with_kind(state, "SHARED_DIR_SCAN", true).await
+}
+
+async fn run_watch_sweep_with_kind(
+    state: &AppState,
+    source_kind: &str,
+    force_reimport: bool,
+) -> Result<DirectoryScanReport, CatalogError> {
     let repo = require_repo(state)?;
-    let watch_dir = state.auto_watch.watch_dir.as_ref().ok_or_else(|| {
+    let watch_dir = state.auto_watch.current_watch_dir().ok_or_else(|| {
         CatalogError::InvalidInput(
-            "服务端未配置后台盯盘目录（请设置 CATALOG_WATCH_DIR 或 CATALOG_SCAN_ALLOWED_ROOTS）"
-                .into(),
+            "服务端未配置后台盯盘目录（请点击流水线“配置”按钮或设置 CATALOG_WATCH_DIR）".into(),
         )
     })?;
-    tokio::fs::create_dir_all(watch_dir)
+    tokio::fs::create_dir_all(&watch_dir)
         .await
         .map_err(|e| CatalogError::Internal(format!("创建后台盯盘目录失败: {e}")))?;
 
+    let move_target = state.auto_watch.active_move_target_dir();
     let _guard = state.auto_watch.sweep_lock.lock().await;
     state
         .auto_watch
         .running_sweep
         .store(true, Ordering::Relaxed);
-    let res = scan_shared_directory_and_ingest_with_kind(
+    let res = scan_shared_directory_and_ingest_with_reimport(
         repo,
         &state.storage,
-        watch_dir,
+        &watch_dir,
         None,
         LocalRasterIngestOptions::default(),
         200,
-        "AUTO_WATCH_DIR",
+        source_kind,
+        move_target.as_deref(),
+        force_reimport,
     )
     .await;
     state
@@ -3239,20 +4020,29 @@ async fn run_auto_watch_sweep_once(state: &AppState) -> Result<DirectoryScanRepo
     let now = Utc::now();
     match res {
         Ok(report) => {
+            ensure_gf_fallback_processor(state);
             *state.auto_watch.last_run.write().await = AutoWatchLastRun {
                 last_scan_at: Some(now),
                 scanned_files: report.scanned_files,
                 ingested_count: report.ingested_count,
                 deduplicated_count: report.deduplicated_count,
+                moved_processed_count: report.moved_processed_count,
+                skipped_transferring_count: report.skipped_transferring_count,
                 needs_review_count: report.needs_review_count,
                 failed_count: report.failed_count,
                 last_error: None,
             };
-            if report.ingested_count > 0 || report.needs_review_count > 0 || report.failed_count > 0
+            if report.ingested_count > 0
+                || report.moved_processed_count > 0
+                || report.skipped_transferring_count > 0
+                || report.needs_review_count > 0
+                || report.failed_count > 0
             {
                 tracing::info!(
                     watch_dir = %watch_dir.display(),
                     ingested = report.ingested_count,
+                    moved_processed = report.moved_processed_count,
+                    skipped_transferring = report.skipped_transferring_count,
                     needs_review = report.needs_review_count,
                     failed = report.failed_count,
                     "自动盯盘巡检处理完成"
@@ -3286,10 +4076,12 @@ async fn api_get_ingest_stats(
     };
     let is_priv = verify_machine_or_admin_read(&headers, &state).await.is_ok();
     let auto_watch = build_auto_watch_status_json(&state, is_priv).await;
+    let gf_workers = state.gf_workers.snapshot_json();
     Ok(Json(json!({
         "summary": stats.summary,
         "daily": stats.daily,
         "auto_watch": auto_watch,
+        "gf_workers": gf_workers,
     })))
 }
 
@@ -3304,6 +4096,14 @@ async fn api_get_auto_watch_status(
 #[derive(Debug, Deserialize, Default)]
 struct UpdateAutoWatchRequest {
     enabled: Option<bool>,
+    watch_dir: Option<String>,
+    move_to_processed: Option<bool>,
+    processed_dir: Option<String>,
+    interval_secs: Option<u64>,
+    gf_emit_visual_cog: Option<bool>,
+    gf_cog_compress: Option<String>,
+    gf_pan_sharpen: Option<String>,
+    gf_target_crs: Option<String>,
     #[serde(default)]
     run_now: bool,
 }
@@ -3315,8 +4115,137 @@ async fn api_update_auto_watch(
 ) -> Result<impl IntoResponse, ApiError> {
     verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
+
+    let mut cfg_changed = false;
+
+    if let Some(iv) = req.interval_secs {
+        if !(5..=86_400).contains(&iv) {
+            return Err(
+                CatalogError::InvalidInput("监听处理的间隔需在 5 ~ 86400 秒之间".into()).into(),
+            );
+        }
+        state.auto_watch.interval_secs.store(iv, Ordering::Relaxed);
+        cfg_changed = true;
+    }
+
+    if let Some(ref raw_dir) = req.watch_dir {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            *state.auto_watch.watch_dir.write().expect("watch_dir lock") = None;
+            state.auto_watch.enabled.store(false, Ordering::Relaxed);
+            repo.set_system_setting_bool("auto_watch_ingest_enabled", false)
+                .await?;
+        } else {
+            let prepared = resolve_and_prepare_watch_dir(trimmed, state.storage.root()).await?;
+            *state.auto_watch.watch_dir.write().expect("watch_dir lock") = Some(prepared);
+        }
+        cfg_changed = true;
+    }
+
+    if let Some(mv) = req.move_to_processed {
+        state
+            .auto_watch
+            .move_to_processed
+            .store(mv, Ordering::Relaxed);
+        cfg_changed = true;
+    }
+
+    if let Some(ref raw_proc) = req.processed_dir {
+        let trimmed = raw_proc.trim();
+        if trimmed.is_empty() {
+            *state
+                .auto_watch
+                .processed_dir
+                .write()
+                .expect("processed_dir lock") = None;
+        } else {
+            let prepared_proc =
+                resolve_and_prepare_watch_dir(trimmed, state.storage.root()).await?;
+            if let Some(cur_w) = state.auto_watch.current_watch_dir()
+                && prepared_proc == cur_w
+            {
+                return Err(CatalogError::InvalidInput(
+                    "已完成目录不能与监听目录完全相同（留空默认使用 <监听目录>/processed）".into(),
+                )
+                .into());
+            }
+            *state
+                .auto_watch
+                .processed_dir
+                .write()
+                .expect("processed_dir lock") = Some(prepared_proc);
+        }
+        cfg_changed = true;
+    }
+
+    if let Some(ref comp) = req.gf_cog_compress {
+        let norm = comp.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "zstd" | "lzw" | "deflate") {
+            return Err(CatalogError::InvalidInput(
+                "高分 COG 压缩算法仅支持 zstd、lzw 或 deflate".into(),
+            )
+            .into());
+        }
+    }
+    if let Some(ref ps) = req.gf_pan_sharpen {
+        let norm = ps.trim().to_ascii_lowercase();
+        if !matches!(norm.as_str(), "gram-schmidt" | "none") {
+            return Err(CatalogError::InvalidInput(
+                "高分全色融合模式仅支持 gram-schmidt 或 none".into(),
+            )
+            .into());
+        }
+    }
+    let validated_target_crs = match req.gf_target_crs.as_deref() {
+        Some(raw) => Some(catalog_ingest::normalize_gf_target_crs(raw)?),
+        None => None,
+    };
+    if req.gf_emit_visual_cog.is_some()
+        || req.gf_cog_compress.is_some()
+        || req.gf_pan_sharpen.is_some()
+        || validated_target_crs.is_some()
+    {
+        catalog_ingest::update_gf_runtime_overrides(
+            req.gf_emit_visual_cog,
+            req.gf_cog_compress.as_deref(),
+            req.gf_pan_sharpen.as_deref(),
+            validated_target_crs.as_deref(),
+        );
+        cfg_changed = true;
+    }
+
+    if cfg_changed {
+        let cur_dir_str = state
+            .auto_watch
+            .current_watch_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cur_proc_str = state
+            .auto_watch
+            .custom_processed_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let cur_mv = state.auto_watch.move_to_processed.load(Ordering::Relaxed);
+        let cur_iv = state.auto_watch.current_interval_secs();
+        let cur_gf = GfPreprocSettings::from_env();
+        repo.set_system_setting_json(
+            "auto_watch_config",
+            &json!({
+                "watch_dir": cur_dir_str,
+                "processed_dir": cur_proc_str,
+                "move_to_processed": cur_mv,
+                "interval_secs": cur_iv,
+                "gf_emit_visual_cog": cur_gf.emit_visual_cog,
+                "gf_cog_compress": cur_gf.cog_compress,
+                "gf_pan_sharpen": cur_gf.pan_sharpen,
+                "gf_target_crs": cur_gf.target_crs,
+            }),
+        )
+        .await?;
+    }
+
     if let Some(en) = req.enabled {
-        if en && state.auto_watch.watch_dir.is_none() {
+        if en && state.auto_watch.current_watch_dir().is_none() {
             return Err(
                 CatalogError::InvalidInput("未配置后台盯盘目录，无法开启自动盯盘".into()).into(),
             );
@@ -3324,7 +4253,13 @@ async fn api_update_auto_watch(
         state.auto_watch.enabled.store(en, Ordering::Relaxed);
         repo.set_system_setting_bool("auto_watch_ingest_enabled", en)
             .await?;
+        cfg_changed = true;
     }
+
+    if cfg_changed {
+        state.auto_watch.wake_notify.notify_one();
+    }
+
     let report = if req.run_now {
         Some(run_auto_watch_sweep_once(&state).await?)
     } else {
@@ -3362,6 +4297,162 @@ async fn api_get_ingest_job(
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
     Ok(Json(job))
+}
+
+async fn api_reimport_ingest_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let job = repo
+        .get_ingest_job(job_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
+
+    if matches!(
+        job.status,
+        IngestJobStatus::Uploading
+            | IngestJobStatus::Verifying
+            | IngestJobStatus::Normalizing
+            | IngestJobStatus::Pending
+    ) {
+        return Err(CatalogError::Conflict(format!(
+            "任务当前处于 {} 状态，请等待当前处理完成后再重新导入",
+            job.status.as_db_str()
+        ))
+        .into());
+    }
+
+    let watch_dir = state.auto_watch.current_watch_dir().ok_or_else(|| {
+        CatalogError::InvalidInput("尚未配置自动监听目录，无法定位原始影像文件".into())
+    })?;
+    let processed_dir = state
+        .auto_watch
+        .effective_processed_dir()
+        .unwrap_or_else(|| watch_dir.join("processed"));
+
+    let raw_name = PathBuf::from(&job.file_name)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| CatalogError::InvalidInput(format!("任务文件名非法: {}", job.file_name)))?;
+
+    let target_in_watch = watch_dir.join(&raw_name);
+    let mut restored_from_processed = false;
+
+    if !target_in_watch.exists() {
+        let mut found_in_processed: Option<PathBuf> = None;
+        let exact = processed_dir.join(&raw_name);
+        if exact.exists() {
+            found_in_processed = Some(exact);
+        } else if let Ok(mut rd) = tokio::fs::read_dir(&processed_dir).await {
+            // 兼容防冲突重命名（例如原文件名 stem_20261221...tar.gz）
+            let stem_prefix = raw_name
+                .strip_suffix(".tar.gz")
+                .or_else(|| raw_name.strip_suffix(".tgz"))
+                .or_else(|| raw_name.rsplit_once('.').map(|(s, _)| s))
+                .unwrap_or(&raw_name);
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            while let Ok(Some(entry)) = rd.next_entry().await {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == raw_name || name.starts_with(&format!("{stem_prefix}_")) {
+                    candidates.push(entry.path());
+                }
+            }
+            candidates.sort();
+            found_in_processed = candidates.pop();
+        }
+
+        let src_path = found_in_processed.ok_or_else(|| {
+            CatalogError::NotFound(format!(
+                "在已完成目录 ({}) 与监听目录 ({}) 中均未找到原文件 {}",
+                processed_dir.display(),
+                watch_dir.display(),
+                raw_name
+            ))
+        })?;
+
+        tokio::fs::create_dir_all(&watch_dir).await.map_err(|e| {
+            CatalogError::Internal(format!(
+                "确保监听目录 {} 存在失败: {e}",
+                watch_dir.display()
+            ))
+        })?;
+
+        if tokio::fs::rename(&src_path, &target_in_watch)
+            .await
+            .is_err()
+        {
+            tokio::fs::copy(&src_path, &target_in_watch)
+                .await
+                .map_err(|e| {
+                    CatalogError::Internal(format!(
+                        "从已完成目录复制 {} 至监听目录失败: {e}",
+                        src_path.display()
+                    ))
+                })?;
+            let _ = tokio::fs::remove_file(&src_path).await;
+        }
+        restored_from_processed = true;
+    }
+
+    let canonical_watch_file =
+        std::fs::canonicalize(&target_in_watch).unwrap_or_else(|_| target_in_watch.clone());
+    let canonical_watch_str = canonical_watch_file.to_string_lossy().into_owned();
+
+    // 保留既有编目主表记录（不删除 cc_imagery_items，确保影像 UUID、模型数据集关联 cc_model_dataset_items
+    // 与商业渠道引用保持不变；待重新预处理完成后由 upsert_item_and_assets_with_gc 原子覆盖新资产并回收旧物理文件）
+    let linked_items = repo
+        .find_linked_item_ids_for_reimport(
+            job.job_id,
+            Some(&canonical_watch_str),
+            job.expected_sha256.as_deref(),
+        )
+        .await?;
+    let reused_item_id = job.target_item_id.or_else(|| linked_items.first().copied());
+
+    // 清理同源历史终态任务记录（COMPLETED / FAILED / REJECTED / NEEDS_REVIEW），使任务队列保持整洁
+    let purged_jobs = repo
+        .purge_historical_jobs_for_reimport(
+            job.job_id,
+            Some(&canonical_watch_str),
+            job.expected_sha256.as_deref(),
+        )
+        .await?;
+
+    // 立即在后台以强制重导模式（force_reimport=true）触发扫描入库
+    let bg_state = state.clone();
+    tokio::spawn(async move {
+        if let Err(err) = run_immediate_reimport_sweep_once(&bg_state).await {
+            tracing::warn!("强制重新导入触发后台扫描失败: {err}");
+        }
+    });
+
+    // 等待新入库任务（VERIFYING / PENDING / NORMALIZING）落库后再返回，确保前端刷新列表时立即可见
+    let mut new_job_id: Option<Uuid> = None;
+    for _ in 0..20 {
+        if let Ok(Some((jid, _))) = repo
+            .find_active_or_review_job_by_source_ref(&canonical_watch_str)
+            .await
+        {
+            new_job_id = Some(jid);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    Ok(Json(json!({
+        "reimported": true,
+        "jobId": job.job_id,
+        "newJobId": new_job_id,
+        "reusedItemId": reused_item_id,
+        "purgedHistoricalJobs": purged_jobs,
+        "fileName": raw_name,
+        "restoredFromProcessed": restored_from_processed,
+        "status": "QUEUED",
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3415,7 +4506,22 @@ async fn api_resolve_review_ingest_job(
         );
     }
 
+    let prior_job = repo.get_ingest_job(job_id).await?;
     let bundle = resolve_review_job_and_ingest(repo, &state.storage, job_id, req.approve).await?;
+    if let Some(ref pj) = prior_job
+        && pj.source_kind == "AUTO_WATCH_DIR"
+        && let Some(src_str) = pj
+            .review_context
+            .get("source_file")
+            .and_then(Value::as_str)
+            .or(pj.source_ref.as_deref())
+        && let (Some(w_root), Some(p_root)) = (
+            state.auto_watch.current_watch_dir(),
+            state.auto_watch.active_move_target_dir(),
+        )
+    {
+        let _ = move_completed_watch_entry(std::path::Path::new(src_str), &w_root, &p_root).await;
+    }
     let base = state.public_base_url.trim_end_matches('/');
     let final_item_id = bundle.item.id;
     Ok(Json(json!({
@@ -3552,7 +4658,704 @@ async fn api_scan_shared_directory(
         req.max_files,
     )
     .await?;
+    ensure_gf_fallback_processor(&state);
     Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+struct GfEnqueueRequest {
+    input_path: String,
+    #[serde(default)]
+    dem_path: Option<String>,
+    #[serde(default)]
+    ref_raster_path: Option<String>,
+    #[serde(default)]
+    options: LocalRasterIngestOptions,
+}
+
+#[derive(Debug, Deserialize)]
+struct GfWorkerClaimRequest {
+    worker_id: String,
+    #[serde(default)]
+    hostname: String,
+    #[serde(default)]
+    gpu_adapters: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GfWorkerProgressRequest {
+    worker_id: String,
+    stage: String,
+    percent: f32,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct GfWorkerCompleteRequest {
+    worker_id: String,
+    success: bool,
+    #[serde(default)]
+    report: Option<Value>,
+    #[serde(default)]
+    error: Option<String>,
+}
+
+fn validate_path_in_allowed_roots(
+    raw_path: &std::path::Path,
+    allowed_roots: &[PathBuf],
+    storage_root: &std::path::Path,
+) -> Result<PathBuf, CatalogError> {
+    let canon = std::fs::canonicalize(raw_path).map_err(|e| {
+        CatalogError::NotFound(format!("路径不存在或不可访问 {}: {e}", raw_path.display()))
+    })?;
+    if let Ok(canon_storage) = std::fs::canonicalize(storage_root)
+        && canon.starts_with(&canon_storage)
+    {
+        return Ok(canon);
+    }
+    if allowed_roots.is_empty() {
+        return Err(CatalogError::Unauthorized(
+            "服务端未配置 CATALOG_SCAN_ALLOWED_ROOTS 白名单目录".into(),
+        ));
+    }
+    let permitted = allowed_roots.iter().any(|r| {
+        std::fs::canonicalize(r)
+            .map(|cr| canon.starts_with(&cr))
+            .unwrap_or(false)
+    });
+    if !permitted {
+        return Err(CatalogError::Unauthorized(format!(
+            "路径 {} 不在允许扫描的白名单根目录范围内",
+            canon.display()
+        )));
+    }
+    Ok(canon)
+}
+
+async fn api_enqueue_gf_preproc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<GfEnqueueRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+
+    let canon_input = validate_path_in_allowed_roots(
+        std::path::Path::new(req.input_path.trim()),
+        &state.scan_allowed_roots,
+        state.storage.root(),
+    )?;
+    let canon_dem = match req
+        .dem_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => Some(validate_path_in_allowed_roots(
+            std::path::Path::new(p),
+            &state.scan_allowed_roots,
+            state.storage.root(),
+        )?),
+        None => None,
+    };
+    let canon_ref = match req
+        .ref_raster_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => Some(validate_path_in_allowed_roots(
+            std::path::Path::new(p),
+            &state.scan_allowed_roots,
+            state.storage.root(),
+        )?),
+        None => None,
+    };
+
+    let (file_size, file_sha256) = compute_gf_input_sha256(&canon_input).await?;
+    if let Some(existing_item_id) = repo.find_item_by_asset_sha256(&file_sha256).await? {
+        return Ok((
+            StatusCode::OK,
+            Json(json!({
+                "status": "DEDUPLICATED",
+                "itemId": existing_item_id,
+                "sha256": file_sha256,
+            })),
+        ));
+    }
+
+    let file_name = canon_input
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("GF_SCENE.tar.gz")
+        .to_string();
+    let job_id = uuid::Uuid::new_v4();
+    let now = Utc::now();
+    let date_prefix = now.format("%Y/%m");
+    let target_rel = format!("raw/{date_prefix}/{job_id}_{file_name}");
+
+    let (raw_href, worker_input) = if canon_input.is_file() {
+        let (href, _, _) = state
+            .storage
+            .copy_external_file_to_managed(&canon_input, &target_rel)
+            .await?;
+        let resolved = state
+            .storage
+            .resolve_gdal_dataset_path(&href)
+            .ok()
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| canon_input.clone());
+        (href, resolved)
+    } else {
+        (canon_input.to_string_lossy().into_owned(), canon_input)
+    };
+
+    let job = IngestJob {
+        job_id,
+        source_kind: "GF_PREPROC".into(),
+        source_ref: Some(worker_input.to_string_lossy().into_owned()),
+        file_name,
+        expected_bytes: Some(file_size as i64),
+        received_bytes: file_size as i64,
+        expected_sha256: Some(file_sha256.clone()),
+        staging_path: None,
+        status: IngestJobStatus::Pending,
+        target_item_id: None,
+        error_message: None,
+        review_context: json!({
+            "gf_queue": true,
+            "gf_input_path": worker_input.to_string_lossy(),
+            "gf_dem_path": canon_dem.map(|p| p.to_string_lossy().into_owned()),
+            "gf_ref_raster_path": canon_ref.map(|p| p.to_string_lossy().into_owned()),
+            "raw_href": raw_href,
+            "raw_size_bytes": file_size,
+            "raw_sha256": file_sha256,
+            "progress_pct": 1,
+            "progress_stage": "已加入高分 GPU 分布式预处理队列，等待 Worker 节点认领",
+            "ingest_opts": req.options,
+        }),
+        lease_expires_at: None,
+        created_at: now,
+        updated_at: now,
+    };
+    repo.create_ingest_job(&job).await?;
+    ensure_gf_fallback_processor(&state);
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "jobId": job_id,
+            "status": "PENDING",
+            "mode": if state.gf_workers.external_online_count() > 0 { "worker" } else { "local-fallback" },
+            "sha256": file_sha256,
+        })),
+    ))
+}
+
+async fn api_claim_gf_preproc_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<GfWorkerClaimRequest>,
+) -> Result<Response, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+
+    let Some(job) = repo
+        .claim_next_gf_preproc_job(&req.worker_id, &req.hostname, &req.gpu_adapters)
+        .await?
+    else {
+        state.gf_workers.record_heartbeat(
+            &req.worker_id,
+            &req.hostname,
+            &req.gpu_adapters,
+            None,
+            false,
+        );
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+
+    state.gf_workers.record_heartbeat(
+        &req.worker_id,
+        &req.hostname,
+        &req.gpu_adapters,
+        Some((job.job_id, job.file_name.clone())),
+        false,
+    );
+
+    let ctx = &job.review_context;
+    let mut input_path = ctx
+        .get("gf_input_path")
+        .and_then(Value::as_str)
+        .or(job.source_ref.as_deref())
+        .ok_or_else(|| CatalogError::Internal("待处理高分任务缺少 gf_input_path".into()))?
+        .to_string();
+
+    // 若原包已归档至 S3（路径为 /vsis3/... 或本地路径已清理），自动从受管存储物化至共享 staging 目录供 Worker 读取
+    if (input_path.starts_with("/vsis3/") || !std::path::Path::new(&input_path).exists())
+        && let Some(raw_href) = ctx.get("raw_href").and_then(Value::as_str)
+    {
+        let staged_in = state
+            .storage
+            .root()
+            .join("staging")
+            .join(format!("gf_worker_in_{}_{}", job.job_id, job.file_name));
+        if !staged_in.exists() {
+            let bytes = state.storage.read_all(raw_href).await?;
+            tokio::fs::write(&staged_in, &bytes).await.map_err(|e| {
+                CatalogError::Internal(format!("从 S3 物化高分原始包供 Worker 读取失败: {e}"))
+            })?;
+        }
+        input_path = staged_in.to_string_lossy().into_owned();
+    }
+
+    let out_dir = state
+        .storage
+        .root()
+        .join("staging")
+        .join(format!("gf_worker_out_{}", job.job_id));
+    tokio::fs::create_dir_all(&out_dir)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("创建 Worker 输出暂存目录失败: {e}")))?;
+
+    let gf_settings = GfPreprocSettings::from_env();
+    let dem_path = ctx
+        .get("gf_dem_path")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            gf_settings
+                .default_dem
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+    let ref_raster_path = ctx
+        .get("gf_ref_raster_path")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            gf_settings
+                .default_ref_raster
+                .map(|p| p.to_string_lossy().into_owned())
+        });
+
+    let patch = json!({
+        "gf_output_dir": out_dir.to_string_lossy(),
+    });
+    repo.update_ingest_job_progress(job.job_id, job.received_bytes, job.expected_bytes, &patch)
+        .await?;
+
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "job_id": job.job_id.to_string(),
+            "input_path": input_path,
+            "output_dir": out_dir.to_string_lossy(),
+            "dem_path": dem_path,
+            "ref_raster_path": ref_raster_path,
+            "pan_sharpen": gf_settings.pan_sharpen,
+            "radiometric": "auto-dos",
+            "cog_compression": gf_settings.cog_compress,
+            "target_crs": gf_settings.target_crs,
+            "target_gsd_m": null,
+            "emit_visual_cog": gf_settings.emit_visual_cog,
+        })),
+    )
+        .into_response())
+}
+
+async fn api_progress_gf_preproc_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<GfWorkerProgressRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let Some(job) = repo.get_ingest_job(job_id).await? else {
+        return Err(CatalogError::NotFound(format!("未找到入库任务: {job_id}")).into());
+    };
+
+    let stage_plain = translate_gf_stage_cn(&req.stage, &req.message);
+    let pct_u8 = req.percent.round().clamp(1.0, 99.0) as u8;
+    state
+        .gf_workers
+        .record_progress(&req.worker_id, job_id, pct_u8, &stage_plain);
+
+    let stage_cn = format!("[{}] {}", req.worker_id, stage_plain);
+    let patch = json!({
+        "gf_worker_id": req.worker_id,
+        "progress_pct": pct_u8 as i64,
+        "progress_stage": stage_cn,
+    });
+    repo.update_ingest_job_progress(job_id, job.received_bytes, job.expected_bytes, &patch)
+        .await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn api_complete_gf_preproc_job(
+    State(state): State<AppState>,
+    Path(job_id): Path<uuid::Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<GfWorkerCompleteRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let job = repo
+        .get_ingest_job(job_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到入库任务: {job_id}")))?;
+
+    let ctx = &job.review_context;
+    let out_dir = ctx
+        .get("gf_output_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            state
+                .storage
+                .root()
+                .join("staging")
+                .join(format!("gf_worker_out_{job_id}"))
+        });
+
+    let staged_in = state
+        .storage
+        .root()
+        .join("staging")
+        .join(format!("gf_worker_in_{job_id}_{}", job.file_name));
+
+    if !req.success {
+        state.gf_workers.record_complete(&req.worker_id, false);
+        let msg = req
+            .error
+            .unwrap_or_else(|| format!("Worker {} 报告高分预处理失败", req.worker_id));
+        repo.update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+            .await?;
+        let _ = tokio::fs::remove_dir_all(&out_dir).await;
+        let _ = tokio::fs::remove_file(&staged_in).await;
+        return Ok(Json(json!({
+            "jobId": job_id,
+            "status": "FAILED",
+            "error": msg,
+        })));
+    }
+
+    let raw_href = ctx
+        .get("raw_href")
+        .and_then(Value::as_str)
+        .or(job.source_ref.as_deref())
+        .unwrap_or_default()
+        .to_string();
+    let raw_size = ctx
+        .get("raw_size_bytes")
+        .and_then(Value::as_u64)
+        .unwrap_or(job.received_bytes.max(0) as u64);
+    let raw_sha = ctx
+        .get("raw_sha256")
+        .and_then(Value::as_str)
+        .or(job.expected_sha256.as_deref())
+        .unwrap_or_default()
+        .to_string();
+    let opts: LocalRasterIngestOptions = ctx
+        .get("ingest_opts")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+
+    let _ = req.report;
+    let bundle_res = finalize_gf_output_dir_to_bundle(
+        &state.storage,
+        &out_dir,
+        &raw_href,
+        raw_size,
+        &raw_sha,
+        &job.file_name,
+        opts,
+    )
+    .await;
+    let _ = tokio::fs::remove_dir_all(&out_dir).await;
+    let _ = tokio::fs::remove_file(&staged_in).await;
+
+    let bundle = match bundle_res {
+        Ok(b) => b,
+        Err(err) => {
+            state.gf_workers.record_complete(&req.worker_id, false);
+            let msg = err.to_string();
+            let _ = repo
+                .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                .await;
+            return Err(err.into());
+        }
+    };
+
+    let final_id =
+        upsert_item_assets_and_gc_storage(repo, &state.storage, &bundle.item, &bundle.assets)
+            .await?;
+    repo.update_ingest_job_status(job_id, IngestJobStatus::Completed, Some(final_id), None)
+        .await?;
+    state.gf_workers.record_complete(&req.worker_id, true);
+    maybe_move_watch_source_from_ctx(ctx).await;
+
+    Ok(Json(json!({
+        "jobId": job_id,
+        "status": "COMPLETED",
+        "itemId": final_id,
+        "stacId": bundle.item.stac_id,
+    })))
+}
+
+async fn maybe_move_watch_source_from_ctx(ctx: &Value) {
+    let Some(mv) = ctx.get("watch_move_on_complete") else {
+        return;
+    };
+    let (Some(src), Some(w_root), Some(p_root)) = (
+        mv.get("source_path").and_then(Value::as_str),
+        mv.get("watch_root").and_then(Value::as_str),
+        mv.get("processed_dir").and_then(Value::as_str),
+    ) else {
+        return;
+    };
+    let _ = move_completed_watch_entry(
+        std::path::Path::new(src),
+        std::path::Path::new(w_root),
+        std::path::Path::new(p_root),
+    )
+    .await;
+}
+
+async fn api_list_gf_preproc_workers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin_read(&headers, &state).await?;
+    let snapshot = state.gf_workers.snapshot_json();
+    let history = if let Some(ref repo) = state.repo {
+        repo.list_active_gf_workers().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({
+        "registry": snapshot,
+        "history": history,
+    })))
+}
+
+/// 当没有任何外部常驻 `cangling-data worker` 在线时，自动按需拉起本机 `cangling-data` 子进程消费队列中的高分预处理任务；
+/// 队列排空或有外部常驻 Worker 上线后立即退出并释放 `local-auto-proc` 虚拟节点，保持空闲零内存/零显存开销。
+fn ensure_gf_fallback_processor(state: &AppState) {
+    let Some(repo) = state.repo.clone() else {
+        return;
+    };
+    if state.gf_workers.external_online_count() > 0 {
+        return;
+    }
+    let gf_settings = GfPreprocSettings::from_env();
+    if !gf_settings.bin_path.is_file() {
+        return;
+    }
+    if state
+        .gf_workers
+        .local_fallback_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    struct LocalFallbackGuard(Arc<GfWorkerRegistry>);
+    impl Drop for LocalFallbackGuard {
+        fn drop(&mut self) {
+            self.0.remove_worker("local-auto-proc");
+            self.0.local_fallback_running.store(false, Ordering::SeqCst);
+        }
+    }
+
+    let storage = state.storage.clone();
+    let gf_workers = state.gf_workers.clone();
+
+    tokio::spawn(async move {
+        let _guard = LocalFallbackGuard(gf_workers.clone());
+        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
+        let gpus = vec!["本机按需预处理进程".to_string()];
+
+        loop {
+            if gf_workers.external_online_count() > 0 {
+                break;
+            }
+            let claimed = match repo
+                .claim_next_gf_preproc_job("local-auto-proc", &host, &gpus)
+                .await
+            {
+                Ok(Some(j)) => j,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!("本机按需预处理守护检查队列失败: {err}");
+                    break;
+                }
+            };
+
+            let job_id = claimed.job_id;
+            gf_workers.record_heartbeat(
+                "local-auto-proc",
+                &host,
+                &gpus,
+                Some((job_id, claimed.file_name.clone())),
+                true,
+            );
+
+            let ctx = &claimed.review_context;
+            let raw_input_str = ctx
+                .get("gf_input_path")
+                .and_then(Value::as_str)
+                .or(claimed.source_ref.as_deref())
+                .unwrap_or_default()
+                .to_string();
+
+            let mut temp_materialized: Option<PathBuf> = None;
+            let mut input_path = PathBuf::from(&raw_input_str);
+
+            if (raw_input_str.is_empty()
+                || raw_input_str.starts_with("/vsis3/")
+                || !input_path.exists())
+                && let Some(raw_href) = ctx.get("raw_href").and_then(Value::as_str)
+            {
+                let staged_in = storage
+                    .root()
+                    .join("staging")
+                    .join(format!("gf_worker_in_{job_id}_{}", claimed.file_name));
+                if !staged_in.exists() {
+                    match storage.read_all(raw_href).await {
+                        Ok(bytes) => {
+                            if let Err(e) = tokio::fs::write(&staged_in, &bytes).await {
+                                let msg = format!("本机按需进程物化原包失败: {e}");
+                                let _ = repo
+                                    .update_ingest_job_status(
+                                        job_id,
+                                        IngestJobStatus::Failed,
+                                        None,
+                                        Some(&msg),
+                                    )
+                                    .await;
+                                gf_workers.record_complete("local-auto-proc", false);
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("本机按需进程读取原包失败: {e}");
+                            let _ = repo
+                                .update_ingest_job_status(
+                                    job_id,
+                                    IngestJobStatus::Failed,
+                                    None,
+                                    Some(&msg),
+                                )
+                                .await;
+                            gf_workers.record_complete("local-auto-proc", false);
+                            continue;
+                        }
+                    }
+                }
+                input_path = staged_in.clone();
+                temp_materialized = Some(staged_in);
+            }
+
+            let dem_override = ctx
+                .get("gf_dem_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let ref_override = ctx
+                .get("gf_ref_raster_path")
+                .and_then(Value::as_str)
+                .map(PathBuf::from);
+            let raw_href = ctx
+                .get("raw_href")
+                .and_then(Value::as_str)
+                .or(claimed.source_ref.as_deref())
+                .unwrap_or(&raw_input_str)
+                .to_string();
+            let raw_size = ctx
+                .get("raw_size_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(claimed.received_bytes.max(0) as u64);
+            let raw_sha = ctx
+                .get("raw_sha256")
+                .and_then(Value::as_str)
+                .or(claimed.expected_sha256.as_deref())
+                .unwrap_or_default()
+                .to_string();
+            let opts: LocalRasterIngestOptions = ctx
+                .get("ingest_opts")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok())
+                .unwrap_or_default();
+
+            let gf_reg_cb = gf_workers.clone();
+            let run_res = run_local_gf_preproc_with_overrides(
+                Some(&repo),
+                &storage,
+                Some(job_id),
+                &input_path,
+                dem_override.as_deref(),
+                ref_override.as_deref(),
+                &raw_href,
+                raw_size,
+                &raw_sha,
+                &claimed.file_name,
+                opts,
+                |pct, stage| {
+                    gf_reg_cb.record_progress("local-auto-proc", job_id, pct, stage);
+                },
+            )
+            .await;
+
+            if let Some(tmp) = temp_materialized {
+                let _ = tokio::fs::remove_file(&tmp).await;
+            }
+
+            match run_res {
+                Ok(bundle) => match upsert_item_assets_and_gc_storage(
+                    &repo,
+                    &storage,
+                    &bundle.item,
+                    &bundle.assets,
+                )
+                .await
+                {
+                    Ok(item_id) => {
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Completed,
+                                Some(item_id),
+                                None,
+                            )
+                            .await;
+                        gf_workers.record_complete("local-auto-proc", true);
+                        maybe_move_watch_source_from_ctx(ctx).await;
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Failed,
+                                None,
+                                Some(&msg),
+                            )
+                            .await;
+                        gf_workers.record_complete("local-auto-proc", false);
+                    }
+                },
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    gf_workers.record_complete("local-auto-proc", false);
+                }
+            }
+        }
+    });
 }
 
 async fn api_sync_external_stac(
@@ -3705,6 +5508,8 @@ async fn api_download_item_asset(
         .ok_or_else(|| CatalogError::NotFound(format!("未找到已归档资产: {asset_key}")))?;
     let ct = HeaderValue::from_str(&asset.mime_type)
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+    let is_html_report = asset.mime_type.trim().starts_with("text/html");
+    let html_csp = "sandbox allow-scripts allow-downloads allow-modals; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'";
 
     if asset.href.trim().starts_with("s3://") {
         let s3 = state.storage.s3().ok_or_else(|| {
@@ -3718,6 +5523,14 @@ async fn api_download_item_asset(
             .status(status)
             .header(header::CONTENT_TYPE, ct)
             .header(header::ACCEPT_RANGES, "bytes");
+        if is_html_report {
+            builder = builder
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    "inline; filename=\"accuracy_report.html\"",
+                )
+                .header(header::CONTENT_SECURITY_POLICY, html_csp);
+        }
         if let Some(cr) = content_range {
             builder = builder.header(header::CONTENT_RANGE, cr);
         }
@@ -3730,6 +5543,24 @@ async fn api_download_item_asset(
     }
 
     let bytes = state.storage.read_all(&asset.href).await?;
+    if is_html_report {
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("inline; filename=\"accuracy_report.html\""),
+                ),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(html_csp),
+                ),
+            ],
+            bytes,
+        )
+            .into_response());
+    }
     Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response())
 }
 
@@ -4286,6 +6117,48 @@ async fn api_delete_model_dataset(
     })))
 }
 
+async fn api_delete_item(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    if !principal.is_admin() {
+        return Err(CatalogError::Forbidden("仅管理员可删除编目影像".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    let (item_id, stac_id, deleted_assets, affected_datasets) =
+        repo.delete_imagery_item(&id).await?;
+
+    let mut removed_files = 0usize;
+    let mut failed_files = 0usize;
+    for asset in &deleted_assets {
+        match state.storage.delete_managed_href(&asset.href).await {
+            Ok(true) => removed_files += 1,
+            Ok(false) => {}
+            Err(err) => {
+                failed_files += 1;
+                tracing::warn!(
+                    "管理员 {} 删除影像 {} 时清理物理文件 {} 失败: {err}",
+                    principal.username,
+                    stac_id,
+                    asset.href
+                );
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "deleted": true,
+        "itemId": item_id,
+        "stacId": stac_id,
+        "removedAssetsCount": deleted_assets.len(),
+        "removedFilesCount": removed_files,
+        "failedFilesCount": failed_files,
+        "affectedDatasetsCount": affected_datasets.len(),
+    })))
+}
+
 async fn api_list_dataset_collaborators(
     State(state): State<AppState>,
     Path(code_or_id): Path<String>,
@@ -4636,6 +6509,7 @@ struct DatasetEarthOverlayQuery {
     max_side: Option<u32>,
     bands: Option<String>,
     stretch: Option<String>,
+    format: Option<String>,
     access_token: Option<String>,
     token: Option<String>,
 }
@@ -4707,17 +6581,44 @@ async fn api_get_dataset_earth_overlay_png(
         (w_px.clamp(64, max_side), max_side)
     };
 
+    let want_webp = q
+        .format
+        .as_deref()
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("webp"));
     let style = RasterStyleSpec::parse(q.bands.as_deref(), q.stretch.as_deref())?;
-    let png_bytes = tokio::task::spawn_blocking(move || {
-        render_mosaic_window_in_process(
+    let (img_bytes, content_type) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, HeaderValue), CatalogError> {
+        let primary_fmt = if want_webp {
+            OutputTileFormat::Webp
+        } else {
+            OutputTileFormat::Png
+        };
+        let bytes = render_mosaic_window_in_process(
             &paths,
             "EPSG:4326",
             bbox,
             width,
             height,
-            OutputTileFormat::Png,
+            primary_fmt,
             &style,
-        )
+        )?;
+        if !want_webp && bytes.len() > 3_800_000 {
+            let webp_bytes = render_mosaic_window_in_process(
+                &paths,
+                "EPSG:4326",
+                bbox,
+                width,
+                height,
+                OutputTileFormat::Webp,
+                &style,
+            )?;
+            return Ok((webp_bytes, HeaderValue::from_static("image/webp")));
+        }
+        let ct = if want_webp {
+            HeaderValue::from_static("image/webp")
+        } else {
+            HeaderValue::from_static("image/png")
+        };
+        Ok((bytes, ct))
     })
     .await
     .map_err(|err| {
@@ -4726,8 +6627,8 @@ async fn api_get_dataset_earth_overlay_png(
 
     Ok((
         StatusCode::OK,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("image/png"))],
-        png_bytes,
+        [(header::CONTENT_TYPE, content_type)],
+        img_bytes,
     )
         .into_response())
 }
@@ -4998,6 +6899,7 @@ mod tests {
             admin_regions: AdminRegionService::default(),
             online_policy: OnlineSearchPolicy::default(),
             auto_watch: AutoWatchState::default(),
+            gf_workers: Arc::new(GfWorkerRegistry::default()),
             tiles: CatalogTileService::new(None),
             mcp_cfg: McpConfig {
                 public_base_url: "http://127.0.0.1:7605".into(),

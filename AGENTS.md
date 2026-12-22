@@ -33,15 +33,21 @@
 
 ## 3. 数据建模与数据库演进规范
 
-1. **三层解耦模型**：
-   - **`imagery_items`（物理影像层）**：描述客观成像事件，按 `acquisition_time` 进行范围分区。高频通用过滤条件（时间、空间边界、传感器大类、分辨率 `gsd`、云量 `cloud_cover`、侧摆角 `off_nadir`）使用强类型列；特定载荷属性（如 SAR 极化、成像模式）放入 `properties JSONB`。
-   - **`imagery_assets`（资产文件层）**：挂载快视图、元数据 XML、本地 COG 原图等，支持同一景影像从 `REMOTE_CATALOG` 平滑升级为 `LOCAL_ARCHIVE`。
-   - **`imagery_offerings`（商业渠道层）**：挂载不同供应商/代理商的原始景 ID、起订面积限制与参考单价，实现跨渠道同景归并。
-2. **查询性能保护**：
-   - 针对 `imagery_items` 的检索 SQL **应尽可能携带 `acquisition_time` 过滤条件**以触发 PostgreSQL 分区裁剪（Partition Pruning），避免全分区扫描。
+1. **统一 `cc_` 数据库命名规范（Mandatory `cc_` Naming Convention）**：
+   - 为支持苍灵平台多微服务安全共享同一 PostgreSQL 数据库实例与 `public` Schema 而不发生对象名冲突，本工程所有数据库对象**必须严格遵循 `cc_` 命名空间前缀规则**：
+     - **业务主表（Tables）**：所有持久化表必须以 **`cc_` 开头**（例如 `cc_constellations`、`cc_satellites`、`cc_imagery_items`、`cc_imagery_assets`、`cc_imagery_offerings`、`cc_ingest_jobs`、`cc_system_settings`、`cc_admin_users`、`cc_admin_sessions`、`cc_user_access_tokens`、`cc_model_datasets`、`cc_model_dataset_items`、`cc_dataset_collaborators`、`cc_dataset_access_tokens`、`cc_dataset_activity_logs` 等），严禁新建任何无 `cc_` 前缀的数据表。
+     - **分区子表（Declarative Partitions）**：所有声明式分区子表（含预置历史/季度分区、默认兜底分区 `cc_imagery_items_default` 以及运行时动态创建的年度分区 `cc_imagery_items_yYYYY`）必须统一以 **`cc_` 开头**。
+     - **迁移版本表（Schema Migrations）**：DDL 迁移状态必须记录在专属表 **`cc_schema_migrations`** 中，严禁使用无前缀的默认 `_sqlx_migrations`，以免与其他共库微服务的迁移历史互相干扰。
+     - **索引与命名约束（Indexes & Constraints）**：所有显式创建的索引（B-Tree / GiST / GIN / Unique）必须统一使用 **`idx_cc_` 前缀**（如 `idx_cc_items_footprint_gist`）；显式命名的表级约束（`CHECK` / `UNIQUE` / `FOREIGN KEY`）统一使用 **`cc_` 前缀**。
+2. **三层核心解耦模型**：
+   - **`cc_imagery_items`（物理影像层）**：描述客观成像事件，按 `acquisition_time` 进行范围分区。高频通用过滤条件（时间、空间边界、传感器大类、分辨率 `gsd`、云量 `cloud_cover`、侧摆角 `off_nadir`）使用强类型列；特定载荷属性（如 SAR 极化、成像模式）放入 `properties JSONB`。
+   - **`cc_imagery_assets`（资产文件层）**：挂载快视图、元数据 XML、本地 COG 原图等，支持同一景影像从 `REMOTE_CATALOG` 平滑升级为 `LOCAL_ARCHIVE`。
+   - **`cc_imagery_offerings`（商业渠道层）**：挂载不同供应商/代理商的原始景 ID、起订面积限制与参考单价，实现跨渠道同景归并。
+3. **查询性能保护**：
+   - 针对 `cc_imagery_items` 的检索 SQL **应尽可能携带 `acquisition_time` 过滤条件**以触发 PostgreSQL 分区裁剪（Partition Pruning），避免全分区扫描。
    - 禁止在百万/亿级空间查询的 `WHERE` 子句中对 `footprint` 列套用非索引友好的转换函数（如应使用 `ST_Intersects(footprint, :aoi_geom)` 命中 GiST 索引，仅在 `SELECT` 投影阶段对命中结果集转换为 `::geography` 计算精确交集面积）。
-3. **Schema 变更流程**：
-   - 严禁手动修改生产/测试库表结构而不留存脚本；所有 DDL 变更必须通过版本化迁移文件管理，并同步更新 `design/02-metadata-schema-and-storage.md`。
+4. **Schema 变更流程**：
+   - 严禁手动修改生产/测试库表结构而不留存脚本；所有 DDL 变更必须通过版本化迁移文件管理（严格遵守 `cc_` / `idx_cc_` 命名规范），并同步更新 `design/02-metadata-schema-and-storage.md`。
 
 ---
 

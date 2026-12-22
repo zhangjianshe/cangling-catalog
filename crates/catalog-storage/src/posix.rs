@@ -65,6 +65,31 @@ impl PosixStorage {
         Ok(self.root.join(clean))
     }
 
+    /// 删除受管存储中的单个物理文件（支持 `s3://` 与 `posix://`，忽略外部只读 URL）。
+    pub async fn delete_managed_href(&self, href: &str) -> Result<bool, CatalogError> {
+        let trimmed = href.trim();
+        if trimmed.starts_with("s3://") {
+            if let Some(ref s3) = self.s3 {
+                return s3.delete_href(trimmed).await;
+            }
+            return Ok(false);
+        }
+        if trimmed.starts_with("posix://") {
+            let path = self.resolve_href(trimmed)?;
+            match fs::remove_file(&path).await {
+                Ok(()) => return Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                Err(e) => {
+                    return Err(CatalogError::Internal(format!(
+                        "删除受管本地文件 {} 失败: {e}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok(false)
+    }
+
     /// 将受管资产 `href`（`posix://...` 或 `s3://<bucket>/<key>`）解析为 GDAL 可直接按块读取的数据源路径：
     /// - `posix://cog/...` -> `/abs/data_dir/cog/...`
     /// - `s3://cangling-imagery/cog/...` -> `/vsis3/cangling-imagery/cog/...`（免整景下载，按需 Range 读取）
@@ -174,12 +199,36 @@ impl PosixStorage {
         target_rel_path: &str,
         content_type: &str,
     ) -> Result<(String, u64, String), CatalogError> {
+        self.promote_local_file_to_managed_with_progress(
+            local_temp_path,
+            target_rel_path,
+            content_type,
+            |_, _| {},
+        )
+        .await
+    }
+
+    pub async fn promote_local_file_to_managed_with_progress<F>(
+        &self,
+        local_temp_path: &Path,
+        target_rel_path: &str,
+        content_type: &str,
+        mut on_progress: F,
+    ) -> Result<(String, u64, String), CatalogError>
+    where
+        F: FnMut(u64, u64),
+    {
         let clean_rel = sanitize_relative_path(target_rel_path)?;
         let rel_str = clean_rel.to_string_lossy().replace('\\', "/");
 
         if let Some(ref s3) = self.s3 {
             let res = s3
-                .put_file_streaming(local_temp_path, &rel_str, content_type)
+                .put_file_streaming_with_progress(
+                    local_temp_path,
+                    &rel_str,
+                    content_type,
+                    &mut on_progress,
+                )
                 .await?;
             let _ = fs::remove_file(local_temp_path).await;
             return Ok(res);
@@ -195,6 +244,7 @@ impl PosixStorage {
         fs::rename(local_temp_path, &final_path)
             .await
             .map_err(|e| CatalogError::Internal(format!("原子切换归档文件失败: {e}")))?;
+        on_progress(size, size);
         Ok((format!("posix://{rel_str}"), size, sha256))
     }
 

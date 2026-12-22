@@ -1,7 +1,7 @@
 -- 0002_seed_constellations_and_satellites.sql
 -- 全球主流商业与开源遥感星座及主力卫星字典初始化（幂等执行）
 
-INSERT INTO constellations (code, name, operator, is_commercial, description)
+INSERT INTO cc_constellations (code, name, operator, is_commercial, description)
 VALUES
     ('JILIN-1',    '吉林一号星座',         '长光卫星 (CGSTL)',        TRUE,  '国内亚米级商业光学/高光谱/夜光/视频遥感星座'),
     ('SUPERVIEW',  '高景系列星座',         '中国四维 (China Siwei)',   TRUE,  '四维商业亚米级高分辨率光学与雷达遥感星座'),
@@ -22,7 +22,7 @@ ON CONFLICT (code) DO UPDATE SET
     is_commercial = EXCLUDED.is_commercial,
     description = EXCLUDED.description;
 
-INSERT INTO satellites (satellite_id, constellation, norad_id, sensor_type, native_gsd_m, swath_width_km, bands_spec, launch_date, status)
+INSERT INTO cc_satellites (satellite_id, constellation, norad_id, sensor_type, native_gsd_m, swath_width_km, bands_spec, launch_date, status)
 VALUES
     ('JL1GF02A',   'JILIN-1',    44779, 'OPTICAL', 0.750, 40.00, '[{"name":"PAN","gsd":0.75},{"name":"B","gsd":3.0},{"name":"G","gsd":3.0},{"name":"R","gsd":3.0},{"name":"NIR","gsd":3.0}]'::jsonb, '2019-11-13', 'ACTIVE'),
     ('JL1KF01A',   'JILIN-1',    45044, 'OPTICAL', 0.500, 150.00,'[{"name":"PAN","gsd":0.50},{"name":"B","gsd":2.0},{"name":"G","gsd":2.0},{"name":"R","gsd":2.0},{"name":"NIR","gsd":2.0}]'::jsonb, '2020-01-15', 'ACTIVE'),

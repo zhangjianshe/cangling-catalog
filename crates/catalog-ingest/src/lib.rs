@@ -1,15 +1,30 @@
 //! `catalog-ingest` — 本地归档影像探查、空间红线清洗、自动转 COG、快视图提取与厂商编目接入适配层
 
+pub mod gf_preproc;
+pub mod multiband_scene;
 pub mod orbit_tle;
 pub mod remote_pull;
 pub mod stac_sync;
+pub use gf_preproc::{
+    GfCliProgressLine, GfDispatchMode, GfPreprocSettings, compute_gf_input_sha256,
+    finalize_gf_output_dir_to_bundle, has_rpc_camera_model, is_gf_archive_name,
+    is_tar_archive_name, is_unpacked_gf_scene_dir, is_zip_archive_name, normalize_gf_target_crs,
+    run_local_gf_preproc_and_archive, run_local_gf_preproc_with_overrides, safe_unpack_zip_to_dir,
+    should_route_to_gf_preproc, translate_gf_stage_cn, update_gf_runtime_overrides,
+    zip_contains_rpc_sidecar,
+};
+pub use multiband_scene::{
+    DiscoveredMultibandScene, compute_multiband_scene_sha256, detect_multiband_scene_dir,
+    ingest_multiband_scene_dir, is_multiband_scene_dir,
+};
 pub use orbit_tle::{FetchedTle, fetch_tle_online};
 pub use remote_pull::{
     RemotePullPlan, RemotePullRequest, ResumeOutcome, build_remote_pull_plan,
     fetch_and_cache_remote_quicklook_webp, resume_remote_pull_job, start_remote_pull_job,
 };
 pub use stac_sync::{
-    normalize_external_stac_feature, sync_external_stac_search, validate_stac_search_url,
+    normalize_external_stac_feature, sync_external_stac_search, sync_external_stac_search_quiet,
+    validate_stac_search_url,
 };
 
 use std::path::{Path, PathBuf};
@@ -25,8 +40,8 @@ use catalog_storage::{CatalogRepository, PosixStorage, posix::compute_file_sha25
 use catalog_tile::{OutputTileFormat, render_window_in_process};
 use chrono::{DateTime, Utc};
 use gdal::{
-    Dataset, DriverManager, GeoTransformEx as _,
-    raster::RasterCreationOptions,
+    Dataset, DriverManager, GeoTransformEx as _, Metadata as _,
+    raster::{ColorInterpretation, GdalDataType, RasterCreationOptions},
     spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
 };
 use serde::{Deserialize, Serialize};
@@ -404,14 +419,27 @@ pub async fn resolve_review_job_and_ingest(
         }
     };
 
-    let final_id = repo
-        .upsert_item_and_assets(&bundle.item, &bundle.assets)
-        .await?;
+    let final_id =
+        upsert_item_assets_and_gc_storage(repo, storage, &bundle.item, &bundle.assets).await?;
     bundle.item.id = final_id;
     repo.update_ingest_job_status(job_id, IngestJobStatus::Completed, Some(final_id), None)
         .await?;
 
     Ok(bundle)
+}
+
+/// 幂等/原地写入物理影像与资产记录，并在事务提交后自动清理被原地重导替换掉的旧受管物理文件（COG / 快视图 / 旧报告）。
+pub async fn upsert_item_assets_and_gc_storage(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+    item: &ImageryItem,
+    assets: &[ImageryAsset],
+) -> Result<Uuid, CatalogError> {
+    let (final_id, superseded_hrefs) = repo.upsert_item_and_assets_with_gc(item, assets).await?;
+    for old_href in superseded_hrefs {
+        let _ = storage.delete_managed_href(&old_href).await;
+    }
+    Ok(final_id)
 }
 
 /// 真实栅格文件标准化处理后的完整归档产物包（物理影像条目 + 原始归档/COG/快视图三项资产）。
@@ -422,10 +450,191 @@ pub struct PreparedArchiveBundle {
 }
 
 struct BlockingNormalizedOutput {
+    raw_raster_meta: RasterMeta,
+    raw_data_type: String,
+    raw_bands: Vec<Value>,
     raster_meta: RasterMeta,
+    cog_data_type: String,
+    cog_bands: Vec<Value>,
     footprint: NormalizedFootprint,
     measured_gsd_m: f64,
     quicklook_webp: Vec<u8>,
+}
+
+fn format_gdal_dtype(dt: GdalDataType) -> &'static str {
+    match dt {
+        GdalDataType::UInt8 => "UInt8",
+        GdalDataType::Int8 => "Int8",
+        GdalDataType::UInt16 => "UInt16",
+        GdalDataType::Int16 => "Int16",
+        GdalDataType::UInt32 => "UInt32",
+        GdalDataType::Int32 => "Int32",
+        GdalDataType::UInt64 => "UInt64",
+        GdalDataType::Int64 => "Int64",
+        GdalDataType::Float32 => "Float32",
+        GdalDataType::Float64 => "Float64",
+        GdalDataType::Unknown => "Unknown",
+    }
+}
+
+fn classify_band_semantics(
+    idx: usize,
+    total_bands: usize,
+    ci: &ColorInterpretation,
+    desc: &str,
+    all_cis: &[ColorInterpretation],
+) -> (&'static str, String) {
+    let d_low = desc.trim().to_ascii_lowercase();
+    if !d_low.is_empty() {
+        if d_low.contains("cloud mask") || d_low.contains("scl") || d_low.contains("mask") {
+            return ("mask", "云掩膜".into());
+        }
+        if d_low.contains("b04") || d_low.starts_with("red") || d_low.contains(" red") {
+            let suffix = if desc.contains("B04") { "(B04)" } else { "" };
+            return ("red", format!("红光{suffix}"));
+        }
+        if d_low.contains("b03") || d_low.starts_with("green") || d_low.contains(" green") {
+            let suffix = if desc.contains("B03") { "(B03)" } else { "" };
+            return ("green", format!("绿光{suffix}"));
+        }
+        if d_low.contains("b02") || d_low.starts_with("blue") || d_low.contains(" blue") {
+            let suffix = if desc.contains("B02") { "(B02)" } else { "" };
+            return ("blue", format!("蓝光{suffix}"));
+        }
+        if d_low.contains("b08") || d_low.contains("nir") || d_low.contains("near infrared") {
+            let suffix = if desc.contains("B08") { "(B08)" } else { "" };
+            return ("nir", format!("近红外{suffix}"));
+        }
+        if d_low.contains("b8a") {
+            return ("nir08", "窄近红外(B8A)".into());
+        }
+        if d_low.contains("b05") || d_low.contains("b06") || d_low.contains("b07") || d_low.contains("rededge") {
+            return ("rededge", desc.trim().to_string());
+        }
+        if d_low.contains("swir") || d_low.contains("b11") || d_low.contains("b12") {
+            return ("swir", "短波红外".into());
+        }
+        if d_low.contains("pan") {
+            return ("pan", "全色".into());
+        }
+        if d_low == "vv" || d_low.contains("vv ") {
+            return ("vv", "VV 极化".into());
+        }
+        if d_low == "vh" || d_low.contains("vh ") {
+            return ("vh", "VH 极化".into());
+        }
+        if d_low.contains("alpha") {
+            return ("alpha", "透明".into());
+        }
+        return ("custom", desc.trim().to_string());
+    }
+
+    match ci {
+        ColorInterpretation::RedBand => ("red", "红光".into()),
+        ColorInterpretation::GreenBand => ("green", "绿光".into()),
+        ColorInterpretation::BlueBand => ("blue", "蓝光".into()),
+        ColorInterpretation::AlphaBand => ("alpha", "透明".into()),
+        ColorInterpretation::GrayIndex if total_bands == 1 => ("gray", "单波段".into()),
+        ColorInterpretation::PaletteIndex => ("palette", "调色板".into()),
+        _ => {
+            // 识别典型 4 波段光学多光谱原图（如高分系列 B1=Blue, B2=Green, B3=Red, B4=Undefined -> NIR；或 RGBN）
+            if total_bands == 4 && idx == 4 {
+                let is_bgrn = matches!(
+                    all_cis,
+                    [
+                        ColorInterpretation::BlueBand,
+                        ColorInterpretation::GreenBand,
+                        ColorInterpretation::RedBand,
+                        ColorInterpretation::Undefined
+                    ]
+                );
+                let is_rgbn = matches!(
+                    all_cis,
+                    [
+                        ColorInterpretation::RedBand,
+                        ColorInterpretation::GreenBand,
+                        ColorInterpretation::BlueBand,
+                        ColorInterpretation::Undefined
+                    ]
+                );
+                if is_bgrn || is_rgbn {
+                    return ("nir", "近红外".into());
+                }
+            }
+            ("", format!("波段{idx}"))
+        }
+    }
+}
+
+/// 从已打开的 GDAL `Dataset` 中提取逐波段真实数据类型、颜色解释与语义波段清单（对齐 STAC `eo:bands` / `raster:bands`）。
+pub fn probe_gdal_dataset_bands(ds: &Dataset) -> (String, Vec<Value>) {
+    let count = ds.raster_count();
+    if count == 0 {
+        return ("Unknown".into(), Vec::new());
+    }
+    let mut raw_bands = Vec::with_capacity(count);
+    let mut all_cis = Vec::with_capacity(count);
+    for idx in 1..=count {
+        if let Ok(rb) = ds.rasterband(idx) {
+            let ci = rb.color_interpretation();
+            let dt = format_gdal_dtype(rb.band_type());
+            let desc = rb.description().unwrap_or_default().trim().to_string();
+            let nodata = rb.no_data_value();
+            all_cis.push(ci);
+            raw_bands.push((idx, dt, desc, nodata));
+        }
+    }
+
+    let primary_dtype = raw_bands
+        .first()
+        .map(|(_, dt, _, _)| (*dt).to_string())
+        .unwrap_or_else(|| "Unknown".into());
+
+    let mut out = Vec::with_capacity(raw_bands.len());
+    for ((idx, dt, desc, nodata), ci) in raw_bands.into_iter().zip(all_cis.iter()) {
+        let (common_name, label) = classify_band_semantics(idx, count, ci, &desc, &all_cis);
+        let ci_name = format!("{ci:?}");
+        out.push(json!({
+            "index": idx,
+            "name": format!("B{idx}"),
+            "common_name": if common_name.is_empty() { Value::Null } else { Value::String(common_name.into()) },
+            "label": label,
+            "data_type": dt,
+            "color_interp": ci_name,
+            "description": if desc.is_empty() { Value::Null } else { Value::String(desc) },
+            "nodata": nodata,
+        }));
+    }
+    (primary_dtype, out)
+}
+
+/// 打开指定 GeoTIFF / COG 路径（支持本地路径或 `/vsis3/`），一次性读取 `RasterMeta`、主数据类型及逐波段详情。
+pub fn probe_raster_file_meta_and_bands(
+    path: &Path,
+) -> Result<(RasterMeta, String, Vec<Value>), CatalogError> {
+    let ds = Dataset::open(path).map_err(|e| {
+        CatalogError::Internal(format!("无法打开栅格文件 {}: {e}", path.display()))
+    })?;
+    let (w, h) = ds.raster_size();
+    let bands = ds.raster_count();
+    let gt = ds.geo_transform().unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+    let crs = ds
+        .spatial_ref()
+        .ok()
+        .and_then(|s| s.authority().or_else(|_| s.to_wkt()).ok())
+        .unwrap_or_else(|| "EPSG:4326".into());
+    let (dtype, band_items) = probe_gdal_dataset_bands(&ds);
+    Ok((
+        RasterMeta {
+            width: w as u32,
+            height: h as u32,
+            bands: bands as u32,
+            crs,
+            geotransform: gt,
+        },
+        dtype,
+        band_items,
+    ))
 }
 
 /// 使用 `cangling-gdal-core` 进程内探查本地栅格数据集的原生坐标系与包络框。
@@ -653,8 +862,12 @@ pub async fn prepare_local_raster_archive_with_source(
             mime_type: "image/tiff; application=geotiff".into(),
             file_size_bytes: Some(raw_size_bytes as i64),
             checksum_sha256: Some(raw_sha256.to_string()),
-            raster_meta: None,
-            extra_metadata: json!({"original_file_name": file_name}),
+            raster_meta: Some(norm_out.raw_raster_meta),
+            extra_metadata: json!({
+                "original_file_name": file_name,
+                "data_type": norm_out.raw_data_type,
+                "bands": norm_out.raw_bands
+            }),
         },
         ImageryAsset {
             asset_id: Uuid::new_v4(),
@@ -668,7 +881,13 @@ pub async fn prepare_local_raster_archive_with_source(
             file_size_bytes: Some(cog_size as i64),
             checksum_sha256: Some(cog_sha256),
             raster_meta: Some(norm_out.raster_meta),
-            extra_metadata: json!({"profile": "COG", "compress": "DEFLATE", "blocksize": 512}),
+            extra_metadata: json!({
+                "profile": "COG",
+                "compress": "ZSTD",
+                "blocksize": 512,
+                "data_type": norm_out.cog_data_type,
+                "bands": norm_out.cog_bands
+            }),
         },
         ImageryAsset {
             asset_id: Uuid::new_v4(),
@@ -780,14 +999,29 @@ fn inspect_convert_cog_and_quicklook(
     let dy_m = haversine_distance_m(c0, cy1);
     let measured_gsd_m = (((dx_m + dy_m) * 0.5).max(0.01) * 1000.0).round() / 1000.0;
 
+    let src_crs_str = src_srs
+        .authority()
+        .or_else(|_| src_srs.to_wkt())
+        .unwrap_or_else(|_| "EPSG:4326".into());
+    let raw_raster_meta = RasterMeta {
+        width: width as u32,
+        height: height as u32,
+        bands: bands as u32,
+        crs: src_crs_str,
+        geotransform: gt,
+    };
+    let (raw_data_type, raw_bands) = probe_gdal_dataset_bands(&src_ds);
+
     // 进程内调用 GDAL COG 驱动生成含内部块与金字塔的 Cloud Optimized GeoTIFF
     let cog_driver = DriverManager::get_driver_by_name("COG")
         .map_err(|e| CatalogError::Internal(format!("当前 GDAL 未启用 COG 驱动: {e}")))?;
     let cog_opts = RasterCreationOptions::from_iter([
-        "COMPRESS=DEFLATE",
+        "COMPRESS=ZSTD",
+        "LEVEL=3",
         "BLOCKSIZE=512",
         "OVERVIEWS=IGNORE_EXISTING",
         "RESAMPLING=BILINEAR",
+        "NUM_THREADS=ALL_CPUS",
     ]);
     let cog_ds = src_ds
         .create_copy(&cog_driver, cog_dest_path, &cog_opts)
@@ -813,6 +1047,7 @@ fn inspect_convert_cog_and_quicklook(
         crs: cog_crs_str,
         geotransform: cog_gt,
     };
+    let (cog_data_type, cog_bands_meta) = probe_gdal_dataset_bands(&cog_ds);
     drop(cog_ds);
     drop(src_ds);
 
@@ -828,7 +1063,12 @@ fn inspect_convert_cog_and_quicklook(
     )?;
 
     Ok(BlockingNormalizedOutput {
+        raw_raster_meta,
+        raw_data_type,
+        raw_bands,
         raster_meta,
+        cog_data_type,
+        cog_bands: cog_bands_meta,
         footprint,
         measured_gsd_m,
         quicklook_webp,
@@ -958,19 +1198,95 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
     max_files: usize,
     source_kind: &str,
 ) -> Result<DirectoryScanReport, CatalogError> {
+    scan_shared_directory_and_ingest_with_policy(
+        repo,
+        storage,
+        target_dir,
+        allowed_roots,
+        default_opts,
+        max_files,
+        source_kind,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_shared_directory_and_ingest_with_policy(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+    target_dir: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    default_opts: LocalRasterIngestOptions,
+    max_files: usize,
+    source_kind: &str,
+    move_to_processed_dir: Option<&Path>,
+) -> Result<DirectoryScanReport, CatalogError> {
+    scan_shared_directory_and_ingest_with_reimport(
+        repo,
+        storage,
+        target_dir,
+        allowed_roots,
+        default_opts,
+        max_files,
+        source_kind,
+        move_to_processed_dir,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn scan_shared_directory_and_ingest_with_reimport(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+    target_dir: &Path,
+    allowed_roots: Option<&[PathBuf]>,
+    default_opts: LocalRasterIngestOptions,
+    max_files: usize,
+    source_kind: &str,
+    move_to_processed_dir: Option<&Path>,
+    force_reimport: bool,
+) -> Result<DirectoryScanReport, CatalogError> {
     let canonical_target = validate_scan_directory(target_dir, allowed_roots)?;
-    let canonical_storage_root = std::fs::canonicalize(storage.root()).ok();
+    let mut skip_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(cs) = std::fs::canonicalize(storage.root()) {
+        skip_dirs.push(cs);
+    }
+    // 始终跳过监听目录下的默认已完成子目录 `<watch_dir>/processed` 及管理员显式配置的 `processed_dir`，避免已归档文件被反复重扫
+    let default_proc_sub = canonical_target.join("processed");
+    if let Ok(cp) = std::fs::canonicalize(&default_proc_sub) {
+        if !skip_dirs.contains(&cp) {
+            skip_dirs.push(cp);
+        }
+    } else {
+        skip_dirs.push(default_proc_sub);
+    }
+    let resolved_move_dir: Option<PathBuf> = if let Some(pd) = move_to_processed_dir {
+        tokio::fs::create_dir_all(pd).await.map_err(|e| {
+            CatalogError::Internal(format!("创建已完成归档目录 {} 失败: {e}", pd.display()))
+        })?;
+        let canon_pd = std::fs::canonicalize(pd).unwrap_or_else(|_| pd.to_path_buf());
+        if canon_pd == canonical_target {
+            return Err(CatalogError::InvalidInput(
+                "已完成目录不能与监听目录完全相同（建议设为监听目录下的 processed 子目录或独立目录）"
+                    .into(),
+            ));
+        }
+        if !skip_dirs.contains(&canon_pd) {
+            skip_dirs.push(canon_pd.clone());
+        }
+        Some(canon_pd)
+    } else {
+        None
+    };
+
     let cap = max_files.clamp(1, 5_000);
 
     let target_for_walk = canonical_target.clone();
     let discovered = tokio::task::spawn_blocking(move || {
         let mut files = Vec::new();
-        collect_raster_files_recursive(
-            &target_for_walk,
-            canonical_storage_root.as_deref(),
-            cap,
-            &mut files,
-        )?;
+        collect_raster_files_recursive(&target_for_walk, &skip_dirs, cap, &mut files)?;
         files.sort();
         Ok::<Vec<PathBuf>, CatalogError>(files)
     })
@@ -982,6 +1298,8 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
         scanned_files: discovered.len(),
         ingested_count: 0,
         deduplicated_count: 0,
+        moved_processed_count: 0,
+        skipped_transferring_count: 0,
         needs_review_count: 0,
         failed_count: 0,
         items: Vec::new(),
@@ -989,11 +1307,129 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
         errors: Vec::new(),
     };
 
-    for file_path in discovered {
+    let is_auto_watch = source_kind == "AUTO_WATCH_DIR";
+    let settle_window = if is_auto_watch {
+        std::time::Duration::from_secs(watch_settle_secs_from_env())
+    } else {
+        std::time::Duration::ZERO
+    };
+    let now_sys = std::time::SystemTime::now();
+
+    // 第一阶段：过滤 0 字节占位文件、含临时传输标记（.part/.tmp/rsync 隐藏文件）及尚处 mtime 冷却静默期内的写入中文件
+    let mut prechecked: Vec<(PathBuf, CandidateTransferSnapshot)> =
+        Vec::with_capacity(discovered.len());
+    for p in discovered {
+        let Some(snap1) = capture_candidate_transfer_snapshot(&p) else {
+            report.skipped_transferring_count += 1;
+            continue;
+        };
+        if snap1.has_inflight_markers
+            || (is_auto_watch && snap1.is_within_settle_window(now_sys, settle_window))
+        {
+            report.skipped_transferring_count += 1;
+            continue;
+        }
+        prechecked.push((p, snap1));
+    }
+
+    // 第二阶段（自动监听模式）：批量等待一次 500ms 后复测大小/子文件数/mtime 双快照，拦截 cp -p / tar 等保留历史时间戳的持续写入流
+    let ready_candidates: Vec<(PathBuf, CandidateTransferSnapshot)> =
+        if is_auto_watch && !prechecked.is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let mut confirmed = Vec::with_capacity(prechecked.len());
+            for (p, snap1) in prechecked {
+                match capture_candidate_transfer_snapshot(&p) {
+                    Some(snap2) if !snap2.has_inflight_markers && snap2 == snap1 => {
+                        confirmed.push((p, snap2));
+                    }
+                    _ => {
+                        report.skipped_transferring_count += 1;
+                    }
+                }
+            }
+            confirmed
+        } else {
+            prechecked
+        };
+
+    for (file_path, baseline_snap) in ready_candidates {
         let source_file_str = file_path.to_string_lossy().into_owned();
-        let (file_size, file_sha256) = match compute_file_sha256(&file_path).await {
+        let multiband_scene = if file_path.is_dir() {
+            multiband_scene::detect_multiband_scene_dir(&file_path)
+        } else {
+            None
+        };
+        let file_name = if let Some(ref mb) = multiband_scene {
+            mb.display_name.clone()
+        } else {
+            file_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("scene.tif")
+                .to_string()
+        };
+        let is_gf_pkg = multiband_scene.is_none()
+            && gf_preproc::should_route_to_gf_preproc(&file_path, &file_name);
+
+        // 路径级活动任务快筛：若同一源文件已处于“排队中 / 正在校验 / 正在处理 / 待人工审核 / 已驳回”，零磁盘读取直接跳过（避免多 GB 压缩包重复算哈希）
+        if repo
+            .find_active_or_review_job_by_source_ref(&source_file_str)
+            .await?
+            .is_some()
+        {
+            report.deduplicated_count += 1;
+            continue;
+        }
+
+        let job_id = Uuid::new_v4();
+        let now = Utc::now();
+        let date_prefix = now.format("%Y/%m");
+        let target_rel = format!("raw/{date_prefix}/{job_id}_{file_name}");
+
+        // 对大文件（>= 16 MB）、压缩包及整景目录提前在 SHA-256 计算前登记 VERIFYING 任务，确保进入处理第一时间即可在“任务队列 -> 进行中”实时可见
+        let pre_registered_verifying = baseline_snap.total_bytes >= 16 * 1024 * 1024
+            || file_path.is_dir()
+            || gf_preproc::is_gf_archive_name(&file_name);
+        if pre_registered_verifying {
+            let early_kind = if is_gf_pkg { "GF_PREPROC" } else { source_kind };
+            let early_job = IngestJob {
+                job_id,
+                source_kind: early_kind.to_string(),
+                source_ref: Some(source_file_str.clone()),
+                file_name: file_name.clone(),
+                expected_bytes: Some(baseline_snap.total_bytes as i64),
+                received_bytes: baseline_snap.total_bytes as i64,
+                expected_sha256: None,
+                staging_path: None,
+                status: IngestJobStatus::Verifying,
+                target_item_id: None,
+                error_message: None,
+                review_context: json!({
+                    "progress_pct": 1,
+                    "progress_stage": "正在读取数据并计算 SHA-256 完整性指纹",
+                }),
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            let _ = repo.create_ingest_job(&early_job).await;
+        }
+
+        let (file_size, file_sha256) = match if let Some(ref mb) = multiband_scene {
+            multiband_scene::compute_multiband_scene_sha256(mb).await
+        } else if is_gf_pkg {
+            gf_preproc::compute_gf_input_sha256(&file_path).await
+        } else {
+            compute_file_sha256(&file_path).await
+        } {
             Ok(v) => v,
             Err(err) => {
+                if pre_registered_verifying {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                }
                 report.failed_count += 1;
                 report.errors.push(ScanFileFailure {
                     source_file: source_file_str,
@@ -1003,8 +1439,36 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
             }
         };
 
-        // 幂等快筛 1：库内已存在相同 SHA-256 的已归档影像，直接跳过
-        if let Some(existing_item_id) = repo.find_item_by_asset_sha256(&file_sha256).await? {
+        // 第三阶段（哈希后一致性复核）：若大文件在计算 SHA-256 期间被继续追加写入或替换，清理临时校验单并静默跳过，避免产生 FAILED 脏记录
+        let Some(post_hash_snap) = capture_candidate_transfer_snapshot(&file_path) else {
+            if pre_registered_verifying {
+                let _ = repo.delete_ephemeral_verifying_job(job_id).await;
+            }
+            report.skipped_transferring_count += 1;
+            continue;
+        };
+        if post_hash_snap.has_inflight_markers || post_hash_snap != baseline_snap {
+            if pre_registered_verifying {
+                let _ = repo.delete_ephemeral_verifying_job(job_id).await;
+            }
+            report.skipped_transferring_count += 1;
+            continue;
+        }
+
+        // 幂等快筛 1：非强制重导模式下，库内已存在相同 SHA-256 的已归档影像则直接跳过
+        if !force_reimport
+            && let Some(existing_item_id) = repo.find_item_by_asset_sha256(&file_sha256).await?
+        {
+            if pre_registered_verifying {
+                let _ = repo.delete_ephemeral_verifying_job(job_id).await;
+            }
+            if let Some(ref proc_dir) = resolved_move_dir
+                && move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                    .await
+                    .is_ok()
+            {
+                report.moved_processed_count += 1;
+            }
             report.deduplicated_count += 1;
             report.items.push(ScannedSceneEntry {
                 source_file: source_file_str,
@@ -1015,23 +1479,675 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
             continue;
         }
 
-        // 幂等快筛 2：若相同 SHA-256 的文件已在“待人工审核 / 已驳回 / 正在处理”队列中，不再重复建单
-        if repo
+        // 幂等快筛 2：若相同 SHA-256 的文件已在“正在处理”队列中（或非强制重导下处于待审核/已完成），不再重复建单
+        if let Some((existing_job_id, existing_st)) = repo
             .find_active_or_review_job_by_sha256(&file_sha256)
             .await?
-            .is_some()
+            && existing_job_id != job_id
         {
-            report.deduplicated_count += 1;
+            let is_inflight = matches!(
+                existing_st,
+                IngestJobStatus::Pending
+                    | IngestJobStatus::Uploading
+                    | IngestJobStatus::Verifying
+                    | IngestJobStatus::Normalizing
+            );
+            if !force_reimport || is_inflight {
+                if pre_registered_verifying {
+                    let _ = repo.delete_ephemeral_verifying_job(job_id).await;
+                }
+                report.deduplicated_count += 1;
+                continue;
+            }
+        }
+
+        // Sentinel-2 / Landsat 分波段整景目录（STAC 归档包 / .SAFE / 平铺分波段目录）自动合成为 1 条 4 波段多光谱整景 COG
+        if let Some(mb_scene) = multiband_scene {
+            let job = IngestJob {
+                job_id,
+                source_kind: source_kind.to_string(),
+                source_ref: Some(source_file_str.clone()),
+                file_name: file_name.clone(),
+                expected_bytes: Some(file_size as i64),
+                received_bytes: file_size as i64,
+                expected_sha256: Some(file_sha256.clone()),
+                staging_path: None,
+                status: IngestJobStatus::Normalizing,
+                target_item_id: None,
+                error_message: None,
+                review_context: json!({
+                    "progress_pct": 5,
+                    "progress_stage": "识别到分波段卫星整景目录，准备合并多光谱波段",
+                }),
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            repo.create_ingest_job(&job).await?;
+
+            let mb_res = multiband_scene::ingest_multiband_scene_dir(
+                Some(repo),
+                storage,
+                Some(job_id),
+                &mb_scene,
+                file_size,
+                &file_sha256,
+                default_opts.clone(),
+            )
+            .await;
+
+            match mb_res {
+                Ok(bundle) => match upsert_item_assets_and_gc_storage(
+                    repo,
+                    storage,
+                    &bundle.item,
+                    &bundle.assets,
+                )
+                .await
+                {
+                    Ok(final_id) => {
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Completed,
+                                Some(final_id),
+                                None,
+                            )
+                            .await;
+                        if let Some(ref proc_dir) = resolved_move_dir
+                            && move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                                .await
+                                .is_ok()
+                        {
+                            report.moved_processed_count += 1;
+                        }
+                        report.ingested_count += 1;
+                        report.items.push(ScannedSceneEntry {
+                            source_file: source_file_str,
+                            item_id: final_id,
+                            stac_id: Some(bundle.item.stac_id),
+                            deduplicated: false,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Failed,
+                                None,
+                                Some(&msg),
+                            )
+                            .await;
+                        report.failed_count += 1;
+                        report.errors.push(ScanFileFailure {
+                            source_file: source_file_str,
+                            error: msg,
+                        });
+                    }
+                },
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    report.failed_count += 1;
+                    report.errors.push(ScanFileFailure {
+                        source_file: source_file_str,
+                        error: msg,
+                    });
+                }
+            }
             continue;
         }
 
-        let file_name = file_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("scene.tif")
-            .to_string();
-        let job_id = Uuid::new_v4();
-        let now = Utc::now();
+        // 高分原始包（.tar.gz / 含 .rpb 的解包目录 / 含 RPC 的 L1A 单文件）专用 GPU 预处理分支
+        if is_gf_pkg {
+            let gf_settings = gf_preproc::GfPreprocSettings::from_env();
+            if gf_settings.mode == gf_preproc::GfDispatchMode::Worker {
+                if file_path.is_file() {
+                    let staging_job = IngestJob {
+                        job_id,
+                        source_kind: "GF_PREPROC".to_string(),
+                        source_ref: Some(source_file_str.clone()),
+                        file_name: file_name.clone(),
+                        expected_bytes: Some(file_size as i64),
+                        received_bytes: file_size as i64,
+                        expected_sha256: Some(file_sha256.clone()),
+                        staging_path: None,
+                        status: IngestJobStatus::Verifying,
+                        target_item_id: None,
+                        error_message: None,
+                        review_context: json!({
+                            "progress_pct": 1,
+                            "progress_stage": "正在归档原始压缩包至受管存储并准备分发给 Worker 节点",
+                        }),
+                        lease_expires_at: None,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    repo.create_ingest_job(&staging_job).await?;
+                }
+                let (raw_href, worker_input_path) = if file_path.is_file() {
+                    match storage
+                        .copy_external_file_to_managed(&file_path, &target_rel)
+                        .await
+                    {
+                        Ok((href, _, _)) => {
+                            let local_p = storage
+                                .resolve_gdal_dataset_path(&href)
+                                .ok()
+                                .filter(|p| p.exists())
+                                .unwrap_or_else(|| file_path.clone());
+                            (href, local_p)
+                        }
+                        Err(_) => (source_file_str.clone(), file_path.clone()),
+                    }
+                } else {
+                    (source_file_str.clone(), file_path.clone())
+                };
+                let watch_move_meta = resolved_move_dir.as_ref().map(|proc_dir| {
+                    json!({
+                        "source_path": source_file_str,
+                        "watch_root": canonical_target.to_string_lossy(),
+                        "processed_dir": proc_dir.to_string_lossy(),
+                    })
+                });
+                let queued_job = IngestJob {
+                    job_id,
+                    source_kind: "GF_PREPROC".to_string(),
+                    source_ref: Some(source_file_str),
+                    file_name,
+                    expected_bytes: Some(file_size as i64),
+                    received_bytes: file_size as i64,
+                    expected_sha256: Some(file_sha256),
+                    staging_path: None,
+                    status: IngestJobStatus::Pending,
+                    target_item_id: None,
+                    error_message: None,
+                    review_context: json!({
+                        "gf_queue": true,
+                        "gf_input_path": worker_input_path.to_string_lossy(),
+                        "raw_href": raw_href,
+                        "raw_size_bytes": file_size,
+                        "progress_pct": 1,
+                        "progress_stage": "已加入高分 GPU 分布式预处理队列，等待 Worker 节点认领",
+                        "ingest_opts": default_opts,
+                        "watch_move_on_complete": watch_move_meta,
+                    }),
+                    lease_expires_at: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                repo.create_ingest_job(&queued_job).await?;
+                continue;
+            }
+
+            let job = IngestJob {
+                job_id,
+                source_kind: "GF_PREPROC".to_string(),
+                source_ref: Some(source_file_str.clone()),
+                file_name: file_name.clone(),
+                expected_bytes: Some(file_size as i64),
+                received_bytes: file_size as i64,
+                expected_sha256: Some(file_sha256.clone()),
+                staging_path: None,
+                status: IngestJobStatus::Normalizing,
+                target_item_id: None,
+                error_message: None,
+                review_context: json!({
+                    "progress_pct": 2,
+                    "progress_stage": if file_path.is_file() {
+                        "正在归档备份原始数据包并启动 cangling-data 高分 GPU 预处理引擎"
+                    } else {
+                        "正在启动 cangling-data 高分 GPU 预处理引擎"
+                    },
+                }),
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            repo.create_ingest_job(&job).await?;
+
+            let gf_res: Result<(Uuid, String), CatalogError> = async {
+                let (raw_href, raw_bytes, raw_sha) = if file_path.is_file() {
+                    storage
+                        .copy_external_file_to_managed(&file_path, &target_rel)
+                        .await?
+                } else {
+                    (source_file_str.clone(), file_size, file_sha256.clone())
+                };
+                let mut bundle = gf_preproc::run_local_gf_preproc_and_archive(
+                    Some(repo),
+                    storage,
+                    Some(job_id),
+                    &file_path,
+                    &raw_href,
+                    raw_bytes,
+                    &raw_sha,
+                    &file_name,
+                    default_opts.clone(),
+                )
+                .await?;
+                if let Some(ref proc_dir) = resolved_move_dir
+                    && let Ok(moved_dst) =
+                        move_completed_watch_entry(&file_path, &canonical_target, proc_dir).await
+                {
+                    report.moved_processed_count += 1;
+                    let moved_str = moved_dst.to_string_lossy().into_owned();
+                    for a in &mut bundle.assets {
+                        if a.asset_key == "raw_archive" && a.href == source_file_str {
+                            a.href = moved_str.clone();
+                        }
+                    }
+                }
+                let stac_id = bundle.item.stac_id.clone();
+                let final_id =
+                    upsert_item_assets_and_gc_storage(repo, storage, &bundle.item, &bundle.assets)
+                        .await?;
+                Ok((final_id, stac_id))
+            }
+            .await;
+
+            match gf_res {
+                Ok((final_id, stac_id)) => {
+                    let _ = repo
+                        .update_ingest_job_status(
+                            job_id,
+                            IngestJobStatus::Completed,
+                            Some(final_id),
+                            None,
+                        )
+                        .await;
+                    report.ingested_count += 1;
+                    report.items.push(ScannedSceneEntry {
+                        source_file: source_file_str,
+                        item_id: final_id,
+                        stac_id: Some(stac_id),
+                        deduplicated: false,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    report.failed_count += 1;
+                    report.errors.push(ScanFileFailure {
+                        source_file: source_file_str,
+                        error: msg,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // 通用 .zip 卫星景压缩包（不含独立 .rpb 伴随文件时：自动解包识别 Sentinel-2 .SAFE / Landsat 分波段包、内嵌 RPC 原始景或正射 GeoTIFF/JP2）
+        if gf_preproc::is_zip_archive_name(&file_name) {
+            let job = IngestJob {
+                job_id,
+                source_kind: source_kind.to_string(),
+                source_ref: Some(source_file_str.clone()),
+                file_name: file_name.clone(),
+                expected_bytes: Some(file_size as i64),
+                received_bytes: file_size as i64,
+                expected_sha256: Some(file_sha256.clone()),
+                staging_path: None,
+                status: IngestJobStatus::Normalizing,
+                target_item_id: None,
+                error_message: None,
+                review_context: json!({
+                    "progress_pct": 5,
+                    "progress_stage": "正在解包 ZIP 影像压缩包并识别数据结构",
+                }),
+                lease_expires_at: None,
+                created_at: now,
+                updated_at: now,
+            };
+            repo.create_ingest_job(&job).await?;
+
+            let zip_for_unpack = file_path.clone();
+            let unpack_res = tokio::task::spawn_blocking(
+                move || -> Result<(tempfile::TempDir, PathBuf), CatalogError> {
+                    let temp = tempfile::Builder::new()
+                        .prefix("cangling-zip-ingest-")
+                        .tempdir()
+                        .map_err(|e| {
+                            CatalogError::Internal(format!("创建 ZIP 解包临时目录失败: {e}"))
+                        })?;
+                    gf_preproc::safe_unpack_zip_to_dir(&zip_for_unpack, temp.path())?;
+                    let unpacked_root = unwrap_single_subdir_chain(temp.path());
+                    Ok((temp, unpacked_root))
+                },
+            )
+            .await
+            .map_err(|e| CatalogError::Internal(format!("ZIP 解包工作线程异常退出: {e}")));
+
+            let (_temp_guard, unpacked_root) = match unpack_res {
+                Ok(Ok(v)) => v,
+                Ok(Err(err)) | Err(err) => {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    report.failed_count += 1;
+                    report.errors.push(ScanFileFailure {
+                        source_file: source_file_str,
+                        error: msg,
+                    });
+                    continue;
+                }
+            };
+
+            // 1) Sentinel-2 .SAFE.zip / Landsat / STAC 分波段整景包 -> 合成 4 波段 ZSTD COG
+            if let Some(mb_scene) = multiband_scene::detect_multiband_scene_dir(&unpacked_root) {
+                let mb_res = multiband_scene::ingest_multiband_scene_dir(
+                    Some(repo),
+                    storage,
+                    Some(job_id),
+                    &mb_scene,
+                    file_size,
+                    &file_sha256,
+                    default_opts.clone(),
+                )
+                .await;
+
+                match mb_res {
+                    Ok(bundle) => {
+                        match upsert_item_assets_and_gc_storage(
+                            repo,
+                            storage,
+                            &bundle.item,
+                            &bundle.assets,
+                        )
+                        .await
+                        {
+                            Ok(final_id) => {
+                                let _ = repo
+                                    .update_ingest_job_status(
+                                        job_id,
+                                        IngestJobStatus::Completed,
+                                        Some(final_id),
+                                        None,
+                                    )
+                                    .await;
+                                if let Some(ref proc_dir) = resolved_move_dir
+                                    && move_completed_watch_entry(
+                                        &file_path,
+                                        &canonical_target,
+                                        proc_dir,
+                                    )
+                                    .await
+                                    .is_ok()
+                                {
+                                    report.moved_processed_count += 1;
+                                }
+                                report.ingested_count += 1;
+                                report.items.push(ScannedSceneEntry {
+                                    source_file: source_file_str,
+                                    item_id: final_id,
+                                    stac_id: Some(bundle.item.stac_id),
+                                    deduplicated: false,
+                                });
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let _ = repo
+                                    .update_ingest_job_status(
+                                        job_id,
+                                        IngestJobStatus::Failed,
+                                        None,
+                                        Some(&msg),
+                                    )
+                                    .await;
+                                report.failed_count += 1;
+                                report.errors.push(ScanFileFailure {
+                                    source_file: source_file_str,
+                                    error: msg,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Failed,
+                                None,
+                                Some(&msg),
+                            )
+                            .await;
+                        report.failed_count += 1;
+                        report.errors.push(ScanFileFailure {
+                            source_file: source_file_str,
+                            error: msg,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // 2) 查找包内主影像栅格（忽略缩略图与 __MACOSX 元数据文件）
+            let Some(primary_raster) = find_primary_raster_in_unpacked_dir(&unpacked_root) else {
+                let msg = format!(
+                    "ZIP 压缩包 {} 内未找到有效的 GeoTIFF / JP2 影像文件",
+                    file_name
+                );
+                let _ = repo
+                    .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                    .await;
+                report.failed_count += 1;
+                report.errors.push(ScanFileFailure {
+                    source_file: source_file_str,
+                    error: msg,
+                });
+                continue;
+            };
+
+            // 2a) 若解包后栅格内嵌了 GDAL RPC 几何模型域，转交高分 GPU 正射处理流水线
+            if gf_preproc::is_unpacked_gf_scene_dir(&unpacked_root)
+                || gf_preproc::has_rpc_camera_model(&primary_raster)
+            {
+                let gf_target = if gf_preproc::is_unpacked_gf_scene_dir(&unpacked_root) {
+                    unpacked_root.clone()
+                } else {
+                    primary_raster.clone()
+                };
+                let gf_zip_res: Result<(Uuid, String), CatalogError> = async {
+                    let (raw_href, raw_bytes, raw_sha) = storage
+                        .copy_external_file_to_managed(&file_path, &target_rel)
+                        .await?;
+                    let mut bundle = gf_preproc::run_local_gf_preproc_and_archive(
+                        Some(repo),
+                        storage,
+                        Some(job_id),
+                        &gf_target,
+                        &raw_href,
+                        raw_bytes,
+                        &raw_sha,
+                        &file_name,
+                        default_opts.clone(),
+                    )
+                    .await?;
+                    if let Some(ref proc_dir) = resolved_move_dir
+                        && let Ok(moved_dst) =
+                            move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                                .await
+                    {
+                        report.moved_processed_count += 1;
+                        let moved_str = moved_dst.to_string_lossy().into_owned();
+                        for a in &mut bundle.assets {
+                            if a.asset_key == "raw_archive" && a.href == source_file_str {
+                                a.href = moved_str.clone();
+                            }
+                        }
+                    }
+                    let stac_id = bundle.item.stac_id.clone();
+                    let final_id = upsert_item_assets_and_gc_storage(
+                        repo,
+                        storage,
+                        &bundle.item,
+                        &bundle.assets,
+                    )
+                    .await?;
+                    Ok((final_id, stac_id))
+                }
+                .await;
+
+                match gf_zip_res {
+                    Ok((final_id, stac_id)) => {
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Completed,
+                                Some(final_id),
+                                None,
+                            )
+                            .await;
+                        report.ingested_count += 1;
+                        report.items.push(ScannedSceneEntry {
+                            source_file: source_file_str,
+                            item_id: final_id,
+                            stac_id: Some(stac_id),
+                            deduplicated: false,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Failed,
+                                None,
+                                Some(&msg),
+                            )
+                            .await;
+                        report.failed_count += 1;
+                        report.errors.push(ScanFileFailure {
+                            source_file: source_file_str,
+                            error: msg,
+                        });
+                    }
+                }
+                continue;
+            }
+
+            // 2b) 标准正射 GeoTIFF / JP2 单景 ZIP 包：执行空间完备度预检并标准化转码 COG
+            let raster_name = primary_raster
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("scene.tif")
+                .to_string();
+            let raster_rel = format!("raw/{date_prefix}/{job_id}_{raster_name}");
+
+            match probe_raster_review_requirement(primary_raster.clone()).await {
+                Ok(Some(review_req)) => {
+                    let saved_href = match storage
+                        .copy_external_file_to_managed(&primary_raster, &raster_rel)
+                        .await
+                    {
+                        Ok((href, _, _)) => href,
+                        Err(_) => source_file_str.clone(),
+                    };
+                    let review_ctx = json!({
+                        "raw_href": saved_href,
+                        "raw_size_bytes": file_size,
+                        "raw_sha256": file_sha256,
+                        "source_file": source_file_str,
+                        "missing_fields": review_req.missing_fields,
+                        "detected_width": review_req.detected_width,
+                        "detected_height": review_req.detected_height,
+                        "detected_bands": review_req.detected_bands,
+                        "detected_crs": review_req.detected_crs,
+                        "detected_geotransform": review_req.detected_geotransform,
+                        "suggested_satellite_id": default_opts.satellite_id,
+                        "suggested_constellation": default_opts.constellation,
+                    });
+                    let _ = repo
+                        .mark_ingest_job_needs_review(job_id, &review_req.reason, &review_ctx)
+                        .await;
+                    report.needs_review_count += 1;
+                    report.review_job_ids.push(job_id);
+                    continue;
+                }
+                Ok(None) => {}
+                Err(corrupt_err) => {
+                    let msg = corrupt_err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    report.failed_count += 1;
+                    report.errors.push(ScanFileFailure {
+                        source_file: source_file_str,
+                        error: msg,
+                    });
+                    continue;
+                }
+            }
+
+            let zip_single_res: Result<(Uuid, String), CatalogError> = async {
+                let (raw_href, _, _) = storage
+                    .copy_external_file_to_managed(&primary_raster, &raster_rel)
+                    .await?;
+                let bundle = prepare_local_raster_archive_with_source(
+                    storage,
+                    &raw_href,
+                    Some(&primary_raster),
+                    file_size,
+                    &file_sha256,
+                    &raster_name,
+                    default_opts.clone(),
+                )
+                .await?;
+                let stac_id = bundle.item.stac_id.clone();
+                let final_id =
+                    upsert_item_assets_and_gc_storage(repo, storage, &bundle.item, &bundle.assets)
+                        .await?;
+                Ok((final_id, stac_id))
+            }
+            .await;
+
+            match zip_single_res {
+                Ok((final_id, stac_id)) => {
+                    let _ = repo
+                        .update_ingest_job_status(
+                            job_id,
+                            IngestJobStatus::Completed,
+                            Some(final_id),
+                            None,
+                        )
+                        .await;
+                    if let Some(ref proc_dir) = resolved_move_dir
+                        && move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                            .await
+                            .is_ok()
+                    {
+                        report.moved_processed_count += 1;
+                    }
+                    report.ingested_count += 1;
+                    report.items.push(ScannedSceneEntry {
+                        source_file: source_file_str,
+                        item_id: final_id,
+                        stac_id: Some(stac_id),
+                        deduplicated: false,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    report.failed_count += 1;
+                    report.errors.push(ScanFileFailure {
+                        source_file: source_file_str,
+                        error: msg,
+                    });
+                }
+            }
+            continue;
+        }
+
         let job = IngestJob {
             job_id,
             source_kind: source_kind.to_string(),
@@ -1050,9 +2166,6 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
             updated_at: now,
         };
         repo.create_ingest_job(&job).await?;
-
-        let date_prefix = now.format("%Y/%m");
-        let target_rel = format!("raw/{date_prefix}/{job_id}_{file_name}");
 
         // 先执行非破坏性空间信息完备度预检：像素正常但缺 CRS / GeoTransform 时自动转入待人工审核
         match probe_raster_review_requirement(file_path.clone()).await {
@@ -1115,9 +2228,9 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
             )
             .await?;
             let stac_id = bundle.item.stac_id.clone();
-            let final_id = repo
-                .upsert_item_and_assets(&bundle.item, &bundle.assets)
-                .await?;
+            let final_id =
+                upsert_item_assets_and_gc_storage(repo, storage, &bundle.item, &bundle.assets)
+                    .await?;
             Ok((final_id, stac_id))
         }
         .await;
@@ -1132,6 +2245,13 @@ pub async fn scan_shared_directory_and_ingest_with_kind(
                         None,
                     )
                     .await;
+                if let Some(ref proc_dir) = resolved_move_dir
+                    && move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                        .await
+                        .is_ok()
+                {
+                    report.moved_processed_count += 1;
+                }
                 report.ingested_count += 1;
                 report.items.push(ScannedSceneEntry {
                     source_file: source_file_str,
@@ -1195,18 +2315,92 @@ pub fn validate_scan_directory(
     Ok(canonical_target)
 }
 
+fn unwrap_single_subdir_chain(root: &Path) -> PathBuf {
+    let mut cur = root.to_path_buf();
+    for _ in 0..3 {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            break;
+        };
+        let mut meaningful_dirs = Vec::new();
+        let mut meaningful_files = 0usize;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str == "__MACOSX" {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                meaningful_dirs.push(entry.path());
+            } else if ft.is_file() {
+                meaningful_files += 1;
+            }
+        }
+        if meaningful_files == 0 && meaningful_dirs.len() == 1 {
+            cur = meaningful_dirs.remove(0);
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn find_primary_raster_in_unpacked_dir(root: &Path) -> Option<PathBuf> {
+    fn walk(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with('.') || name_str == "__MACOSX" {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                walk(&path, out);
+            } else if ft.is_file() {
+                let lower = name_str.to_ascii_lowercase();
+                let is_raster =
+                    lower.ends_with(".tif") || lower.ends_with(".tiff") || lower.ends_with(".jp2");
+                let is_preview = lower.contains("thumb")
+                    || lower.contains("browse")
+                    || lower.contains("quicklook")
+                    || lower.contains("preview");
+                if is_raster && !is_preview {
+                    let sz = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    out.push((sz, path));
+                }
+            }
+        }
+    }
+
+    let mut cands = Vec::new();
+    walk(root, &mut cands);
+    cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    cands.into_iter().next().map(|(_, p)| p)
+}
+
 fn collect_raster_files_recursive(
     dir: &Path,
-    skip_storage_root: Option<&Path>,
+    skip_dirs: &[PathBuf],
     max_files: usize,
     out: &mut Vec<PathBuf>,
 ) -> Result<(), CatalogError> {
     if out.len() >= max_files {
         return Ok(());
     }
-    if let Some(skip) = skip_storage_root
-        && dir == skip
-    {
+    if skip_dirs.iter().any(|s| dir == s) {
+        return Ok(());
+    }
+
+    if gf_preproc::is_unpacked_gf_scene_dir(dir) || multiband_scene::is_multiband_scene_dir(dir) {
+        out.push(dir.to_path_buf());
         return Ok(());
     }
 
@@ -1220,25 +2414,324 @@ fn collect_raster_files_recursive(
         let entry =
             entry_res.map_err(|e| CatalogError::Internal(format!("读取目录项失败: {e}")))?;
         let name = entry.file_name();
-        if name.to_string_lossy().starts_with('.') {
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.') {
             continue;
         }
         let path = entry.path();
+        if skip_dirs.contains(&path) {
+            continue;
+        }
         let ft = entry
             .file_type()
             .map_err(|e| CatalogError::Internal(format!("读取文件类型失败: {e}")))?;
         if ft.is_dir() {
-            collect_raster_files_recursive(&path, skip_storage_root, max_files, out)?;
+            if gf_preproc::is_unpacked_gf_scene_dir(&path)
+                || multiband_scene::is_multiband_scene_dir(&path)
+            {
+                out.push(path);
+            } else {
+                collect_raster_files_recursive(&path, skip_dirs, max_files, out)?;
+            }
         } else if ft.is_file()
-            && path
+            && (path
                 .extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "tif" | "tiff"))
+                || gf_preproc::is_gf_archive_name(&name_str))
         {
             out.push(path);
         }
     }
     Ok(())
+}
+
+/// 将监听目录中已完成标准化归档入库的源文件（或整景目录）移动到“已完成目录”（`processed_dir`）：
+/// - 自动保留其相对于 `watch_root` 的子目录层级，防止不同子目录同名景覆盖；
+/// - 若目标路径已存在同名条目，自动追加时间戳后缀（不覆盖既有归档）；
+/// - 同分区优先执行 `rename` 原子瞬移，跨挂载点（`EXDEV`）自动回退递归复制 + 清理；
+/// - 移动后自底向上清理 `watch_root` 下已完全腾空的空子目录（保留非空目录与 `watch_root` 本身）。
+pub async fn move_completed_watch_entry(
+    source_path: &Path,
+    watch_root: &Path,
+    processed_root: &Path,
+) -> Result<PathBuf, CatalogError> {
+    if !source_path.exists() {
+        return Ok(processed_root.to_path_buf());
+    }
+    let canon_watch =
+        std::fs::canonicalize(watch_root).unwrap_or_else(|_| watch_root.to_path_buf());
+    let canon_src =
+        std::fs::canonicalize(source_path).unwrap_or_else(|_| source_path.to_path_buf());
+
+    let rel_path: PathBuf = match canon_src.strip_prefix(&canon_watch) {
+        Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
+        _ => PathBuf::from(
+            canon_src
+                .file_name()
+                .ok_or_else(|| CatalogError::InvalidInput("源路径缺少文件名".into()))?,
+        ),
+    };
+
+    let candidate_dst = processed_root.join(&rel_path);
+    let final_dst = choose_non_colliding_path(&candidate_dst);
+    if let Some(parent) = final_dst.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            CatalogError::Internal(format!(
+                "创建已完成目录父路径 {} 失败: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    if let Err(rename_err) = tokio::fs::rename(&canon_src, &final_dst).await {
+        // 跨分区挂载（EXDEV = 18）回退为复制后删除源
+        let src_for_copy = canon_src.clone();
+        let dst_for_copy = final_dst.clone();
+        tokio::task::spawn_blocking(move || copy_and_remove_fallback(&src_for_copy, &dst_for_copy))
+            .await
+            .map_err(|e| {
+                CatalogError::Internal(format!("跨分区移动已完成文件线程异常 ({rename_err}): {e}"))
+            })??;
+    }
+
+    // 清理源路径腾空后的空父级子目录（直到 watch_root 为止，不删除 watch_root 自身或任何非空目录）
+    let mut cur_parent = canon_src.parent();
+    while let Some(p) = cur_parent {
+        if p == canon_watch || !p.starts_with(&canon_watch) {
+            break;
+        }
+        if std::fs::remove_dir(p).is_err() {
+            break;
+        }
+        cur_parent = p.parent();
+    }
+
+    Ok(final_dst)
+}
+
+fn choose_non_colliding_path(desired: &Path) -> PathBuf {
+    if !desired.exists() {
+        return desired.to_path_buf();
+    }
+    let ts = Utc::now().format("%Y%m%d_%H%M%S_%3f");
+    let parent = desired.parent().unwrap_or_else(|| Path::new("."));
+    let stem = desired
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("item");
+    match desired.extension().and_then(|e| e.to_str()) {
+        Some(ext) if !ext.is_empty() && !desired.is_dir() => {
+            parent.join(format!("{stem}_{ts}.{ext}"))
+        }
+        _ => {
+            let name = desired.file_name().and_then(|s| s.to_str()).unwrap_or(stem);
+            parent.join(format!("{name}_{ts}"))
+        }
+    }
+}
+
+fn copy_and_remove_fallback(src: &Path, dst: &Path) -> Result<(), CatalogError> {
+    if src.is_dir() {
+        copy_dir_recursive_blocking(src, dst)?;
+        std::fs::remove_dir_all(src).map_err(|e| {
+            CatalogError::Internal(format!(
+                "清理跨分区已复制源目录 {} 失败: {e}",
+                src.display()
+            ))
+        })?;
+    } else {
+        std::fs::copy(src, dst).map_err(|e| {
+            CatalogError::Internal(format!(
+                "跨分区复制已完成文件 {} -> {} 失败: {e}",
+                src.display(),
+                dst.display()
+            ))
+        })?;
+        std::fs::remove_file(src).map_err(|e| {
+            CatalogError::Internal(format!(
+                "清理跨分区已复制源文件 {} 失败: {e}",
+                src.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_blocking(src: &Path, dst: &Path) -> Result<(), CatalogError> {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| CatalogError::Internal(format!("创建目标目录 {} 失败: {e}", dst.display())))?;
+    for entry_res in std::fs::read_dir(src)
+        .map_err(|e| CatalogError::Internal(format!("读取源目录 {} 失败: {e}", src.display())))?
+    {
+        let entry =
+            entry_res.map_err(|e| CatalogError::Internal(format!("读取目录项失败: {e}")))?;
+        let sp = entry.path();
+        let dp = dst.join(entry.file_name());
+        let ft = entry
+            .file_type()
+            .map_err(|e| CatalogError::Internal(format!("读取文件类型失败: {e}")))?;
+        if ft.is_dir() {
+            copy_dir_recursive_blocking(&sp, &dp)?;
+        } else if ft.is_file() {
+            std::fs::copy(&sp, &dp).map_err(|e| {
+                CatalogError::Internal(format!(
+                    "复制文件 {} -> {} 失败: {e}",
+                    sp.display(),
+                    dp.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+const DEFAULT_WATCH_SETTLE_SECS: u64 = 8;
+
+fn watch_settle_secs_from_env() -> u64 {
+    std::env::var("CATALOG_WATCH_SETTLE_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_WATCH_SETTLE_SECS)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CandidateTransferSnapshot {
+    file_count: usize,
+    total_bytes: u64,
+    latest_mtime: Option<std::time::SystemTime>,
+    has_inflight_markers: bool,
+}
+
+impl CandidateTransferSnapshot {
+    fn is_within_settle_window(
+        &self,
+        now: std::time::SystemTime,
+        settle_window: std::time::Duration,
+    ) -> bool {
+        if settle_window.is_zero() {
+            return false;
+        }
+        let Some(mtime) = self.latest_mtime else {
+            return false;
+        };
+        match now.duration_since(mtime) {
+            Ok(age) => age < settle_window,
+            // 若 NFS/SMB 服务端时钟略微超前导致 mtime 在“未来”，同样视为刚刚写入，等待冷却
+            Err(_) => true,
+        }
+    }
+}
+
+fn is_temp_transfer_entry_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == ".ds_store" || lower == ".gitkeep" || lower == "thumbs.db" {
+        return false;
+    }
+    if lower.starts_with('.') || lower.ends_with('~') {
+        return true;
+    }
+    const TEMP_SUFFIXES: &[&str] = &[
+        ".part",
+        ".tmp",
+        ".temp",
+        ".partial",
+        ".filepart",
+        ".crdownload",
+        ".uploading",
+        ".downloading",
+        ".swp",
+        ".lock",
+    ];
+    TEMP_SUFFIXES.iter().any(|sfx| lower.ends_with(sfx))
+}
+
+fn has_sibling_transfer_temp_file(file_path: &Path) -> bool {
+    let Some(parent) = file_path.parent() else {
+        return false;
+    };
+    let Some(fname) = file_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return false;
+    };
+    let dot_prefix = format!(".{fname}.");
+    for e in entries.flatten() {
+        let s = e.file_name().to_string_lossy().into_owned();
+        if s == fname {
+            continue;
+        }
+        if s.starts_with(&dot_prefix) || (s.starts_with(fname) && is_temp_transfer_entry_name(&s)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn accumulate_dir_transfer_snapshot(
+    dir: &Path,
+    snap: &mut CandidateTransferSnapshot,
+) -> std::io::Result<()> {
+    let dir_meta = std::fs::metadata(dir)?;
+    if let Ok(m) = dir_meta.modified() {
+        snap.latest_mtime = Some(snap.latest_mtime.map_or(m, |cur| cur.max(m)));
+    }
+    for entry_res in std::fs::read_dir(dir)? {
+        let entry = entry_res?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_temp_transfer_entry_name(&name) {
+            snap.has_inflight_markers = true;
+        }
+        let path = entry.path();
+        let meta = std::fs::metadata(&path)?;
+        if let Ok(m) = meta.modified() {
+            snap.latest_mtime = Some(snap.latest_mtime.map_or(m, |cur| cur.max(m)));
+        }
+        if meta.is_dir() {
+            accumulate_dir_transfer_snapshot(&path, snap)?;
+        } else if meta.is_file() {
+            snap.file_count += 1;
+            snap.total_bytes = snap.total_bytes.saturating_add(meta.len());
+            if meta.len() == 0 {
+                snap.has_inflight_markers = true;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn capture_candidate_transfer_snapshot(path: &Path) -> Option<CandidateTransferSnapshot> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.is_file() {
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        let inflight = meta.len() == 0
+            || is_temp_transfer_entry_name(fname)
+            || has_sibling_transfer_temp_file(path);
+        Some(CandidateTransferSnapshot {
+            file_count: 1,
+            total_bytes: meta.len(),
+            latest_mtime: meta.modified().ok(),
+            has_inflight_markers: inflight,
+        })
+    } else if meta.is_dir() {
+        let mut snap = CandidateTransferSnapshot {
+            file_count: 0,
+            total_bytes: 0,
+            latest_mtime: meta.modified().ok(),
+            has_inflight_markers: false,
+        };
+        accumulate_dir_transfer_snapshot(path, &mut snap).ok()?;
+        if snap.file_count == 0 {
+            snap.has_inflight_markers = true;
+        }
+        Some(snap)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1362,5 +2855,152 @@ mod tests {
             .unwrap();
         let ql_bytes = store.read_all(&ql_asset.href).await.unwrap();
         assert!(ql_bytes.starts_with(b"RIFF") && &ql_bytes[8..12] == b"WEBP");
+    }
+
+    #[test]
+    fn detects_inflight_files_rsync_temp_siblings_and_settle_window() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. 0 字节刚创建的空文件应标记为传输中
+        let zero_tif = tmp.path().join("copying_zero.tif");
+        std::fs::write(&zero_tif, b"").unwrap();
+        let s_zero = capture_candidate_transfer_snapshot(&zero_tif).unwrap();
+        assert!(s_zero.has_inflight_markers);
+
+        // 2. 正在写入且刚更新 mtime 的文件应命中静默冷却窗口
+        let active_tif = tmp.path().join("active_write.tif");
+        std::fs::write(&active_tif, b"partial-tiff-stream").unwrap();
+        let s_active = capture_candidate_transfer_snapshot(&active_tif).unwrap();
+        assert!(!s_active.has_inflight_markers);
+        assert!(s_active.is_within_settle_window(
+            std::time::SystemTime::now(),
+            std::time::Duration::from_secs(8)
+        ));
+
+        // 3. 解包高分景目录中已拷完 MSS 但仍存在 rsync 临时文件 (.PAN.tif.xY12) 时整景目录应跳过
+        let gf_dir = tmp.path().join("GF2_SCENE_UNPACKED");
+        std::fs::create_dir_all(&gf_dir).unwrap();
+        std::fs::write(gf_dir.join("GF2_MSS1.tif"), b"mss-bytes").unwrap();
+        std::fs::write(gf_dir.join("GF2_MSS1.rpb"), b"rpb-bytes").unwrap();
+        std::fs::write(gf_dir.join(".GF2_PAN1.tif.a9Z3kQ"), b"pan-partial").unwrap();
+        let s_dir = capture_candidate_transfer_snapshot(&gf_dir).unwrap();
+        assert!(s_dir.has_inflight_markers);
+
+        // rsync 原子重命名完成后，inflight 标记自动解除
+        std::fs::rename(
+            gf_dir.join(".GF2_PAN1.tif.a9Z3kQ"),
+            gf_dir.join("GF2_PAN1.tif"),
+        )
+        .unwrap();
+        let s_dir_done = capture_candidate_transfer_snapshot(&gf_dir).unwrap();
+        assert!(!s_dir_done.has_inflight_markers);
+        assert_eq!(s_dir_done.file_count, 3);
+    }
+
+    #[tokio::test]
+    async fn moves_completed_watch_entries_to_processed_and_skips_rescan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let watch_root = tmp.path().join("watch");
+        let proc_root = watch_root.join("processed");
+        let sub = watch_root.join("batch_a/sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let src_file = sub.join("scene01.tif");
+        std::fs::write(&src_file, b"completed-scene-bytes").unwrap();
+
+        let moved1 = move_completed_watch_entry(&src_file, &watch_root, &proc_root)
+            .await
+            .unwrap();
+        assert_eq!(moved1, proc_root.join("batch_a/sub/scene01.tif"));
+        assert!(moved1.is_file());
+        assert!(!src_file.exists());
+        // 空中间子目录应被清理，但 watch_root 本身必须保留
+        assert!(!sub.exists());
+        assert!(watch_root.is_dir());
+
+        // 同名文件再次移入时自动附加时间戳，不覆盖既有文件
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(&src_file, b"completed-scene-bytes-v2").unwrap();
+        let moved2 = move_completed_watch_entry(&src_file, &watch_root, &proc_root)
+            .await
+            .unwrap();
+        assert_ne!(moved2, moved1);
+        assert!(moved1.is_file() && moved2.is_file());
+
+        // 递归扫描时跳过 processed 目录，避免重复扫描已移出文件
+        let canon_watch = std::fs::canonicalize(&watch_root).unwrap();
+        let canon_proc = std::fs::canonicalize(&proc_root).unwrap();
+        let mut found = Vec::new();
+        collect_raster_files_recursive(&canon_watch, &[canon_proc], 100, &mut found).unwrap();
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn discovers_and_classifies_zip_archives_in_nested_subdirectories() {
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let watch_root = tmp.path().join("watch");
+        let proc_root = watch_root.join("processed");
+        let nested = watch_root.join("20261217/batch_gf");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&proc_root).unwrap();
+
+        // 1) 含 .rpb 的高分 L1A .zip 包 -> 应被递归发现并直接路由至 cangling-data
+        let gf_zip_path = nested.join("GF2_PMS1_E113.6_N34.7_20261217.zip");
+        {
+            let f = std::fs::File::create(&gf_zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("GF2_SCENE/GF2_PMS1-MSS1.tiff", opts).unwrap();
+            zw.write_all(b"dummy-mss-bytes").unwrap();
+            zw.start_file("GF2_SCENE/GF2_PMS1-MSS1.rpb", opts).unwrap();
+            zw.write_all(b"satId = \"GF2\";").unwrap();
+            zw.finish().unwrap();
+        }
+
+        // 2) 不含 .rpb 的普通多波段/正射 .zip 包 -> 应被递归发现，不误判为 RPC 高分包，并能安全解包去外壳目录
+        let s2_zip_path = nested.join("S2A_MSIL2A_20261217.SAFE.zip");
+        {
+            let f = std::fs::File::create(&s2_zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("__MACOSX/._S2A", opts).unwrap();
+            zw.write_all(b"appledouble").unwrap();
+            zw.start_file("S2A_MSIL2A_20261217.SAFE/MTD_MSIL2A.xml", opts)
+                .unwrap();
+            zw.write_all(b"<Level-2A_User_Product/>").unwrap();
+            zw.start_file("S2A_MSIL2A_20261217.SAFE/scene.tif", opts)
+                .unwrap();
+            zw.write_all(b"dummy-geotiff-bytes").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let canon_watch = std::fs::canonicalize(&watch_root).unwrap();
+        let canon_proc = std::fs::canonicalize(&proc_root).unwrap();
+        let mut found = Vec::new();
+        collect_raster_files_recursive(&canon_watch, &[canon_proc], 100, &mut found).unwrap();
+        found.sort();
+        assert_eq!(found.len(), 2);
+
+        assert!(gf_preproc::should_route_to_gf_preproc(
+            &gf_zip_path,
+            "GF2_PMS1_E113.6_N34.7_20261217.zip"
+        ));
+        assert!(!gf_preproc::should_route_to_gf_preproc(
+            &s2_zip_path,
+            "S2A_MSIL2A_20261217.SAFE.zip"
+        ));
+
+        let unpack_tmp = tempfile::tempdir().unwrap();
+        gf_preproc::safe_unpack_zip_to_dir(&s2_zip_path, unpack_tmp.path()).unwrap();
+        let unwrapped = unwrap_single_subdir_chain(unpack_tmp.path());
+        assert_eq!(
+            unwrapped.file_name().unwrap().to_str().unwrap(),
+            "S2A_MSIL2A_20261217.SAFE"
+        );
+        let primary = find_primary_raster_in_unpacked_dir(&unwrapped).unwrap();
+        assert_eq!(primary.file_name().unwrap().to_str().unwrap(), "scene.tif");
     }
 }

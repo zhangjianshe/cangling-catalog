@@ -1132,7 +1132,7 @@ fn pull_and_assemble_via_gdal(
 }
 
 /// 读取 SCL 并按最邻近重采样到输出网格，生成 16-bit Alpha 掩膜（0 = 掩掉，65535 = 有效）。
-fn read_scl_alpha_mask(
+pub(crate) fn read_scl_alpha_mask(
     scl_vsi: &str,
     native_srs: &SpatialRef,
     out_gt: &GeoTransform,

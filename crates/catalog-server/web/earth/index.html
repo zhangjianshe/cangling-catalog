@@ -163,7 +163,7 @@
         const { startDataWorker } = await import("./data-worker-client.js");
         startDataWorker();
         const { default: init, start } = await import("./pkg/cangling_desktop.js");
-        await init({ module_or_path: "./pkg/cangling_desktop_bg.wasm?v=3" });
+        await init({ module_or_path: "./pkg/cangling_desktop_bg.wasm?v=4" });
         const requested = new URL(document.baseURI).searchParams.get("backend");
         if (requested === "webgpu" && navigator.gpu) {
           const adapter = await navigator.gpu.requestAdapter({

@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::{fs::File, io::AsyncReadExt};
 use tracing::{info, warn};
 
-use crate::posix::{compute_file_sha256, sanitize_relative_path};
+use crate::posix::sanitize_relative_path;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -223,36 +223,67 @@ impl S3Storage {
         Ok((href, bytes.len() as u64, sha256))
     }
 
-    /// 将本地文件上传至默认 Bucket（小文件单次 PUT，>16 MiB 大型卫星 COG 自动启用 Multipart Upload 流式分片上传）。
+    /// 将本地文件上传至默认 Bucket（小文件单次 PUT，>16 MiB 大型卫星 COG 自动启用 Multipart Upload 单遍流式哈希与分片上传）。
     pub async fn put_file_streaming(
         &self,
         local_path: &Path,
         rel_key: &str,
         content_type: &str,
     ) -> Result<(String, u64, String), CatalogError> {
-        let clean_key = normalize_object_key(rel_key)?;
-        let (total_size, full_sha256) = compute_file_sha256(local_path).await?;
+        self.put_file_streaming_with_progress(local_path, rel_key, content_type, |_, _| {})
+            .await
+    }
 
-        if total_size <= MULTIPART_THRESHOLD_BYTES {
+    /// 将本地文件单遍计算 SHA-256 并分片流式上传至默认 Bucket，每完成一个分片回调 `on_progress(uploaded_bytes, total_bytes)`。
+    pub async fn put_file_streaming_with_progress<F>(
+        &self,
+        local_path: &Path,
+        rel_key: &str,
+        content_type: &str,
+        mut on_progress: F,
+    ) -> Result<(String, u64, String), CatalogError>
+    where
+        F: FnMut(u64, u64),
+    {
+        let clean_key = normalize_object_key(rel_key)?;
+        let meta = tokio::fs::metadata(local_path).await.map_err(|e| {
+            CatalogError::Internal(format!(
+                "读取本地待上传文件元数据 {} 失败: {e}",
+                local_path.display()
+            ))
+        })?;
+        let total_size = meta.len();
+
+        let full_sha256 = if total_size <= MULTIPART_THRESHOLD_BYTES {
             let bytes = tokio::fs::read(local_path).await.map_err(|e| {
                 CatalogError::Internal(format!(
                     "读取本地待上传文件 {} 失败: {e}",
                     local_path.display()
                 ))
             })?;
+            let sha = hex_encode(&Sha256::digest(&bytes));
             self.put_raw_part(
                 &self.cfg.bucket,
                 &clean_key,
                 &[],
                 &bytes,
-                &full_sha256,
+                &sha,
                 Some(content_type),
             )
             .await?;
+            on_progress(total_size, total_size);
+            sha
         } else {
-            self.multipart_upload_file(local_path, &self.cfg.bucket, &clean_key, content_type)
-                .await?;
-        }
+            self.multipart_upload_file_with_progress(
+                local_path,
+                total_size,
+                &self.cfg.bucket,
+                &clean_key,
+                content_type,
+                &mut on_progress,
+            )
+            .await?
+        };
 
         let href = format!("s3://{}/{}", self.cfg.bucket, clean_key);
         Ok((href, total_size, full_sha256))
@@ -554,13 +585,18 @@ impl S3Storage {
         Ok(etag)
     }
 
-    async fn multipart_upload_file(
+    async fn multipart_upload_file_with_progress<F>(
         &self,
         local_path: &Path,
+        total_size: u64,
         bucket: &str,
         clean_key: &str,
         content_type: &str,
-    ) -> Result<(), CatalogError> {
+        on_progress: &mut F,
+    ) -> Result<String, CatalogError>
+    where
+        F: FnMut(u64, u64),
+    {
         let (base_url, host, uri) = self.build_target(&self.internal_ep, bucket, clean_key);
         let init_q = vec![("uploads".to_string(), String::new())];
         let empty_sha = hex_encode(&Sha256::digest(b""));
@@ -595,13 +631,15 @@ impl S3Storage {
             CatalogError::Internal(format!("S3 分片上传响应未包含 UploadId: {init_xml}"))
         })?;
 
-        let upload_res: Result<Vec<(usize, String)>, CatalogError> = async {
+        let upload_res: Result<(Vec<(usize, String)>, String), CatalogError> = async {
             let mut file = File::open(local_path)
                 .await
                 .map_err(|e| CatalogError::Internal(format!("打开本地待分片上传文件失败: {e}")))?;
             let mut part_num: usize = 1;
             let mut parts_etags = Vec::new();
             let mut buf = vec![0_u8; MULTIPART_PART_SIZE_BYTES];
+            let mut full_hasher = Sha256::new();
+            let mut uploaded_bytes: u64 = 0;
 
             loop {
                 let mut filled = 0;
@@ -620,6 +658,7 @@ impl S3Storage {
                 }
 
                 let slice = &buf[..filled];
+                full_hasher.update(slice);
                 let part_sha = hex_encode(&Sha256::digest(slice));
                 let pn_str = part_num.to_string();
                 let etag = self
@@ -634,13 +673,16 @@ impl S3Storage {
                     .await?
                     .unwrap_or_else(|| format!("\"{part_sha}\""));
                 parts_etags.push((part_num, etag));
+                uploaded_bytes += filled as u64;
+                on_progress(uploaded_bytes, total_size.max(uploaded_bytes));
                 part_num += 1;
             }
-            Ok(parts_etags)
+            let full_sha = hex_encode(&full_hasher.finalize());
+            Ok((parts_etags, full_sha))
         }
         .await;
 
-        let parts = match upload_res {
+        let (parts, full_sha) = match upload_res {
             Ok(p) => p,
             Err(err) => {
                 if let Err(abort_err) = self.abort_multipart(bucket, clean_key, &upload_id).await {
@@ -690,7 +732,7 @@ impl S3Storage {
                 "完成 S3 分片合并失败 (HTTP {st}): {msg}"
             )));
         }
-        Ok(())
+        Ok(full_sha)
     }
 
     async fn abort_multipart(
@@ -715,6 +757,43 @@ impl S3Storage {
         let url = format!("{base_url}?{}", encode_query_pairs(&q));
         let _ = self.client.delete(&url).headers(headers).send().await;
         Ok(())
+    }
+
+    /// 删除 `s3://<bucket>/<key>` 对应的单个对象（对象不存在 `404` 视为已清理，返回 `Ok(false)`）。
+    pub async fn delete_href(&self, href: &str) -> Result<bool, CatalogError> {
+        let Ok((bucket, clean_key)) = parse_s3_href(href) else {
+            return Ok(false);
+        };
+        let (url, host, uri) = self.build_target(&self.internal_ep, bucket, &clean_key);
+        let empty_sha = hex_encode(&Sha256::digest(b""));
+        let headers = self.sign_headers(
+            &Method::DELETE,
+            &host,
+            &uri,
+            &[],
+            &empty_sha,
+            None,
+            None,
+            Utc::now(),
+        )?;
+        let resp = self
+            .client
+            .delete(&url)
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("删除 S3 对象 {href} 网络失败: {e}")))?;
+        let st = resp.status();
+        if st == StatusCode::NOT_FOUND {
+            return Ok(false);
+        }
+        if !st.is_success() {
+            let msg = resp.text().await.unwrap_or_default();
+            return Err(CatalogError::Internal(format!(
+                "删除 S3 对象 {href} 失败 (HTTP {st}): {msg}"
+            )));
+        }
+        Ok(true)
     }
 
     fn build_target(

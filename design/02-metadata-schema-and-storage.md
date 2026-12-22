@@ -11,9 +11,9 @@
    - 所有影像共有的时空与核心质量指标（采集时间、空间边界、分辨率 GSD、云量、侧摆角、卫星标识、传感器大类）抽取为数据库**原生强类型列**，构建高效复合索引。
    - 特定载荷独有属性（如 SAR 极化组合、高光谱通道列表、厂商特殊质量评分）统一存入 `properties JSONB` 字段，兼顾查询性能与未来新星种接入的零表结构变更。
 3. **物理影像、文件资产与商业渠道三层解耦**：
-   - `imagery_items` 描述客观物理成像事件；
-   - `imagery_assets` 描述挂载在该影像下的各类文件（快视图、元数据 XML、本地 COG 原图）；
-   - `imagery_offerings` 描述不同供应商渠道对该影像的售卖标识、库存状态与计价规则。
+   - `cc_imagery_items` 描述客观物理成像事件；
+   - `cc_imagery_assets` 描述挂载在该影像下的各类文件（快视图、元数据 XML、本地 COG 原图）；
+   - `cc_imagery_offerings` 描述不同供应商渠道对该影像的售卖标识、库存状态与计价规则。
 
 ---
 
@@ -35,7 +35,7 @@
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 -- 1. 星座与运营商字典表
-CREATE TABLE constellations (
+CREATE TABLE cc_constellations (
     code            VARCHAR(32) PRIMARY KEY,            -- 如 'WORLDVIEW', 'PLEIADES', 'JILIN-1', 'SENTINEL-2'
     name            VARCHAR(128) NOT NULL,
     operator        VARCHAR(128) NOT NULL,              -- 运营商: Maxar, Airbus, CGSTL, ESA...
@@ -45,9 +45,9 @@ CREATE TABLE constellations (
 );
 
 -- 2. 卫星与主载荷参数表
-CREATE TABLE satellites (
+CREATE TABLE cc_satellites (
     satellite_id    VARCHAR(32) PRIMARY KEY,            -- 标准卫星代码，如 'WV03', 'PHR1A', 'JL1GF03D01', 'ICEYE-X2'
-    constellation   VARCHAR(32) NOT NULL REFERENCES constellations(code),
+    constellation   VARCHAR(32) NOT NULL REFERENCES cc_constellations(code),
     norad_id        INTEGER,                            -- NORAD 卫星编目号
     sensor_type     VARCHAR(16) NOT NULL,               -- 'OPTICAL', 'SAR', 'HYPERSPECTRAL', 'VIDEO', 'THERMAL'
     native_gsd_m    NUMERIC(6,3),                       -- 最高原生分辨率(米)
@@ -59,16 +59,21 @@ CREATE TABLE satellites (
 );
 ```
 
-### 3.2 影像核心元数据分区主表 (`imagery_items`)
+    ('GF1',        'GAOFEN',     39150, 'OPTICAL', 2.000, 60.00, '[{"name":"PAN","gsd":2.0},{"name":"B","gsd":8.0},{"name":"G","gsd":8.0},{"name":"R","gsd":8.0},{"name":"NIR","gsd":8.0},{"name":"WFV","gsd":16.0}]'::jsonb, '2013-04-26', 'ACTIVE'),
+    ('GF2',        'GAOFEN',     40118, 'OPTICAL', 0.800, 45.00, '[{"name":"PAN","gsd":0.8},{"name":"B","gsd":3.2},{"name":"G","gsd":3.2},{"name":"R","gsd":3.2},{"name":"NIR","gsd":3.2}]'::jsonb, '2014-08-19', 'ACTIVE'),
+    ('GF6',        'GAOFEN',     43484, 'OPTICAL', 2.000, 90.00, '[{"name":"PAN","gsd":2.0},{"name":"B","gsd":8.0},{"name":"G","gsd":8.0},{"name":"R","gsd":8.0},{"name":"NIR","gsd":8.0},{"name":"WFV-8Band","gsd":16.0}]'::jsonb, '2018-06-02', 'ACTIVE'),
+    ('GF7',        'GAOFEN',     44703, 'OPTICAL', 0.650, 20.00, '[{"name":"BWD-PAN","gsd":0.65},{"name":"FWD-PAN","gsd":0.80},{"name":"MUX-4Band","gsd":2.60}]'::jsonb, '2019-11-03', 'ACTIVE')
+
+### 3.2 影像核心元数据分区主表 (`cc_imagery_items`)
 
 ```sql
-CREATE TABLE imagery_items (
+CREATE TABLE cc_imagery_items (
     id                  UUID NOT NULL DEFAULT gen_random_uuid(),
     stac_id             VARCHAR(160) NOT NULL,          -- 全局唯一可读标识，如 'MAXAR_WV03_104001008A...'
     canonical_hash      VARCHAR(64),                    -- 基于(卫星+采集起止时间+中心点格网)计算的物理指纹，用于跨渠道同景识别
     
     -- 平台与产品层级
-    satellite_id        VARCHAR(32) NOT NULL,           -- 关联 satellites.satellite_id
+    satellite_id        VARCHAR(32) NOT NULL,           -- 关联 cc_satellites.satellite_id
     constellation       VARCHAR(32) NOT NULL,
     sensor_type         VARCHAR(16) NOT NULL,           -- 'OPTICAL' | 'SAR' | 'HYPERSPECTRAL' | 'VIDEO'
     parent_strip_id     VARCHAR(128),                   -- 所属长条带ID（条带级数据或分景归属条带）
@@ -127,10 +132,10 @@ CREATE TABLE imagery_items (
 
 > **分区建议**：由于 90% 以上的遥感检索均带有时间区间过滤，按 `acquisition_time` 进行声明式范围分区（历史年份可**按年分区**，近 3 年高频增长期可**按月或按季度分区**），可将单分区行数控制在百万至千万级以内，保证空间索引常驻内存。
 
-### 3.3 影像资产明细表 (`imagery_assets`)
+### 3.3 影像资产明细表 (`cc_imagery_assets`)
 
 ```sql
-CREATE TABLE imagery_assets (
+CREATE TABLE cc_imagery_assets (
     asset_id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     item_id             UUID NOT NULL,
     item_acq_time       TIMESTAMPTZ NOT NULL,           -- 配合分区主表关联检索
@@ -148,12 +153,12 @@ CREATE TABLE imagery_assets (
 );
 ```
 
-### 3.4 商业渠道编目映射与计价规则表 (`imagery_offerings` & `pricing_policies`)
+### 3.4 商业渠道编目映射与计价规则表 (`cc_imagery_offerings` & `pricing_policies`)
 
 解决“同一物理景在多代理商重复出现”及“按面积裁切询价”问题：
 
 ```sql
-CREATE TABLE imagery_offerings (
+CREATE TABLE cc_imagery_offerings (
     offering_id         UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     item_id             UUID NOT NULL,
     vendor_code         VARCHAR(32) NOT NULL,           -- 渠道/供应商代码，如 'MAXAR_DIRECT', 'AIRBUS_ONEATLAS', 'AGENT_A'
@@ -170,14 +175,14 @@ CREATE TABLE imagery_offerings (
 );
 ```
 
-### 3.5 自动化数据导入、人工审核与分片传输任务表 (`ingest_jobs`)
+### 3.5 自动化数据导入、人工审核与分片传输任务表 (`cc_ingest_jobs`)
 
 支撑后台自动目录监听（`AUTO_WATCH_DIR`）、共享目录批量扫描（`SHARED_DIR_SCAN`）、`cangling-keeper` 桌面工作站大文件断点续传（`KEEPER_UPLOAD`）、外部目录拉取（`REMOTE_PULL`）、缺失空间元数据人工审核补全（`NEEDS_REVIEW`）及按天入库统计：
 
 ```sql
-CREATE TABLE ingest_jobs (
+CREATE TABLE cc_ingest_jobs (
     job_id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    source_kind         VARCHAR(32) NOT NULL,           -- 'AUTO_WATCH_DIR', 'KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST', 'REMOTE_PULL'
+    source_kind         VARCHAR(32) NOT NULL,           -- 'AUTO_WATCH_DIR', 'KEEPER_UPLOAD', 'SHARED_DIR_SCAN', 'VENDOR_HARVEST', 'REMOTE_PULL', 'GF_PREPROC'
     source_ref          VARCHAR(256),                   -- 客户端会话标识、源文件路径或连接器批次号
     file_name           VARCHAR(256) NOT NULL,
     expected_bytes      BIGINT,
@@ -186,7 +191,7 @@ CREATE TABLE ingest_jobs (
     staging_path        TEXT,                           -- 临时分片落盘路径（完整校验 SHA-256 后再原子转入正式存储）
     status              VARCHAR(24) NOT NULL DEFAULT 'UPLOADING',
     -- 'PENDING' | 'UPLOADING' -> 'VERIFYING' -> 'NORMALIZING' (空间清洗/转COG/提快视图) -> 'COMPLETED' | 'NEEDS_REVIEW' (缺CRS/范围待人工审核) | 'REJECTED' | 'FAILED'
-    target_item_id      UUID,                           -- 入库成功后关联的 imagery_items.id
+    target_item_id      UUID,                           -- 入库成功后关联的 cc_imagery_items.id
     error_message       TEXT,                           -- 失败报错或待人工审核缺失项说明
     review_context      JSONB NOT NULL DEFAULT '{}'::jsonb, -- 待审核上下文（raw_href、实测宽高波段、缺失字段列表等）
     lease_expires_at    TIMESTAMPTZ,
@@ -194,16 +199,16 @@ CREATE TABLE ingest_jobs (
     updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_ingest_jobs_status ON ingest_jobs (status, created_at DESC);
-CREATE INDEX idx_ingest_jobs_created_at ON ingest_jobs (created_at DESC);
+CREATE INDEX idx_cc_ingest_jobs_status ON cc_ingest_jobs (status, created_at DESC);
+CREATE INDEX idx_cc_ingest_jobs_created_at ON cc_ingest_jobs (created_at DESC);
 ```
 
-### 3.6 模型数据集快照与关联表 (`model_datasets` & `model_dataset_items`)
+### 3.6 模型数据集快照与关联表 (`cc_model_datasets` & `cc_model_dataset_items`)
 
 支撑 AI 模型训练样本集版本固化、在线 Patch 流式拉取以及向 `cangling-daemon` 批量下发推理任务：
 
 ```sql
-CREATE TABLE model_datasets (
+CREATE TABLE cc_model_datasets (
     dataset_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     code                VARCHAR(64) NOT NULL UNIQUE,    -- 如 'henan-farmland-2026q3-v1'
     name                VARCHAR(128) NOT NULL,
@@ -217,8 +222,8 @@ CREATE TABLE model_datasets (
     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE model_dataset_items (
-    dataset_id          UUID NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+CREATE TABLE cc_model_dataset_items (
+    dataset_id          UUID NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
     item_id             UUID NOT NULL,
     item_acq_time       TIMESTAMPTZ NOT NULL,
     role                VARCHAR(24) NOT NULL DEFAULT 'train', -- 'train' | 'val' | 'test' | 'inference'
@@ -228,49 +233,49 @@ CREATE TABLE model_dataset_items (
 );
 ```
 
-### 3.6 Web 管理控制台管理员账户与会话表（`admin_users` & `admin_sessions`）
+### 3.6 Web 管理控制台管理员账户与会话表（`cc_admin_users` & `cc_admin_sessions`）
 
 对应迁移脚本 `migrations/0003_admin_auth_tables.sql`，遵循苍灵三层鉴权规范：浏览器管理控制台通过 `Argon2id` 密码哈希校验并签发 `HttpOnly; SameSite=Strict` 会话 Cookie，杜绝在前端 URL 或页面脚本中暴露机器间 `Bearer Token`：
 
 ```sql
-CREATE TABLE admin_users (
+CREATE TABLE cc_admin_users (
     username        VARCHAR(64) PRIMARY KEY,
     password_hash   TEXT NOT NULL,                      -- Argon2id PHC 字符串（严禁存储明文密码）
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE TABLE admin_sessions (
+CREATE TABLE cc_admin_sessions (
     token           VARCHAR(64) PRIMARY KEY,            -- UUID v4 随机不透明会话令牌
-    username        VARCHAR(64) NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    username        VARCHAR(64) NOT NULL REFERENCES cc_admin_users(username) ON DELETE CASCADE,
     expires_at      TIMESTAMPTZ NOT NULL,               -- 默认滑动有效期 2 小时（UTC）
     last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_admin_sessions_expires ON admin_sessions (expires_at);
+CREATE INDEX idx_cc_admin_sessions_expires ON cc_admin_sessions (expires_at);
 ```
 
 ---
 
 ## 4. 索引策略（面向亿级规模）
 
-在 `imagery_items` 主表（自动级联到所有时间分区）上建立以下核心索引：
+在 `cc_imagery_items` 主表（自动级联到所有时间分区）上建立以下核心索引：
 
 ```sql
 -- 1. 空间 GIST 索引（支撑框选、多边形相交 ST_Intersects）
-CREATE INDEX idx_imagery_items_footprint ON imagery_items USING GIST (footprint);
+CREATE INDEX idx_cc_imagery_items_footprint ON cc_imagery_items USING GIST (footprint);
 
 -- 2. 高频属性复合 B-Tree 索引（时间倒序 + 传感器类型 + 分辨率 + 云量）
-CREATE INDEX idx_imagery_items_core_filter
-    ON imagery_items (acquisition_time DESC, sensor_type, gsd, cloud_cover)
+CREATE INDEX idx_cc_imagery_items_core_filter
+    ON cc_imagery_items (acquisition_time DESC, sensor_type, gsd, cloud_cover)
     WHERE is_visible = TRUE;
 
 -- 3. 卫星与条带溯源索引
-CREATE INDEX idx_imagery_items_sat_acq ON imagery_items (satellite_id, acquisition_time DESC);
-CREATE INDEX idx_imagery_items_strip ON imagery_items (parent_strip_id) WHERE parent_strip_id IS NOT NULL;
-CREATE INDEX idx_imagery_items_stac_id ON imagery_items (stac_id);
+CREATE INDEX idx_cc_imagery_items_sat_acq ON cc_imagery_items (satellite_id, acquisition_time DESC);
+CREATE INDEX idx_cc_imagery_items_strip ON cc_imagery_items (parent_strip_id) WHERE parent_strip_id IS NOT NULL;
+CREATE INDEX idx_cc_imagery_items_stac_id ON cc_imagery_items (stac_id);
 
 -- 4. JSONB GIN 索引（支撑 SAR 极化方式、成像模式等动态键值查询）
-CREATE INDEX idx_imagery_items_props_gin ON imagery_items USING GIN (properties jsonb_path_ops);
+CREATE INDEX idx_cc_imagery_items_props_gin ON cc_imagery_items USING GIN (properties jsonb_path_ops);
 ```
 
 ---
@@ -300,7 +305,7 @@ SELECT
     i.availability_status,
     ROUND((ST_Area(ST_Intersection(i.footprint, t.geom)::geography) / 1e6)::numeric, 2) AS overlap_area_km2,
     ROUND(((ST_Area(ST_Intersection(i.footprint, t.geom)::geography) / 1e6) / NULLIF(t.aoi_area_km2, 0) * 100)::numeric, 2) AS aoi_coverage_pct
-FROM imagery_items i
+FROM cc_imagery_items i
 CROSS JOIN target t
 WHERE i.is_visible = TRUE
   AND i.acquisition_time >= :start_time
@@ -322,7 +327,7 @@ LIMIT 100;
 1. **双模式平滑切换与历史数据混读**：
    - **未配置 `CATALOG_S3_ENDPOINT`（默认）**：新入库资产写入 `CATALOG_DATA_DIR` 下的 `raw/`、`cog/`、`quicklooks/`、`derived/`，数据库记录 `storage_backend = 'POSIX_SHARED'`、`href = 'posix://...'`。
    - **配置 `CATALOG_S3_ENDPOINT`（兼容 RustFS / MinIO / Ceph RGW / 云厂商 OSS）**：本地 `staging/` 仅作为分片断点接收与 GDAL 转码高速暂存区；定稿后的 COG、快视图与原始归档自动流式上传（大文件自动启用 **S3 Multipart Upload 分片上传**）至目标 Bucket，数据库记录 `storage_backend = 'S3_INTERNAL'`、`href = 's3://<bucket>/<key>'`。
-   - **同库混合读取**：读取侧按每条 `imagery_assets` 自身的 `storage_backend` / `href` 协议头（`posix://` vs `s3://`）自动路由，即使同一套样本集内同时包含早期本地磁盘影像与新入库 S3 影像，动态镶嵌切片亦可无缝混读。
+   - **同库混合读取**：读取侧按每条 `cc_imagery_assets` 自身的 `storage_backend` / `href` 协议头（`posix://` vs `s3://`）自动路由，即使同一套样本集内同时包含早期本地磁盘影像与新入库 S3 影像，动态镶嵌切片亦可无缝混读。
 2. **GDAL `/vsis3/` 免下载实时瓦片与模型采样**：
    - 启动时通过 `gdal::config::set_config_option` 向进程内 `libgdal` 注入 S3 端点与凭证（支持 Path-Style 内网寻址）。
    - `PosixStorage::resolve_gdal_dataset_path` 自动将 `s3://<bucket>/<key>` 映射为 `/vsis3/<bucket>/<key>`，使 `catalog-tile` 与 `catalog-model` 无需下载整景几十 GB 原图，直接通过 HTTP `Range` 按块读取瓦片像素。
@@ -339,12 +344,12 @@ LIMIT 100;
 
 ---
 
-## 7. 系统全局运行配置表（`catalog_system_settings`）
+## 7. 系统全局运行配置表（`cc_system_settings`）
 
 为支撑私有化离线内网与互联网混合部署场景下的全局策略控制（例如**全局允许或禁止联网查询外部卫星目录**），引入轻量级键值配置表（`migrations/0006_system_settings.sql`）：
 
 ```sql
-CREATE TABLE IF NOT EXISTS catalog_system_settings (
+CREATE TABLE IF NOT EXISTS cc_system_settings (
     setting_key     VARCHAR(64) PRIMARY KEY,
     setting_value   JSONB NOT NULL,
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -353,9 +358,9 @@ CREATE TABLE IF NOT EXISTS catalog_system_settings (
 
 - **两级控制优先级与公开 STAC 数据源持久化配置**：
   1. **部署级硬开关（`CATALOG_ALLOW_ONLINE_SEARCH`）**：设为 `false` 时（涉密/纯内网隔离部署），系统在进程级硬锁定禁止一切外部在线检索与 STAC 联网发现，管理员亦不可在界面越权开启。
-  2. **管理员全局持久化开关（`setting_key = 'online_search_enabled'`）**：当 `CATALOG_ALLOW_ONLINE_SEARCH=true` 时，默认允许联网检索；管理员可在「卫星与接口」页或顶栏系统信息面板通过 `POST /api/v1/settings/online-search` 动态开启或关闭全站在线搜索策略，状态持久化至 `catalog_system_settings`。
+  2. **管理员全局持久化开关（`setting_key = 'online_search_enabled'`）**：当 `CATALOG_ALLOW_ONLINE_SEARCH=true` 时，默认允许联网检索；管理员可在「卫星与接口」页或顶栏系统信息面板通过 `POST /api/v1/settings/online-search` 动态开启或关闭全站在线搜索策略，状态持久化至 `cc_system_settings`。
   3. **公开卫星数据源列表（`setting_key = 'public_stac_sources'`）**：以 JSONB 数组持久化配置的免费公开 STAC 1.0+ 数据源（包含 `id`、`name`、`vendor_code`、`search_url`、`collections`、`enabled`），默认内置 Element84 Earth Search (AWS Open Data) 与 Microsoft Planetary Computer 预设；管理员可通过 `POST /api/v1/settings/public-sources` 与 `DELETE /api/v1/settings/public-sources/{id}` 在线增删改及启停各数据源（所有 `search_url` 均强制经过 HTTPS 与内网/元数据地址 SSRF 校验）。
-- **入库与远程拉取任务细粒度进度（`ingest_jobs.expected_bytes` + `ingest_jobs.review_context`）**：
+- **入库与远程拉取任务细粒度进度（`cc_ingest_jobs.expected_bytes` + `cc_ingest_jobs.review_context`）**：
   - `REMOTE_PULL` 在通过本地 Range 代理探测远端 COG 头与空间窗口后自动写入预估总字节数 `expected_bytes`，并在分条带（`512` 行 Strip）/分波段拉取及本地 COG 金字塔转码各阶段向 `review_context` 增量合并 `{ "progress_pct": 0..100, "progress_stage": "...", "bands_done": k, "bands_total": n }`，供任务队列与详情面板展示实时进度条、百分比、当前波段阶段与传输速率。
 
 - **服务重启后的任务恢复（无 Schema 变更）**：
@@ -366,20 +371,20 @@ CREATE TABLE IF NOT EXISTS catalog_system_settings (
 ### 3.9 多用户账号体系、数据集归属与开放共享（迁移 `0008`、`0009`）
 
 ```sql
-ALTER TABLE admin_users
+ALTER TABLE cc_admin_users
     ADD COLUMN role          VARCHAR(16) NOT NULL DEFAULT 'user' CHECK (role IN ('admin', 'user')),
     ADD COLUMN display_name  VARCHAR(64),
     ADD COLUMN is_disabled   BOOLEAN     NOT NULL DEFAULT FALSE,
     ADD COLUMN created_at    TIMESTAMPTZ NOT NULL DEFAULT NOW();
 
-ALTER TABLE model_datasets
+ALTER TABLE cc_model_datasets
     ADD COLUMN created_by   VARCHAR(64),                 -- 创建人用户名；机器 Token 调用记为 'machine'
     ADD COLUMN locked_by    VARCHAR(64),                 -- 锁定版本操作人
     ADD COLUMN locked_at    TIMESTAMPTZ,                 -- 锁定时间 (UTC)
     ADD COLUMN description  TEXT,                        -- 备注
     ADD COLUMN is_public    BOOLEAN NOT NULL DEFAULT FALSE; -- FALSE = 私有（仅自己），TRUE = 开放共享
-CREATE INDEX idx_model_datasets_owner_created  ON model_datasets (created_by, created_at DESC);
-CREATE INDEX idx_model_datasets_public_created ON model_datasets (is_public, created_at DESC);
+CREATE INDEX idx_cc_model_datasets_owner_created  ON cc_model_datasets (created_by, created_at DESC);
+CREATE INDEX idx_cc_model_datasets_public_created ON cc_model_datasets (is_public, created_at DESC);
 ```
 
 - **角色**：`admin`（全部数据集运维、入库与系统设置、用户管理）与 `user`（检索影像、管理自己的数据集、浏览及向未锁定的开放共享数据集追加新影像）。内置账号 `admin` 恒为管理员；机器 Bearer Token 视同管理员，操作人记为 `machine`。
@@ -387,13 +392,13 @@ CREATE INDEX idx_model_datasets_public_created ON model_datasets (is_public, cre
   - `GET /api/v1/model/datasets`：普通用户默认返回 `created_by = 本人 OR is_public = TRUE`（传 `scope=mine` 仅返回本人）；管理员默认返回全库（传 `scope=mine` 仅返回本人）。
   - **加入已有数据集检索（`GET /api/v1/model/datasets?scope=appendable&q=...`）**：**无论普通用户还是管理员**，统一严格过滤 `WHERE (created_by = 当前用户 OR is_public = TRUE)` 并按关键字 `q` 匹配名称、编码、用途或创建人，确保向已有数据集加图时绝不混入其他用户的私有数据集。
   - **协作追加规则**：对 `is_public = TRUE` 的开放共享数据集，其他已登录用户可在该数据集处于**未锁定（`is_frozen = FALSE`）**状态时通过 `PATCH` 追加新影像（`add_item_ids`）；修改数据集参数、切换私有/开放属性、切换锁定状态、移除既有影像及删除数据集仍严格仅限创建人或管理员。
-- **删除**：`DELETE /api/v1/model/datasets/{code}`，仅创建人或管理员可删；已锁定版本须在请求体中提交 `confirm_code` 与数据集编码完全一致。删除仅移除 `model_datasets` 及级联的 `model_dataset_items`，不删除任何影像条目、资产或原图文件。
+- **删除**：`DELETE /api/v1/model/datasets/{code}`，仅创建人或管理员可删；已锁定版本须在请求体中提交 `confirm_code` 与数据集编码完全一致。删除仅移除 `cc_model_datasets` 及级联的 `cc_model_dataset_items`，不删除任何影像条目、资产或原图文件。
 - **用户管理**（仅管理员）：`GET/POST /api/v1/users`、`POST /api/v1/users/{username}/password`（重置密码并注销其会话）、`POST /api/v1/users/{username}/disabled`（停用/启用，停用即刻注销会话；不可停用 `admin`）。
 
 ### 3.10 卫星轨道根数缓存与实时轨道预报（迁移 `0010`）
 
 ```sql
-ALTER TABLE satellites
+ALTER TABLE cc_satellites
     ADD COLUMN tle_name       VARCHAR(64),
     ADD COLUMN tle_line1      VARCHAR(80),
     ADD COLUMN tle_line2      VARCHAR(80),
@@ -407,13 +412,13 @@ ALTER TABLE satellites
 - **预报算法**：`catalog-geo::orbit` 内置 SGP4 近地分支（WGS-72 根数常数，经 Vallado 00005 参考向量验证），TEME → GMST 旋转 → WGS84 大地坐标，输出星下点 `[lon, lat]`（EPSG:4326）与椭球高；周期 ≥ 225 分钟的深空轨道不支持。
 - **响应内容**：当前星下点、高度、速度，轨道周期 / 倾角 / 近远地点，按时间采样的 `samples: [[t_ms, lon, lat, alt_km], …]`（默认过去半圈 + 未来 1.5 圈、步长 30 s、上限 2000 点），以及在 ±180° 处切分的 `ground_track`（`MultiLineString`）。
 - **种子校正**：迁移同时校正了 JL1GF02A / JL1KF01A / SVNEO-1 / BJ3N / PIESAT-1A 的错误 NORAD 编号，并补充 S2C（60989）。
-- **删除无编号卫星（迁移 `0011`）**：删除无法核实 NORAD 编号、不能预报轨道的 PSSCENE / SV1-01 / CAPELLA-10 字典条目；`satellites` 无外键约束，引用这些 `satellite_id` 的历史影像（当前 1 景 CAPELLA-10）保持不变、仍可检索。
+- **删除无编号卫星（迁移 `0011`）**：删除无法核实 NORAD 编号、不能预报轨道的 PSSCENE / SV1-01 / CAPELLA-10 字典条目；`cc_satellites` 无外键约束，引用这些 `satellite_id` 的历史影像（当前 1 景 CAPELLA-10）保持不变、仍可检索。
 - **高空绘制**：WebUI 以 `[lon, lat, 高度米]` 将轨道画在真实高度（`cangling-desktop` 矢量层已支持 `-100 km ~ 50 000 km` 显式高度，`> 10 km` 的顶点按地球椭球视线遮挡剔除），同时保留贴地星下点轨迹、星下点垂线与幅宽带。
 
 ### 3.11 数据集关联行政区划、椭球覆盖度/重叠度持久化与单景移除（迁移 `0012`）
 
 ```sql
-ALTER TABLE model_datasets
+ALTER TABLE cc_model_datasets
     ADD COLUMN region_code     VARCHAR(32),          -- 行政区划代码/标识（如 '410100'）
     ADD COLUMN region_name     VARCHAR(128),         -- 行政区划显示名称（如 '河南省 · 郑州市'）
     ADD COLUMN region_area_km2 NUMERIC(12, 3),       -- 行政区划椭球面积（km²，ST_Area(::geography)/1e6）
@@ -421,18 +426,18 @@ ALTER TABLE model_datasets
     ADD COLUMN overlap_pct     NUMERIC(6, 2);        -- 多景重叠度（0 ~ 100%，已覆盖区内 ≥2 景重复覆盖面积占比）
 ```
 
-- **行政区划绑定**：新建或编辑数据集时可搜索并绑定 `AdminRegionService` 提供的省/市/县/乡行政区划；其边界经 `NormalizedFootprint` 归一化为 WGS84 `MultiPolygon` 存入 `model_datasets.aoi_geom`，同时记录 `region_code`、`region_name` 与椭球面积 `region_area_km2`。
+- **行政区划绑定**：新建或编辑数据集时可搜索并绑定 `AdminRegionService` 提供的省/市/县/乡行政区划；其边界经 `NormalizedFootprint` 归一化为 WGS84 `MultiPolygon` 存入 `cc_model_datasets.aoi_geom`，同时记录 `region_code`、`region_name` 与椭球面积 `region_area_km2`。
 - **椭球覆盖度与重叠度计算（`::geography`）**：每当数据集创建、追加影像、移除影像或变更关联行政区划时，仓储层在同一事务后自动执行 `recompute_dataset_spatial_metrics`：
   - 若数据集关联了行政区划（`aoi_geom IS NOT NULL`），先将各成员影像 `footprint` 与 `aoi_geom` 求交并提取多边形分量 $C_i$（未关联区划时取 $C_i = \text{footprint}$）；
   - 总覆盖并集 $U = \bigcup_i C_i$，多景重叠并集 $O = \bigcup_{i < j} (C_i \cap C_j)$；
   - **覆盖度（`coverage_pct`）**：$\text{clamp}\big(\text{ST\_Area}(U::\text{geography}) / \text{ST\_Area}(\text{aoi\_geom}::\text{geography}) \times 100,\ 0,\ 100\big)$（未关联行政区划时为 `NULL`）；
   - **重叠度（`overlap_pct`）**：当 $\text{ST\_Area}(U::\text{geography}) > 0$ 时为 $\text{clamp}\big(\text{ST\_Area}(O::\text{geography}) / \text{ST\_Area}(U::\text{geography}) \times 100,\ 0,\ 100\big)$，否则为 `0.00`。
-- **数据集中单景删除**：在右侧「拼接信息 → 参与影像」列表及「编辑数据集」对话框中均支持直接将单景影像从数据集中移除（仅删除 `model_dataset_items` 关联行并自动重算 `item_count`、`coverage_pct`、`overlap_pct`，绝不删除编目库中的影像记录或原图资产）。
+- **数据集中单景删除**：在右侧「拼接信息 → 参与影像」列表及「编辑数据集」对话框中均支持直接将单景影像从数据集中移除（仅删除 `cc_model_dataset_items` 关联行并自动重算 `item_count`、`coverage_pct`、`overlap_pct`，绝不删除编目库中的影像记录或原图资产）。
 
 ### 3.12 LDAP 企业统一身份认证配置与双模账号融合（迁移 `0013`）
 
 ```sql
-ALTER TABLE admin_users
+ALTER TABLE cc_admin_users
     ADD COLUMN auth_source VARCHAR(16) NOT NULL DEFAULT 'local'
         CHECK (auth_source IN ('local', 'ldap')),
     ADD COLUMN email       VARCHAR(128),
@@ -440,19 +445,19 @@ ALTER TABLE admin_users
 ```
 
 - **配置持久化与密钥脱敏**：
-  - LDAP 连接参数持久化于 `catalog_system_settings`（`setting_key = 'ldap_auth_config'`），同时支持环境变量（`CATALOG_LDAP_URL`、`CATALOG_LDAP_BASE_DN`、`CATALOG_LDAP_SEARCH_PATTERN`、`CATALOG_LDAP_MANAGER_DN`、`CATALOG_LDAP_MANAGER_PASSWORD`、`CATALOG_LDAP_ENABLED`）作为初始引导值，严禁在源码或迁移脚本中硬编码任何绑定密钥。
+  - LDAP 连接参数持久化于 `cc_system_settings`（`setting_key = 'ldap_auth_config'`），同时支持环境变量（`CATALOG_LDAP_URL`、`CATALOG_LDAP_BASE_DN`、`CATALOG_LDAP_SEARCH_PATTERN`、`CATALOG_LDAP_MANAGER_DN`、`CATALOG_LDAP_MANAGER_PASSWORD`、`CATALOG_LDAP_ENABLED`）作为初始引导值，严禁在源码或迁移脚本中硬编码任何绑定密钥。
   - 对齐苍灵 `gwt-template` / `ldap.cangling.cn` 目录结构：默认支持 `ldaps://ldap.cangling.cn:636`（或 `ldap://ldap.cangling.cn:389`），`base_dn = dc=cangling,dc=cn`，检索过滤规则 `(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))`（对 `{0}` 执行 RFC 4515 特殊字符转义防注入），可选管理绑定 `manager_dn` + `manager_password`（兼容允许匿名检索目录与需管理账号检索目录两种部署形态）。
   - `GET /api/v1/settings/ldap` 始终将已保存的 `manager_password` 脱敏，仅返回 `has_manager_password: bool`；管理员更新非密码字段时若密码留空则自动保留原绑定密码。
 - **登录与自动落库授权流**：
   - 内置 `admin` 与 `auth_source = 'local'` 账号优先走本地 Argon2id 校验；当启用 LDAP 且目标账号为 `ldap` 来源或本地未命中时，执行异步 LDAPv3 子树检索（解析真实条目 DN，如 `cn=...,ou=users,dc=cangling,dc=cn` 及 `uid`、`displayName`/`cn`、`mail`）并使用用户口令对条目 DN 执行 Simple Bind（强制拦截空口令防止 RFC 4513 Unauthenticated Bind 绕过）。
-  - 验证通过后幂等 Upsert 至 `admin_users`（`auth_source = 'ldap'`，首次创建按 `default_role` 赋权，后续登录保留管理员在控制台对该账号的角色升降级与 `is_disabled` 停用控制），签发统一的 `HttpOnly; SameSite=Strict` 会话 Cookie。
+  - 验证通过后幂等 Upsert 至 `cc_admin_users`（`auth_source = 'ldap'`，首次创建按 `default_role` 赋权，后续登录保留管理员在控制台对该账号的角色升降级与 `is_disabled` 停用控制），签发统一的 `HttpOnly; SameSite=Strict` 会话 Cookie。
 
 ### 3.13 数据集协作者权限（可读/可写）与数据集级 AccessToken 授权体系（迁移 `0014`）
 
 ```sql
-CREATE TABLE dataset_collaborators (
-    dataset_id  UUID NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
-    username    VARCHAR(64) NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+CREATE TABLE cc_dataset_collaborators (
+    dataset_id  UUID NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
+    username    VARCHAR(64) NOT NULL REFERENCES cc_admin_users(username) ON DELETE CASCADE,
     permission  VARCHAR(16) NOT NULL CHECK (permission IN ('read', 'write')),
     added_by    VARCHAR(64),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -460,9 +465,9 @@ CREATE TABLE dataset_collaborators (
     PRIMARY KEY (dataset_id, username)
 );
 
-CREATE TABLE dataset_access_tokens (
+CREATE TABLE cc_dataset_access_tokens (
     token_id     UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    dataset_id   UUID NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+    dataset_id   UUID NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
     name         VARCHAR(64) NOT NULL,
     token_prefix VARCHAR(24) NOT NULL,
     token_hash   VARCHAR(64) NOT NULL UNIQUE, -- SHA-256 十六进制摘要（明文仅创建瞬间返回一次）
@@ -484,12 +489,12 @@ CREATE TABLE dataset_access_tokens (
 ### 3.14 个人中心（用户资料编辑、本地/LDAP 自助改密与个人访问令牌 PAT）（迁移 `0015`）
 
 ```sql
-ALTER TABLE admin_users
+ALTER TABLE cc_admin_users
     ADD COLUMN profile_customized BOOLEAN NOT NULL DEFAULT FALSE;
 
-CREATE TABLE user_access_tokens (
+CREATE TABLE cc_user_access_tokens (
     token_id     UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    username     VARCHAR(64) NOT NULL REFERENCES admin_users(username) ON DELETE CASCADE,
+    username     VARCHAR(64) NOT NULL REFERENCES cc_admin_users(username) ON DELETE CASCADE,
     name         VARCHAR(64) NOT NULL,
     token_prefix VARCHAR(24) NOT NULL,
     token_hash   VARCHAR(64) NOT NULL UNIQUE, -- SHA-256 十六进制摘要
@@ -507,12 +512,12 @@ CREATE TABLE user_access_tokens (
 - **个人访问令牌（Personal Access Token，`clpat_<44hex>`）**：
   - 区分 `read`（只读检索与读取本人可见数据集/瓦片/清单）与 `write`（在本人角色权限范围内执行数据集创建、编辑、入库等写操作），同样仅存 `SHA-256` 哈希，支持 `Authorization: Bearer clpat_...`、`X-Access-Token: clpat_...` 或 `?access_token=clpat_...` 鉴权；个人中心同时汇总展示本人签发的数据集令牌以便集中管理与吊销。
 
-### 3.15 数据集变更历史审计表（`dataset_activity_logs`，迁移 `0016`）
+### 3.15 数据集变更历史审计表（`cc_dataset_activity_logs`，迁移 `0016`）
 
 ```sql
-CREATE TABLE dataset_activity_logs (
+CREATE TABLE cc_dataset_activity_logs (
     log_id      UUID        PRIMARY KEY DEFAULT gen_random_uuid(),
-    dataset_id  UUID        NOT NULL REFERENCES model_datasets(dataset_id) ON DELETE CASCADE,
+    dataset_id  UUID        NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
     action_type VARCHAR(32) NOT NULL CHECK (action_type IN (
         'CREATE',
         'ADD_ITEMS',
@@ -530,8 +535,8 @@ CREATE TABLE dataset_activity_logs (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-CREATE INDEX idx_dataset_activity_logs_dataset_created
-    ON dataset_activity_logs (dataset_id, created_at DESC, log_id DESC);
+CREATE INDEX idx_cc_dataset_activity_logs_dataset_created
+    ON cc_dataset_activity_logs (dataset_id, created_at DESC, log_id DESC);
 ```
 
 - **覆盖事件类型**：

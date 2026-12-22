@@ -24,12 +24,20 @@
           <img class="topbar-logo" src="/ui/image-bot.svg" width="80" height="50" alt="IMAGE·BOT" />
           <div class="brand-copy">
             <h1>数据资产</h1>
-            <span id="app-ver" class="app-ver">v0.1.9</span>
+            <span id="app-ver" class="app-ver">v0.2.0</span>
           </div>
         </a>
 
         <nav class="top-nav" role="tablist" aria-label="功能切换">
-          <button type="button" class="btn tab active" data-tab="search" title="按区域、时间、清晰度与云量查找卫星影像">
+          <button type="button" class="btn tab active" data-tab="ingest" title="扫描本地文件夹入库或同步外部公开卫星目录">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 15V3" />
+              <path d="m7 8 5-5 5 5" />
+              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+            </svg>
+            数据入库<span id="nav-active-jobs-badge" class="nav-job-badge hidden">0</span>
+          </button>
+          <button type="button" class="btn tab" data-tab="search" title="按区域、时间、清晰度与云量查找卫星影像">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M21 11.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h6.5" />
               <circle cx="8.5" cy="8.5" r="1.5" />
@@ -38,14 +46,6 @@
               <path d="m19.6 19.6 2.2 2.2" />
             </svg>
             影像检索
-          </button>
-          <button type="button" class="btn tab" data-tab="ingest" title="扫描本地文件夹入库或同步外部公开卫星目录">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 15V3" />
-              <path d="m7 8 5-5 5 5" />
-              <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
-            </svg>
-            数据入库<span id="nav-active-jobs-badge" class="nav-job-badge hidden">0</span>
           </button>
           <button type="button" class="btn tab" data-tab="datasets" title="管理数据集并在地图上多景拼接预览">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -169,9 +169,9 @@
       </div>
     </header>
 
-    <div id="app-shell" class="shell workspace">
+    <div id="app-shell" class="shell workspace mode-ingest">
       <!-- 数据入库专属上部横排三列总览区（1. 处理信息 | 2. 自动流水线图 | 3. 按天任务统计） -->
-      <section id="ingest-top-band" class="ingest-top-band hidden" aria-label="数据入库全局总览">
+      <section id="ingest-top-band" class="ingest-top-band" aria-label="数据入库全局总览">
         <!-- 第 1 列：处理信息（四象限图标 + 内部直角边框） -->
         <div class="ingest-top-card ingest-info-card">
           <div class="ingest-top-head">
@@ -216,6 +216,15 @@
               </div>
             </button>
           </div>
+
+          <div id="ingest-worker-bar" class="ingest-worker-bar" role="region" aria-label="预处理 Worker 节点状态">
+            <div class="worker-bar-meta">
+              <span class="worker-bar-title">Worker</span>
+              <span id="gf-worker-count" class="worker-bar-count" translate="no">0</span>
+              <span id="gf-worker-summary" class="worker-bar-summary">无常驻节点 · 按需启动本机进程</span>
+            </div>
+            <div id="gf-worker-squares" class="worker-squares-strip" aria-label="Worker 节点状态方框"></div>
+          </div>
         </div>
 
         <!-- 第 2 列：自动流水线（动态雷达监控图标 + 流水线图示 + 盯盘巡检条） -->
@@ -245,6 +254,7 @@
 
             <div class="pipeline-watch-inline">
               <code id="watch-dir-label" class="pipeline-watch-code" title="后台自动盯盘目录">incoming_watch</code>
+              <button id="btn-watch-config" type="button" class="btn btn-xs" title="配置自动流水线监听目录、监听处理间隔及查看数据处理 Worker URL">配置</button>
               <button id="btn-watch-run-now" type="button" class="btn btn-xs primary" title="立即扫描一次自动盯盘目录">立即巡检</button>
             </div>
           </div>
@@ -288,8 +298,119 @@
 
       <!-- 左侧多标签业务工作面板 -->
       <aside class="sidebar">
-        <!-- Tab 1: 影像检索 -->
-        <section id="tab-search" class="tab-pane active">
+        <!-- Tab 1: 数据入库（下部左侧三标签面板：1. 任务队列 | 2. 手动扫描 | 3. 卫星目录同步） -->
+        <section id="tab-ingest" class="tab-pane active">
+          <div class="ingest-subtabs" role="tablist" aria-label="数据入库操作与队列切换">
+            <button type="button" class="ingest-subtab active" data-ingest-subtab="queue" role="tab" aria-selected="true">
+              <span>任务队列</span>
+              <span id="subtab-review-pill" class="subtab-pill hidden">0</span>
+            </button>
+            <button type="button" class="ingest-subtab" data-ingest-subtab="scan" role="tab" aria-selected="false">
+              <span>手动扫描</span>
+            </button>
+            <button type="button" class="ingest-subtab" data-ingest-subtab="stac" role="tab" aria-selected="false">
+              <span>卫星目录同步</span>
+            </button>
+          </div>
+
+          <div id="ingest-auth-notice" class="notice-banner">
+            <span id="ingest-auth-notice-text">控制自动盯盘、人工审核补全与扫描目录需登录管理员账号。</span>
+            <button id="btn-ingest-login" type="button" class="btn btn-xs primary">账号登录</button>
+          </div>
+
+          <!-- 子标签 1：任务队列（去 AI 化扁平分割线列表） -->
+          <div id="ingest-subpane-queue" class="ingest-subpane active">
+            <div class="ingest-queue-toolbar">
+              <div class="job-filter-pills" role="tablist" aria-label="任务状态筛选">
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="">全部</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="NEEDS_REVIEW">待审核</button>
+                <button type="button" class="job-filter-pill active" role="tab" aria-selected="true" data-job-filter="ACTIVE">进行中</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="COMPLETED">已入库</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="FAILED">失败</button>
+              </div>
+              <span id="jobs-queue-count-label" class="job-queue-count"></span>
+            </div>
+            <div id="jobs-list" class="jobs-list ingest-jobs-panel-list">
+              <div class="empty-hint">登录后可查看与审核入库任务明细。</div>
+            </div>
+            <div id="jobs-pagination" class="ds-pagination hidden" aria-label="入库任务队列分页">
+              <span id="jobs-page-info" class="ds-page-info"></span>
+              <div id="jobs-page-controls" class="ds-page-controls"></div>
+            </div>
+          </div>
+
+          <!-- 子标签 2：手动扫描 -->
+          <div id="ingest-subpane-scan" class="ingest-subpane">
+            <div class="ingest-subpane-pad">
+              <p class="subcard-desc">一次性递归读取指定服务器文件夹内的存量卫星原图，已入库文件按 SHA-256 自动幂等跳过，缺坐标与范围信息的文件自动转入“待人工审核”队列。</p>
+              <label class="field">
+                <span>服务器文件夹路径</span>
+                <input id="scan-dir" type="text" placeholder="如: /zjs/satway/dev/cangling-catalog/test" />
+              </label>
+              <div class="field-grid-3">
+                <label class="field">
+                  <span>默认卫星系列</span>
+                  <input id="scan-constellation" type="text" placeholder="如 SENTINEL-2" />
+                </label>
+                <label class="field">
+                  <span>默认卫星编号</span>
+                  <input id="scan-satellite" type="text" placeholder="如 S2A" />
+                </label>
+                <label class="field">
+                  <span>最多处理张数</span>
+                  <input id="scan-max-files" type="number" min="1" max="5000" value="200" />
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-trigger-scan" type="button" class="btn primary">开始扫描文件夹</button>
+              </div>
+              <pre id="scan-result-box" class="code-box compact hidden"></pre>
+            </div>
+          </div>
+
+          <!-- 子标签 3：卫星目录同步 -->
+          <div id="ingest-subpane-stac" class="ingest-subpane">
+            <div class="ingest-subpane-pad">
+              <p class="subcard-desc">从外部公开卫星平台拉取拍摄时间与覆盖范围索引（仅同步目录与缩略图，不下载庞大原图；需要时再按区域拉取并标准化转码入库）。</p>
+              <div id="stac-sync-source-presets" class="pub-preset-bar hidden" aria-label="快捷选择已配置的公开数据源"></div>
+              <label class="field">
+                <span>外部目录检索地址</span>
+                <input id="stac-sync-url" type="text" value="https://earth-search.aws.element84.com/v1/search" />
+              </label>
+              <div class="field-grid-3">
+                <label class="field">
+                  <span>来源名称</span>
+                  <input id="stac-sync-vendor" type="text" value="EARTH_SEARCH" />
+                </label>
+                <label class="field">
+                  <span>卫星产品集合</span>
+                  <input id="stac-sync-collections" type="text" value="sentinel-2-l2a" placeholder="逗号分隔" />
+                </label>
+                <label class="field">
+                  <span>单次拉取条数</span>
+                  <input id="stac-sync-limit" type="number" min="1" max="200" value="15" />
+                </label>
+              </div>
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>经纬度范围 [西,南,东,北]</span>
+                  <input id="stac-sync-bbox" type="text" placeholder="如: 113.4,34.5,114.2,35.1" />
+                </label>
+                <label class="field">
+                  <span>拍摄时间范围</span>
+                  <input id="stac-sync-datetime" type="text" placeholder="2026-12-01T00:00:00Z/2026-12-15T23:59:59Z" />
+                </label>
+              </div>
+              <div class="btn-row">
+                <button id="btn-trigger-stac-sync" type="button" class="btn primary">开始同步卫星目录</button>
+              </div>
+              <pre id="stac-sync-result-box" class="code-box compact hidden"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: 影像检索 -->
+        <section id="tab-search" class="tab-pane">
           <div class="pane-head">
             <h2>卫星影像检索</h2>
           </div>
@@ -422,151 +543,8 @@
           </div>
         </section>
 
-        <!-- Tab 2: 数据入库（下部左侧三标签面板：1. 任务队列 | 2. 手动扫描 | 3. 卫星目录同步） -->
-        <section id="tab-ingest" class="tab-pane">
-          <div class="ingest-subtabs" role="tablist" aria-label="数据入库操作与队列切换">
-            <button type="button" class="ingest-subtab active" data-ingest-subtab="queue" role="tab" aria-selected="true">
-              <span>任务队列</span>
-              <span id="subtab-review-pill" class="subtab-pill hidden">0</span>
-            </button>
-            <button type="button" class="ingest-subtab" data-ingest-subtab="scan" role="tab" aria-selected="false">
-              <span>手动扫描</span>
-            </button>
-            <button type="button" class="ingest-subtab" data-ingest-subtab="stac" role="tab" aria-selected="false">
-              <span>卫星目录同步</span>
-            </button>
-          </div>
-
-          <div id="ingest-auth-notice" class="notice-banner">
-            <span id="ingest-auth-notice-text">控制自动盯盘、人工审核补全与扫描目录需登录管理员账号。</span>
-            <button id="btn-ingest-login" type="button" class="btn btn-xs primary">账号登录</button>
-          </div>
-
-          <!-- 子标签 1：任务队列（去 AI 化扁平分割线列表） -->
-          <div id="ingest-subpane-queue" class="ingest-subpane active">
-            <div class="ingest-queue-toolbar">
-              <div class="job-filter-pills" role="tablist" aria-label="任务状态筛选">
-                <button type="button" class="job-filter-pill active" role="tab" aria-selected="true" data-job-filter="">全部</button>
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="NEEDS_REVIEW">待审核</button>
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="ACTIVE">进行中</button>
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="COMPLETED">已入库</button>
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="FAILED">失败</button>
-              </div>
-              <span id="jobs-queue-count-label" class="job-queue-count"></span>
-            </div>
-            <div id="jobs-list" class="jobs-list ingest-jobs-panel-list">
-              <div class="empty-hint">登录后可查看与审核入库任务明细。</div>
-            </div>
-            <div id="jobs-pagination" class="ds-pagination hidden" aria-label="入库任务队列分页">
-              <span id="jobs-page-info" class="ds-page-info"></span>
-              <div id="jobs-page-controls" class="ds-page-controls"></div>
-            </div>
-          </div>
-
-          <!-- 子标签 2：手动扫描 -->
-          <div id="ingest-subpane-scan" class="ingest-subpane">
-            <div class="ingest-subpane-pad">
-              <p class="subcard-desc">一次性递归读取指定服务器文件夹内的存量卫星原图，已入库文件按 SHA-256 自动幂等跳过，缺坐标与范围信息的文件自动转入“待人工审核”队列。</p>
-              <label class="field">
-                <span>服务器文件夹路径</span>
-                <input id="scan-dir" type="text" placeholder="如: /zjs/satway/dev/cangling-catalog/test" />
-              </label>
-              <div class="field-grid-3">
-                <label class="field">
-                  <span>默认卫星系列</span>
-                  <input id="scan-constellation" type="text" placeholder="如 SENTINEL-2" />
-                </label>
-                <label class="field">
-                  <span>默认卫星编号</span>
-                  <input id="scan-satellite" type="text" placeholder="如 S2A" />
-                </label>
-                <label class="field">
-                  <span>最多处理张数</span>
-                  <input id="scan-max-files" type="number" min="1" max="5000" value="200" />
-                </label>
-              </div>
-              <div class="btn-row">
-                <button id="btn-trigger-scan" type="button" class="btn primary">开始扫描文件夹</button>
-              </div>
-              <pre id="scan-result-box" class="code-box compact hidden"></pre>
-            </div>
-          </div>
-
-          <!-- 子标签 3：卫星目录同步 -->
-          <div id="ingest-subpane-stac" class="ingest-subpane">
-            <div class="ingest-subpane-pad">
-              <p class="subcard-desc">从外部公开卫星平台拉取拍摄时间与覆盖范围索引（仅同步目录与缩略图，不下载庞大原图；需要时再按区域拉取并标准化转码入库）。</p>
-              <div id="stac-sync-source-presets" class="pub-preset-bar hidden" aria-label="快捷选择已配置的公开数据源"></div>
-              <label class="field">
-                <span>外部目录检索地址</span>
-                <input id="stac-sync-url" type="text" value="https://earth-search.aws.element84.com/v1/search" />
-              </label>
-              <div class="field-grid-3">
-                <label class="field">
-                  <span>来源名称</span>
-                  <input id="stac-sync-vendor" type="text" value="EARTH_SEARCH" />
-                </label>
-                <label class="field">
-                  <span>卫星产品集合</span>
-                  <input id="stac-sync-collections" type="text" value="sentinel-2-l2a" placeholder="逗号分隔" />
-                </label>
-                <label class="field">
-                  <span>单次拉取条数</span>
-                  <input id="stac-sync-limit" type="number" min="1" max="200" value="15" />
-                </label>
-              </div>
-              <div class="field-grid-2">
-                <label class="field">
-                  <span>经纬度范围 [西,南,东,北]</span>
-                  <input id="stac-sync-bbox" type="text" placeholder="如: 113.4,34.5,114.2,35.1" />
-                </label>
-                <label class="field">
-                  <span>拍摄时间范围</span>
-                  <input id="stac-sync-datetime" type="text" placeholder="2026-12-01T00:00:00Z/2026-12-15T23:59:59Z" />
-                </label>
-              </div>
-              <div class="btn-row">
-                <button id="btn-trigger-stac-sync" type="button" class="btn primary">开始同步卫星目录</button>
-              </div>
-              <pre id="stac-sync-result-box" class="code-box compact hidden"></pre>
-            </div>
-          </div>
-        </section>
-
-        <!-- Tab 3: 数据集（顶部检索索引 + 底线分隔列表 + 底部分页） -->
-        <section id="tab-datasets" class="tab-pane">
-          <div class="ds-index-bar">
-            <div class="ds-search-wrap">
-              <svg class="ds-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="7" cy="7" r="4.8" />
-                <path d="m10.6 10.6 3.2 3.2" />
-              </svg>
-              <input id="ds-index-query" type="text" placeholder="检索数据集名称、编码、用途或用户…" autocomplete="off" spellcheck="false" aria-label="检索数据集" />
-              <button type="button" id="btn-ds-query-clear" class="ds-query-clear hidden" title="清空检索" aria-label="清空检索">
-                <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
-              </button>
-            </div>
-            <div id="ds-admin-scope-tabs" class="days-range-tabs hidden" role="tablist" aria-label="数据集范围切换">
-              <button type="button" class="day-range-btn ds-scope-btn active" data-ds-scope="all" title="查看所有用户的数据集">全部</button>
-              <button type="button" class="day-range-btn ds-scope-btn" data-ds-scope="mine" title="仅查看我创建的数据集">我的</button>
-            </div>
-            <button id="btn-refresh-datasets" type="button" class="btn btn-icon" title="刷新数据集列表" aria-label="刷新数据集列表">
-              <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M13.5 6.5A5.5 5.5 0 0 0 3.9 4.3L2.5 5.8" />
-                <path d="M2.5 2.8v3h3" />
-                <path d="M2.5 9.5a5.5 5.5 0 0 0 9.6 2.2l1.4-1.5" />
-                <path d="M13.5 13.2v-3h-3" />
-              </svg>
-            </button>
-          </div>
-          <div id="datasets-list" class="datasets-list">
-            <div class="empty-hint">加载中...</div>
-          </div>
-          <div id="datasets-pagination" class="ds-pagination hidden" aria-label="数据集分页导航">
-            <span id="ds-page-info" class="ds-page-info"></span>
-            <div id="ds-page-controls" class="ds-page-controls"></div>
-          </div>
-        </section>
+        <!-- Tab 3: 数据集（全幅地球模式，数据集卡片浮动于地球左侧） -->
+        <section id="tab-datasets" class="tab-pane" aria-hidden="true"></section>
 
         <!-- Tab 4: 卫星与接口（左侧三子标签：支持的卫星 | 公开数据源 | 对外服务；右侧三维地球显示卫星实时轨道） -->
         <section id="tab-dict" class="tab-pane">
@@ -655,6 +633,21 @@
       <main class="map-stage">
         <!-- 地图上方独立操作顶栏 (Topbar) -->
         <div class="map-hud-top" role="toolbar" aria-label="三维地球图层与色彩控制栏">
+          <div id="hud-datasets-actions" class="hud-datasets-actions hidden" role="group" aria-label="数据集操作">
+            <button id="btn-open-dataset-picker" type="button" class="btn btn-xs hud-ds-action-btn" title="打开数据集搜索与选择列表">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h3.2l1.4 1.5H13a1.2 1.2 0 0 1 1.2 1.2v6.6A1.2 1.2 0 0 1 13 13.5H3a1.2 1.2 0 0 1-1.2-1.2V4.2Z" />
+              </svg>
+              <span>打开数据集</span>
+            </button>
+            <button id="btn-ds-create-new" type="button" class="btn btn-xs primary hud-ds-action-btn" title="创建一个新的数据集">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M8 3v10M3 8h10" />
+              </svg>
+              <span>创建数据集</span>
+            </button>
+          </div>
+          <span id="hud-datasets-div" class="hud-divider hidden" aria-hidden="true"></span>
           <label class="hud-toggle" title="在三维地球上显示卫星影像的拍摄边界线框">
             <input id="chk-layer-mvt" type="checkbox" checked />
             <span>拍摄范围框</span>
@@ -711,15 +704,6 @@
             </div>
           </div>
 
-          <!-- 数据集多景拼接预览状态横幅（仅在右侧拼接信息抽屉收起时显示） -->
-          <div id="mosaic-active-banner" class="mosaic-banner hidden">
-            <span class="dot online"></span>
-            <span id="mosaic-banner-text">数据集多景拼接预览中</span>
-            <div id="mosaic-scene-jumps" class="btn-row"></div>
-            <button id="btn-reopen-ds-inspector" type="button" class="btn btn-xs">拼接信息</button>
-            <button id="btn-exit-mosaic" type="button" class="btn btn-xs">关闭预览</button>
-          </div>
-
           <!-- 三维地球底图源切换与自定义瓦片设置弹出框 -->
           <div id="basemap-popover" class="basemap-popover hidden">
             <div class="popover-title">切换地球底图源（自带全球三维高程地形起伏）</div>
@@ -757,8 +741,8 @@
             </div>
           </div>
 
-          <!-- 选中数据集拼接信息面板（3-TAB 专业 GIS 属性检查器风格） -->
-          <aside id="dataset-inspector-card" class="inspector-card hidden" aria-label="数据集拼接信息">
+          <!-- 选中数据集详情浮动卡片（固定浮动在地图左侧，不触发地球画布重排闪烁） -->
+          <aside id="dataset-inspector-card" class="inspector-card dataset-float-card hidden" aria-label="数据集详情卡片">
             <div class="inspector-header ds-inspector-header">
               <div class="inspector-heading">
                 <div class="insp-title-row">
@@ -766,7 +750,7 @@
                   <h3 id="ds-insp-title">数据集拼接信息</h3>
                 </div>
               </div>
-              <button id="btn-close-ds-inspector" type="button" class="close-btn" aria-label="收起拼接信息面板" title="收起面板">
+              <button id="btn-close-dataset-sidebar" type="button" class="close-btn" aria-label="关闭当前数据集卡片" title="关闭当前数据集">
                 <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
               </button>
             </div>
@@ -785,7 +769,35 @@
               <div id="ds-insp-pane-scenes" class="ds-insp-pane" role="tabpanel" hidden>
                 <div class="ds-insp-pane-head">
                   <span id="ds-insp-scenes-summary" class="insp-section-meta"></span>
+                  <div class="ds-local-add-actions">
+                    <button type="button" id="btn-ds-member-sort" class="ds-sort-pill hidden" title="切换已关联影像按获取日期排序">日期 ↓</button>
+                    <button type="button" id="btn-ds-scenes-add-toggle" class="btn btn-icon ds-scenes-plus-btn hidden" title="按关联行政区划检索并添加本地影像" aria-label="添加本地影像" aria-expanded="false">
+                      <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true">
+                        <path d="M8 3v10M3 8h10" />
+                      </svg>
+                    </button>
+                  </div>
                 </div>
+                <div id="ds-scenes-add-panel" class="ds-local-add-panel hidden">
+                  <div class="ds-local-add-head">
+                    <span id="ds-add-local-scope" class="ds-local-add-scope">正在按行政区划检索本地影像…</span>
+                    <div class="ds-local-add-actions">
+                      <button type="button" id="btn-ds-add-local-batch" class="btn btn-xs primary hidden">添加所选 (0)</button>
+                      <button type="button" id="btn-ds-add-local-sort" class="ds-sort-pill" title="点击切换排序方式（日期最新 / 日期最早 / 覆盖面积）">日期 ↓</button>
+                      <button type="button" id="btn-ds-add-local-refresh" class="insp-icon-btn" title="重新检索本地影像" aria-label="重新检索本地影像">
+                        <svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.67" />
+                          <path d="M13.5 2.6v2.3h-2.3" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="ds-local-add-filter">
+                    <input id="ds-add-local-query" type="text" placeholder="筛选日期 / 卫星 / 景号（如 2025-01、GF7）…" autocomplete="off" spellcheck="false" aria-label="筛选候选本地影像" />
+                  </div>
+                  <div id="ds-add-local-list" class="ds-local-add-list"></div>
+                </div>
+                <div id="ds-insp-scenes-member-head" class="ds-member-subhead hidden">已关联影像</div>
                 <div id="ds-insp-scenes-list" class="insp-flat-list"></div>
                 <div id="ds-insp-scenes-pagination" class="ds-pagination insp-scenes-pagination hidden" aria-label="参与影像分页导航">
                   <span id="ds-insp-page-info" class="ds-page-info"></span>
@@ -892,6 +904,41 @@
     </div>
   </div>
 
+  <!-- 模态框 0：选择并打开数据集 -->
+  <div id="modal-dataset-picker" class="overlay hidden" style="z-index: 48" role="dialog" aria-modal="true" aria-labelledby="modal-dataset-picker-title">
+    <div class="modal modal-md ds-picker-modal">
+      <div class="modal-head">
+        <h3 id="modal-dataset-picker-title">打开数据集</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-dataset-picker" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="ds-index-bar">
+        <div class="ds-search-wrap">
+          <svg class="ds-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" />
+            <path d="m10.6 10.6 3.2 3.2" />
+          </svg>
+          <input id="ds-index-query" type="text" placeholder="检索数据集名称、编码、用途或用户…" autocomplete="off" spellcheck="false" aria-label="检索数据集" />
+          <button type="button" id="btn-ds-query-clear" class="ds-query-clear hidden" title="清空检索" aria-label="清空检索">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+        <div id="ds-admin-scope-tabs" class="days-range-tabs hidden" role="tablist" aria-label="数据集范围切换">
+          <button type="button" class="day-range-btn ds-scope-btn active" data-ds-scope="all" title="查看所有用户的数据集">全部</button>
+          <button type="button" class="day-range-btn ds-scope-btn" data-ds-scope="mine" title="仅查看我创建的数据集">我的</button>
+        </div>
+      </div>
+      <div id="datasets-list" class="datasets-list ds-picker-list">
+        <div class="empty-hint">加载中...</div>
+      </div>
+      <div id="datasets-pagination" class="ds-pagination hidden" aria-label="数据集分页导航">
+        <span id="ds-page-info" class="ds-page-info"></span>
+        <div id="ds-page-controls" class="ds-page-controls"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- 模态框 1：多账号登录 -->
   <div id="modal-login" class="overlay hidden">
     <div class="modal modal-sm">
@@ -966,14 +1013,14 @@
   <div id="modal-dataset" class="overlay hidden">
     <div class="modal modal-md">
       <div class="modal-head">
-        <h3>加入数据集</h3>
+        <h3 id="modal-dataset-title">加入数据集</h3>
         <button type="button" class="close-btn" data-close-modal="modal-dataset" aria-label="关闭" title="关闭">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
         </button>
       </div>
       <form id="form-create-dataset" class="modal-form">
         <div class="modal-body-pad">
-          <div class="ds-mode-seg" role="tablist" aria-label="加入数据集方式">
+          <div id="ds-mode-seg" class="ds-mode-seg" role="tablist" aria-label="加入数据集方式">
             <button type="button" class="ds-mode-btn active" data-ds-add-mode="create">新建数据集</button>
             <button type="button" class="ds-mode-btn" data-ds-add-mode="append">加入已有数据集</button>
           </div>
@@ -1412,7 +1459,7 @@
         <button type="button" class="modal-subtab" role="tab" aria-selected="false" data-edit-ds-tab="tokens">AccessToken <span id="edit-ds-token-badge" class="subtab-count">0</span></button>
       </div>
 
-      <!-- TAB 1：基本信息与关联影像 -->
+      <!-- TAB 1：基本信息 -->
       <div id="edit-ds-pane-general" class="edit-ds-tab-pane">
         <form id="form-edit-dataset" class="modal-form">
           <div class="modal-body-pad edit-ds-body">
@@ -1474,24 +1521,6 @@
               <span>备注说明（可选）</span>
               <input id="edit-ds-desc" type="text" maxlength="200" placeholder="可选：记录数据采集区域、标注批次或模型实验用途…" autocomplete="off" />
             </label>
-
-            <div class="edit-scenes-block">
-              <div class="edit-scenes-head">
-                <span class="edit-scenes-title">关联影像 <span id="edit-ds-scenes-count" class="insp-section-meta"></span></span>
-                <div class="btn-row">
-                  <button type="button" id="btn-edit-add-checked" class="btn btn-xs hidden"></button>
-                  <button type="button" id="btn-edit-goto-search" class="btn btn-xs">去检索页挑图</button>
-                </div>
-              </div>
-
-              <div id="edit-ds-add-bar" class="edit-add-bar">
-                <input id="edit-ds-search-inp" type="text" placeholder="输入景号关键字查找库内影像并添加…" autocomplete="off" spellcheck="false" aria-label="查找待添加影像" />
-                <button type="button" id="btn-edit-search-scenes" class="btn btn-xs">查找影像</button>
-              </div>
-              <div id="edit-ds-candidates" class="edit-candidates-list hidden"></div>
-
-              <div id="edit-ds-scenes-list" class="edit-scenes-list"></div>
-            </div>
 
             <div id="edit-ds-error" class="flash err hidden"></div>
           </div>
@@ -1886,6 +1915,156 @@
     </div>
   </div>
 
+  <!-- 自动流水线配置弹窗（双 TAB：目录监听 | GF系列） -->
+  <div id="modal-pipeline-config" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pipeline-cfg-modal-title">
+    <div class="modal modal-md">
+      <div class="modal-head">
+        <h3 id="pipeline-cfg-modal-title">自动流水线配置</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-pipeline-config" aria-label="关闭">×</button>
+      </div>
+      <div class="modal-subtabs" role="tablist" aria-label="自动流水线配置标签页">
+        <button type="button" class="modal-subtab active" role="tab" aria-selected="true" data-pipeline-cfg-tab="watch">目录监听</button>
+        <button type="button" class="modal-subtab" role="tab" aria-selected="false" data-pipeline-cfg-tab="gf">GF系列</button>
+      </div>
+      <form id="form-pipeline-config" class="modal-form">
+        <!-- TAB 1: 目录监听与已完成归档 -->
+        <div id="pipeline-cfg-pane-watch" class="pipeline-cfg-tab-pane" role="tabpanel">
+          <label class="field">
+            <span>监听目录（服务端绝对路径）</span>
+            <input
+              id="inp-watch-dir"
+              type="text"
+              placeholder="如 /data/incoming_watch（留空则停用目录监听）"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <small id="watch-allowed-roots-hint" class="field-hint"></small>
+          </label>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>监听处理的间隔（秒）</span>
+              <input
+                id="inp-watch-interval"
+                type="number"
+                min="5"
+                max="86400"
+                step="1"
+                value="30"
+                required
+              />
+            </label>
+            <div class="field pipeline-cfg-enable-field">
+              <span>定时监听状态</span>
+              <label class="checkbox-inline pipeline-cfg-chk">
+                <input id="chk-watch-enabled" type="checkbox" checked />
+                <span id="chk-watch-enabled-label">开启后台定时监听处理</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>入库完成后源文件处理</span>
+              <select id="sel-watch-post-action">
+                <option value="move_processed">移动到已完成目录（推荐）</option>
+                <option value="keep">保留在原监听目录</option>
+              </select>
+            </label>
+            <label id="field-watch-processed-dir" class="field">
+              <span>已完成目录（可选自定义）</span>
+              <input
+                id="inp-watch-processed-dir"
+                type="text"
+                placeholder="留空默认: <监听目录>/processed"
+                autocomplete="off"
+                spellcheck="false"
+              />
+            </label>
+          </div>
+        </div>
+
+        <!-- TAB 2: GF系列（高分原始景预处理策略与 Worker 节点接入） -->
+        <div id="pipeline-cfg-pane-gf" class="pipeline-cfg-tab-pane" role="tabpanel" hidden>
+          <div class="field">
+            <span>视觉级预览 COG 输出（visual-cog）</span>
+            <label class="checkbox-inline pipeline-cfg-chk">
+              <input id="chk-gf-emit-visual-cog" type="checkbox" checked />
+              <span id="chk-gf-emit-visual-cog-label">允许输出 8-bit 真彩色视觉 COG（visual_cog.tif）</span>
+            </label>
+            <small id="gf-visual-cog-hint" class="field-hint">当前同时输出 16-bit 4 波段分析级 COG 与 8-bit 真彩色视觉 COG；取消勾选即可禁止输出 visual-cog。</small>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>目标投影坐标系（Target CRS）</span>
+              <select id="sel-gf-target-crs">
+                <option value="EPSG:4490" selected>CGCS2000 经纬度 (EPSG:4490，默认)</option>
+                <option value="CGCS2000_GK3">CGCS2000 3度带高斯-克吕格（自动选带）</option>
+                <option value="CGCS2000_GK6">CGCS2000 6度带高斯-克吕格（自动选带）</option>
+                <option value="EPSG:4326">WGS84 经纬度 (EPSG:4326)</option>
+                <option value="WGS84_UTM">WGS84 UTM 投影（自动选带）</option>
+                <option value="EPSG:3857">Web Mercator (EPSG:3857)</option>
+                <option value="custom">自定义 EPSG 编码...</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>自定义投影编码（选自定义时填写）</span>
+              <input
+                id="inp-gf-target-crs-custom"
+                type="text"
+                placeholder="如 EPSG:4544 / EPSG:32648"
+                autocomplete="off"
+                spellcheck="false"
+                disabled
+              />
+            </label>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>COG 压缩算法</span>
+              <select id="sel-gf-cog-compress">
+                <option value="zstd">ZSTD（推荐，高速高压缩比）</option>
+                <option value="lzw">LZW（通用 GIS 兼容）</option>
+                <option value="deflate">DEFLATE</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>全色与多光谱融合</span>
+              <select id="sel-gf-pan-sharpen">
+                <option value="gram-schmidt">Gram-Schmidt 全色锐化融合</option>
+                <option value="none">不融合（保持多光谱分辨率）</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="field">
+            <span>数据处理 Worker URL（只读）</span>
+            <div class="readonly-copy-row">
+              <input
+                id="inp-pipeline-worker-url"
+                type="text"
+                class="readonly-url-input"
+                readonly
+                spellcheck="false"
+                translate="no"
+              />
+              <button id="btn-copy-worker-url" type="button" class="btn">复制</button>
+            </div>
+            <small class="field-hint">数据处理节点连接地址（可作为 <code>GF_COORDINATOR_URL</code> 或 <code>--coordinator-url</code> 传入 <code>cangling-data</code>）。</small>
+          </div>
+        </div>
+
+        <div id="pipeline-cfg-error" class="flash err hidden pipeline-cfg-err-bar"></div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="modal-pipeline-config">取消</button>
+          <button id="btn-save-pipeline-cfg" type="submit" class="btn primary">保存配置</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- 手工导入卫星轨道根数 (TLE) 弹窗（离线部署） -->
   <div id="modal-tle-import" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tle-modal-title">
     <div class="modal-card">
@@ -1904,6 +2083,26 @@
           <button id="btn-save-tle" type="submit" class="btn primary">导入并预报</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- 通用二次确认对话框（替代浏览器原生 window.confirm，适配 Primer 深浅双主题） -->
+  <div id="modal-confirm-dialog" class="overlay overlay-top hidden" style="z-index: 95" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
+    <div class="modal modal-md" style="width: min(460px, 100%)">
+      <div class="modal-head">
+        <h3 id="confirm-dialog-title">操作确认</h3>
+        <button type="button" id="btn-confirm-dialog-close" class="close-btn" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad">
+        <div id="confirm-dialog-target" class="pull-summary-box hidden"></div>
+        <div id="confirm-dialog-body" class="subcard-desc" style="margin: 0; line-height: 1.65"></div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-confirm-dialog-cancel" class="btn">取消</button>
+        <button type="button" id="btn-confirm-dialog-ok" class="btn primary">确认</button>
+      </div>
     </div>
   </div>
 

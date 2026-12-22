@@ -12,7 +12,7 @@ let fpsFrameCount = 0;
 let fpsWindowStart = performance.now();
 let measuredFps = 0;
 
-// Image layer upload cache: id -> polygonJson
+// Image layer upload cache: id -> { polyJson, polygon }
 const uploadedImages = new Map();
 const activeFetchControllers = new Set();
 let imageGeneration = 0;
@@ -95,6 +95,7 @@ function schedulePersistCameraView(view) {
 }
 
 let pendingVectorScene = null;
+let pendingOverlayTileLayers = [];
 let pendingLayersConfig = { boundaries: false, graticule: false, source: 0 };
 let pendingBackground = "#090e14";
 let pendingInitialCamera = loadSavedInitialCamera();
@@ -131,76 +132,126 @@ function cancelImageFetches() {
   activeFetchControllers.clear();
 }
 
+function isDetailOverlayId(id) {
+  return typeof id === "string" && (id.startsWith("coghi-") || id.startsWith("dshi-"));
+}
+
 async function applyImageOverlays(descriptors = []) {
   cancelImageFetches();
   const turn = imageGeneration;
-  const capped = descriptors.filter((d) => d && d.id && Array.isArray(d.polygon)).slice(0, 8);
+  // Base whole-scene layers first, dynamic high-res detail layers last so detail layers always draw on top
+  const valid = descriptors.filter((d) => d && d.id && Array.isArray(d.polygon));
+  const ordered = [
+    ...valid.filter((d) => !isDetailOverlayId(d.id)),
+    ...valid.filter((d) => isDetailOverlayId(d.id)),
+  ].slice(0, 8);
   if (!ready) {
     return;
   }
 
-  const wantedIds = new Set(capped.map((d) => d.id));
-  for (const cachedId of Array.from(uploadedImages.keys())) {
+  const wantedIds = new Set(ordered.map((d) => d.id));
+  const wantsDetail = ordered.some((d) => isDetailOverlayId(d.id) && d.visible !== false);
+
+  // Immediately prune removed base layers; keep the most recent high-res detail patch visible on GPU
+  // while its replacement high-res patch is fetching over HTTP so panning never flashes blurry/blank.
+  let keptPrevDetail = null;
+  for (const [cachedId, entry] of Array.from(uploadedImages.entries())) {
     if (!wantedIds.has(cachedId)) {
-      uploadedImages.delete(cachedId);
+      if (wantsDetail && isDetailOverlayId(cachedId) && !keptPrevDetail) {
+        keptPrevDetail = { id: cachedId, polygon: entry.polygon };
+      } else {
+        uploadedImages.delete(cachedId);
+      }
     }
   }
 
-  // First prune any removed IDs so Rust's 8-layer GPU slot budget is freed before new uploads.
-  const alreadyUploadedScene = capped
-    .filter((d) => uploadedImages.get(d.id) === JSON.stringify(d.polygon))
+  const interimScene = ordered
+    .filter((d) => uploadedImages.get(d.id)?.polyJson === JSON.stringify(d.polygon))
     .map((d) => ({
       id: d.id,
       visible: d.visible !== false,
       polygon: d.polygon,
     }));
+  if (
+    keptPrevDetail &&
+    interimScene.length < 8 &&
+    !interimScene.some((d) => isDetailOverlayId(d.id))
+  ) {
+    interimScene.push({
+      id: keptPrevDetail.id,
+      visible: true,
+      polygon: keptPrevDetail.polygon,
+    });
+  } else if (keptPrevDetail) {
+    uploadedImages.delete(keptPrevDetail.id);
+    keptPrevDetail = null;
+  }
+
   try {
-    callNative("image_scene", alreadyUploadedScene);
+    callNative("image_scene", interimScene);
   } catch (err) {
     console.warn("[catalogEarth:image_scene prune]", err);
   }
 
-  await Promise.all(
-    capped
-      .filter((d) => d.visible !== false && d.url)
-      .map(async (layer) => {
-        const polyJson = JSON.stringify(layer.polygon);
-        if (uploadedImages.get(layer.id) === polyJson) {
-          return;
-        }
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15000);
-        activeFetchControllers.add(controller);
+  // Upload base layers sequentially before detail layers so detail layers always append after base layers in GPU draw order
+  for (const layer of ordered) {
+    if (layer.visible === false || !layer.url) continue;
+    const polyJson = JSON.stringify(layer.polygon);
+    if (uploadedImages.get(layer.id)?.polyJson === polyJson) {
+      continue;
+    }
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
+    activeFetchControllers.add(controller);
+    try {
+      const resp = await fetch(layer.url, {
+        signal: controller.signal,
+        credentials: "same-origin",
+      });
+      if (!resp.ok) {
+        continue;
+      }
+      const bytes = new Uint8Array(await resp.arrayBuffer());
+      if (turn !== imageGeneration || !ready) {
+        return;
+      }
+      // If we held onto the previous detail slot during HTTP fetch, release it right before uploading the new texture
+      if (keptPrevDetail && isDetailOverlayId(layer.id)) {
+        uploadedImages.delete(keptPrevDetail.id);
+        keptPrevDetail = null;
+        const releaseScene = ordered
+          .filter((d) => uploadedImages.has(d.id))
+          .map((d) => ({
+            id: d.id,
+            visible: d.visible !== false,
+            polygon: d.polygon,
+          }));
         try {
-          const resp = await fetch(layer.url, {
-            signal: controller.signal,
-            credentials: "same-origin",
-          });
-          if (!resp.ok) {
-            return;
-          }
-          const bytes = new Uint8Array(await resp.arrayBuffer());
-          if (turn !== imageGeneration || !ready) {
-            return;
-          }
-          keeper_image(layer.id, bytes, polyJson);
-          uploadedImages.set(layer.id, polyJson);
-        } catch (err) {
-          if (err?.name !== "AbortError") {
-            console.warn(`[catalogEarth:keeper_image ${layer.id}]`, err);
-          }
-        } finally {
-          clearTimeout(timer);
-          activeFetchControllers.delete(controller);
+          callNative("image_scene", releaseScene);
+        } catch {
+          // ignore interim slot release error
         }
-      })
-  );
+      }
+      keeper_image(layer.id, bytes, polyJson);
+      uploadedImages.set(layer.id, { polyJson, polygon: layer.polygon });
+    } catch (err) {
+      if (err?.name !== "AbortError") {
+        console.warn(`[catalogEarth:keeper_image ${layer.id}]`, err);
+      }
+    } finally {
+      clearTimeout(timer);
+      activeFetchControllers.delete(controller);
+    }
+  }
 
   if (turn !== imageGeneration || !ready) {
     return;
   }
+  if (keptPrevDetail && !wantedIds.has(keptPrevDetail.id)) {
+    uploadedImages.delete(keptPrevDetail.id);
+  }
 
-  const finalScene = capped
+  const finalScene = ordered
     .filter((d) => uploadedImages.has(d.id))
     .map((d) => ({
       id: d.id,
@@ -336,6 +387,11 @@ const catalogEarth = {
     if (!ready) return null;
     return callNative("vector_scene", pendingVectorScene);
   },
+  setOverlayTileLayers(layers = []) {
+    pendingOverlayTileLayers = Array.isArray(layers) ? layers.slice(0, 4) : [];
+    if (!ready) return null;
+    return callNative("overlay_tiles", pendingOverlayTileLayers);
+  },
   setImageOverlays(descriptors = []) {
     return applyImageOverlays(descriptors);
   },
@@ -357,6 +413,9 @@ window.addEventListener("cangling-earth-ready", () => {
       const view = callNative("set_view", pendingInitialCamera);
       if (pendingVectorScene) {
         callNative("vector_scene", pendingVectorScene);
+      }
+      if (pendingOverlayTileLayers.length > 0) {
+        callNative("overlay_tiles", pendingOverlayTileLayers);
       }
       ready = true;
       lastViewJson = JSON.stringify(view);

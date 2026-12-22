@@ -474,6 +474,16 @@ impl CatalogTileService {
         let style_sig = style.canonical_signature();
         let cache_item_key = build_cache_item_key(cache_prefix, &style_sig);
         let XyzTileCoord { z, x, y } = coord;
+        let bounds = xyz_tile_bounds_3857(z, x, y)?;
+
+        if ordered_raster_paths.is_empty() {
+            if let Some(cached) = try_get_cached_empty_tile_256(format) {
+                return Ok(cached);
+            }
+            return tokio::task::spawn_blocking(move || empty_tile_256(format))
+                .await
+                .map_err(|e| CatalogError::Internal(format!("空瓦片编码线程异常终止: {e}")))?;
+        }
 
         // 1. Read-Through: 尝试命中 cangling-tile 持久化缓存
         if let Some(ref cfg) = self.remote_cache {
@@ -501,7 +511,6 @@ impl CatalogTileService {
         }
 
         // 2. 进程内安全 Rust + GDAL 实时重投影、拉伸与多景透明镶嵌合成
-        let bounds = xyz_tile_bounds_3857(z, x, y)?;
         let rendered = tokio::task::spawn_blocking(move || {
             render_mosaic_window_in_process(
                 &ordered_raster_paths,
@@ -648,7 +657,37 @@ pub fn render_mosaic_window_in_process(
         filled_px += newly_filled;
     }
 
+    if filled_px == 0 && width == 256 && height == 256 {
+        return empty_tile_256(format);
+    }
+
     encode_rgba_via_gdal(&rgba_canvas, width as usize, height as usize, format)
+}
+
+fn empty_tile_256_slot(format: OutputTileFormat) -> &'static std::sync::OnceLock<Vec<u8>> {
+    static EMPTY_WEBP: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static EMPTY_PNG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    static EMPTY_JPEG: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    match format {
+        OutputTileFormat::Webp => &EMPTY_WEBP,
+        OutputTileFormat::Png => &EMPTY_PNG,
+        OutputTileFormat::Jpeg => &EMPTY_JPEG,
+    }
+}
+
+fn try_get_cached_empty_tile_256(format: OutputTileFormat) -> Option<Vec<u8>> {
+    empty_tile_256_slot(format).get().cloned()
+}
+
+fn empty_tile_256(format: OutputTileFormat) -> Result<Vec<u8>, CatalogError> {
+    let slot = empty_tile_256_slot(format);
+    if let Some(cached) = slot.get() {
+        return Ok(cached.clone());
+    }
+    let zeros = vec![0_u8; 256 * 256 * 4];
+    let encoded = encode_rgba_via_gdal(&zeros, 256, 256, format)?;
+    let _ = slot.set(encoded.clone());
+    Ok(encoded)
 }
 
 fn parse_spatial_ref(crs_def: &str) -> Result<SpatialRef, CatalogError> {
@@ -777,7 +816,26 @@ fn composite_single_scene_onto_canvas(
         _ => total_bands,
     };
 
-    let resolved_plan = resolve_band_plan(&style.bands, usable_color_bands, total_bands)?;
+    let mut tagged_r = None;
+    let mut tagged_g = None;
+    let mut tagged_b = None;
+    for b in 1..=usable_color_bands {
+        if let Ok(rb) = ds.rasterband(b) {
+            match rb.color_interpretation() {
+                ColorInterpretation::RedBand if tagged_r.is_none() => tagged_r = Some(b),
+                ColorInterpretation::GreenBand if tagged_g.is_none() => tagged_g = Some(b),
+                ColorInterpretation::BlueBand if tagged_b.is_none() => tagged_b = Some(b),
+                _ => {}
+            }
+        }
+    }
+    let detected_rgb = match (tagged_r, tagged_g, tagged_b) {
+        (Some(r), Some(g), Some(b)) => Some([r, g, b]),
+        _ => None,
+    };
+
+    let resolved_plan =
+        resolve_band_plan(&style.bands, usable_color_bands, total_bands, detected_rgb)?;
     let required_bands = resolved_plan.unique_bands();
 
     // 3. 自动匹配最优 COG 金字塔层级（Overview），大幅降低小比例尺浏览读取量
@@ -1104,9 +1162,13 @@ fn resolve_band_plan(
     sel: &BandSelection,
     usable_color_bands: usize,
     total_bands: usize,
+    detected_rgb: Option<[usize; 3]>,
 ) -> Result<ResolvedBandPlan, CatalogError> {
     match *sel {
         BandSelection::AutoRgb => {
+            if let Some(rgb) = detected_rgb {
+                return Ok(ResolvedBandPlan::Rgb(rgb));
+            }
             let plan = match usable_color_bands {
                 0 | 1 => [1, 1, 1],
                 2 => [1, 2, 1],

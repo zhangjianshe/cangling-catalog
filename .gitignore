@@ -17,9 +17,11 @@ logs/
 tmp/
 temp/
 data/
+prototype/
 test/runtime-data/
 test/s3-disks/
 test/incoming_watch/
+test/gf_auto_fallback_e2e/
 
 # Python
 __pycache__/

@@ -9,6 +9,30 @@ const AGRI_REVALIDATE_MS = 24 * 60 * 60 * 1000;
 const IDB_NAME = "cangling_earth_tiles_v1";
 const IDB_STORE = "tiles";
 const IDB_MAX_ENTRIES = 3500;
+const OVERLAY_MEM_MAX_ENTRIES = 768;
+const overlayMemCache = new Map();
+
+function overlayMemGet(key) {
+  const existing = overlayMemCache.get(key);
+  if (!existing) return null;
+  // Refresh LRU order
+  overlayMemCache.delete(key);
+  overlayMemCache.set(key, existing);
+  return existing.slice(0);
+}
+
+function overlayMemPut(key, arrayBuffer) {
+  if (!(arrayBuffer instanceof ArrayBuffer)) return;
+  if (overlayMemCache.has(key)) {
+    overlayMemCache.delete(key);
+  }
+  overlayMemCache.set(key, arrayBuffer.slice(0));
+  while (overlayMemCache.size > OVERLAY_MEM_MAX_ENTRIES) {
+    const oldestKey = overlayMemCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    overlayMemCache.delete(oldestKey);
+  }
+}
 
 let idbPromise = null;
 let idbWritesSincePrune = 0;
@@ -118,7 +142,9 @@ async function fetchFromNetworkOrServerCache(url) {
       // Fall back to direct upstream fetch if local proxy endpoint is unreachable.
     }
   }
-  const directResp = await fetch(url);
+  const isSameOrigin =
+    url.startsWith("/") || (self.location?.origin && url.startsWith(self.location.origin));
+  const directResp = await fetch(url, isSameOrigin ? { credentials: "same-origin" } : undefined);
   if (!directResp.ok) {
     throw new Error(`tile HTTP status ${directResp.status} for ${url}`);
   }
@@ -141,6 +167,19 @@ async function putInCacheStorage(cache, request, arrayBuffer) {
 }
 
 async function fetchBytes(url, cacheName) {
+  // Dynamic COG / dataset mosaic XYZ overlay tiles use server-side `cangling-tile` as persistent L2 cache
+  // and keep a session-scoped L1 RAM LRU here so re-imports / dataset edits never hit stale IndexedDB data.
+  if (cacheName?.startsWith("cangling-overlay-")) {
+    const memKey = `${cacheName}|${url}`;
+    const hitBytes = overlayMemGet(memKey);
+    if (hitBytes) {
+      return { bytes: hitBytes, hit: true };
+    }
+    const freshBytes = await fetchFromNetworkOrServerCache(url);
+    overlayMemPut(memKey, freshBytes);
+    return { bytes: freshBytes, hit: false };
+  }
+
   const isAgriImagery = Boolean(cacheName?.startsWith("cangling-imagery-agri-"));
   const effectiveCacheName = cacheName || "cangling-earth-default-v1";
 

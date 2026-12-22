@@ -123,8 +123,11 @@ fi
 echo "==> 当前版本: v${CURRENT_VERSION}"
 echo "==> 目标版本: ${TAG_NAME} (分支: ${BRANCH} -> 远端: ${REMOTE})"
 
-# 同步写入 VERSION 与 Cargo.toml [workspace.package] version
+# 同步写入 VERSION、Cargo.toml [workspace.package] version 及前端初始版本号占位
 printf '%s\n' "$NEW_VERSION" > "$VERSION_FILE"
+if [[ -f "crates/catalog-server/web/index.html" ]]; then
+  sed -i "s/<span id=\"app-ver\" class=\"app-ver\">v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*<\/span>/<span id=\"app-ver\" class=\"app-ver\">v${NEW_VERSION}<\/span>/" crates/catalog-server/web/index.html
+fi
 if [[ -f "Cargo.toml" ]]; then
   sed -i "0,/^version = \"[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\"/s//version = \"${NEW_VERSION}\"/" Cargo.toml
   echo "==> 执行 Cargo 编译与单元测试预检..."
