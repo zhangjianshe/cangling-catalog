@@ -6074,7 +6074,7 @@ th {
   gap: 6px;
 }
 
-.login-ldap-banner {
+.prof-source-banner {
   display: flex;
   align-items: center;
   gap: 7px;
@@ -6087,19 +6087,13 @@ th {
   line-height: 1.4;
 }
 
-.login-ldap-banner.is-enabled {
+.prof-source-banner.is-enabled {
   border-color: var(--flash-ok-line);
   background: var(--flash-ok-bg);
   color: var(--text);
 }
 
-.ldap-cfg-body {
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-}
-
-.ldap-enable-box {
+.sysparams-enable-box {
   display: flex;
   align-items: flex-start;
   gap: 9px;
@@ -6111,46 +6105,24 @@ th {
   margin: 0;
 }
 
-.ldap-enable-box input[type="checkbox"] {
+.sysparams-enable-box input[type="checkbox"] {
   width: 15px;
   height: 15px;
   margin-top: 2px;
   flex-shrink: 0;
 }
 
-.ldap-enable-box strong {
+.sysparams-enable-box strong {
   font-size: 12.5px;
   color: var(--text);
 }
 
-.ldap-tls-opts {
+.sysparams-inline-opts {
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
   gap: 6px;
   padding-bottom: 3px;
-}
-
-.ldap-test-bar {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line-soft);
-}
-
-.ldap-test-bar input {
-  flex: 1;
-  min-width: 0;
-  height: var(--control-h);
-  padding: 0 9px;
-  font-size: 12.5px;
-}
-
-.ldap-test-bar .btn {
-  height: var(--control-h);
-  padding: 0 12px;
-  flex-shrink: 0;
 }
 
 .user-source-tag {
@@ -7817,6 +7789,22 @@ th {
   font-size: 11.5px;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+.sysparams-oidc-switches {
+  border: 1px solid var(--line);
+  background: var(--bg-2);
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  font-size: 12px;
+}
+
+.login-oidc-foot-btn {
+  margin-right: auto;
+  gap: 6px;
+  text-decoration: none;
 }
 
 @media (max-width: 680px) {

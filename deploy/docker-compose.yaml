@@ -1,0 +1,212 @@
+# Cangling Unified Spatial Data & Identity Stack
+# Services:
+#   - nginx                : Front HTTP gateway (routes `/`, `/auth/`, `/tilecache/`, `/msg/`, `/events/mqtt`)
+#   - cangling-catalog     : Global spatial metadata catalog, STAC/MCP server & COG/tile preview coordinator
+#   - cangling-data-worker : Distributed satellite L1A orthorectification & COG preprocessing worker
+#   - cangling-tile        : Centralized SQLite-sharded raster tile cache (`/tilecache`)
+#   - cangling-broker      : Durable gRPC + MQTT message dispatcher (`/msg`, `:7500`, `:7883`)
+#   - cangling-auth        : Unified OIDC 1.0 & OAuth 2.1 identity provider (`auth.cangling.cn` & `catalog.cangling.cn/auth`)
+#   - openldap             : Upstream enterprise LDAP directory (`dc=cangling,dc=cn`)
+#   - postgis              : PostgreSQL 17 + PostGIS 3.5 spatial metadata database
+
+services:
+  nginx:
+    image: harbor.cangling.cn:22002/cangling/nginx-rtmp:${NGINX_IMAGE_TAG:-v4.2.35}
+    container_name: cangling-catalog-nginx
+    restart: unless-stopped
+    depends_on:
+      - cangling-catalog
+      - cangling-auth
+      - cangling-tile
+      - cangling-broker
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    ports:
+      - "${HOST_BIND_IP:-10.0.0.149}:${NGINX_HTTP_PORT:-7600}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+    healthcheck:
+      test: ["CMD", "/usr/bin/bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/80 && printf 'GET /nginx-health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3 && grep -q '200 OK' <&3"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  postgis:
+    image: harbor.cangling.cn:22002/cangling/postgis:${POSTGIS_IMAGE_TAG:-17}
+    container_name: cangling-catalog-postgis
+    restart: unless-stopped
+    shm_size: 1g
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cangling_catalog}
+      POSTGRES_USER: ${POSTGRES_USER:-cangling}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      TZ: Asia/Shanghai
+    volumes:
+      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/postgis:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cangling} -d ${POSTGRES_DB:-cangling_catalog}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  openldap:
+    user: root
+    image: hub.cangling.cn/cangling/openldap:${OPENLDAP_IMAGE_TAG:-latest}
+    pull_policy: missing
+    container_name: cangling-openldap
+    restart: unless-stopped
+    ports:
+      - "${HOST_BIND_IP:-10.0.0.149}:1389:1389"
+      - "${HOST_BIND_IP:-10.0.0.149}:1636:1636"
+    environment:
+      - LDAP_ENABLE_TLS=yes
+      - LDAP_TLS_CERT_FILE=/bitnami/openldap/tls/fullchain.pem
+      - LDAP_TLS_KEY_FILE=/bitnami/openldap/tls/privkey.pem
+      - LDAP_TLS_CA_FILE=/bitnami/openldap/tls/ca-chain.pem
+      - LDAP_TLS_VERIFY_CLIENTS=never
+      - LDAP_REQUIRE_TLS=no
+      - LDAP_ROOT=${LDAP_ROOT:-dc=cangling,dc=cn}
+      - LDAP_ADMIN_USERNAME=${LDAP_ADMIN_USERNAME:-admin}
+      - LDAP_ADMIN_PASSWORD=${LDAP_ADMIN_PASSWORD:?LDAP_ADMIN_PASSWORD is required}
+      - LDAP_USERS=${LDAP_USERS:-zhangjianshe}
+      - LDAP_PASSWORDS=${LDAP_PASSWORDS:-}
+    volumes:
+      - ./openldap-data:/bitnami/openldap
+
+  cangling-auth:
+    image: harbor.cangling.cn:22002/cangling/cangling-auth:${AUTH_IMAGE_TAG:-latest}
+    container_name: cangling-auth
+    restart: unless-stopped
+    depends_on:
+      - openldap
+    # Direct port 7608 kept intact for standalone `https://auth.cangling.cn` Traefik router
+    # while Nginx also exposes the exact same service under `https://catalog.cangling.cn/auth/`
+    ports:
+      - "${HOST_BIND_IP:-10.0.0.149}:7608:7608"
+    environment:
+      - AUTH_LISTEN_ADDR=0.0.0.0:7608
+      - AUTH_DB_PATH=/app/data/cangling-auth.db
+      - AUTH_ISSUER_URL=${AUTH_ISSUER_URL:-https://auth.cangling.cn}
+      - AUTH_DEFAULT_SIGNING_ALG=RS256
+      - AUTH_ADMIN_USERNAME=${AUTH_ADMIN_USERNAME:-admin}
+      - AUTH_ADMIN_PASSWORD=${AUTH_ADMIN_PASSWORD:?AUTH_ADMIN_PASSWORD is required}
+      - AUTH_ADMIN_EMAIL=${AUTH_ADMIN_EMAIL:-admin@cangling.cn}
+      - AUTH_ADMIN_TOKEN=${AUTH_ADMIN_TOKEN:?AUTH_ADMIN_TOKEN is required}
+    volumes:
+      - ./data:/app/data
+
+  cangling-tile:
+    image: harbor.cangling.cn:22002/cangling/cangling-tile:${TILE_IMAGE_TAG:-0.1.24}
+    container_name: cangling-tile
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    environment:
+      - CANGLING_TILE_ADDR=0.0.0.0:7601
+      - CANGLING_TILE_HTTP_PREFIX=/tilecache
+      - CANGLING_TILE_ROOT=/app/tiledata
+      - CANGLING_TILE_CONFIG_DIR=/app/config
+      - CANGLING_TILE_AUTH_TOKEN=${CANGLING_TILE_AUTH_TOKEN:?CANGLING_TILE_AUTH_TOKEN is required}
+      - CANGLING_TILE_ADMIN_PASSWORD=${CANGLING_TILE_ADMIN_PASSWORD:?CANGLING_TILE_ADMIN_PASSWORD is required}
+      - CANGLING_TILE_SECURE_COOKIES=${SECURE_COOKIES:-true}
+      - CANGLING_TILE_RETENTION_DAYS=${CANGLING_TILE_RETENTION_DAYS:-30}
+    volumes:
+      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/tiledata:/app/tiledata
+      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/tile-config:/app/config
+    healthcheck:
+      test: ["CMD", "cangling-tile", "healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  cangling-broker:
+    image: harbor.cangling.cn:22002/cangling/cangling-broker:${BROKER_IMAGE_TAG:-0.1.75}
+    container_name: cangling-broker
+    restart: unless-stopped
+    ulimits:
+      nofile:
+        soft: 65535
+        hard: 65535
+    ports:
+      - "${HOST_BIND_IP:-10.0.0.149}:${CL_BROKER_PORT:-7500}:7500"
+      - "${HOST_BIND_IP:-10.0.0.149}:${CL_BROKER_MQTT_PORT:-7883}:7883"
+    environment:
+      - CL_BROKER_DATA=/data
+      - CL_BROKER_PORT=7500
+      - CL_BROKER_WEBPORT=7501
+      - CL_BROKER_WEB_BASE=/msg
+      - CL_BROKER_MQTT_ENABLED=true
+      - CL_BROKER_MQTT_PORT=7883
+      - CL_BROKER_MQTT_WSPORT=8083
+      - CL_BROKER_AUTH_TOKEN=${CL_BROKER_AUTH_TOKEN:-}
+      - CL_BROKER_ADMIN_PASSWORD=${CL_BROKER_ADMIN_PASSWORD:?CL_BROKER_ADMIN_PASSWORD is required}
+      - CL_BROKER_SECURE_COOKIES=${SECURE_COOKIES:-true}
+    volumes:
+      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/broker:/data
+
+  cangling-catalog:
+    image: harbor.cangling.cn:22002/cangling/cangling-catalog:${CATALOG_IMAGE_TAG:-0.2.2}
+    container_name: cangling-catalog
+    restart: unless-stopped
+    depends_on:
+      postgis:
+        condition: service_healthy
+      cangling-tile:
+        condition: service_healthy
+      cangling-auth:
+        condition: service_started
+    extra_hosts:
+      - "auth.cangling.cn:${HOST_BIND_IP:-10.0.0.149}"
+      - "catalog.cangling.cn:${HOST_BIND_IP:-10.0.0.149}"
+    environment:
+      - DATABASE_URL=postgres://${POSTGRES_USER:-cangling}:${POSTGRES_PASSWORD}@postgis:5432/${POSTGRES_DB:-cangling_catalog}
+      - CATALOG_LISTEN_ADDR=0.0.0.0:7605
+      - CATALOG_PUBLIC_BASE_URL=${CATALOG_PUBLIC_BASE_URL:-https://catalog.cangling.cn}
+      - CATALOG_DATA_DIR=/app/data
+      - CATALOG_AUTH_TOKEN=${CATALOG_AUTH_TOKEN:?CATALOG_AUTH_TOKEN is required}
+      - CATALOG_LEASE_SECRET=${CATALOG_LEASE_SECRET:?CATALOG_LEASE_SECRET is required}
+      - CATALOG_ADMIN_PASSWORD=${CATALOG_ADMIN_PASSWORD:?CATALOG_ADMIN_PASSWORD is required}
+      - CATALOG_SECURE_COOKIES=${SECURE_COOKIES:-true}
+      - CATALOG_SCAN_ALLOWED_ROOTS=/data/ingest
+      - CATALOG_WATCH_DIR=/data/ingest
+      - CATALOG_WATCH_INTERVAL_SECS=${CATALOG_WATCH_INTERVAL_SECS:-30}
+      - CANGLING_TILE_URL=http://cangling-tile:7601/tilecache
+      - CANGLING_TILE_AUTH_TOKEN=${CANGLING_TILE_AUTH_TOKEN}
+      - CANGLING_TILE_DATABASE=${CANGLING_TILE_DATABASE:-catalog}
+      - CANGLING_BASE_DATA_DIR=/cangling-base-data
+      - CATALOG_GF_PREPROC_MODE=worker
+      - CATALOG_GF_COG_COMPRESS=${CATALOG_GF_COG_COMPRESS:-zstd}
+      - CATALOG_ALLOW_ONLINE_SEARCH=${CATALOG_ALLOW_ONLINE_SEARCH:-true}
+      - CATALOG_OIDC_ENABLED=${CATALOG_OIDC_ENABLED:-true}
+      - CATALOG_OIDC_ISSUER_URL=${CATALOG_OIDC_ISSUER_URL:-https://auth.cangling.cn}
+      - CATALOG_OIDC_CLIENT_ID=${CATALOG_OIDC_CLIENT_ID:-}
+      - CATALOG_OIDC_CLIENT_SECRET=${CATALOG_OIDC_CLIENT_SECRET:-}
+      - CATALOG_OIDC_SCOPES=${CATALOG_OIDC_SCOPES:-openid profile email roles org catalog:read catalog:write}
+    volumes:
+      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/catalog-data:/app/data
+      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/ingest:/data/ingest
+      - ${BASE_DATA_DIR:-/mnt/cangling/disk2/cangling-base-data}:/cangling-base-data:ro
+
+  cangling-data-worker:
+    image: harbor.cangling.cn:22002/cangling/cangling-data:${DATA_IMAGE_TAG:-0.1.8}
+    container_name: cangling-data-worker
+    restart: unless-stopped
+    depends_on:
+      - cangling-catalog
+    command: ["worker"]
+    environment:
+      - GF_COORDINATOR_URL=http://cangling-catalog:7605
+      - GF_WORKER_ID=${GF_WORKER_ID:-worker-149-01}
+      - GF_WORKER_AUTH_TOKEN=${CATALOG_AUTH_TOKEN}
+      - GF_WORKER_DIR=/app/work
+      - GF_COMPUTE_DEVICE=${GF_COMPUTE_DEVICE:-auto}
+      - CANGLING_BASE_DATA_DIR=/cangling-base-data
+    volumes:
+      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/worker-work:/app/work
+      - ${BASE_DATA_DIR:-/mnt/cangling/disk2/cangling-base-data}:/cangling-base-data:ro

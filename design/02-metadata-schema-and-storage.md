@@ -549,3 +549,34 @@ CREATE INDEX idx_cc_dataset_activity_logs_dataset_created
   - `SET_PUBLIC` / `SET_PRIVATE`：在开放共享与私有状态之间切换；
   - `UPDATE_META`：修改名称、任务用途、切片规格、行政区划或备注等参数。
 - **查询与级联清理**：随 `GET /api/v1/model/datasets/{code}/mosaic-info` 及独立接口 `GET /api/v1/model/datasets/{code}/logs` 按时间倒序返回；删除数据集时通过 `ON DELETE CASCADE` 自动清理关联历史记录。
+
+
+### 3.16 OIDC / OAuth 2.1 (`cangling-auth`) 统一身份认证接入与直连 LDAP 下线（迁移 `0019`、`0020`）
+
+```sql
+ALTER TABLE cc_admin_users
+    ADD COLUMN IF NOT EXISTS oidc_sub VARCHAR(128);
+
+UPDATE cc_admin_users
+SET auth_source = 'oidc', password_hash = '!oidc-external!', updated_at = NOW()
+WHERE auth_source = 'ldap';
+
+DELETE FROM cc_system_settings WHERE setting_key = 'ldap_auth_config';
+
+ALTER TABLE cc_admin_users DROP CONSTRAINT IF EXISTS cc_admin_users_auth_source_check;
+ALTER TABLE cc_admin_users
+    ADD CONSTRAINT cc_admin_users_auth_source_check CHECK (auth_source IN ('local', 'oidc'));
+
+ALTER TABLE cc_admin_users DROP COLUMN IF EXISTS ldap_dn;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cc_admin_users_oidc_sub
+    ON cc_admin_users (oidc_sub)
+    WHERE oidc_sub IS NOT NULL;
+```
+
+- **单点登录（Authorization Code + PKCE `S256`）与直连 LDAP 收口**：
+  - 企业 LDAP / AD 目录现统一由 `cangling-auth`（如 `https://auth.cangling.cn`）集中托管联邦认证，编目中心移除内置直连 LDAP 模块、配置表项 `ldap_auth_config` 及 `cc_admin_users.ldap_dn` 列。
+  - 通过 `auth-sdk` 对接 `/api/v1/auth/oidc/login` 与 `/api/v1/auth/oidc/callback`，完成强制 PKCE `S256` 授权码兑换与 `id_token`（`iss`、`aud`、`exp`、`nonce`、`at_hash`）验签；历史 `ldap` 账号经 `0020` 迁移平滑转为 `oidc` 来源，保留其全部数据集归属（`created_by`）、协作者关系与个人访问令牌（`clpat_...`）；切换系统 `issuer_url` 时自动释放旧认证中心绑定的 `oidc_sub`。
+- **Bearer JWT 离线公钥验签与系统参数持久化**：
+  - API 鉴权链支持直接离线校验 `cangling-auth` 签发的 `RS256` / `ES256` Bearer Access Token（基于内存缓存的 `/oauth2/jwks` 公钥与未知 `kid` 自动热刷新），按 `roles` 与 `scope`（`catalog:read`、`catalog:write`、`data:worker`）映射操作权限。
+  - OIDC 运行参数统一纳入 `cc_system_settings`（`setting_key = 'system_params_config'` 下的 `oidc` 子对象），支持在管理员「系统参数配置 → 统一身份认证」中在线探测 Discovery 端点并实时热生效。

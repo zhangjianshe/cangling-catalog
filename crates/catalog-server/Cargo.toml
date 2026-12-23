@@ -12,6 +12,8 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 argon2.workspace = true
+auth-core.workspace = true
+auth-sdk.workspace = true
 axum.workspace = true
 base64.workspace = true
 bytes.workspace = true
@@ -24,20 +26,18 @@ catalog-storage.workspace = true
 catalog-tile.workspace = true
 chrono.workspace = true
 clap.workspace = true
+hmac.workspace = true
 mime_guess.workspace = true
+reqwest.workspace = true
 rust-embed.workspace = true
-rustls.workspace = true
-rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
-tokio-rustls.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
-webpki-roots.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

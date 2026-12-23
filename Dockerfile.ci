@@ -1,0 +1,27 @@
+# syntax=docker/dockerfile:1
+ARG GDAL_BASE_IMAGE=harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37
+FROM ${GDAL_BASE_IMAGE}
+
+ARG APP_VERSION=0.2.2
+LABEL org.opencontainers.image.title="cangling-catalog" \
+      org.opencontainers.image.version="${APP_VERSION}"
+
+RUN useradd --system --uid 10001 --home-dir /app --create-home app \
+    && mkdir -p /app/data /data/ingest /cangling-base-data \
+    && chown -R app:app /app /data/ingest
+
+COPY target/release/cangling-catalog /usr/local/bin/cangling-catalog
+
+ENV CATALOG_LISTEN_ADDR=0.0.0.0:7605 \
+    CATALOG_DATA_DIR=/app/data
+
+USER app
+WORKDIR /app
+VOLUME ["/app/data"]
+EXPOSE 7605
+
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["cangling-catalog", "healthcheck"]
+
+ENTRYPOINT ["cangling-catalog"]
+CMD []

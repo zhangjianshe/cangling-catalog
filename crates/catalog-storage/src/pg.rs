@@ -4160,7 +4160,7 @@ impl CatalogRepository {
 
     pub async fn list_console_users(&self) -> Result<Vec<ConsoleUser>, CatalogError> {
         let rows = sqlx::query(
-            "SELECT username, role, display_name, is_disabled, auth_source, email, ldap_dn, created_at, updated_at
+            "SELECT username, role, display_name, is_disabled, auth_source, email, created_at, updated_at
              FROM cc_admin_users ORDER BY (role = 'admin') DESC, created_at ASC",
         )
         .fetch_all(&self.pool)
@@ -4175,27 +4175,71 @@ impl CatalogRepository {
                 is_disabled: r.get("is_disabled"),
                 auth_source: r.get("auth_source"),
                 email: r.get("email"),
-                ldap_dn: r.get("ldap_dn"),
                 created_at: r.get("created_at"),
                 updated_at: r.get("updated_at"),
             })
             .collect())
     }
 
-    /// LDAP 登录成功后幂等建号或更新展示名/邮箱/DN（严格保护已有本地账号不被覆盖，保留管理员调整后的角色、停用状态以及用户手动编辑过的个人资料）。
-    pub async fn upsert_ldap_console_user(
+    /// OIDC (`cangling-auth`) 单点登录成功后幂等建号、平滑归并存量同名账号并绑定 `oidc_sub`。
+    /// 返回 `(username, role, display_name, is_disabled)`。
+    pub async fn upsert_oidc_console_user(
         &self,
         username: &str,
-        default_role: &str,
+        oidc_sub: &str,
+        mapped_role: &str,
+        sync_role: bool,
         display_name: Option<&str>,
         email: Option<&str>,
-        ldap_dn: &str,
-    ) -> Result<(String, Option<String>, bool), CatalogError> {
+    ) -> Result<(String, String, Option<String>, bool), CatalogError> {
+        // 1. 优先按唯一 `oidc_sub` 命中已绑定账号
+        if let Some(existing) = sqlx::query(
+            "UPDATE cc_admin_users
+             SET display_name = CASE
+                   WHEN profile_customized THEN display_name
+                   ELSE COALESCE($2, display_name)
+                 END,
+                 email = CASE
+                   WHEN profile_customized THEN email
+                   ELSE COALESCE($3, email)
+                 END,
+                 role = CASE
+                   WHEN username = 'admin' THEN 'admin'
+                   WHEN $4 THEN $5
+                   ELSE role
+                 END,
+                 updated_at = NOW()
+             WHERE oidc_sub = $1
+             RETURNING username, role, display_name, is_disabled",
+        )
+        .bind(oidc_sub)
+        .bind(display_name)
+        .bind(email)
+        .bind(sync_role)
+        .bind(mapped_role)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("按 oidc_sub 更新账号失败: {e}")))?
+        {
+            return Ok((
+                existing.get("username"),
+                existing.get("role"),
+                existing.get("display_name"),
+                existing.get("is_disabled"),
+            ));
+        }
+
+        // 2. 首次绑定或新建账号（若存在同名本地账号则绑定 oidc_sub 同时保留原本地密码哈希）
         let row = sqlx::query(
-            "INSERT INTO cc_admin_users (username, password_hash, role, display_name, is_disabled, auth_source, email, ldap_dn, updated_at)
-             VALUES ($1, '!ldap-external!', $2, $3, FALSE, 'ldap', $4, $5, NOW())
+            "INSERT INTO cc_admin_users (username, password_hash, role, display_name, is_disabled, auth_source, email, oidc_sub, updated_at)
+             VALUES ($1, '!oidc-external!', $2, $3, FALSE, 'oidc', $4, $5, NOW())
              ON CONFLICT (username) DO UPDATE
-               SET display_name = CASE
+               SET oidc_sub = $5,
+                   auth_source = CASE
+                     WHEN cc_admin_users.auth_source = 'local' THEN 'local'
+                     ELSE 'oidc'
+                   END,
+                   display_name = CASE
                      WHEN cc_admin_users.profile_customized THEN cc_admin_users.display_name
                      ELSE COALESCE($3, cc_admin_users.display_name)
                    END,
@@ -4203,39 +4247,50 @@ impl CatalogRepository {
                      WHEN cc_admin_users.profile_customized THEN cc_admin_users.email
                      ELSE COALESCE($4, cc_admin_users.email)
                    END,
-                   ldap_dn = $5,
+                   role = CASE
+                     WHEN cc_admin_users.username = 'admin' THEN 'admin'
+                     WHEN $6 THEN $2
+                     ELSE cc_admin_users.role
+                   END,
                    updated_at = NOW()
-             WHERE cc_admin_users.auth_source = 'ldap'
-             RETURNING role, display_name, is_disabled",
+             WHERE cc_admin_users.oidc_sub IS NULL OR cc_admin_users.oidc_sub = $5
+             RETURNING username, role, display_name, is_disabled",
         )
         .bind(username)
-        .bind(default_role)
+        .bind(mapped_role)
         .bind(display_name)
         .bind(email)
-        .bind(ldap_dn)
+        .bind(oidc_sub)
+        .bind(sync_role)
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| CatalogError::Internal(format!("同步 LDAP 账号入库失败: {e}")))?;
+        .map_err(|e| CatalogError::Internal(format!("同步 OIDC 账号入库失败: {e}")))?;
 
         let Some(r) = row else {
             return Err(CatalogError::Conflict(format!(
-                "用户名 '{username}' 已作为本地账号存在，不能使用同名 LDAP 账号覆盖登录"
+                "用户名 '{username}' 已绑定其他 OIDC 主体标识 (sub)，请联系管理员核查"
             )));
         };
-        Ok((r.get("role"), r.get("display_name"), r.get("is_disabled")))
+        Ok((
+            r.get("username"),
+            r.get("role"),
+            r.get("display_name"),
+            r.get("is_disabled"),
+        ))
     }
 
-    pub async fn get_console_user_ldap_dn(
-        &self,
-        username: &str,
-    ) -> Result<Option<String>, CatalogError> {
-        let dn: Option<Option<String>> =
-            sqlx::query_scalar("SELECT ldap_dn FROM cc_admin_users WHERE username = $1")
-                .bind(username)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| CatalogError::Internal(format!("查询用户 LDAP DN 失败: {e}")))?;
-        Ok(dn.flatten())
+    /// 当系统管理员切换 OIDC `issuer_url`（例如从本地/测试认证中心切换到线上 `https://auth.cangling.cn`）时，
+    /// 清空旧 Issuer 签发的 `oidc_sub` 绑定，使同名账号在首次通过新认证中心 SSO 登录时平滑重新绑定。
+    pub async fn clear_all_oidc_subject_bindings(&self) -> Result<u64, CatalogError> {
+        let res = sqlx::query(
+            "UPDATE cc_admin_users
+             SET oidc_sub = NULL, updated_at = NOW()
+             WHERE oidc_sub IS NOT NULL",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("清空旧 OIDC 主体绑定失败: {e}")))?;
+        Ok(res.rows_affected())
     }
 
     pub async fn clear_user_sessions(&self, username: &str) -> Result<(), CatalogError> {
@@ -4252,7 +4307,7 @@ impl CatalogRepository {
         username: &str,
     ) -> Result<Option<UserProfileView>, CatalogError> {
         let row = sqlx::query(
-            "SELECT username, role, display_name, email, auth_source, ldap_dn,
+            "SELECT username, role, display_name, email, auth_source,
                     profile_customized, created_at, updated_at
              FROM cc_admin_users
              WHERE username = $1 AND is_disabled = FALSE",
@@ -4268,7 +4323,6 @@ impl CatalogRepository {
             display_name: r.get("display_name"),
             email: r.get("email"),
             auth_source: r.get("auth_source"),
-            ldap_dn: r.get("ldap_dn"),
             profile_customized: r.get("profile_customized"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),
@@ -4315,7 +4369,7 @@ impl CatalogRepository {
                  profile_customized = TRUE,
                  updated_at = NOW()
              WHERE username = $1 AND is_disabled = FALSE
-             RETURNING username, role, display_name, email, auth_source, ldap_dn,
+             RETURNING username, role, display_name, email, auth_source,
                        profile_customized, created_at, updated_at",
         )
         .bind(username)
@@ -4336,7 +4390,6 @@ impl CatalogRepository {
             display_name: r.get("display_name"),
             email: r.get("email"),
             auth_source: r.get("auth_source"),
-            ldap_dn: r.get("ldap_dn"),
             profile_customized: r.get("profile_customized"),
             created_at: r.get("created_at"),
             updated_at: r.get("updated_at"),

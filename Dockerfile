@@ -3,7 +3,7 @@
 # 构建命令（需挂载 GitHub SSH Agent 以拉取组内 cangling-gdal 依赖）:
 #   DOCKER_BUILDKIT=1 docker build --ssh default -t harbor.cangling.cn:22002/cangling/cangling-catalog:latest .
 
-ARG GDAL_BASE_IMAGE=harbor.cangling.cn:22002/cangling/gdal-base:v4.2.36
+ARG GDAL_BASE_IMAGE=harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37
 FROM ${GDAL_BASE_IMAGE} AS builder
 
 ARG RUST_TOOLCHAIN=stable

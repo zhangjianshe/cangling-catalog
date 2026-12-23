@@ -22,9 +22,9 @@ const state = {
   role: null,
   displayName: null,
   authSource: null,
-  ldapEnabled: false,
-  ldapServerHint: null,
-  ldapHasSavedPassword: false,
+  oidcEnabled: false,
+  oidcIssuer: null,
+  oidcAutoRedirect: false,
   health: null,
   onlineSettings: null,
   editingPublicSourceId: null,
@@ -2088,27 +2088,48 @@ async function refreshHealthAndAuth() {
   }
 }
 
-function updateLoginModalLdapBanner() {
-  const banner = $("login-ldap-banner");
-  const dot = $("login-ldap-dot");
-  const txt = $("login-ldap-text");
-  const lbl = $("login-username-label");
-  const inp = $("login-username");
-  if (!banner || !dot || !txt) return;
+function syncLoginModalButtons() {
+  const ssoBtn = $("btn-oidc-sso-login");
+  const localSubmitBtn = $("btn-local-login-submit");
 
-  if (state.ldapEnabled) {
-    banner.classList.add("is-enabled");
-    dot.className = "insp-dot archive";
-    const hostSuffix = state.ldapServerHint ? ` (${state.ldapServerHint})` : "";
-    txt.textContent = `已启用 LDAP 统一身份认证${hostSuffix} · 支持本地账号或企业域账号 / 邮箱登录`;
-    if (lbl) lbl.textContent = "用户名 / LDAP 账号（uid 或邮箱）";
-    if (inp) inp.placeholder = "输入本地账号、LDAP uid 或企业邮箱";
-  } else {
-    banner.classList.remove("is-enabled");
-    dot.className = "insp-dot muted";
-    txt.textContent = "本地账号认证（管理员可在右上角设置中开启 LDAP 统一登录）";
-    if (lbl) lbl.textContent = "用户名";
-    if (inp) inp.placeholder = "输入用户名";
+  if (ssoBtn) {
+    ssoBtn.classList.toggle("hidden", !state.oidcEnabled);
+  }
+  if (localSubmitBtn) {
+    localSubmitBtn.classList.toggle("primary", !state.oidcEnabled);
+  }
+}
+
+function triggerLoginPrompt({ allowAutoRedirect = true } = {}) {
+  if (allowAutoRedirect && state.oidcEnabled && state.oidcAutoRedirect) {
+    window.location.href = "/api/v1/auth/oidc/login";
+    return;
+  }
+  $("login-error")?.classList.add("hidden");
+  openModal("modal-login");
+}
+
+function consumeOidcCallbackQueryNotice() {
+  const url = new URL(window.location.href);
+  const loginOk = url.searchParams.get("oidc_login");
+  const oidcErr = url.searchParams.get("oidc_error");
+  if (!loginOk && !oidcErr) return;
+
+  url.searchParams.delete("oidc_login");
+  url.searchParams.delete("oidc_error");
+  const cleanSearch = url.searchParams.toString();
+  const cleanHref = `${url.pathname}${cleanSearch ? `?${cleanSearch}` : ""}${url.hash}`;
+  window.history.replaceState({}, "", cleanHref);
+
+  if (loginOk === "ok") {
+    showToast("已通过苍灵统一身份认证 (SSO) 登录");
+  } else if (oidcErr) {
+    openModal("modal-login");
+    const errEl = $("login-error");
+    if (errEl) {
+      errEl.textContent = oidcErr;
+      errEl.classList.remove("hidden");
+    }
   }
 }
 
@@ -2120,9 +2141,10 @@ function applyAuthState(auth) {
   state.displayName = state.authenticated ? auth.display_name || null : null;
   state.email = state.authenticated ? auth.email || null : null;
   state.authSource = state.authenticated ? auth.auth_source || "local" : null;
-  state.ldapEnabled = Boolean(auth.ldap_enabled);
-  state.ldapServerHint = auth.ldap_server_hint || null;
-  updateLoginModalLdapBanner();
+  state.oidcEnabled = Boolean(auth.oidc_enabled);
+  state.oidcIssuer = auth.oidc_issuer || null;
+  state.oidcAutoRedirect = Boolean(auth.oidc_auto_redirect);
+  syncLoginModalButtons();
 
   const headerLoginBtn = $("btn-header-login");
   const headerUserPill = $("header-user-pill");
@@ -2131,7 +2153,6 @@ function applyAuthState(auth) {
   const passBtn = $("btn-pass");
   const myTokensBtn = $("btn-my-tokens");
   const usersMgmtBtn = $("btn-users-mgmt");
-  const ldapSettingsBtn = $("btn-ldap-settings");
   const sysParamsBtn = $("btn-system-params");
   const whoBox = $("user-menu-who-box");
   const whoEl = $("who");
@@ -2147,7 +2168,7 @@ function applyAuthState(auth) {
       state.displayName && state.displayName !== state.username
         ? `${state.displayName} (${state.username})`
         : state.username;
-    const srcSuffix = state.authSource === "ldap" ? " · LDAP" : "";
+    const srcSuffix = state.authSource === "oidc" ? " · OIDC" : "";
     if (whoEl) whoEl.textContent = `${displayLabel} · ${roleLabel}${srcSuffix}`;
     if (whoBox) {
       whoBox.classList.add("is-clickable");
@@ -2163,7 +2184,6 @@ function applyAuthState(auth) {
     if (passBtn) passBtn.hidden = false;
     if (myTokensBtn) myTokensBtn.hidden = false;
     if (usersMgmtBtn) usersMgmtBtn.hidden = !isAdminUser();
-    if (ldapSettingsBtn) ldapSettingsBtn.hidden = !isAdminUser();
     if (sysParamsBtn) sysParamsBtn.hidden = !isAdminUser();
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.remove("hidden");
     if ($("auth-action-label")) $("auth-action-label").textContent = "退出";
@@ -2196,7 +2216,6 @@ function applyAuthState(auth) {
     if (passBtn) passBtn.hidden = true;
     if (myTokensBtn) myTokensBtn.hidden = true;
     if (usersMgmtBtn) usersMgmtBtn.hidden = true;
-    if (ldapSettingsBtn) ldapSettingsBtn.hidden = true;
     if (sysParamsBtn) sysParamsBtn.hidden = true;
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.add("hidden");
     if ($("auth-action-label")) $("auth-action-label").textContent = "账号登录";
@@ -2324,12 +2343,19 @@ function updateProfilePasswordBanner(authSource) {
   const banner = $("prof-pwd-source-banner");
   const dot = $("prof-pwd-source-dot");
   const txt = $("prof-pwd-source-text");
+  const isOidc = authSource === "oidc";
+  ["prof-pass-current", "prof-pass-new", "prof-pass-confirm", "btn-save-profile-password"].forEach(
+    (id) => {
+      const el = $(id);
+      if (el) el.disabled = isOidc;
+    }
+  );
   if (!banner || !txt) return;
-  if (authSource === "ldap") {
+  if (isOidc) {
     banner.classList.add("is-enabled");
     if (dot) dot.className = "insp-dot ok";
-    const hostHint = state.ldapServerHint ? ` (${state.ldapServerHint})` : "";
-    txt.textContent = `当前为 LDAP 企业目录账号${hostHint}，核验原密码后将通过 RFC 3062 协议直接同步更新企业目录口令。`;
+    const issHint = state.oidcIssuer ? ` (${state.oidcIssuer})` : "";
+    txt.textContent = `当前为苍灵统一身份认证 (OIDC) 账号${issHint}，登录口令由统一身份中心集中托管；您仍可在“我的 Token”页签签发个人访问令牌。`;
   } else {
     banner.classList.remove("is-enabled");
     if (dot) dot.className = "insp-dot ok";
@@ -2389,23 +2415,14 @@ async function loadMyUserProfile() {
     if ($("prof-meta-role")) {
       $("prof-meta-role").textContent = data.role === "admin" ? "管理员 (admin)" : "普通用户 (user)";
     }
-    const isLdap = data.auth_source === "ldap";
+    const isOidc = data.auth_source === "oidc";
     if ($("prof-meta-source")) {
-      $("prof-meta-source").textContent = isLdap ? "LDAP 企业目录" : "本地账号";
+      $("prof-meta-source").textContent = isOidc ? "苍灵统一身份 (OIDC)" : "本地账号";
     }
     if ($("prof-meta-created")) {
       $("prof-meta-created").textContent = data.created_at ? formatDsDate(data.created_at) : "--";
     }
-    const dnRow = $("prof-meta-dn-row");
-    if (dnRow) {
-      if (isLdap && data.ldap_dn) {
-        dnRow.classList.remove("hidden");
-        if ($("prof-meta-dn")) $("prof-meta-dn").textContent = data.ldap_dn;
-      } else {
-        dnRow.classList.add("hidden");
-      }
-    }
-    $("prof-ldap-lock-hint")?.classList.toggle("hidden", !isLdap);
+    $("prof-oidc-lock-hint")?.classList.toggle("hidden", !isOidc);
     if ($("prof-display-name")) $("prof-display-name").value = data.display_name || "";
     if ($("prof-email")) $("prof-email").value = data.email || "";
     updateProfilePasswordBanner(data.auth_source);
@@ -2480,10 +2497,7 @@ async function handleProfilePasswordSubmit(evt) {
     if ($("prof-pass-current")) $("prof-pass-current").value = "";
     if ($("prof-pass-new")) $("prof-pass-new").value = "";
     if ($("prof-pass-confirm")) $("prof-pass-confirm").value = "";
-    const msg =
-      state.authSource === "ldap"
-        ? "LDAP 企业目录密码已同步更新，当前会话已自动续期"
-        : "账号密码已更新并重新签发安全会话";
+    const msg = "账号密码已更新并重新签发安全会话";
     setFlashBanner(fb, msg, true);
     showToast(msg);
   } catch (err) {
@@ -2725,161 +2739,6 @@ async function openUsersManagementModal() {
   await loadConsoleUsers();
 }
 
-function setLdapTestFeedback(msg, isOk) {
-  const el = $("ldap-test-result");
-  if (!el) return;
-  if (!msg) {
-    el.classList.add("hidden");
-    el.textContent = "";
-    return;
-  }
-  el.className = `flash ${isOk ? "ok" : "err"}`;
-  el.textContent = msg;
-}
-
-function populateLdapSettingsForm(cfg) {
-  $("ldap-cfg-enabled").checked = Boolean(cfg.enabled);
-  $("ldap-cfg-url").value = cfg.url || "";
-  $("ldap-cfg-base-dn").value = cfg.base_dn || "";
-  $("ldap-cfg-pattern").value =
-    cfg.search_pattern || "(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))";
-  $("ldap-cfg-manager-dn").value = cfg.manager_dn || "";
-  $("ldap-cfg-role").value = cfg.default_role === "admin" ? "admin" : "user";
-  $("ldap-cfg-skip-tls").checked = Boolean(cfg.skip_tls_verify);
-  $("ldap-cfg-manager-pwd").value = "";
-  if ($("ldap-cfg-clear-pwd")) $("ldap-cfg-clear-pwd").checked = false;
-
-  state.ldapHasSavedPassword = Boolean(cfg.has_manager_password);
-  const pwdInput = $("ldap-cfg-manager-pwd");
-  const clearWrap = $("ldap-clear-pwd-wrap");
-  if (state.ldapHasSavedPassword) {
-    pwdInput.placeholder = "已保存绑定密码（留空则保持不变）";
-    clearWrap?.classList.remove("hidden");
-  } else {
-    pwdInput.placeholder = "匿名检索可留空";
-    clearWrap?.classList.add("hidden");
-  }
-}
-
-function collectLdapSettingsFormPayload() {
-  return {
-    enabled: Boolean($("ldap-cfg-enabled")?.checked),
-    url: ($("ldap-cfg-url")?.value || "").trim(),
-    base_dn: ($("ldap-cfg-base-dn")?.value || "").trim(),
-    search_pattern:
-      ($("ldap-cfg-pattern")?.value || "").trim() ||
-      "(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))",
-    manager_dn: ($("ldap-cfg-manager-dn")?.value || "").trim(),
-    manager_password: $("ldap-cfg-manager-pwd")?.value || "",
-    clear_manager_password: Boolean($("ldap-cfg-clear-pwd")?.checked),
-    default_role: $("ldap-cfg-role")?.value || "user",
-    skip_tls_verify: Boolean($("ldap-cfg-skip-tls")?.checked),
-    test_username: ($("ldap-test-username")?.value || "").trim() || null,
-  };
-}
-
-function applyCanglingLdapPreset() {
-  $("ldap-cfg-enabled").checked = true;
-  $("ldap-cfg-url").value = "ldaps://ldap.cangling.cn:636";
-  $("ldap-cfg-base-dn").value = "dc=cangling,dc=cn";
-  $("ldap-cfg-pattern").value =
-    "(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))";
-  $("ldap-cfg-skip-tls").checked = false;
-  setLdapTestFeedback(
-    "已填入 ldap.cangling.cn 预设（LDAPS 636 · dc=cangling,dc=cn），可点击「测试连接」验证连通性",
-    true
-  );
-}
-
-async function openLdapSettingsModal() {
-  if (!isAdminUser()) {
-    showToast("仅管理员可配置 LDAP 统一认证");
-    return;
-  }
-  setLdapTestFeedback("", true);
-  openModal("modal-ldap-settings");
-  try {
-    const resp = await fetch("/api/v1/settings/ldap");
-    const data = await resp.json();
-    if (!resp.ok) {
-      setLdapTestFeedback(data.error || `读取 LDAP 配置失败 (HTTP ${resp.status})`, false);
-      return;
-    }
-    populateLdapSettingsForm(data);
-  } catch (err) {
-    setLdapTestFeedback(`读取 LDAP 配置异常: ${err}`, false);
-  }
-}
-
-async function handleTestLdapSettings() {
-  const btn = $("btn-ldap-test");
-  const payload = collectLdapSettingsFormPayload();
-  if (!payload.url) {
-    setLdapTestFeedback("请先填写 LDAP 服务地址（或点击上方填入 ldap.cangling.cn 预设）", false);
-    $("ldap-cfg-url")?.focus();
-    return;
-  }
-  if (btn) {
-    btn.disabled = true;
-    btn.textContent = "连接测试中...";
-  }
-  setLdapTestFeedback("", true);
-  try {
-    const resp = await fetch("/api/v1/settings/ldap/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await resp.json();
-    if (!resp.ok) {
-      setLdapTestFeedback(data.error || `LDAP 连接测试失败 (HTTP ${resp.status})`, false);
-      return;
-    }
-    if (!$("ldap-cfg-base-dn").value.trim() && Array.isArray(data.naming_contexts) && data.naming_contexts[0]) {
-      $("ldap-cfg-base-dn").value = data.naming_contexts[0];
-    }
-    setLdapTestFeedback(data.message || "LDAP 连接测试成功", true);
-  } catch (err) {
-    setLdapTestFeedback(`测试连接异常: ${err}`, false);
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "测试连接";
-    }
-  }
-}
-
-async function handleSaveLdapSettings(evt) {
-  evt.preventDefault();
-  const saveBtn = $("btn-ldap-save");
-  const payload = collectLdapSettingsFormPayload();
-  if (saveBtn) saveBtn.disabled = true;
-  try {
-    const resp = await fetch("/api/v1/settings/ldap", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const data = await resp.json();
-    if (!resp.ok) {
-      setLdapTestFeedback(data.error || `保存 LDAP 配置失败 (HTTP ${resp.status})`, false);
-      return;
-    }
-    populateLdapSettingsForm(data);
-    closeModal("modal-ldap-settings");
-    await refreshHealthAndAuth();
-    showToast(
-      data.enabled
-        ? "已启用并保存 LDAP 统一身份认证配置"
-        : "已保存 LDAP 配置（当前处于停用状态）"
-    );
-  } catch (err) {
-    setLdapTestFeedback(`保存 LDAP 配置异常: ${err}`, false);
-  } finally {
-    if (saveBtn) saveBtn.disabled = false;
-  }
-}
-
 function setSystemParamsFeedback(elId, msg, isOk = true) {
   const el = $(elId);
   if (!el) return;
@@ -2893,7 +2752,7 @@ function setSystemParamsFeedback(elId, msg, isOk = true) {
 }
 
 function switchSystemParamsTab(tabId) {
-  const target = tabId === "tile-cache" ? "tile-cache" : "base-data";
+  const target = ["base-data", "tile-cache", "oidc"].includes(tabId) ? tabId : "base-data";
   document.querySelectorAll("[data-sysparam-tab]").forEach((btn) => {
     const active = btn.dataset.sysparamTab === target;
     btn.classList.toggle("active", active);
@@ -3017,6 +2876,42 @@ function populateSystemParamsForm(data) {
       ? "仅本地磁盘缓存"
       : "缓存已停用";
   }
+
+  const oc = (data && data.oidc) || {};
+  if ($("sysparam-oidc-enabled")) $("sysparam-oidc-enabled").checked = Boolean(oc.enabled);
+  if ($("sysparam-oidc-issuer")) $("sysparam-oidc-issuer").value = oc.issuer_url || "";
+  if ($("sysparam-oidc-redirect-uri")) {
+    $("sysparam-oidc-redirect-uri").value =
+      oc.redirect_uri || `${window.location.origin}/api/v1/auth/oidc/callback`;
+  }
+  if ($("sysparam-oidc-client-id")) $("sysparam-oidc-client-id").value = oc.client_id || "";
+  if ($("sysparam-oidc-client-secret")) {
+    $("sysparam-oidc-client-secret").value = "";
+    $("sysparam-oidc-client-secret").placeholder = oc.has_client_secret
+      ? "已保存密钥（留空保持不变，输入新值即更新）"
+      : "公共 PKCE 客户端可留空";
+  }
+  if ($("sysparam-oidc-secret-label")) {
+    $("sysparam-oidc-secret-label").textContent = oc.has_client_secret
+      ? "Client Secret（已配置）"
+      : "Client Secret（机密客户端可选）";
+  }
+  if ($("sysparam-oidc-clear-secret")) $("sysparam-oidc-clear-secret").checked = false;
+  $("sysparam-oidc-clear-secret-wrap")?.classList.toggle("hidden", !oc.has_client_secret);
+  if ($("sysparam-oidc-scopes")) {
+    $("sysparam-oidc-scopes").value =
+      oc.scopes || "openid profile email roles org catalog:read catalog:write";
+  }
+  if ($("sysparam-oidc-admin-role")) $("sysparam-oidc-admin-role").value = oc.admin_role ?? "admin";
+  if ($("sysparam-oidc-default-role")) {
+    $("sysparam-oidc-default-role").value = oc.default_role === "admin" ? "admin" : "user";
+  }
+  if ($("sysparam-oidc-sync-role")) {
+    $("sysparam-oidc-sync-role").checked = oc.sync_role_on_login !== false;
+  }
+  if ($("sysparam-oidc-auto-redirect")) {
+    $("sysparam-oidc-auto-redirect").checked = Boolean(oc.auto_redirect);
+  }
 }
 
 function collectSystemParamsPayload() {
@@ -3034,6 +2929,18 @@ function collectSystemParamsPayload() {
       clear_auth_token: Boolean($("sysparam-tile-clear-token")?.checked),
       earth_disk_cache_enabled: Boolean($("sysparam-earth-cache-enabled")?.checked),
     },
+    oidc: {
+      enabled: Boolean($("sysparam-oidc-enabled")?.checked),
+      issuer_url: ($("sysparam-oidc-issuer")?.value || "").trim(),
+      client_id: ($("sysparam-oidc-client-id")?.value || "").trim(),
+      client_secret: ($("sysparam-oidc-client-secret")?.value || "").trim(),
+      clear_client_secret: Boolean($("sysparam-oidc-clear-secret")?.checked),
+      scopes: ($("sysparam-oidc-scopes")?.value || "").trim(),
+      admin_role: ($("sysparam-oidc-admin-role")?.value || "").trim(),
+      default_role: $("sysparam-oidc-default-role")?.value === "admin" ? "admin" : "user",
+      sync_role_on_login: Boolean($("sysparam-oidc-sync-role")?.checked),
+      auto_redirect: Boolean($("sysparam-oidc-auto-redirect")?.checked),
+    },
   };
 }
 
@@ -3044,6 +2951,7 @@ async function openSystemParamsModal(initialTab = "base-data") {
   }
   setSystemParamsFeedback("sysparams-flash", "", true);
   setSystemParamsFeedback("sysparam-tile-test-result", "", true);
+  setSystemParamsFeedback("sysparam-oidc-test-result", "", true);
   switchSystemParamsTab(initialTab);
   openModal("modal-system-params");
   try {
@@ -3180,6 +3088,53 @@ async function handleClearEarthCache() {
   }
 }
 
+async function handleTestOidcService() {
+  const btn = $("btn-sysparam-test-oidc");
+  const issuerUrl = ($("sysparam-oidc-issuer")?.value || "").trim();
+  if (!issuerUrl) {
+    setSystemParamsFeedback(
+      "sysparam-oidc-test-result",
+      "请先填写 OIDC Issuer 认证中心地址（如 https://auth.cangling.cn）",
+      false
+    );
+    $("sysparam-oidc-issuer")?.focus();
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+  }
+  setSystemParamsFeedback("sysparam-oidc-test-result", "", true);
+  try {
+    const resp = await fetch("/api/v1/settings/system-params/test-oidc", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ issuer_url: issuerUrl }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setSystemParamsFeedback(
+        "sysparam-oidc-test-result",
+        data.error || `连接 OIDC 认证中心失败 (HTTP ${resp.status})`,
+        false
+      );
+      return;
+    }
+    setSystemParamsFeedback(
+      "sysparam-oidc-test-result",
+      data.message || "OIDC Discovery 与 JWKS 公钥集探测正常",
+      true
+    );
+  } catch (err) {
+    setSystemParamsFeedback("sysparam-oidc-test-result", `测试连接异常: ${err}`, false);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "测试连接";
+    }
+  }
+}
+
 async function handleSaveSystemParams(evt) {
   evt.preventDefault();
   const saveBtn = $("btn-sysparams-save");
@@ -3193,6 +3148,28 @@ async function handleSaveSystemParams(evt) {
     );
     $("sysparam-tile-url")?.focus();
     return;
+  }
+  if (payload.oidc.enabled) {
+    if (!payload.oidc.issuer_url) {
+      switchSystemParamsTab("oidc");
+      setSystemParamsFeedback(
+        "sysparams-flash",
+        "启用 OIDC 统一身份认证时，请填写 Issuer 认证中心地址",
+        false
+      );
+      $("sysparam-oidc-issuer")?.focus();
+      return;
+    }
+    if (!payload.oidc.client_id) {
+      switchSystemParamsTab("oidc");
+      setSystemParamsFeedback(
+        "sysparams-flash",
+        "启用 OIDC 统一身份认证时，请填写 Client ID",
+        false
+      );
+      $("sysparam-oidc-client-id")?.focus();
+      return;
+    }
   }
   if (saveBtn) saveBtn.disabled = true;
   setSystemParamsFeedback("sysparams-flash", "", true);
@@ -3237,11 +3214,9 @@ async function loadConsoleUsers() {
       .map((u) => {
         const isBuiltInAdmin = u.username === "admin";
         const isSelf = u.username === state.username;
-        const isLdapUser = u.auth_source === "ldap";
-        const ldapBadge = isLdapUser
-          ? `<span class="user-source-tag" title="${escapeHtml(
-              u.ldap_dn || u.email || "LDAP 企业目录同步账号"
-            )}">LDAP</span>`
+        const isOidcUser = u.auth_source === "oidc";
+        const sourceBadge = isOidcUser
+          ? `<span class="user-source-tag" title="苍灵统一身份认证 (OIDC) 同步账号">OIDC</span>`
           : "";
         const roleTag =
           u.role === "admin"
@@ -3250,8 +3225,8 @@ async function loadConsoleUsers() {
         const statusTag = u.is_disabled
           ? `<span class="tag tag-review">已停用</span>`
           : `<span class="tag tag-archive">正常</span>`;
-        const pwdBtn = isLdapUser
-          ? `<span class="muted-text" style="font-size:11px" title="密码由企业 LDAP 目录管理">目录托管</span>`
+        const pwdBtn = isOidcUser
+          ? `<span class="muted-text" style="font-size:11px" title="密码由统一身份中心托管">统一认证托管</span>`
           : `<button type="button" class="btn btn-xs btn-user-reset-pwd" data-username="${escapeHtml(
               u.username
             )}">重置密码</button>`;
@@ -3266,7 +3241,7 @@ async function loadConsoleUsers() {
 
         return `
           <tr>
-            <td><strong>${escapeHtml(u.username)}</strong>${ldapBadge}</td>
+            <td><strong>${escapeHtml(u.username)}</strong>${sourceBadge}</td>
             <td>${escapeHtml(u.display_name || u.email || "-")}</td>
             <td>${roleTag}</td>
             <td>${statusTag}</td>
@@ -10708,8 +10683,8 @@ async function loadEditDatasetCollaborators() {
       ? collabs
           .map((c) => {
             const disp = c.display_name ? `${c.display_name} (${c.username})` : c.username;
-            const ldapTag =
-              c.auth_source === "ldap" ? `<span class="user-source-tag">LDAP</span>` : "";
+            const sourceTag =
+              c.auth_source === "oidc" ? `<span class="user-source-tag">OIDC</span>` : "";
             const subParts = [];
             if (c.email) subParts.push(c.email);
             if (c.added_by) subParts.push(`由 ${c.added_by} 添加`);
@@ -10734,7 +10709,7 @@ async function loadEditDatasetCollaborators() {
               <div class="ds-collab-row">
                 <div class="ds-collab-info">
                   <div class="ds-collab-primary">
-                    <strong>${escapeHtml(disp)}</strong>${ldapTag}
+                    <strong>${escapeHtml(disp)}</strong>${sourceTag}
                   </div>
                   <div class="ds-collab-sub">${escapeHtml(subParts.join(" · ") || "协作成员")}</div>
                 </div>
@@ -11011,8 +10986,8 @@ function renderSharedUserPickerList() {
   listEl.innerHTML = candidates
     .map((u) => {
       const checked = sharedUserPickerState.selectedSet.has(u.username);
-      const ldapBadge =
-        u.auth_source === "ldap" ? `<span class="user-source-tag">LDAP</span>` : "";
+      const sourceBadge =
+        u.auth_source === "oidc" ? `<span class="user-source-tag">OIDC</span>` : "";
       const primary = u.display_name ? `${u.display_name} (${u.username})` : u.username;
       const sub = u.email || `账号: ${u.username}`;
       return `
@@ -11021,7 +10996,7 @@ function renderSharedUserPickerList() {
             checked ? "checked" : ""
           } />
           <span class="user-picker-meta">
-            <span class="user-picker-name">${escapeHtml(primary)}${ldapBadge}</span>
+            <span class="user-picker-name">${escapeHtml(primary)}${sourceBadge}</span>
             <span class="user-picker-sub">${escapeHtml(sub)}</span>
           </span>
         </label>
@@ -12291,19 +12266,20 @@ function bindEvents() {
   });
   $("btn-sysparam-probe-basedata")?.addEventListener("click", handleProbeBaseDataDir);
   $("btn-sysparam-test-tile")?.addEventListener("click", handleTestTileCacheService);
+  $("btn-sysparam-test-oidc")?.addEventListener("click", handleTestOidcService);
+  $("btn-sysparam-copy-redirect")?.addEventListener("click", async () => {
+    const val = $("sysparam-oidc-redirect-uri")?.value?.trim();
+    if (!val) return;
+    try {
+      await navigator.clipboard.writeText(val);
+      showToast("已复制 OIDC 回调地址 (Redirect URI)");
+    } catch {
+      $("sysparam-oidc-redirect-uri")?.select();
+      showToast("已选中回调地址，请按 Ctrl+C 复制");
+    }
+  });
   $("btn-sysparam-clear-earth-cache")?.addEventListener("click", handleClearEarthCache);
   $("form-system-params")?.addEventListener("submit", handleSaveSystemParams);
-  $("btn-ldap-settings")?.addEventListener("click", () => {
-    setUserMenuOpen(false);
-    openLdapSettingsModal();
-  });
-  $("btn-users-open-ldap")?.addEventListener("click", () => {
-    closeModal("modal-users");
-    openLdapSettingsModal();
-  });
-  $("btn-ldap-preset-cangling")?.addEventListener("click", applyCanglingLdapPreset);
-  $("btn-ldap-test")?.addEventListener("click", handleTestLdapSettings);
-  $("form-ldap-settings")?.addEventListener("submit", handleSaveLdapSettings);
   $("form-create-user")?.addEventListener("submit", handleCreateUserSubmit);
   $("btn-user-reset-save")?.addEventListener("click", handleSaveUserPasswordReset);
   $("btn-user-reset-cancel")?.addEventListener("click", () => {
@@ -12320,13 +12296,17 @@ function bindEvents() {
     }
   });
 
-  $("btn-header-login").addEventListener("click", () => openModal("modal-login"));
+  $("btn-header-login").addEventListener("click", () =>
+    triggerLoginPrompt({ allowAutoRedirect: true })
+  );
   $("btn-auth-action").addEventListener("click", () => {
     setUserMenuOpen(false);
     if (state.authenticated) handleLogout();
-    else openModal("modal-login");
+    else triggerLoginPrompt({ allowAutoRedirect: false });
   });
-  $("btn-ingest-login").addEventListener("click", () => openModal("modal-login"));
+  $("btn-ingest-login").addEventListener("click", () =>
+    triggerLoginPrompt({ allowAutoRedirect: true })
+  );
   $("form-login").addEventListener("submit", handleLoginSubmit);
   $("form-password").addEventListener("submit", handlePasswordChangeSubmit);
   $("form-pull-remote").addEventListener("submit", handlePullRemoteSubmit);
@@ -12432,8 +12412,8 @@ function bindEvents() {
         "modal-review-job",
         "modal-delete-dataset",
         "modal-users",
-        "modal-ldap-settings",
         "modal-user-profile",
+        "modal-system-params",
       ];
       const hadOpenTopModal = topModals.some((id) => !$(id)?.classList.contains("hidden"));
       topModals.forEach(closeModal);
@@ -13067,6 +13047,7 @@ function bindEvents() {
 
 initMap();
 bindEvents();
+consumeOidcCallbackQueryNotice();
 renderLiveIngestPipelineTopology(null);
 refreshHealthAndAuth();
 loadDictionary();

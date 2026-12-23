@@ -16,7 +16,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::{delete, get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -60,9 +60,12 @@ use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
 mod auth;
-mod ldap;
+mod oidc;
 use auth::{ADMIN_USERNAME, AdminAuthService, MACHINE_PRINCIPAL, Principal};
-use ldap::{DEFAULT_SEARCH_PATTERN, LdapAuthConfig, LdapAuthPublicView, test_ldap_connection};
+use oidc::{
+    DEFAULT_OIDC_SCOPES, OIDC_TX_TTL_SECS, OidcBrowserTx, OidcParamsStored, OidcRuntimeHandle,
+    probe_oidc_issuer, sanitize_oidc_username,
+};
 
 #[derive(Embed)]
 #[folder = "web/"]
@@ -808,6 +811,8 @@ pub struct SystemParamsStored {
     pub base_data: BaseDataParamsStored,
     #[serde(default)]
     pub tile_cache: TileCacheParamsStored,
+    #[serde(default)]
+    pub oidc: OidcParamsStored,
 }
 
 const SYSTEM_PARAMS_SETTING_KEY: &str = "system_params_config";
@@ -866,6 +871,7 @@ pub struct AppState {
     pub public_base_url: String,
     pub auth_token: Arc<str>,
     pub admin_auth: AdminAuthService,
+    pub oidc_runtime: OidcRuntimeHandle,
     pub lease_signer: LeaseSigner,
     pub scan_allowed_roots: Arc<[PathBuf]>,
     pub system_params: Arc<std::sync::RwLock<SystemParamsStored>>,
@@ -1222,6 +1228,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         .map(str::trim)
         .unwrap_or("")
         .to_string();
+    let env_oidc = OidcParamsStored::from_env();
     let mut initial_sys_params = SystemParamsStored {
         base_data: BaseDataParamsStored {
             base_data_dir: env_base_dir
@@ -1250,6 +1257,7 @@ async fn async_main(cli: Cli) -> Result<()> {
                 .map(ToOwned::to_owned),
             earth_disk_cache_enabled: true,
         },
+        oidc: env_oidc.clone(),
     };
 
     if let Some(ref r) = repo
@@ -1258,13 +1266,18 @@ async fn async_main(cli: Cli) -> Result<()> {
             .await
             .ok()
             .flatten()
-        && let Ok(saved_cfg) = serde_json::from_value::<SystemParamsStored>(saved_val)
+        && let Ok(mut saved_cfg) = serde_json::from_value::<SystemParamsStored>(saved_val)
     {
+        if saved_cfg.oidc.issuer_url.trim().is_empty() && !env_oidc.issuer_url.trim().is_empty() {
+            saved_cfg.oidc = env_oidc;
+        }
         initial_sys_params = saved_cfg;
     }
 
     let tiles = CatalogTileService::new(None);
     apply_system_params_runtime(&initial_sys_params, &tiles);
+    let oidc_runtime =
+        OidcRuntimeHandle::new(initial_sys_params.oidc.clone(), cli.secure_cookies);
 
     let state = AppState {
         repo,
@@ -1282,6 +1295,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         public_base_url,
         auth_token: Arc::from(cli.auth_token),
         admin_auth,
+        oidc_runtime,
         lease_signer: LeaseSigner::new(cli.lease_secret),
         scan_allowed_roots: Arc::from(scan_allowed_roots),
         system_params: Arc::new(std::sync::RwLock::new(initial_sys_params)),
@@ -1369,6 +1383,8 @@ pub fn build_router(state: AppState) -> Router {
         // Web 管理控制台多用户会话鉴权、个人资料、自管 Token 与账号管理 API
         .route("/api/v1/auth/status", get(api_auth_status))
         .route("/api/v1/auth/login", post(api_auth_login))
+        .route("/api/v1/auth/oidc/login", get(api_auth_oidc_login))
+        .route("/api/v1/auth/oidc/callback", get(api_auth_oidc_callback))
         .route("/api/v1/auth/logout", post(api_auth_logout))
         .route(
             "/api/v1/auth/change-password",
@@ -1411,11 +1427,6 @@ pub fn build_router(state: AppState) -> Router {
             get(api_get_online_search_setting).post(api_set_online_search_setting),
         )
         .route(
-            "/api/v1/settings/ldap",
-            get(api_get_ldap_setting).post(api_set_ldap_setting),
-        )
-        .route("/api/v1/settings/ldap/test", post(api_test_ldap_setting))
-        .route(
             "/api/v1/settings/system-params",
             get(api_get_system_params).post(api_set_system_params),
         )
@@ -1426,6 +1437,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/settings/system-params/test-tile-cache",
             post(api_test_tile_cache),
+        )
+        .route(
+            "/api/v1/settings/system-params/test-oidc",
+            post(api_test_oidc_setting),
         )
         .route(
             "/api/v1/settings/system-params/clear-earth-cache",
@@ -1792,7 +1807,9 @@ async fn api_auth_status(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let configured = state.admin_auth.is_configured().await?;
+    let oidc_cfg = state.oidc_runtime.current_config().await;
+    let oidc_enabled = oidc_cfg.is_effective();
+    let configured = state.admin_auth.is_configured().await? || oidc_enabled;
     let principal = try_resolve_request_principal(&headers, &state).await?;
     let profile = match (principal.as_ref(), state.repo.as_ref()) {
         (Some(p), Some(repo)) if p.username != MACHINE_PRINCIPAL => {
@@ -1800,8 +1817,6 @@ async fn api_auth_status(
         }
         _ => None,
     };
-    let ldap_cfg = state.admin_auth.get_ldap_config().await;
-    let ldap_enabled = ldap_cfg.enabled && !ldap_cfg.url.trim().is_empty();
     let display_name = profile
         .as_ref()
         .and_then(|pr| pr.display_name.as_deref())
@@ -1819,8 +1834,9 @@ async fn api_auth_status(
         "email": profile.as_ref().and_then(|pr| pr.email.as_deref()),
         "auth_source": auth_source,
         "token_permission": principal.as_ref().and_then(|p| p.token_permission.as_deref()),
-        "ldap_enabled": ldap_enabled,
-        "ldap_server_hint": if ldap_enabled { ldap_cfg.server_host_hint() } else { None },
+        "oidc_enabled": oidc_enabled,
+        "oidc_issuer": if oidc_enabled { Some(oidc_cfg.issuer_url) } else { None },
+        "oidc_auto_redirect": oidc_enabled && oidc_cfg.auto_redirect,
     })))
 }
 
@@ -1830,7 +1846,7 @@ async fn api_auth_login(
 ) -> Result<Response, ApiError> {
     if !state.admin_auth.is_configured().await? {
         return Err(CatalogError::Conflict(
-            "服务尚未配置管理员密码或 LDAP 认证，请设置 CATALOG_ADMIN_PASSWORD 或执行 reset-password 子命令"
+            "服务尚未配置本地管理员密码，请设置 CATALOG_ADMIN_PASSWORD 或执行 reset-password 子命令"
                 .into(),
         )
         .into());
@@ -1856,100 +1872,207 @@ async fn api_auth_login(
         .into_response())
 }
 
-#[derive(Debug, Deserialize)]
-struct UpdateLdapSettingRequest {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default)]
-    url: String,
-    #[serde(default)]
-    base_dn: String,
-    #[serde(default)]
-    search_pattern: String,
-    #[serde(default)]
-    manager_dn: String,
-    #[serde(default)]
-    manager_password: String,
-    #[serde(default)]
-    clear_manager_password: bool,
-    #[serde(default = "default_user_role")]
-    default_role: String,
-    #[serde(default)]
-    skip_tls_verify: bool,
-    #[serde(default)]
-    test_username: Option<String>,
-}
-
-async fn api_get_ldap_setting(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin_read(&headers, &state).await?;
-    let cfg = state.admin_auth.get_ldap_config().await;
-    Ok(Json(LdapAuthPublicView::from(&cfg)))
-}
-
-async fn api_set_ldap_setting(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<UpdateLdapSettingRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
-    let next = LdapAuthConfig {
-        enabled: req.enabled,
-        url: req.url,
-        base_dn: req.base_dn,
-        search_pattern: if req.search_pattern.trim().is_empty() {
-            DEFAULT_SEARCH_PATTERN.to_string()
+fn encode_uri_query_val(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
         } else {
-            req.search_pattern
-        },
-        manager_dn: req.manager_dn,
-        manager_password: req.manager_password,
-        default_role: req.default_role,
-        skip_tls_verify: req.skip_tls_verify,
-    };
-    let saved = state
-        .admin_auth
-        .update_ldap_config(next, req.clear_manager_password)
-        .await?;
-    Ok(Json(LdapAuthPublicView::from(&saved)))
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
-async fn api_test_ldap_setting(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(req): Json<UpdateLdapSettingRequest>,
-) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
-    let existing = state.admin_auth.get_ldap_config().await;
-    let effective_pwd = if req.clear_manager_password {
-        String::new()
-    } else if req.manager_password.is_empty() {
-        existing.manager_password
+fn build_oidc_error_redirect(state: &AppState, msg: &str) -> Response {
+    let loc = format!("/?oidc_error={}", encode_uri_query_val(msg));
+    let mut resp = Redirect::to(&loc).into_response();
+    if let Ok(clear_val) = HeaderValue::from_str(&state.oidc_runtime.build_tx_clear_cookie()) {
+        resp.headers_mut().append(header::SET_COOKIE, clear_val);
+    }
+    resp
+}
+
+async fn api_auth_oidc_login(State(state): State<AppState>) -> Result<Response, ApiError> {
+    let (cfg, client) = state.oidc_runtime.get_or_discover().await?;
+    let redirect_uri = format!(
+        "{}/api/v1/auth/oidc/callback",
+        state.public_base_url.trim_end_matches('/')
+    );
+    let scopes = if cfg.scopes.trim().is_empty() {
+        DEFAULT_OIDC_SCOPES
     } else {
-        req.manager_password
+        cfg.scopes.trim()
     };
-    let probe_cfg = LdapAuthConfig {
-        enabled: true,
-        url: req.url.trim().to_string(),
-        base_dn: req.base_dn.trim().to_string(),
-        search_pattern: if req.search_pattern.trim().is_empty() {
-            DEFAULT_SEARCH_PATTERN.to_string()
-        } else {
-            req.search_pattern.trim().to_string()
-        },
-        manager_dn: req.manager_dn.trim().to_string(),
-        manager_password: effective_pwd,
-        default_role: if req.default_role.trim().is_empty() {
-            "user".to_string()
-        } else {
-            req.default_role.trim().to_ascii_lowercase()
-        },
-        skip_tls_verify: req.skip_tls_verify,
+    let init = client
+        .build_authorization_url(cfg.client_id.trim(), &redirect_uri, scopes)
+        .map_err(|e| {
+            CatalogError::InvalidInput(format!("构造 OIDC 授权跳转地址失败: {e}"))
+        })?;
+    let tx = OidcBrowserTx {
+        state: init.state,
+        nonce: init.nonce,
+        code_verifier: init.code_verifier,
+        redirect_uri,
+        exp: Utc::now().timestamp() + OIDC_TX_TTL_SECS,
     };
-    let res = test_ldap_connection(&probe_cfg, req.test_username.as_deref()).await?;
-    Ok(Json(res))
+    let tx_cookie = state.oidc_runtime.build_tx_set_cookie(&tx)?;
+    let tx_cookie_val = HeaderValue::from_str(&tx_cookie)
+        .map_err(|_| CatalogError::Internal("构造 OIDC 事务 Cookie 失败".into()))?;
+    let mut resp = Redirect::to(&init.authorization_url).into_response();
+    resp.headers_mut().append(header::SET_COOKIE, tx_cookie_val);
+    Ok(resp)
+}
+
+#[derive(Debug, Deserialize)]
+struct OidcCallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+async fn api_auth_oidc_callback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<OidcCallbackQuery>,
+) -> Response {
+    if let Some(err) = q.error.as_deref() {
+        let desc = q.error_description.as_deref().unwrap_or(err);
+        return build_oidc_error_redirect(&state, &format!("统一身份授权未通过: {desc}"));
+    }
+    let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return build_oidc_error_redirect(&state, "OIDC 回调缺少授权码 (code)");
+    };
+    let Some(returned_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return build_oidc_error_redirect(&state, "OIDC 回调缺少防伪状态参数 (state)");
+    };
+
+    let tx = match state.oidc_runtime.verify_tx_cookie(&headers) {
+        Ok(t) => t,
+        Err(e) => return build_oidc_error_redirect(&state, &e.to_string()),
+    };
+    if !auth_core::constant_time_eq_str(&tx.state, returned_state) {
+        return build_oidc_error_redirect(&state, "OIDC state 校验不匹配，疑似重放或跨站请求");
+    }
+
+    let (cfg, client) = match state.oidc_runtime.get_or_discover().await {
+        Ok(pair) => pair,
+        Err(e) => return build_oidc_error_redirect(&state, &e.to_string()),
+    };
+
+    let secret = cfg
+        .client_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (token_resp, id_claims_opt) = match client
+        .exchange_code(
+            cfg.client_id.trim(),
+            secret,
+            code,
+            &tx.redirect_uri,
+            &tx.code_verifier,
+            Some(&tx.nonce),
+        )
+        .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            tracing::warn!(error = %e, "OIDC 授权码换取令牌失败");
+            return build_oidc_error_redirect(&state, &format!("换取统一身份令牌失败: {e}"));
+        }
+    };
+
+    let (sub, pref_username, display_name, email, roles) = if let Some(idc) = id_claims_opt {
+        (
+            idc.sub,
+            idc.preferred_username,
+            idc.name,
+            idc.email,
+            idc.roles.unwrap_or_default(),
+        )
+    } else {
+        match client.fetch_userinfo(&token_resp.access_token).await {
+            Ok(ui) => (
+                ui.sub,
+                ui.preferred_username,
+                ui.name,
+                ui.email,
+                ui.roles.unwrap_or_default(),
+            ),
+            Err(e) => {
+                return build_oidc_error_redirect(
+                    &state,
+                    &format!("读取 OIDC UserInfo 用户资料失败: {e}"),
+                );
+            }
+        }
+    };
+
+    let candidate_username = sanitize_oidc_username(
+        pref_username
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&sub),
+    );
+    let is_admin = !cfg.admin_role.trim().is_empty()
+        && roles.iter().any(|r| r == cfg.admin_role.trim());
+    let mapped_role = if is_admin {
+        "admin"
+    } else {
+        cfg.default_role.as_str()
+    };
+
+    let effective_username = if let Some(ref repo) = state.repo {
+        match repo
+            .upsert_oidc_console_user(
+                &candidate_username,
+                &sub,
+                mapped_role,
+                cfg.sync_role_on_login,
+                display_name.as_deref(),
+                email.as_deref(),
+            )
+            .await
+        {
+            Ok((uname, _role, _disp, is_disabled)) => {
+                if is_disabled {
+                    return build_oidc_error_redirect(&state, "该账号已在编目中心被停用");
+                }
+                uname
+            }
+            Err(e) => return build_oidc_error_redirect(&state, &e.to_string()),
+        }
+    } else {
+        candidate_username
+    };
+
+    let session_token = match state
+        .admin_auth
+        .issue_external_session(&effective_username)
+        .await
+    {
+        Ok(tok) => tok,
+        Err(e) => return build_oidc_error_redirect(&state, &format!("签发本地会话失败: {e}")),
+    };
+
+    let session_cookie = state.admin_auth.build_session_set_cookie(&session_token);
+    let clear_tx_cookie = state.oidc_runtime.build_tx_clear_cookie();
+    let mut resp = Redirect::to("/?oidc_login=ok").into_response();
+    if let Ok(v) = HeaderValue::from_str(&session_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&clear_tx_cookie) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    tracing::info!(
+        username = %effective_username,
+        oidc_sub = %sub,
+        mapped_role = %mapped_role,
+        "OIDC 单点登录成功并签发编目控制台会话"
+    );
+    resp
 }
 
 fn list_raster_files_shallow(dir: &std::path::Path) -> Vec<String> {
@@ -2088,6 +2211,15 @@ fn build_system_params_public_json(state: &AppState, cfg: &SystemParamsStored) -
         .auth_token
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
+    let has_oidc_secret = cfg
+        .oidc
+        .client_secret
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let oidc_redirect_uri = format!(
+        "{}/api/v1/auth/oidc/callback",
+        state.public_base_url.trim_end_matches('/')
+    );
     json!({
         "base_data": {
             "base_data_dir": cfg.base_data.base_data_dir,
@@ -2105,6 +2237,19 @@ fn build_system_params_public_json(state: &AppState, cfg: &SystemParamsStored) -
             "earth_cache_files": earth_files,
             "earth_cache_bytes": earth_bytes,
             "earth_cache_dir": state.storage.root().join("earth_cache").to_string_lossy(),
+        },
+        "oidc": {
+            "enabled": cfg.oidc.enabled,
+            "effective": cfg.oidc.is_effective(),
+            "issuer_url": cfg.oidc.issuer_url,
+            "client_id": cfg.oidc.client_id,
+            "has_client_secret": has_oidc_secret,
+            "scopes": cfg.oidc.scopes,
+            "admin_role": cfg.oidc.admin_role,
+            "default_role": cfg.oidc.default_role,
+            "sync_role_on_login": cfg.oidc.sync_role_on_login,
+            "auto_redirect": cfg.oidc.auto_redirect,
+            "redirect_uri": oidc_redirect_uri,
         }
     })
 }
@@ -2136,9 +2281,35 @@ struct UpdateTileCacheParamsInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct UpdateOidcParamsInput {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    issuer_url: String,
+    #[serde(default)]
+    client_id: String,
+    #[serde(default)]
+    client_secret: String,
+    #[serde(default)]
+    clear_client_secret: bool,
+    #[serde(default)]
+    scopes: String,
+    #[serde(default)]
+    admin_role: String,
+    #[serde(default)]
+    default_role: String,
+    #[serde(default = "default_true_bool")]
+    sync_role_on_login: bool,
+    #[serde(default)]
+    auto_redirect: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct UpdateSystemParamsRequest {
     base_data: UpdateBaseDataParamsInput,
     tile_cache: UpdateTileCacheParamsInput,
+    #[serde(default)]
+    oidc: Option<UpdateOidcParamsInput>,
 }
 
 async fn api_get_system_params(
@@ -2209,6 +2380,51 @@ async fn api_set_system_params(
         existing.tile_cache.auth_token
     };
 
+    let prev_oidc_issuer = existing
+        .oidc
+        .issuer_url
+        .trim()
+        .trim_end_matches('/')
+        .to_string();
+    let next_oidc = if let Some(oidc_in) = req.oidc {
+        let next_secret = if oidc_in.clear_client_secret {
+            None
+        } else if !oidc_in.client_secret.trim().is_empty() {
+            Some(oidc_in.client_secret.trim().to_string())
+        } else {
+            existing.oidc.client_secret
+        };
+        let scopes = if oidc_in.scopes.trim().is_empty() {
+            DEFAULT_OIDC_SCOPES.to_string()
+        } else {
+            oidc_in.scopes.trim().to_string()
+        };
+        let default_role = if oidc_in.default_role.trim().is_empty() {
+            "user".to_string()
+        } else {
+            oidc_in.default_role.trim().to_ascii_lowercase()
+        };
+        let built = OidcParamsStored {
+            enabled: oidc_in.enabled,
+            issuer_url: oidc_in
+                .issuer_url
+                .trim()
+                .trim_end_matches('/')
+                .to_string(),
+            client_id: oidc_in.client_id.trim().to_string(),
+            client_secret: next_secret,
+            scopes,
+            admin_role: oidc_in.admin_role.trim().to_string(),
+            default_role,
+            sync_role_on_login: oidc_in.sync_role_on_login,
+            auto_redirect: oidc_in.auto_redirect,
+        };
+        built.validate()?;
+        built
+    } else {
+        existing.oidc
+    };
+
     let next_cfg = SystemParamsStored {
         base_data: BaseDataParamsStored {
             base_data_dir: req.base_data.base_data_dir.trim().to_string(),
@@ -2222,6 +2438,7 @@ async fn api_set_system_params(
             auth_token: next_token,
             earth_disk_cache_enabled: req.tile_cache.earth_disk_cache_enabled,
         },
+        oidc: next_oidc,
     };
 
     if let Some(ref repo) = state.repo {
@@ -2229,9 +2446,22 @@ async fn api_set_system_params(
             .map_err(|e| CatalogError::Internal(format!("序列化系统参数失败: {e}")))?;
         repo.set_system_setting_json(SYSTEM_PARAMS_SETTING_KEY, &val)
             .await?;
+        if !prev_oidc_issuer.is_empty()
+            && !next_cfg.oidc.issuer_url.is_empty()
+            && prev_oidc_issuer != next_cfg.oidc.issuer_url
+        {
+            let cleared = repo.clear_all_oidc_subject_bindings().await?;
+            tracing::info!(
+                prev_issuer = %prev_oidc_issuer,
+                next_issuer = %next_cfg.oidc.issuer_url,
+                cleared_users = cleared,
+                "OIDC Issuer 地址已切换，已自动释放旧认证中心的 oidc_sub 绑定"
+            );
+        }
     }
 
     apply_system_params_runtime(&next_cfg, &state.tiles);
+    state.oidc_runtime.update_config(next_cfg.oidc.clone()).await;
     if let Ok(mut guard) = state.system_params.write() {
         *guard = next_cfg.clone();
     }
@@ -2289,6 +2519,22 @@ async fn api_test_tile_cache(
         "latency_ms": latency_ms,
         "message": format!("cangling-tile 服务连通正常（HTTP {} · 耗时 {} ms）", code, latency_ms),
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct TestOidcParamsInput {
+    #[serde(default)]
+    issuer_url: String,
+}
+
+async fn api_test_oidc_setting(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<TestOidcParamsInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let report = probe_oidc_issuer(&req.issuer_url).await?;
+    Ok(Json(report))
 }
 
 async fn api_clear_earth_cache(
@@ -7409,20 +7655,38 @@ async fn try_resolve_request_principal_with_query(
         }));
     }
 
-    // 3. 校验机器间 / 守护进程 Bearer Token
+    // 3. 校验机器间 / 守护进程静态 Bearer Token
+    let auth_bearer = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let expected = state.auth_token.trim();
-    if !expected.is_empty() {
-        let auth_hdr = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        if let Some(provided) = auth_hdr.strip_prefix("Bearer ")
-            && provided.trim() == expected
-        {
-            return Ok(Some(Principal::machine()));
-        }
-    } else if !state.admin_auth.is_configured().await? {
-        // 仅当既未配置机器 Bearer Token、也未配置控制台密码时，才允许本地无鉴权调试
+    if !expected.is_empty()
+        && let Some(provided) = auth_bearer
+        && provided == expected
+    {
+        return Ok(Some(Principal::machine()));
+    }
+
+    // 4. 离线校验统一身份中心 (cangling-auth) 签发的 OIDC / OAuth 2.1 Bearer JWT
+    if let Some(jwt_candidate) =
+        auth_bearer.or_else(|| query_token.map(str::trim).filter(|s| !s.is_empty()))
+        && let Some(oidc_principal) = state
+            .oidc_runtime
+            .try_verify_bearer_jwt(jwt_candidate)
+            .await?
+    {
+        return Ok(Some(oidc_principal));
+    }
+
+    if expected.is_empty()
+        && !state.admin_auth.is_configured().await?
+        && !state.oidc_runtime.current_config().await.is_effective()
+    {
+        // 仅当既未配置机器 Bearer Token、也未配置控制台密码或 OIDC 时，才允许本地无鉴权调试
         return Ok(Some(Principal {
             username: ADMIN_USERNAME.into(),
             role: "admin".into(),
@@ -7563,6 +7827,7 @@ mod tests {
             public_base_url: "http://127.0.0.1:7605".into(),
             auth_token: Arc::from("secret-token"),
             admin_auth,
+            oidc_runtime: OidcRuntimeHandle::new(OidcParamsStored::default(), false),
             lease_signer: LeaseSigner::new("unit-test-lease-key"),
             scan_allowed_roots: Arc::from(Vec::new()),
             system_params: Arc::new(std::sync::RwLock::new(SystemParamsStored::default())),
@@ -7797,7 +8062,7 @@ mod tests {
             .to_string();
         assert!(set_cookie.contains("cangling_catalog_session="));
         assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("SameSite=Strict"));
+        assert!(set_cookie.contains("SameSite=Lax"));
         let cookie_pair = set_cookie.split(';').next().unwrap().to_string();
 
         // 3. 凭会话 Cookie 访问受保护写接口（无需暴露机器 Bearer Token）
@@ -7917,5 +8182,84 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn oidc_tx_cookie_hmac_and_system_params_hot_reload() {
+        let rt = OidcRuntimeHandle::new(OidcParamsStored::default(), true);
+        let tx = OidcBrowserTx {
+            state: "st_abc123".into(),
+            nonce: "nc_xyz789".into(),
+            code_verifier: "v_pkce_verifier_43chars_minimum_length_test_ok".into(),
+            redirect_uri: "https://catalog.cangling.cn/api/v1/auth/oidc/callback".into(),
+            exp: Utc::now().timestamp() + 180,
+        };
+        let set_cookie = rt.build_tx_set_cookie(&tx).expect("sign tx cookie");
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(set_cookie.contains("Secure"));
+        let pair = set_cookie.split(';').next().unwrap();
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(header::COOKIE, HeaderValue::from_str(pair).unwrap());
+        let verified = rt.verify_tx_cookie(&hdrs).expect("verify tx cookie");
+        assert_eq!(verified.state, "st_abc123");
+        assert_eq!(verified.nonce, "nc_xyz789");
+
+        // Tampered cookie must fail HMAC verification
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert(
+            header::COOKIE,
+            HeaderValue::from_str(&format!("{pair}X")).unwrap(),
+        );
+        assert!(rt.verify_tx_cookie(&bad_hdrs).is_err());
+
+        // Hot-reload OIDC config via POST /api/v1/settings/system-params and verify /api/v1/auth/status
+        let (app, _tmp) = test_app().await;
+        let save_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/settings/system-params")
+                    .header("authorization", "Bearer secret-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{
+                            "base_data": {"base_data_dir":"","default_dem":"","default_ref_raster":""},
+                            "tile_cache": {"remote_enabled":false,"base_url":"","database":"catalog","auth_token":"","earth_disk_cache_enabled":true},
+                            "oidc": {
+                                "enabled": true,
+                                "issuer_url": "https://auth.cangling.cn/",
+                                "client_id": "cangling-catalog",
+                                "client_secret": "s3cr3t",
+                                "scopes": "openid profile email roles catalog:read catalog:write",
+                                "admin_role": "admin",
+                                "default_role": "user",
+                                "sync_role_on_login": true,
+                                "auto_redirect": false
+                            }
+                        }"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::OK);
+
+        let status_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let body_bytes = axum::body::to_bytes(status_resp.into_body(), 16 * 1024)
+            .await
+            .unwrap();
+        let status_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(status_json["oidc_enabled"], json!(true));
+        assert_eq!(status_json["oidc_issuer"], json!("https://auth.cangling.cn"));
     }
 }

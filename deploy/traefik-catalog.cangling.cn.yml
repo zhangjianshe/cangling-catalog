@@ -1,0 +1,39 @@
+# Traefik dynamic router configuration (`/etc/traefik/dynamic/catalog.cangling.cn.yml`)
+# Routes `https://catalog.cangling.cn` (including `/auth/`, `/tilecache/`, `/msg/`) to the front Nginx gateway,
+# while `auth.cangling.cn.yml` continues routing `https://auth.cangling.cn` directly to `10.0.0.149:7608`.
+
+http:
+  routers:
+    cangling-catalog-http:
+      rule: Host(`catalog.cangling.cn`)
+      entryPoints:
+        - web
+      middlewares:
+        - cangling-catalog-https-redirect
+      service: cangling-catalog-nginx-service
+    cangling-catalog:
+      rule: Host(`catalog.cangling.cn`)
+      entryPoints:
+        - websecure
+      service: cangling-catalog-nginx-service
+      tls:
+        certResolver: cloudflare
+        domains:
+          - main: catalog.cangling.cn
+
+  middlewares:
+    cangling-catalog-https-redirect:
+      redirectScheme:
+        scheme: https
+        permanent: true
+
+  services:
+    cangling-catalog-nginx-service:
+      loadBalancer:
+        passHostHeader: true
+        healthCheck:
+          path: /nginx-health
+          interval: 15s
+          timeout: 5s
+        servers:
+          - url: http://10.0.0.149:7600

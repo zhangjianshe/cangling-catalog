@@ -109,13 +109,6 @@
               </svg>
               <span>用户管理</span>
             </button>
-            <button type="button" class="btn" id="btn-ldap-settings" hidden>
-              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M12 3 4 7v5c0 5 3.4 8.6 8 9.8 4.6-1.2 8-4.8 8-9.8V7l-8-4Z" />
-                <path d="m9.5 12 1.8 1.8 3.5-3.6" />
-              </svg>
-              <span>LDAP 认证设置</span>
-            </button>
             <a class="btn menu-link" href="/stac/v1" target="_blank" rel="noopener">
               <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14" />
@@ -958,21 +951,6 @@
       </div>
       <form id="form-login" class="modal-form">
         <div class="modal-body-pad">
-          <div class="login-hero">
-            <svg class="login-brand-mark" viewBox="0 0 64 64" width="44" height="44" aria-hidden="true">
-              <path d="M 54.55 40.21 A 24 24 0 1 1 48.06 14.16" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" />
-              <path d="M 30.8 15.9 L 38.1 23.2 L 30.8 30.5 L 23.5 23.2 Z" fill="currentColor" />
-              <path d="M 22 24.7 L 29.3 32 L 22 39.3 L 14.7 32 Z" fill="currentColor" />
-              <path d="M 30.8 33.5 L 38.1 40.8 L 30.8 48.1 L 23.5 40.8 Z" fill="currentColor" />
-              <path d="M 40.4 24.7 L 47.7 32 L 40.4 39.3 L 33.1 32 Z" fill="var(--logo-accent)" />
-              <path d="M 55.29 22.09 L 59.39 26.19 L 55.29 30.29 L 51.19 26.19 Z" fill="var(--logo-accent)" />
-            </svg>
-            <p class="subcard-desc">普通账号登录后可创建与管理个人专属数据集；管理员账号可执行数据入库、人工审核与用户管理。</p>
-          </div>
-          <div id="login-ldap-banner" class="login-ldap-banner">
-            <span id="login-ldap-dot" class="insp-dot muted"></span>
-            <span id="login-ldap-text">本地账号认证（管理员可在右上角设置中开启 LDAP 统一登录）</span>
-          </div>
           <label class="field">
             <span id="login-username-label">用户名</span>
             <input id="login-username" type="text" value="admin" autocomplete="username" placeholder="输入用户名" required />
@@ -984,7 +962,14 @@
           <div id="login-error" class="flash err hidden"></div>
         </div>
         <div class="modal-foot">
-          <button type="submit" class="btn primary">登录</button>
+          <a id="btn-oidc-sso-login" href="/api/v1/auth/oidc/login" class="btn primary login-oidc-foot-btn hidden">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 1.6 2.8 3.8v3.9c0 3.4 2.2 5.8 5.2 6.7 3-.9 5.2-3.3 5.2-6.7V3.8L8 1.6Z"/>
+              <path d="m5.7 8.1 1.6 1.6 3.1-3.2"/>
+            </svg>
+            <span>使用苍灵统一登录</span>
+          </a>
+          <button type="submit" id="btn-local-login-submit" class="btn primary">本地登录</button>
           <button type="button" class="btn" data-close-modal="modal-login">关闭</button>
         </div>
       </form>
@@ -1316,10 +1301,7 @@
   <div id="modal-users" class="overlay hidden">
     <div class="modal modal-lg">
       <div class="modal-head">
-        <div style="display:flex;align-items:center;gap:10px">
-          <h3>用户账号管理</h3>
-          <button type="button" id="btn-users-open-ldap" class="btn btn-xs">LDAP 认证设置</button>
-        </div>
+        <h3>用户账号管理</h3>
         <button type="button" class="close-btn" data-close-modal="modal-users" aria-label="关闭" title="关闭">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
         </button>
@@ -1369,89 +1351,6 @@
       <div class="modal-foot">
         <button type="button" class="btn" data-close-modal="modal-users">关闭</button>
       </div>
-    </div>
-  </div>
-
-  <!-- 模态框 8b：LDAP 企业统一身份认证配置 -->
-  <div id="modal-ldap-settings" class="overlay hidden">
-    <div class="modal modal-md">
-      <div class="modal-head">
-        <div style="display:flex;align-items:center;gap:10px;min-width:0">
-          <h3>LDAP 统一身份认证配置</h3>
-          <button type="button" id="btn-ldap-preset-cangling" class="btn btn-xs" title="一键填入 ldap.cangling.cn 目录默认参数">填入 ldap.cangling.cn 预设</button>
-        </div>
-        <button type="button" class="close-btn" data-close-modal="modal-ldap-settings" aria-label="关闭" title="关闭">
-          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
-        </button>
-      </div>
-      <form id="form-ldap-settings" class="modal-form">
-        <div class="modal-body-pad ldap-cfg-body">
-          <label class="ldap-enable-box">
-            <input id="ldap-cfg-enabled" type="checkbox" />
-            <div>
-              <strong>启用 LDAP 企业目录登录</strong>
-              <div class="muted-text" style="font-size:11.5px">启用后允许使用企业 LDAP 账号（<code>uid</code> 或 <code>mail</code>）直接登录，首次登录自动同步建号；内置本地 <code>admin</code> 账号始终保留可用。</div>
-            </div>
-          </label>
-
-          <div class="field-grid-2">
-            <label class="field">
-              <span>LDAP 服务地址 (URL)</span>
-              <input id="ldap-cfg-url" type="text" spellcheck="false" placeholder="如: ldaps://ldap.cangling.cn:636" />
-            </label>
-            <label class="field">
-              <span>首次登录默认角色</span>
-              <select id="ldap-cfg-role">
-                <option value="user" selected>普通用户 (独立数据集)</option>
-                <option value="admin">管理员 (全量权限)</option>
-              </select>
-            </label>
-          </div>
-
-          <div class="field-grid-2">
-            <label class="field">
-              <span>基础 DN (Base DN)</span>
-              <input id="ldap-cfg-base-dn" type="text" spellcheck="false" placeholder="如: dc=cangling,dc=cn" />
-            </label>
-            <label class="field">
-              <span>管理 DN（可选，匿名检索目录可留空）</span>
-              <input id="ldap-cfg-manager-dn" type="text" spellcheck="false" placeholder="如: cn=admin,dc=cangling,dc=cn" />
-            </label>
-          </div>
-
-          <label class="field">
-            <span>过滤用户规则（<code>{0}</code> 代表登录输入的用户名或邮箱）</span>
-            <input id="ldap-cfg-pattern" type="text" spellcheck="false" value="(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))" placeholder="(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))" />
-          </label>
-
-          <div class="field-grid-2">
-            <label class="field">
-              <span id="ldap-cfg-pwd-label">管理密码（可选）</span>
-              <input id="ldap-cfg-manager-pwd" type="password" autocomplete="new-password" placeholder="匿名检索可留空" />
-            </label>
-            <div class="ldap-tls-opts">
-              <label class="checkbox-inline" style="margin:0">
-                <input id="ldap-cfg-skip-tls" type="checkbox" />
-                <span>跳过 LDAPS 证书校验（自签证书）</span>
-              </label>
-              <label id="ldap-clear-pwd-wrap" class="checkbox-inline hidden" style="margin:0">
-                <input id="ldap-cfg-clear-pwd" type="checkbox" />
-                <span>清除已保存的管理密码</span>
-              </label>
-            </div>
-          </div>
-
-          <div class="ldap-test-bar">
-            <input id="ldap-test-username" type="text" spellcheck="false" placeholder="可选：输入测试检索的 uid 或邮箱（如 cs）验证过滤规则" />
-            <button type="button" id="btn-ldap-test" class="btn btn-xs">测试连接</button>
-          </div>
-          <div id="ldap-test-result" class="flash hidden"></div>
-        </div>
-        <div class="modal-foot">
-          <button type="submit" id="btn-ldap-save" class="btn primary">保存配置</button>
-          <button type="button" class="btn" data-close-modal="modal-ldap-settings">取消</button>
-        </div>
-      </form>
     </div>
   </div>
 
@@ -1686,10 +1585,6 @@
                 <span class="user-prof-meta-label">注册 / 同步时间</span>
                 <strong id="prof-meta-created" class="mono-text">--</strong>
               </div>
-              <div id="prof-meta-dn-row" class="user-prof-meta-item full hidden">
-                <span class="user-prof-meta-label">LDAP 目录 DN</span>
-                <code id="prof-meta-dn" class="user-prof-dn">--</code>
-              </div>
             </div>
 
             <label class="field">
@@ -1702,7 +1597,7 @@
               <input id="prof-email" type="email" maxlength="128" autocomplete="email" placeholder="如: user@cangling.cn" />
             </label>
 
-            <p id="prof-ldap-lock-hint" class="subcard-desc hidden">保存后将锁定您的自定义显示姓名与邮箱，后续通过 LDAP 登录时不会被目录默认值覆盖。</p>
+            <p id="prof-oidc-lock-hint" class="subcard-desc hidden">保存后将锁定您的自定义显示姓名与邮箱，后续通过统一身份认证登录时不会被默认值覆盖。</p>
             <div id="prof-save-feedback" class="flash hidden"></div>
           </div>
           <div class="modal-foot">
@@ -1716,7 +1611,7 @@
       <div id="profile-tab-password" class="edit-ds-tab-pane" role="tabpanel" hidden>
         <form id="form-profile-password" class="modal-form">
           <div class="modal-body-pad user-prof-body">
-            <div id="prof-pwd-source-banner" class="login-ldap-banner">
+            <div id="prof-pwd-source-banner" class="prof-source-banner">
               <span id="prof-pwd-source-dot" class="insp-dot ok"></span>
               <span id="prof-pwd-source-text">正在读取认证方式...</span>
             </div>
@@ -2130,6 +2025,14 @@
               aria-selected="false"
               data-sysparam-tab="tile-cache"
             >瓦片缓存配置</button>
+
+            <button
+              type="button"
+              class="sysparams-nav-item"
+              role="tab"
+              aria-selected="false"
+              data-sysparam-tab="oidc"
+            >统一身份认证</button>
           </nav>
 
           <!-- 右列：对应参数配置详情 -->
@@ -2226,7 +2129,7 @@
                 </div>
               </div>
 
-              <label class="ldap-enable-box">
+              <label class="sysparams-enable-box">
                 <input id="sysparam-tile-remote-enabled" type="checkbox" />
                 <div>
                   <strong>启用 <code>cangling-tile</code> 远程持久化瓦片缓存</strong>
@@ -2272,7 +2175,7 @@
                     placeholder="免鉴权只读或未启用写入可留空"
                   />
                 </label>
-                <div class="ldap-tls-opts" style="justify-content:flex-end;padding-bottom:6px">
+                <div class="sysparams-inline-opts" style="justify-content:flex-end;padding-bottom:6px">
                   <label id="sysparam-tile-clear-token-wrap" class="checkbox-inline hidden" style="margin:0">
                     <input id="sysparam-tile-clear-token" type="checkbox" />
                     <span>清除已保存的写入 Token</span>
@@ -2296,6 +2199,137 @@
                   <span class="sysparams-earth-stats-text" id="sysparam-earth-cache-stats">本地已缓存 — 个瓦片 · 占用 —</span>
                   <button type="button" id="btn-sysparam-clear-earth-cache" class="btn btn-xs">清理本地缓存</button>
                 </div>
+              </div>
+            </section>
+
+            <!-- 面板 3：统一身份认证 (cangling-auth OIDC / OAuth 2.1) -->
+            <section
+              id="sysparam-pane-oidc"
+              class="sysparams-pane"
+              role="tabpanel"
+              data-sysparam-pane="oidc"
+              hidden
+            >
+              <div class="sysparams-pane-head">
+                <div>
+                  <h4>统一身份认证 (OIDC / OAuth 2.1)</h4>
+                  <p class="muted-text">对接 <code>cangling-auth</code> 统一身份中心（如 <code>https://auth.cangling.cn</code>），同时启用控制台 PKCE 单点登录与客户端/Worker Bearer JWT 离线公钥验签。</p>
+                </div>
+              </div>
+
+              <label class="sysparams-enable-box">
+                <input id="sysparam-oidc-enabled" type="checkbox" />
+                <div>
+                  <strong>启用 OIDC 统一身份认证与 JWT 验签</strong>
+                  <div class="muted-text" style="font-size:11.5px">开启后登录窗展示「统一身份 (SSO) 登录」，存量同名账号平滑归并并保留个人数据集与 PAT 令牌。</div>
+                </div>
+              </label>
+
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>Issuer 认证中心地址</span>
+                  <div class="sysparams-inline-input">
+                    <input
+                      id="sysparam-oidc-issuer"
+                      type="text"
+                      spellcheck="false"
+                      autocomplete="off"
+                      translate="no"
+                      placeholder="如: https://auth.cangling.cn"
+                    />
+                    <button type="button" id="btn-sysparam-test-oidc" class="btn">测试连接</button>
+                  </div>
+                </label>
+                <label class="field">
+                  <span>回调地址 (Redirect URI · 注册客户端时填入)</span>
+                  <div class="sysparams-inline-input">
+                    <input
+                      id="sysparam-oidc-redirect-uri"
+                      type="text"
+                      readonly
+                      spellcheck="false"
+                      translate="no"
+                    />
+                    <button type="button" id="btn-sysparam-copy-redirect" class="btn">复制</button>
+                  </div>
+                </label>
+              </div>
+
+              <div id="sysparam-oidc-test-result" class="flash hidden"></div>
+
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>Client ID</span>
+                  <input
+                    id="sysparam-oidc-client-id"
+                    type="text"
+                    spellcheck="false"
+                    autocomplete="off"
+                    translate="no"
+                    placeholder="如: cangling-catalog"
+                  />
+                </label>
+                <label class="field">
+                  <span id="sysparam-oidc-secret-label">Client Secret（机密客户端可选）</span>
+                  <input
+                    id="sysparam-oidc-client-secret"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="公共 PKCE 客户端可留空"
+                  />
+                </label>
+              </div>
+
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>请求权限域 (Scopes)</span>
+                  <input
+                    id="sysparam-oidc-scopes"
+                    type="text"
+                    spellcheck="false"
+                    autocomplete="off"
+                    translate="no"
+                    placeholder="openid profile email roles org catalog:read catalog:write"
+                  />
+                </label>
+                <div class="sysparams-inline-opts" style="justify-content:flex-end;padding-bottom:6px">
+                  <label id="sysparam-oidc-clear-secret-wrap" class="checkbox-inline hidden" style="margin:0">
+                    <input id="sysparam-oidc-clear-secret" type="checkbox" />
+                    <span>清除已保存的 Client Secret</span>
+                  </label>
+                </div>
+              </div>
+
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>映射为编目管理员的 OIDC 角色名</span>
+                  <input
+                    id="sysparam-oidc-admin-role"
+                    type="text"
+                    spellcheck="false"
+                    autocomplete="off"
+                    translate="no"
+                    placeholder="admin"
+                  />
+                </label>
+                <label class="field">
+                  <span>未命中管理员角色时的默认权限</span>
+                  <select id="sysparam-oidc-default-role">
+                    <option value="user">普通用户 (user)</option>
+                    <option value="admin">管理员 (admin)</option>
+                  </select>
+                </label>
+              </div>
+
+              <div class="sysparams-oidc-switches">
+                <label class="checkbox-inline" style="margin:0">
+                  <input id="sysparam-oidc-sync-role" type="checkbox" checked />
+                  <span>每次 SSO 登录按 OIDC <code>roles</code> 声明自动同步角色权限</span>
+                </label>
+                <label class="checkbox-inline" style="margin:0">
+                  <input id="sysparam-oidc-auto-redirect" type="checkbox" />
+                  <span>点击顶栏「登录」按钮时直接跳转统一身份中心（免弹本地登录框）</span>
+                </label>
               </div>
             </section>
 

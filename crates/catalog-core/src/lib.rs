@@ -487,7 +487,6 @@ pub struct UserProfileView {
     pub display_name: Option<String>,
     pub email: Option<String>,
     pub auth_source: String,
-    pub ldap_dn: Option<String>,
     #[serde(default)]
     pub profile_customized: bool,
     pub created_at: DateTime<Utc>,
@@ -534,8 +533,6 @@ pub struct ConsoleUser {
     pub auth_source: String,
     #[serde(default)]
     pub email: Option<String>,
-    #[serde(default)]
-    pub ldap_dn: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

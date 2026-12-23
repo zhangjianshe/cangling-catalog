@@ -1286,3 +1286,41 @@
      - 顶栏设置菜单对管理员角色开放「系统参数」入口，打开左右两列配置对话框（左侧导航分类列表，右侧对应参数表单与实时状态巡检，便于后续持续横向扩展其他系统参数分类）；
      - **基础数据目录**：配置并持久化 `CANGLING_BASE_DATA_DIR` 根目录及可选默认 DEM / 基准正射影像覆盖路径，支持一键在线检测 `dem/`（`china_cop30.vrt`、`global_etopo2022.vrt`、`custom/`）、`geoid/`（`us_nga_egm08_25.tif` / `egm96_15.gtx`）与 `ref/` 基准 DOM 资源清单并实时热同步至 `catalog-ingest`；
      - **瓦片缓存配置**：支持在线启停并热更新 `cangling-tile` 远程瓦片缓存（服务地址、缓存库名、脱敏 Bearer Token 与连通性测试）以及三维地球底图本地磁盘缓存（`earth_cache` 启停、占用统计与一键清理），统一持久化于 `cc_system_settings`（`setting_key = 'system_params_config'`）。
+
+
+---
+
+## #137（2026-12-23）
+
+- **议题**：接入 `cangling-auth`（`https://auth.cangling.cn`）OIDC 1.0 / OAuth 2.1 统一身份认证与 JWT 离线验签
+- **核心结论与变更**：
+  1. **数据库扩展与存量账号平滑衔接（[0019_oidc_user_auth_source.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0019_oidc_user_auth_source.sql)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)）**：
+     - `cc_admin_users` 新增 `oidc_sub` 唯一部分索引（`idx_cc_admin_users_oidc_sub`），扩展 `cc_admin_users_auth_source_check` 支持 `'oidc'`；支持存量 LDAP 账号按同名平滑归并至 OIDC 主体且完整保留数据集与 PAT 资产。
+  2. **引入 `auth-sdk` 实现 PKCE `S256` 单点登录与 Bearer JWT 离线验签（[oidc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/oidc.rs)、[auth.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/auth.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 新增 `/api/v1/auth/oidc/login` 与 `/api/v1/auth/oidc/callback`，使用 HMAC 签名的短期 HttpOnly Cookie 托管 PKCE `code_verifier`/`state`/`nonce`，会话 Cookie 升级为 `SameSite=Lax` 以兼容跨站 OIDC 302 回跳；
+     - 请求鉴权链支持直接离线验签 `cangling-auth` 签发的 Bearer JWT（支持用户令牌与 `client_credentials` M2M / Worker 令牌）。
+  3. **管理员「系统参数 → 统一身份认证」热配置与前端 SSO 登录体验（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在「系统参数配置」双栏弹窗新增「统一身份认证」分类，支持配置 Issuer、Client ID/Secret、Scopes、管理员角色映射、回调地址一键复制与在线 Discovery 连通性测试；登录框支持一键跳转苍灵统一身份 SSO 登录（同时保留本地应急密码登录折叠入口）。
+
+
+---
+
+## #138（2026-12-24）
+
+- **议题**：线上 `https://auth.cangling.cn` 对接、精简登录对话框布局及移除编目中心内置直连 LDAP 功能
+- **核心结论与变更**：
+  1. **线上 `https://auth.cangling.cn` 对接与跨 Issuer 切换保护**：
+     - 在线上 `https://auth.cangling.cn` 注册编目专属权限域（`catalog:read`、`catalog:write`、`data:worker`）与机密客户端 `cangling-catalog`（`skip_consent = true`），支持切换系统 `issuer_url` 时自动释放旧认证中心绑定的 `oidc_sub`。
+  2. **登录对话框精简**：
+     - 移除登录弹窗上方说明横幅与认证状态提示条，主体仅保留用户名与密码输入框；底部操作栏左侧放置「使用苍灵统一登录」，右侧按钮统一为「本地登录」与「关闭」。
+  3. **彻底下线内置直连 LDAP 模块与配置（[0020_remove_ldap_auth.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0020_remove_ldap_auth.sql)）**：
+     - 企业目录现统一由 `cangling-auth` 联邦托管，移除 `crates/catalog-server/src/ldap.rs`、`/api/v1/settings/ldap*` 路由、管理员菜单「LDAP 认证设置」及配置弹窗 `#modal-ldap-settings`；新增 `0020_remove_ldap_auth.sql` 将历史 `ldap` 账号平滑升级为 `oidc` 来源、清理 `ldap_auth_config` 配置并删除废弃列 `ldap_dn`。
+
+
+## #139 — 2026-12-24：全栈生产部署模板（`deploy/`）与 `10.0.0.149` 统一网关接入
+
+- **时间**：2026-12-24
+- **议题**：将 `cangling-catalog`、`cangling-data` 计算终端、`cangling-tile`、`cangling-broker` 与已有的 `cangling-auth` + `openldap` 集成至统一 Docker Compose 栈，前置 Nginx 网关，保留独立 `https://auth.cangling.cn` 的同时在 `https://catalog.cangling.cn/auth` 下提供认证服务，并沉淀项目 `deploy/` 模板。
+- **核心结论与变更**：
+  1. **`cangling-auth` 双路径原生挂载（`v0.1.5`）**：在 `cangling-auth` 服务端同时注册根路径 `/` 与 `.nest("/auth", ...)` 路由，配合前端 `BASE_PATH` 自适应与 `X-Forwarded-Prefix` 重定向保持，使同一 `cangling-auth` 实例同时支持 `https://auth.cangling.cn` 与 `https://catalog.cangling.cn/auth/`。
+  2. **项目 `deploy/` 部署模板沉淀（`v0.2.2`）**：在 `deploy/` 下新增 `docker-compose.yaml`、`nginx.conf`、`.env.example`、`traefik-catalog.cangling.cn.yml` 与 `README.md`，通过前置 Nginx 统一分发 `/`（Catalog）、`/auth/`（Auth）、`/tilecache/`（Tile Cache）、`/msg/` 与 `/events/mqtt`（Broker），并将外部空间基准数据目录（`BASE_DATA_DIR`）以只读卷挂载至编目服务与 `cangling-data-worker` 供后续热补充。
