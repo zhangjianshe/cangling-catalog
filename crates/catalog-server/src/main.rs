@@ -669,6 +669,189 @@ impl GfWorkerRegistry {
     }
 }
 
+/// 推送客户端（`cangling-client` 桌面端 / 命令行 Keeper 上传器）在线心跳追踪器。
+const CLIENT_PRESENCE_TTL_SECS: u64 = 45;
+
+#[derive(Debug, Clone)]
+struct ClientPresenceEntry {
+    last_heartbeat: std::time::Instant,
+    last_upload_at: Option<std::time::Instant>,
+}
+
+#[derive(Default)]
+pub struct ClientPresenceRegistry {
+    clients: std::sync::RwLock<HashMap<String, ClientPresenceEntry>>,
+}
+
+impl ClientPresenceRegistry {
+    pub fn record_request(&self, headers: &HeaderMap, path: &str) {
+        if path.starts_with("/api/v1/ingest/gf-preproc") {
+            return;
+        }
+        let explicit_id = headers
+            .get("x-cangling-client-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ua = headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .unwrap_or("");
+        let is_session_upload = path.starts_with("/api/v1/ingest/sessions");
+
+        let client_key = if let Some(cid) = explicit_id {
+            format!("cid:{cid}")
+        } else if ua.starts_with("cangling-client") || ua.starts_with("cangling-keeper") {
+            format!("ua:{ua}")
+        } else if is_session_upload && !ua.contains("Mozilla/") {
+            format!("upload:{}", if ua.is_empty() { "cli" } else { ua })
+        } else {
+            return;
+        };
+
+        let now = std::time::Instant::now();
+        let mut map = self.clients.write().expect("client_presence lock");
+        let entry = map.entry(client_key).or_insert(ClientPresenceEntry {
+            last_heartbeat: now,
+            last_upload_at: None,
+        });
+        entry.last_heartbeat = now;
+        if is_session_upload {
+            entry.last_upload_at = Some(now);
+        }
+        if map.len() > 256 {
+            map.retain(|_, v| {
+                now.duration_since(v.last_heartbeat).as_secs() <= CLIENT_PRESENCE_TTL_SECS * 2
+            });
+        }
+    }
+
+    pub fn snapshot(&self, active_upload_sessions: usize, active_client_jobs: i64) -> Value {
+        let now = std::time::Instant::now();
+        let map = self.clients.read().expect("client_presence lock");
+        let mut online_count = 0usize;
+        let mut uploading_clients = 0usize;
+        for entry in map.values() {
+            if now.duration_since(entry.last_heartbeat).as_secs() <= CLIENT_PRESENCE_TTL_SECS {
+                online_count += 1;
+                if entry
+                    .last_upload_at
+                    .is_some_and(|t| now.duration_since(t).as_secs() <= 15)
+                {
+                    uploading_clients += 1;
+                }
+            }
+        }
+        let job_floor = usize::try_from(active_client_jobs.max(0))
+            .unwrap_or(0)
+            .min(1);
+        let effective_online = online_count
+            .max(active_upload_sessions.min(1))
+            .max(job_floor);
+        let effective_uploading = uploading_clients.max(active_upload_sessions).max(job_floor);
+        json!({
+            "online_count": effective_online,
+            "uploading_count": effective_uploading,
+            "active_sessions": active_upload_sessions,
+        })
+    }
+}
+
+fn default_tile_db_name() -> String {
+    "catalog".to_string()
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BaseDataParamsStored {
+    #[serde(default)]
+    pub base_data_dir: String,
+    #[serde(default)]
+    pub default_dem: String,
+    #[serde(default)]
+    pub default_ref_raster: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TileCacheParamsStored {
+    #[serde(default)]
+    pub remote_enabled: bool,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default = "default_tile_db_name")]
+    pub database: String,
+    #[serde(default)]
+    pub auth_token: Option<String>,
+    #[serde(default = "default_true_bool")]
+    pub earth_disk_cache_enabled: bool,
+}
+
+impl Default for TileCacheParamsStored {
+    fn default() -> Self {
+        Self {
+            remote_enabled: false,
+            base_url: String::new(),
+            database: default_tile_db_name(),
+            auth_token: None,
+            earth_disk_cache_enabled: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemParamsStored {
+    #[serde(default)]
+    pub base_data: BaseDataParamsStored,
+    #[serde(default)]
+    pub tile_cache: TileCacheParamsStored,
+}
+
+const SYSTEM_PARAMS_SETTING_KEY: &str = "system_params_config";
+
+fn apply_system_params_runtime(params: &SystemParamsStored, tiles: &CatalogTileService) {
+    let opt_path = |raw: &str| -> Option<PathBuf> {
+        let s = raw.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    };
+    catalog_ingest::update_gf_base_data_overrides(
+        Some(opt_path(&params.base_data.base_data_dir)),
+        Some(opt_path(&params.base_data.default_dem)),
+        Some(opt_path(&params.base_data.default_ref_raster)),
+    );
+
+    let next_remote =
+        if params.tile_cache.remote_enabled && !params.tile_cache.base_url.trim().is_empty() {
+            let db = if params.tile_cache.database.trim().is_empty() {
+                "catalog".to_string()
+            } else {
+                params.tile_cache.database.trim().to_string()
+            };
+            Some(CanglingTileCacheConfig {
+                base_url: params.tile_cache.base_url.trim().to_string(),
+                database: db,
+                auth_token: params
+                    .tile_cache
+                    .auth_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+            })
+        } else {
+            None
+        };
+    tiles.set_remote_cache(next_remote);
+    tiles.set_earth_disk_cache_enabled(params.tile_cache.earth_disk_cache_enabled);
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub repo: Option<CatalogRepository>,
@@ -677,6 +860,7 @@ pub struct AppState {
     pub online_policy: OnlineSearchPolicy,
     pub auto_watch: AutoWatchState,
     pub gf_workers: Arc<GfWorkerRegistry>,
+    pub client_presence: Arc<ClientPresenceRegistry>,
     pub tiles: CatalogTileService,
     pub mcp_cfg: McpConfig,
     pub public_base_url: String,
@@ -684,6 +868,7 @@ pub struct AppState {
     pub admin_auth: AdminAuthService,
     pub lease_signer: LeaseSigner,
     pub scan_allowed_roots: Arc<[PathBuf]>,
+    pub system_params: Arc<std::sync::RwLock<SystemParamsStored>>,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
 }
 
@@ -861,17 +1046,6 @@ async fn async_main(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
-    let remote_cache = cli
-        .cangling_tile_url
-        .as_ref()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(|url| CanglingTileCacheConfig {
-            base_url: url.to_string(),
-            database: cli.cangling_tile_database.clone(),
-            auth_token: cli.cangling_tile_auth_token.clone(),
-        });
-
     let public_base_url = cli
         .public_base_url
         .clone()
@@ -1040,6 +1214,58 @@ async fn async_main(cli: Cli) -> Result<()> {
         sweep_lock: Arc::new(tokio::sync::Mutex::new(())),
     };
 
+    let (env_base_dir, env_default_dem, env_default_ref) =
+        catalog_ingest::current_gf_base_data_config();
+    let env_tile_url = cli
+        .cangling_tile_url
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let mut initial_sys_params = SystemParamsStored {
+        base_data: BaseDataParamsStored {
+            base_data_dir: env_base_dir
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            default_dem: env_default_dem
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            default_ref_raster: env_default_ref
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+        },
+        tile_cache: TileCacheParamsStored {
+            remote_enabled: !env_tile_url.is_empty(),
+            base_url: env_tile_url,
+            database: if cli.cangling_tile_database.trim().is_empty() {
+                "catalog".to_string()
+            } else {
+                cli.cangling_tile_database.trim().to_string()
+            },
+            auth_token: cli
+                .cangling_tile_auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            earth_disk_cache_enabled: true,
+        },
+    };
+
+    if let Some(ref r) = repo
+        && let Some(saved_val) = r
+            .get_system_setting_json(SYSTEM_PARAMS_SETTING_KEY)
+            .await
+            .ok()
+            .flatten()
+        && let Ok(saved_cfg) = serde_json::from_value::<SystemParamsStored>(saved_val)
+    {
+        initial_sys_params = saved_cfg;
+    }
+
+    let tiles = CatalogTileService::new(None);
+    apply_system_params_runtime(&initial_sys_params, &tiles);
+
     let state = AppState {
         repo,
         storage,
@@ -1047,7 +1273,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         online_policy,
         auto_watch,
         gf_workers: Arc::new(GfWorkerRegistry::default()),
-        tiles: CatalogTileService::new(remote_cache),
+        client_presence: Arc::new(ClientPresenceRegistry::default()),
+        tiles,
         mcp_cfg: McpConfig {
             public_base_url: public_base_url.clone(),
             allowed_origins,
@@ -1057,6 +1284,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         admin_auth,
         lease_signer: LeaseSigner::new(cli.lease_secret),
         scan_allowed_roots: Arc::from(scan_allowed_roots),
+        system_params: Arc::new(std::sync::RwLock::new(initial_sys_params)),
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
 
@@ -1187,6 +1415,22 @@ pub fn build_router(state: AppState) -> Router {
             get(api_get_ldap_setting).post(api_set_ldap_setting),
         )
         .route("/api/v1/settings/ldap/test", post(api_test_ldap_setting))
+        .route(
+            "/api/v1/settings/system-params",
+            get(api_get_system_params).post(api_set_system_params),
+        )
+        .route(
+            "/api/v1/settings/system-params/probe-base-data",
+            post(api_probe_base_data_dir),
+        )
+        .route(
+            "/api/v1/settings/system-params/test-tile-cache",
+            post(api_test_tile_cache),
+        )
+        .route(
+            "/api/v1/settings/system-params/clear-earth-cache",
+            post(api_clear_earth_cache),
+        )
         .route(
             "/api/v1/settings/public-sources",
             post(api_upsert_public_stac_source),
@@ -1368,8 +1612,23 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/earth-cache", get(api_earth_resource_cache))
         .merge(mcp_routes)
         .merge(upload_routes)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            track_client_presence_middleware,
+        ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+async fn track_client_presence_middleware(
+    State(state): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    state
+        .client_presence
+        .record_request(req.headers(), req.uri().path());
+    next.run(req).await
 }
 
 async fn ui_index(headers: HeaderMap) -> Response {
@@ -1691,6 +1950,372 @@ async fn api_test_ldap_setting(
     };
     let res = test_ldap_connection(&probe_cfg, req.test_username.as_deref()).await?;
     Ok(Json(res))
+}
+
+fn list_raster_files_shallow(dir: &std::path::Path) -> Vec<String> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for entry in rd.flatten().take(128) {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "vrt" | "tif" | "tiff" | "gtx")
+            && let Some(name) = p.file_name().and_then(|n| n.to_str())
+        {
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    names
+}
+
+fn probe_base_data_inventory(
+    base_data_dir: &str,
+    default_dem: &str,
+    default_ref_raster: &str,
+) -> Value {
+    let trimmed = base_data_dir.trim();
+    let dem_override_trim = default_dem.trim();
+    let ref_override_trim = default_ref_raster.trim();
+    let dem_override_exists =
+        !dem_override_trim.is_empty() && std::path::Path::new(dem_override_trim).is_file();
+    let ref_override_exists =
+        !ref_override_trim.is_empty() && std::path::Path::new(ref_override_trim).is_file();
+
+    if trimmed.is_empty() {
+        return json!({
+            "configured": false,
+            "exists": false,
+            "dem_ready": dem_override_exists,
+            "china_cop30_vrt": false,
+            "global_etopo_vrt": false,
+            "custom_dem_files": [],
+            "geoid_files": [],
+            "ref_dom_files": [],
+            "dem_override_exists": dem_override_exists,
+            "ref_override_exists": ref_override_exists,
+        });
+    }
+
+    let root = std::path::Path::new(trimmed);
+    if !root.is_dir() {
+        return json!({
+            "configured": true,
+            "exists": false,
+            "dem_ready": dem_override_exists,
+            "china_cop30_vrt": false,
+            "global_etopo_vrt": false,
+            "custom_dem_files": [],
+            "geoid_files": [],
+            "ref_dom_files": [],
+            "dem_override_exists": dem_override_exists,
+            "ref_override_exists": ref_override_exists,
+        });
+    }
+
+    let dem_dir = root.join("dem");
+    let china_cop30 = dem_dir.join("china_cop30.vrt").is_file();
+    let global_etopo = dem_dir.join("global_etopo2022.vrt").is_file();
+    let custom_dems = list_raster_files_shallow(&dem_dir.join("custom"));
+    let geoid_files = list_raster_files_shallow(&root.join("geoid"));
+    let ref_dom_files = list_raster_files_shallow(&root.join("ref"));
+    let dem_ready = china_cop30 || global_etopo || !custom_dems.is_empty() || dem_override_exists;
+
+    json!({
+        "configured": true,
+        "exists": true,
+        "dem_ready": dem_ready,
+        "china_cop30_vrt": china_cop30,
+        "global_etopo_vrt": global_etopo,
+        "custom_dem_files": custom_dems,
+        "geoid_files": geoid_files,
+        "ref_dom_files": ref_dom_files,
+        "dem_override_exists": dem_override_exists,
+        "ref_override_exists": ref_override_exists,
+    })
+}
+
+fn measure_earth_cache_stats(data_root: &std::path::Path) -> (u64, u64) {
+    let cache_dir = data_root.join("earth_cache");
+    let Ok(top_rd) = std::fs::read_dir(&cache_dir) else {
+        return (0, 0);
+    };
+    let mut files = 0u64;
+    let mut total_bytes = 0u64;
+    for bucket in top_rd.flatten() {
+        let bp = bucket.path();
+        if bp.is_dir() {
+            if let Ok(sub_rd) = std::fs::read_dir(&bp) {
+                for f in sub_rd.flatten() {
+                    if let Ok(meta) = f.metadata()
+                        && meta.is_file()
+                    {
+                        let name = f.file_name();
+                        if !name.to_string_lossy().starts_with('.') {
+                            files += 1;
+                            total_bytes += meta.len();
+                        }
+                    }
+                }
+            }
+        } else if let Ok(meta) = bucket.metadata()
+            && meta.is_file()
+        {
+            files += 1;
+            total_bytes += meta.len();
+        }
+    }
+    (files, total_bytes)
+}
+
+fn build_system_params_public_json(state: &AppState, cfg: &SystemParamsStored) -> Value {
+    let probe = probe_base_data_inventory(
+        &cfg.base_data.base_data_dir,
+        &cfg.base_data.default_dem,
+        &cfg.base_data.default_ref_raster,
+    );
+    let (earth_files, earth_bytes) = measure_earth_cache_stats(state.storage.root());
+    let has_token = cfg
+        .tile_cache
+        .auth_token
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    json!({
+        "base_data": {
+            "base_data_dir": cfg.base_data.base_data_dir,
+            "default_dem": cfg.base_data.default_dem,
+            "default_ref_raster": cfg.base_data.default_ref_raster,
+            "inventory": probe,
+        },
+        "tile_cache": {
+            "remote_enabled": cfg.tile_cache.remote_enabled,
+            "remote_effective": state.tiles.remote_cache_enabled(),
+            "base_url": cfg.tile_cache.base_url,
+            "database": cfg.tile_cache.database,
+            "has_auth_token": has_token,
+            "earth_disk_cache_enabled": cfg.tile_cache.earth_disk_cache_enabled,
+            "earth_cache_files": earth_files,
+            "earth_cache_bytes": earth_bytes,
+            "earth_cache_dir": state.storage.root().join("earth_cache").to_string_lossy(),
+        }
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateBaseDataParamsInput {
+    #[serde(default)]
+    base_data_dir: String,
+    #[serde(default)]
+    default_dem: String,
+    #[serde(default)]
+    default_ref_raster: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateTileCacheParamsInput {
+    #[serde(default)]
+    remote_enabled: bool,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    database: String,
+    #[serde(default)]
+    auth_token: String,
+    #[serde(default)]
+    clear_auth_token: bool,
+    #[serde(default = "default_true_bool")]
+    earth_disk_cache_enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateSystemParamsRequest {
+    base_data: UpdateBaseDataParamsInput,
+    tile_cache: UpdateTileCacheParamsInput,
+}
+
+async fn api_get_system_params(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin_read(&headers, &state).await?;
+    let cfg = state
+        .system_params
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let payload =
+        tokio::task::spawn_blocking(move || build_system_params_public_json(&state, &cfg))
+            .await
+            .map_err(|e| CatalogError::Internal(format!("读取系统参数巡检失败: {e}")))?;
+    Ok(Json(payload))
+}
+
+async fn api_set_system_params(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateSystemParamsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+
+    let base_url = req.tile_cache.base_url.trim().to_string();
+    if req.tile_cache.remote_enabled && base_url.is_empty() {
+        return Err(CatalogError::InvalidInput(
+            "开启 cangling-tile 远程瓦片缓存时，服务地址不能为空".into(),
+        )
+        .into());
+    }
+    if !base_url.is_empty()
+        && !(base_url.starts_with("http://") || base_url.starts_with("https://"))
+    {
+        return Err(CatalogError::InvalidInput(
+            "cangling-tile 服务地址必须以 http:// 或 https:// 开头".into(),
+        )
+        .into());
+    }
+
+    let db_name = if req.tile_cache.database.trim().is_empty() {
+        "catalog".to_string()
+    } else {
+        req.tile_cache.database.trim().to_string()
+    };
+    if !db_name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(CatalogError::InvalidInput(
+            "瓦片缓存数据库名称仅允许包含字母、数字、下划线或连字符".into(),
+        )
+        .into());
+    }
+
+    let existing = state
+        .system_params
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let next_token = if req.tile_cache.clear_auth_token {
+        None
+    } else if !req.tile_cache.auth_token.trim().is_empty() {
+        Some(req.tile_cache.auth_token.trim().to_string())
+    } else {
+        existing.tile_cache.auth_token
+    };
+
+    let next_cfg = SystemParamsStored {
+        base_data: BaseDataParamsStored {
+            base_data_dir: req.base_data.base_data_dir.trim().to_string(),
+            default_dem: req.base_data.default_dem.trim().to_string(),
+            default_ref_raster: req.base_data.default_ref_raster.trim().to_string(),
+        },
+        tile_cache: TileCacheParamsStored {
+            remote_enabled: req.tile_cache.remote_enabled,
+            base_url,
+            database: db_name,
+            auth_token: next_token,
+            earth_disk_cache_enabled: req.tile_cache.earth_disk_cache_enabled,
+        },
+    };
+
+    if let Some(ref repo) = state.repo {
+        let val = serde_json::to_value(&next_cfg)
+            .map_err(|e| CatalogError::Internal(format!("序列化系统参数失败: {e}")))?;
+        repo.set_system_setting_json(SYSTEM_PARAMS_SETTING_KEY, &val)
+            .await?;
+    }
+
+    apply_system_params_runtime(&next_cfg, &state.tiles);
+    if let Ok(mut guard) = state.system_params.write() {
+        *guard = next_cfg.clone();
+    }
+
+    let payload =
+        tokio::task::spawn_blocking(move || build_system_params_public_json(&state, &next_cfg))
+            .await
+            .map_err(|e| CatalogError::Internal(format!("读取系统参数巡检失败: {e}")))?;
+    Ok(Json(payload))
+}
+
+async fn api_probe_base_data_dir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateBaseDataParamsInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin_read(&headers, &state).await?;
+    let probe = tokio::task::spawn_blocking(move || {
+        probe_base_data_inventory(
+            &req.base_data_dir,
+            &req.default_dem,
+            &req.default_ref_raster,
+        )
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("巡检基础数据目录失败: {e}")))?;
+    Ok(Json(probe))
+}
+
+async fn api_test_tile_cache(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateTileCacheParamsInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let existing = state
+        .system_params
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let effective_token = if req.clear_auth_token {
+        None
+    } else if !req.auth_token.trim().is_empty() {
+        Some(req.auth_token.trim().to_string())
+    } else {
+        existing.tile_cache.auth_token
+    };
+    let (code, latency_ms) = state
+        .tiles
+        .probe_remote_cache_service(&req.base_url, &req.database, effective_token.as_deref())
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "http_status": code,
+        "latency_ms": latency_ms,
+        "message": format!("cangling-tile 服务连通正常（HTTP {} · 耗时 {} ms）", code, latency_ms),
+    })))
+}
+
+async fn api_clear_earth_cache(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let root = state.storage.root().to_path_buf();
+    let (removed_files, removed_bytes) = tokio::task::spawn_blocking(move || {
+        let (before_files, before_bytes) = measure_earth_cache_stats(&root);
+        let cache_dir = root.join("earth_cache");
+        if cache_dir.is_dir() {
+            let _ = std::fs::remove_dir_all(&cache_dir);
+            let _ = std::fs::create_dir_all(&cache_dir);
+        }
+        (before_files, before_bytes)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("清理地球本地瓦片缓存失败: {e}")))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "removed_files": removed_files,
+        "removed_bytes": removed_bytes,
+        "earth_cache_files": 0,
+        "earth_cache_bytes": 0,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2737,9 +3362,8 @@ async fn api_get_item(
         );
         let mime_low = asset.mime_type.to_ascii_lowercase();
         let href_low = asset.href.to_ascii_lowercase();
-        let is_tiff = mime_low.contains("tiff")
-            || href_low.ends_with(".tif")
-            || href_low.ends_with(".tiff");
+        let is_tiff =
+            mime_low.contains("tiff") || href_low.ends_with(".tif") || href_low.ends_with(".tiff");
         let has_bands_detail = asset
             .extra_metadata
             .get("bands")
@@ -2749,9 +3373,9 @@ async fn api_get_item(
             && is_tiff
             && !has_bands_detail
             && let Ok(gdal_path) = state.storage.resolve_gdal_dataset_path(&asset.href)
-            && let Ok(Ok((probed_rm, probed_dt, probed_bands))) =
+            && let Ok(Ok((probed_rm, probed_dt, probed_bands, probed_cangling))) =
                 tokio::task::spawn_blocking(move || {
-                    catalog_ingest::probe_raster_file_meta_and_bands(&gdal_path)
+                    catalog_ingest::probe_raster_file_cangling_meta(&gdal_path)
                 })
                 .await
         {
@@ -2764,6 +3388,9 @@ async fn api_get_item(
             if let Some(obj) = asset.extra_metadata.as_object_mut() {
                 obj.insert("data_type".into(), Value::String(probed_dt));
                 obj.insert("bands".into(), Value::Array(probed_bands));
+                if let Some(cg) = probed_cangling {
+                    obj.insert("cangling".into(), cg);
+                }
             }
             let repo_bg = repo.clone();
             let aid = asset.asset_id;
@@ -2925,43 +3552,44 @@ async fn api_item_earth_overlay_png(
         .as_deref()
         .is_some_and(|f| f.trim().eq_ignore_ascii_case("webp"));
     let style = RasterStyleSpec::parse(q.bands.as_deref(), q.stretch.as_deref())?;
-    let (img_bytes, content_type) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, HeaderValue), CatalogError> {
-        let primary_fmt = if want_webp {
-            OutputTileFormat::Webp
-        } else {
-            OutputTileFormat::Png
-        };
-        let bytes = render_mosaic_window_in_process(
-            &[raster_path.clone()],
-            "EPSG:4326",
-            bbox,
-            width,
-            height,
-            primary_fmt,
-            &style,
-        )?;
-        // cangling-earth keeper_image 单图层字节上限为 4 MiB；当 2048px PNG 超过 3.8 MiB 时自动无损透明降级为 RGBA WebP
-        if !want_webp && bytes.len() > 3_800_000 {
-            let webp_bytes = render_mosaic_window_in_process(
-                &[raster_path],
+    let (img_bytes, content_type) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, HeaderValue), CatalogError> {
+            let primary_fmt = if want_webp {
+                OutputTileFormat::Webp
+            } else {
+                OutputTileFormat::Png
+            };
+            let bytes = render_mosaic_window_in_process(
+                &[raster_path.clone()],
                 "EPSG:4326",
                 bbox,
                 width,
                 height,
-                OutputTileFormat::Webp,
+                primary_fmt,
                 &style,
             )?;
-            return Ok((webp_bytes, HeaderValue::from_static("image/webp")));
-        }
-        let ct = if want_webp {
-            HeaderValue::from_static("image/webp")
-        } else {
-            HeaderValue::from_static("image/png")
-        };
-        Ok((bytes, ct))
-    })
-    .await
-    .map_err(|err| CatalogError::Internal(format!("渲染 Earth 叠加贴图线程异常: {err}")))??;
+            // cangling-earth keeper_image 单图层字节上限为 4 MiB；当 2048px PNG 超过 3.8 MiB 时自动无损透明降级为 RGBA WebP
+            if !want_webp && bytes.len() > 3_800_000 {
+                let webp_bytes = render_mosaic_window_in_process(
+                    &[raster_path],
+                    "EPSG:4326",
+                    bbox,
+                    width,
+                    height,
+                    OutputTileFormat::Webp,
+                    &style,
+                )?;
+                return Ok((webp_bytes, HeaderValue::from_static("image/webp")));
+            }
+            let ct = if want_webp {
+                HeaderValue::from_static("image/webp")
+            } else {
+                HeaderValue::from_static("image/png")
+            };
+            Ok((bytes, ct))
+        })
+        .await
+        .map_err(|err| CatalogError::Internal(format!("渲染 Earth 叠加贴图线程异常: {err}")))??;
 
     Ok((
         StatusCode::OK,
@@ -3774,15 +4402,7 @@ struct IngestStatsQuery {
 async fn build_auto_watch_status_json(state: &AppState, is_privileged: bool) -> Value {
     let last_run = state.auto_watch.last_run.read().await.clone();
     let cur_dir = state.auto_watch.current_watch_dir();
-    let watch_dir_display = cur_dir.as_ref().map(|p| {
-        if is_privileged {
-            p.to_string_lossy().into_owned()
-        } else {
-            p.file_name()
-                .map(|n| format!(".../{}", n.to_string_lossy()))
-                .unwrap_or_else(|| "incoming_watch".into())
-        }
-    });
+    let watch_dir_display = cur_dir.as_ref().map(|p| p.to_string_lossy().into_owned());
     let worker_url = format!(
         "{}/api/v1/ingest/gf-preproc",
         state.public_base_url.trim_end_matches('/')
@@ -4077,11 +4697,43 @@ async fn api_get_ingest_stats(
     let is_priv = verify_machine_or_admin_read(&headers, &state).await.is_ok();
     let auto_watch = build_auto_watch_status_json(&state, is_priv).await;
     let gf_workers = state.gf_workers.snapshot_json();
+    let pipeline_live = if let Some(ref repo) = state.repo {
+        match repo.get_pipeline_live_telemetry().await {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(error = %err, "读取流水线实时拓扑统计失败");
+                json!({})
+            }
+        }
+    } else {
+        json!({
+            "total_jobs_count": 0,
+            "queue_jobs_count": 0,
+            "active_watch_jobs": 0,
+            "active_client_jobs": 0,
+            "active_remote_pull_jobs": 0,
+            "catalog_local_items_count": 0,
+            "catalog_total_items_count": 0,
+            "catalog_today_local_items_count": 0,
+            "catalog_storage_bytes": 0,
+            "active_local_job": null,
+        })
+    };
+    let active_client_jobs = pipeline_live
+        .get("active_client_jobs")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
+    let active_upload_sessions = state.upload_sessions.read().await.len();
+    let clients = state
+        .client_presence
+        .snapshot(active_upload_sessions, active_client_jobs);
     Ok(Json(json!({
         "summary": stats.summary,
         "daily": stats.daily,
         "auto_watch": auto_watch,
         "gf_workers": gf_workers,
+        "clients": clients,
+        "pipeline_live": pipeline_live,
     })))
 }
 
@@ -4957,6 +5609,7 @@ async fn api_claim_gf_preproc_job(
             "target_crs": gf_settings.target_crs,
             "target_gsd_m": null,
             "emit_visual_cog": gf_settings.emit_visual_cog,
+            "base_data_dir": gf_settings.base_data_dir.map(|p| p.to_string_lossy().into_owned()),
         })),
     )
         .into_response())
@@ -6586,44 +7239,45 @@ async fn api_get_dataset_earth_overlay_png(
         .as_deref()
         .is_some_and(|f| f.trim().eq_ignore_ascii_case("webp"));
     let style = RasterStyleSpec::parse(q.bands.as_deref(), q.stretch.as_deref())?;
-    let (img_bytes, content_type) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, HeaderValue), CatalogError> {
-        let primary_fmt = if want_webp {
-            OutputTileFormat::Webp
-        } else {
-            OutputTileFormat::Png
-        };
-        let bytes = render_mosaic_window_in_process(
-            &paths,
-            "EPSG:4326",
-            bbox,
-            width,
-            height,
-            primary_fmt,
-            &style,
-        )?;
-        if !want_webp && bytes.len() > 3_800_000 {
-            let webp_bytes = render_mosaic_window_in_process(
+    let (img_bytes, content_type) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, HeaderValue), CatalogError> {
+            let primary_fmt = if want_webp {
+                OutputTileFormat::Webp
+            } else {
+                OutputTileFormat::Png
+            };
+            let bytes = render_mosaic_window_in_process(
                 &paths,
                 "EPSG:4326",
                 bbox,
                 width,
                 height,
-                OutputTileFormat::Webp,
+                primary_fmt,
                 &style,
             )?;
-            return Ok((webp_bytes, HeaderValue::from_static("image/webp")));
-        }
-        let ct = if want_webp {
-            HeaderValue::from_static("image/webp")
-        } else {
-            HeaderValue::from_static("image/png")
-        };
-        Ok((bytes, ct))
-    })
-    .await
-    .map_err(|err| {
-        CatalogError::Internal(format!("渲染数据集三维地球镶嵌贴图线程异常: {err}"))
-    })??;
+            if !want_webp && bytes.len() > 3_800_000 {
+                let webp_bytes = render_mosaic_window_in_process(
+                    &paths,
+                    "EPSG:4326",
+                    bbox,
+                    width,
+                    height,
+                    OutputTileFormat::Webp,
+                    &style,
+                )?;
+                return Ok((webp_bytes, HeaderValue::from_static("image/webp")));
+            }
+            let ct = if want_webp {
+                HeaderValue::from_static("image/webp")
+            } else {
+                HeaderValue::from_static("image/png")
+            };
+            Ok((bytes, ct))
+        })
+        .await
+        .map_err(|err| {
+            CatalogError::Internal(format!("渲染数据集三维地球镶嵌贴图线程异常: {err}"))
+        })??;
 
     Ok((
         StatusCode::OK,
@@ -6900,6 +7554,7 @@ mod tests {
             online_policy: OnlineSearchPolicy::default(),
             auto_watch: AutoWatchState::default(),
             gf_workers: Arc::new(GfWorkerRegistry::default()),
+            client_presence: Arc::new(ClientPresenceRegistry::default()),
             tiles: CatalogTileService::new(None),
             mcp_cfg: McpConfig {
                 public_base_url: "http://127.0.0.1:7605".into(),
@@ -6910,6 +7565,7 @@ mod tests {
             admin_auth,
             lease_signer: LeaseSigner::new("unit-test-lease-key"),
             scan_allowed_roots: Arc::from(Vec::new()),
+            system_params: Arc::new(std::sync::RwLock::new(SystemParamsStored::default())),
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
         };
         (build_router(state), tmp)

@@ -11,6 +11,27 @@ let pointerDownPos = null;
 let fpsFrameCount = 0;
 let fpsWindowStart = performance.now();
 let measuredFps = 0;
+let resizeCurtainEl = null;
+let resizeCurtainFramesLeft = 0;
+let resizeCurtainPreWidth = 0;
+let resizeCurtainPreHeight = 0;
+let resizeCurtainTimer = null;
+
+function hideResizeCurtain() {
+  resizeCurtainFramesLeft = 0;
+  if (resizeCurtainTimer) {
+    clearTimeout(resizeCurtainTimer);
+    resizeCurtainTimer = null;
+  }
+  if (!resizeCurtainEl) return;
+  resizeCurtainEl.style.transition = "opacity 70ms ease-out";
+  resizeCurtainEl.style.opacity = "0";
+  setTimeout(() => {
+    if (resizeCurtainFramesLeft === 0 && resizeCurtainEl) {
+      resizeCurtainEl.style.visibility = "hidden";
+    }
+  }, 80);
+}
 
 // Image layer upload cache: id -> { polyJson, polygon }
 const uploadedImages = new Map();
@@ -395,6 +416,35 @@ const catalogEarth = {
   setImageOverlays(descriptors = []) {
     return applyImageOverlays(descriptors);
   },
+  freezeFrameForResize() {
+    if (!ready) return false;
+    const glCanvas = document.querySelector("canvas:not(#resize-curtain)");
+    if (!glCanvas || glCanvas.width <= 0 || glCanvas.height <= 0) return false;
+    if (!resizeCurtainEl) {
+      resizeCurtainEl = document.createElement("canvas");
+      resizeCurtainEl.id = "resize-curtain";
+      resizeCurtainEl.setAttribute("aria-hidden", "true");
+      document.body.appendChild(resizeCurtainEl);
+    }
+    try {
+      resizeCurtainEl.width = glCanvas.width;
+      resizeCurtainEl.height = glCanvas.height;
+      const ctx = resizeCurtainEl.getContext("2d");
+      if (!ctx) return false;
+      ctx.drawImage(glCanvas, 0, 0);
+      resizeCurtainEl.style.transition = "none";
+      resizeCurtainEl.style.visibility = "visible";
+      resizeCurtainEl.style.opacity = "1";
+      resizeCurtainPreWidth = window.innerWidth;
+      resizeCurtainPreHeight = window.innerHeight;
+      resizeCurtainFramesLeft = 2;
+      if (resizeCurtainTimer) clearTimeout(resizeCurtainTimer);
+      resizeCurtainTimer = setTimeout(hideResizeCurtain, 220);
+      return true;
+    } catch {
+      return false;
+    }
+  },
 };
 
 window.catalogEarth = catalogEarth;
@@ -429,6 +479,17 @@ window.addEventListener("cangling-earth-ready", () => {
 
 window.addEventListener("cangling-earth-frame", () => {
   if (!ready) return;
+  if (resizeCurtainFramesLeft > 0) {
+    const sizeChanged =
+      window.innerWidth !== resizeCurtainPreWidth ||
+      window.innerHeight !== resizeCurtainPreHeight;
+    if (sizeChanged) {
+      resizeCurtainFramesLeft -= 1;
+      if (resizeCurtainFramesLeft <= 0) {
+        hideResizeCurtain();
+      }
+    }
+  }
   const now = performance.now();
   fpsFrameCount += 1;
   const fpsElapsed = now - fpsWindowStart;

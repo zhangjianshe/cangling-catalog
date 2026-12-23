@@ -1929,6 +1929,123 @@ impl CatalogRepository {
         })
     }
 
+    /// 查询「自动流水线」实时拓扑图所需的按入口在途任务数、当前本地活跃任务进度与影像库总景数快照。
+    pub async fn get_pipeline_live_telemetry(&self) -> Result<Value, CatalogError> {
+        let counts_row = sqlx::query(
+            "SELECT
+                COUNT(*) AS total_jobs_count,
+                COUNT(*) FILTER (
+                    WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
+                ) AS queue_jobs_count,
+                COUNT(*) FILTER (
+                    WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
+                      AND source_kind IN ('AUTO_WATCH_DIR', 'LOCAL_SCAN')
+                ) AS active_watch_jobs,
+                COUNT(*) FILTER (
+                    WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
+                      AND source_kind = 'KEEPER_UPLOAD'
+                ) AS active_client_jobs,
+                COUNT(*) FILTER (
+                    WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
+                      AND source_kind IN ('REMOTE_PULL', 'EXTERNAL_STAC_SYNC')
+                ) AS active_remote_pull_jobs
+             FROM cc_ingest_jobs",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询流水线实时入口统计失败: {e}")))?;
+
+        let active_job_row = sqlx::query(
+            "SELECT
+                job_id,
+                file_name,
+                source_kind,
+                status,
+                review_context
+             FROM cc_ingest_jobs
+             WHERE status IN ('NORMALIZING', 'VERIFYING', 'UPLOADING', 'PENDING')
+             ORDER BY
+                CASE status
+                    WHEN 'NORMALIZING' THEN 0
+                    WHEN 'VERIFYING' THEN 1
+                    WHEN 'UPLOADING' THEN 2
+                    ELSE 3
+                END,
+                updated_at DESC
+             LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询当前活跃入库任务失败: {e}")))?;
+
+        let items_row = sqlx::query(
+            "SELECT
+                COUNT(*) FILTER (WHERE availability_status = 'LOCAL_ARCHIVE') AS local_items_count,
+                COUNT(*) AS total_items_count,
+                COUNT(*) FILTER (
+                    WHERE availability_status = 'LOCAL_ARCHIVE'
+                      AND (created_at AT TIME ZONE 'Asia/Shanghai')::date = (NOW() AT TIME ZONE 'Asia/Shanghai')::date
+                ) AS today_local_items_count
+             FROM cc_imagery_items
+             WHERE is_visible = TRUE",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询影像数据库归档景数失败: {e}")))?;
+
+        let storage_row = sqlx::query(
+            "SELECT
+                COALESCE(SUM(COALESCE(a.file_size_bytes, 0)), 0)::bigint AS catalog_storage_bytes
+             FROM cc_imagery_assets a
+             INNER JOIN cc_imagery_items i
+               ON i.id = a.item_id AND i.acquisition_time = a.item_acq_time
+             WHERE i.is_visible = TRUE
+               AND a.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询影像数据库存储总容量失败: {e}")))?;
+
+        let active_local_job = active_job_row.map(|r| {
+            let id: Uuid = r.get("job_id");
+            let file_name: String = r.get("file_name");
+            let source_kind: String = r.get("source_kind");
+            let status: String = r.get("status");
+            let rc: Option<Value> = r.get("review_context");
+            let progress_pct = rc
+                .as_ref()
+                .and_then(|v| v.get("progress_pct"))
+                .and_then(|v| v.as_u64())
+                .map(|n| n.min(100) as u8);
+            let progress_stage = rc
+                .as_ref()
+                .and_then(|v| v.get("progress_stage"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            json!({
+                "job_id": id,
+                "file_name": file_name,
+                "source_kind": source_kind,
+                "status": status,
+                "progress_pct": progress_pct,
+                "progress_stage": progress_stage,
+            })
+        });
+
+        Ok(json!({
+            "total_jobs_count": counts_row.get::<i64, _>("total_jobs_count"),
+            "queue_jobs_count": counts_row.get::<i64, _>("queue_jobs_count"),
+            "active_watch_jobs": counts_row.get::<i64, _>("active_watch_jobs"),
+            "active_client_jobs": counts_row.get::<i64, _>("active_client_jobs"),
+            "active_remote_pull_jobs": counts_row.get::<i64, _>("active_remote_pull_jobs"),
+            "catalog_local_items_count": items_row.get::<i64, _>("local_items_count"),
+            "catalog_total_items_count": items_row.get::<i64, _>("total_items_count"),
+            "catalog_today_local_items_count": items_row.get::<i64, _>("today_local_items_count"),
+            "catalog_storage_bytes": storage_row.get::<i64, _>("catalog_storage_bytes"),
+            "active_local_job": active_local_job,
+        }))
+    }
+
     /// 挂载或更新单景影像的衍生解译资产（如 `cangling-daemon` 推理产出的建筑物/耕地无损 PNG 掩膜或矢量成果）。
     pub async fn upsert_derived_asset(&self, asset: &ImageryAsset) -> Result<(), CatalogError> {
         let rm_json = asset

@@ -52,6 +52,9 @@ struct GfRuntimeOverrides {
     cog_compress: Option<String>,
     pan_sharpen: Option<String>,
     target_crs: Option<String>,
+    base_data_dir: Option<Option<PathBuf>>,
+    default_dem: Option<Option<PathBuf>>,
+    default_ref_raster: Option<Option<PathBuf>>,
 }
 
 fn gf_runtime_overrides_cell() -> &'static RwLock<GfRuntimeOverrides> {
@@ -113,6 +116,56 @@ pub fn update_gf_runtime_overrides(
             guard.target_crs = Some(norm);
         }
     }
+}
+
+/// 更新运行时基础空间数据目录（`CANGLING_BASE_DATA_DIR`）与默认高程/基准影像覆盖项。
+pub fn update_gf_base_data_overrides(
+    base_data_dir: Option<Option<PathBuf>>,
+    default_dem: Option<Option<PathBuf>>,
+    default_ref_raster: Option<Option<PathBuf>>,
+) {
+    if let Ok(mut guard) = gf_runtime_overrides_cell().write() {
+        if let Some(dir) = base_data_dir {
+            guard.base_data_dir = Some(dir);
+        }
+        if let Some(dem) = default_dem {
+            guard.default_dem = Some(dem);
+        }
+        if let Some(rf) = default_ref_raster {
+            guard.default_ref_raster = Some(rf);
+        }
+    }
+}
+
+/// 读取当前生效（含未建目录原始路径）的基础空间数据目录配置项，供管理界面回显。
+pub fn current_gf_base_data_config() -> (Option<PathBuf>, Option<PathBuf>, Option<PathBuf>) {
+    let rt = gf_runtime_overrides_cell()
+        .read()
+        .ok()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let env_base = std::env::var("CANGLING_BASE_DATA_DIR")
+        .ok()
+        .or_else(|| std::env::var("CATALOG_BASE_DATA_DIR").ok())
+        .or_else(|| std::env::var("GF_BASE_DATA_DIR").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let env_dem = std::env::var("CATALOG_GF_DEFAULT_DEM")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let env_ref = std::env::var("CATALOG_GF_DEFAULT_REF_RASTER")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    (
+        rt.base_data_dir.unwrap_or(env_base),
+        rt.default_dem.unwrap_or(env_dem),
+        rt.default_ref_raster.unwrap_or(env_ref),
+    )
 }
 
 impl GfPreprocSettings {
@@ -186,22 +239,10 @@ impl GfPreprocSettings {
         let pan_sharpen = rt.pan_sharpen.unwrap_or(env_pan_sharpen);
         let target_crs = rt.target_crs.unwrap_or(env_target_crs);
 
-        let base_data_dir = std::env::var("CANGLING_BASE_DATA_DIR")
-            .ok()
-            .or_else(|| std::env::var("CATALOG_BASE_DATA_DIR").ok())
-            .or_else(|| std::env::var("GF_BASE_DATA_DIR").ok())
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| p.is_dir());
-
-        let default_dem = std::env::var("CATALOG_GF_DEFAULT_DEM")
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| p.exists());
-
-        let default_ref_raster = std::env::var("CATALOG_GF_DEFAULT_REF_RASTER")
-            .ok()
-            .map(|s| PathBuf::from(s.trim()))
-            .filter(|p| p.exists());
+        let (raw_base_dir, raw_dem, raw_ref) = current_gf_base_data_config();
+        let base_data_dir = raw_base_dir.filter(|p| p.is_dir());
+        let default_dem = raw_dem.filter(|p| p.exists());
+        let default_ref_raster = raw_ref.filter(|p| p.exists());
 
         let tile_size = std::env::var("CATALOG_GF_TILE_SIZE")
             .ok()
@@ -774,18 +815,18 @@ where
     } else {
         None
     };
-    let ((analytic_meta, analytic_dtype, analytic_bands), visual_probe_opt) =
+    let ((analytic_meta, analytic_dtype, analytic_bands, analytic_cangling), visual_probe_opt) =
         tokio::task::spawn_blocking(
             move || -> Result<
                 (
-                    (RasterMeta, String, Vec<Value>),
-                    Option<(RasterMeta, String, Vec<Value>)>,
+                    (RasterMeta, String, Vec<Value>, Option<Value>),
+                    Option<(RasterMeta, String, Vec<Value>, Option<Value>)>,
                 ),
                 CatalogError,
             > {
-                let a_probe = crate::probe_raster_file_meta_and_bands(&analytic_for_meta)?;
+                let a_probe = crate::probe_raster_file_cangling_meta(&analytic_for_meta)?;
                 let v_probe = match visual_for_meta {
-                    Some(vp) => Some(crate::probe_raster_file_meta_and_bands(&vp)?),
+                    Some(vp) => Some(crate::probe_raster_file_cangling_meta(&vp)?),
                     None => None,
                 };
                 Ok((a_probe, v_probe))
@@ -793,10 +834,11 @@ where
         )
         .await
         .map_err(|e| CatalogError::Internal(format!("读取 GF COG 元数据线程失败: {e}")))??;
-    let (visual_meta_opt, visual_dtype_opt, visual_bands_opt) = match visual_probe_opt {
-        Some((m, dt, bs)) => (Some(m), Some(dt), Some(bs)),
-        None => (None, None, None),
-    };
+    let (visual_meta_opt, visual_dtype_opt, visual_bands_opt, visual_cangling_opt) =
+        match visual_probe_opt {
+            Some((m, dt, bs, cg)) => (Some(m), Some(dt), Some(bs), cg),
+            None => (None, None, None, None),
+        };
 
     // 归档 16-bit 多光谱分析 COG (`analytic_cog`) 与 8-bit 真彩色预览 COG (`visual_cog`) + `quicklook`
     let analytic_mb = tokio::fs::metadata(&analytic_path)
@@ -1161,14 +1203,20 @@ where
             file_size_bytes: Some(analytic_size as i64),
             checksum_sha256: Some(analytic_sha),
             raster_meta: Some(analytic_meta),
-            extra_metadata: json!({
-                "profile": "COG",
-                "compress": cog_compress_name,
-                "data_type": analytic_dtype,
-                "bands": analytic_bands,
-                "gpu_overviews": true,
-                "blocksize": 512
-            }),
+            extra_metadata: {
+                let mut em = json!({
+                    "profile": "COG",
+                    "compress": cog_compress_name,
+                    "data_type": analytic_dtype,
+                    "bands": analytic_bands,
+                    "gpu_overviews": true,
+                    "blocksize": 512
+                });
+                if let (Some(obj), Some(cg)) = (em.as_object_mut(), analytic_cangling) {
+                    obj.insert("cangling".into(), cg);
+                }
+                em
+            },
         },
         ImageryAsset {
             asset_id: Uuid::new_v4(),
@@ -1199,14 +1247,20 @@ where
             file_size_bytes: Some(v_size as i64),
             checksum_sha256: Some(v_sha),
             raster_meta: visual_meta_opt,
-            extra_metadata: json!({
-                "profile": "COG",
-                "compress": cog_compress_name,
-                "data_type": visual_dtype_opt.unwrap_or_else(|| "UInt8".into()),
-                "bands": visual_bands_opt.unwrap_or_default(),
-                "gpu_overviews": true,
-                "blocksize": 512
-            }),
+            extra_metadata: {
+                let mut em = json!({
+                    "profile": "COG",
+                    "compress": cog_compress_name,
+                    "data_type": visual_dtype_opt.unwrap_or_else(|| "UInt8".into()),
+                    "bands": visual_bands_opt.unwrap_or_default(),
+                    "gpu_overviews": true,
+                    "blocksize": 512
+                });
+                if let (Some(obj), Some(cg)) = (em.as_object_mut(), visual_cangling_opt) {
+                    obj.insert("cangling".into(), cg);
+                }
+                em
+            },
         });
     }
 

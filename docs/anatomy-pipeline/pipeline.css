@@ -1,0 +1,209 @@
+.cp-stage {
+  position: relative;
+  touch-action: pan-y;
+  cursor: ew-resize;
+  outline: none;
+  border-radius: 8px;
+  user-select: none;
+  --cp-scr-bg: #14191f;
+  --cp-scr-grid: rgba(210, 224, 240, 0.07);
+  --cp-scr-head: rgba(255, 255, 255, 0.05);
+  --cp-scr-lit: #f0f4f8;
+  --cp-scr-lit-fill: rgba(240, 244, 248, 0.14);
+  --cp-scr-mid: rgba(210, 224, 240, 0.48);
+  --cp-scr-mid-fill: rgba(210, 224, 240, 0.22);
+  --cp-scr-dim: rgba(210, 224, 240, 0.2);
+  --cp-scr-tag: rgba(68, 196, 124, 0.22);
+  --cp-scr-tag-stroke: #5ce096;
+  --cp-ch-r: #e5534b;
+  --cp-ch-g: #3fb950;
+  --cp-ch-b: #58a6ff;
+  --cp-led-off: rgba(150, 162, 176, 0.35);
+  --cp-led-on: #f5f7fa;
+  --cp-bezel: #20262e;
+  --cp-glare: rgba(255, 255, 255, 0.045);
+}
+
+.iso[data-theme="light"] .cp-stage {
+  --cp-scr-bg: #1c2229;
+  --cp-scr-grid: rgba(226, 236, 246, 0.08);
+  --cp-scr-head: rgba(255, 255, 255, 0.06);
+  --cp-scr-lit: #f4f7fa;
+  --cp-scr-lit-fill: rgba(244, 247, 250, 0.16);
+  --cp-scr-mid: rgba(220, 230, 242, 0.52);
+  --cp-scr-mid-fill: rgba(220, 230, 242, 0.25);
+  --cp-scr-dim: rgba(220, 230, 242, 0.22);
+  --cp-scr-tag: rgba(64, 196, 122, 0.24);
+  --cp-scr-tag-stroke: #63e49c;
+  --cp-ch-r: #d94841;
+  --cp-ch-g: #2ea043;
+  --cp-ch-b: #388bfd;
+  --cp-led-off: rgba(90, 102, 116, 0.32);
+  --cp-led-on: #11161c;
+  --cp-bezel: #2b323b;
+  --cp-glare: rgba(255, 255, 255, 0.07);
+}
+
+.cp-stage:focus-visible {
+  outline: 1px solid var(--anatomy-muted);
+  outline-offset: 6px;
+}
+
+.cp-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
+.cp-bezel-face {
+  fill: var(--cp-bezel);
+}
+
+.cp-glare {
+  fill: var(--cp-glare);
+  pointer-events: none;
+}
+
+.cp-scr-bg {
+  fill: var(--cp-scr-bg);
+}
+
+.cp-scr-grid {
+  fill: none;
+  stroke: var(--cp-scr-grid);
+  stroke-width: 0.7;
+}
+
+.cp-scr-head {
+  fill: var(--cp-scr-head);
+}
+
+.cp-scr-title,
+.cp-scr-pct,
+.cp-scr-txt,
+.cp-scr-sub,
+.cp-scr-foot,
+.cp-scr-tag-txt {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  fill: var(--cp-scr-lit);
+}
+
+.cp-scr-title {
+  font-size: 8.5px;
+  font-weight: 600;
+}
+
+.cp-scr-pct {
+  font-size: 8.5px;
+  font-weight: 700;
+}
+
+.cp-scr-txt {
+  font-size: 8px;
+  font-weight: 600;
+}
+
+.cp-scr-sub,
+.cp-scr-foot {
+  font-size: 7.2px;
+  fill: var(--cp-scr-mid);
+}
+
+.cp-scr-tag {
+  fill: var(--cp-scr-tag);
+  stroke: var(--cp-scr-tag-stroke);
+  stroke-width: 0.85;
+}
+
+.cp-scr-tag-txt {
+  font-size: 6.8px;
+  font-weight: 600;
+  fill: var(--cp-scr-tag-stroke);
+}
+
+.cp-scr-lit {
+  fill: none;
+  stroke: var(--cp-scr-lit);
+  stroke-width: 1.25;
+  stroke-linejoin: round;
+}
+
+.cp-scr-lit-fill {
+  fill: var(--cp-scr-lit-fill);
+  stroke: var(--cp-scr-lit);
+  stroke-width: 0.9;
+}
+
+.cp-scr-mid {
+  fill: none;
+  stroke: var(--cp-scr-mid);
+  stroke-width: 0.95;
+  stroke-linejoin: round;
+}
+
+.cp-scr-mid-fill {
+  fill: var(--cp-scr-mid-fill);
+  stroke: var(--cp-scr-mid);
+  stroke-width: 0.85;
+}
+
+.cp-scr-dim {
+  fill: none;
+  stroke: var(--cp-scr-dim);
+  stroke-width: 0.8;
+  stroke-dasharray: 2.2 1.8;
+}
+
+.cp-scr-dot {
+  fill: var(--cp-scr-lit);
+}
+
+.cp-scr-r {
+  fill: var(--cp-ch-r);
+  fill-opacity: 0.72;
+  stroke: var(--cp-ch-r);
+  stroke-width: 0.8;
+}
+
+.cp-scr-g {
+  fill: var(--cp-ch-g);
+  fill-opacity: 0.72;
+  stroke: var(--cp-ch-g);
+  stroke-width: 0.8;
+}
+
+.cp-scr-b {
+  fill: var(--cp-ch-b);
+  fill-opacity: 0.72;
+  stroke: var(--cp-ch-b);
+  stroke-width: 0.8;
+}
+
+.cp-scr-bar-track {
+  fill: var(--cp-scr-dim);
+}
+
+.cp-scr-bar-fill {
+  fill: var(--cp-scr-lit);
+}
+
+.cp-stage-view {
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.cp-stage-view[data-active="1"] {
+  opacity: 1;
+}
+
+.cp-station-led {
+  fill: var(--cp-led-off);
+  transition: fill 160ms ease;
+}
+
+.cp-station-led[data-on="1"] {
+  fill: var(--cp-led-on);
+}

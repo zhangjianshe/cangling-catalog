@@ -13,11 +13,23 @@
         overflow: hidden;
         background: #090e14;
       }
-      canvas {
+      canvas:not(#resize-curtain) {
         display: block;
         width: 100vw !important;
         height: 100vh !important;
         outline: none;
+      }
+      #resize-curtain {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        object-fit: cover;
+        object-position: center;
+        pointer-events: none;
+        z-index: 2;
+        opacity: 0;
+        visibility: hidden;
       }
       #status {
         position: fixed;
@@ -143,9 +155,23 @@
         { once: true }
       );
 
+      // Keep the last rendered WebGL2 color buffer intact so parent layout resizes (e.g. main tab switches)
+      // can snapshot the current GPU frame onto #resize-curtain before winit reallocates canvas dimensions.
+      const origGetContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        if ((type === "webgl2" || type === "webgl") && !this.dataset.probe) {
+          return origGetContext.call(this, type, {
+            ...(attrs || {}),
+            preserveDrawingBuffer: true,
+          });
+        }
+        return origGetContext.call(this, type, attrs);
+      };
+
       function detectWebGl2RendererName() {
         try {
           const probeCanvas = document.createElement("canvas");
+          probeCanvas.dataset.probe = "1";
           const gl = probeCanvas.getContext("webgl2");
           if (!gl) return "WebGL2 unavailable";
           const dbg = gl.getExtension("WEBGL_debug_renderer_info");

@@ -1219,3 +1219,70 @@
      - 在 `GET /api/v1/items/{id}` 中对尚未记录 `bands` 明细的历史受管 `.tif` 资产（含 `/vsis3/` 与本地目录）自动按需读取 4 KB TIFF IFD 头部补全并异步写回数据库，无需重导即可生效。
   2. **「数据文件」列表项波段标签条展示（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
      - 在右侧影像详情卡片「数据文件」（`#insp-assets-list`）的每个 `.tif` 文件项内直接展示像素尺寸、坐标系、压缩编码以及波段规格徽标（如 `4 波段 · UInt16` / `5 波段 · UInt16`）与带光谱色点的逐波段顺序标签（如高分分析原图 `B1 蓝光` `B2 绿光` `B3 红光` `B4 近红外`、真彩预览原图 `B1 红光` `B2 绿光` `B3 蓝光` `B4 透明`、哨兵 2 拉取原图 `B1 红光(B04) .. B5 云掩膜`）。
+
+
+---
+
+## #133（2026-12-23）
+
+- **议题**：将卫星采集身份、精确四角有效 Footprint、DEM 高程溯源、几何配准 RMSE 精度及逐波段光谱辐射指标通过 `CANGLING` 扩展 GeoTIFF Tag 内嵌至输出 COG 文件（`cangling.cog.v1`）
+- **核心结论与变更**：
+  1. **技术载体选型与两条底层红线（[design/04-gf-preprocess-and-distributed-workers.md](file:///zjs/satway/dev/cangling-catalog/design/04-gf-preprocess-and-distributed-workers.md)）**：
+     - 摒弃易在 `gdalwarp -of COG` 时丢失且触发第三方软件未知 Tag 告警的私有数字 TIFF Tag（`65000+`），采用官方注册的 `TIFF Tag 42112 (GDAL_METADATA)` 默认域 `CANGLING_*` 扁平键 + `CANGLING_JSON` 结构化载荷 + 标准基线 Tag（`270/305/306`）+ `RasterBand` 逐波段元数据三层方案；
+     - **红线 1（头部布局保护）**：严禁在 COG 生成后以 `GA_Update` 追加 Tag，统一在 `TiledGeoTiffStaging` 暂存阶段注入并一次性流式转码进 COG 前 `16 KB` IFD 头部，确保 `/vsis3/` 单次 Range 请求可读且 `LAYOUT=COG` 不受破坏；
+     - **红线 2（键名分隔符保护）**：规避 GDAL `Name=Value` 解析器将 `:` 识别为键值分隔符的陷阱，TIFF Tag 键名统一采用 `CANGLING_*` 大写下划线前缀，`CANGLING_JSON` 内部属性保持 STAC `cangling:*` / `eo:*` / `view:*` 命名规范。
+  2. **`cangling-data` 三层 Tag 生产注入与 `cangling-catalog` 自描述入库 / UI 展示联动（[cangling-data/src/cog_writer.rs](file:///zjs/satway/dev/cangling-data/src/cog_writer.rs)、[cangling-data/src/pipeline.rs](file:///zjs/satway/dev/cangling-data/src/pipeline.rs)、[crates/catalog-ingest/src/lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在 `analytic_cog.tif` 与 `visual_cog.tif` 中完整写入基线 Tag、Dataset `CANGLING_*` 精度/高程/成像指标、`CANGLING_JSON`（含精确四角 `footprint_epsg4326`）及逐波段波长/半波宽/辐射拉伸参数；
+     - `catalog-ingest` 支持单文件自描述 COG 无损入库（自动还原真实卫星/星座、UTC 时间、精确四角有效 `footprint` 与 `cangling:*` 精度指标，已为 COG 时跳过冗余二次重编码），并在右侧「数据文件」列表项展示波段中心波长与内嵌几何精度徽标（如 `配准 RMSE 2.25m`）。
+
+
+---
+
+## #134（2026-12-23）
+
+- **议题**：「数据入库 → 自动流水线」面板升级为实时数据驱动的多终端动态 SVG 拓扑流向图
+- **核心结论与变更**：
+  1. **可视化方案选型**：
+     - `/anatomy` 适用于独立技术文档与 3D 静态/预设机械剖面演示，而在产品主控台顶栏中需要随真实在线终端数（`1..K`）动态伸缩拓扑、复用暗色/亮色主题 Token 并承载高频实时指标与交互过滤，因此采用 **`impeccable`（Operate 运维工作台规范 + Purposeful Motion）+ 动态内联 SVG 拓扑与贝塞尔脉冲流向动画**。
+  2. **实时拓扑状态与推送客户端在线感知（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[cangling-client/src/api.rs](file:///zjs/satway/dev/cangling-client/src/api.rs)）**：
+     - 新增 `ClientPresenceRegistry`（45 秒 TTL 心跳追踪 `x-cangling-client-id` 与 `cangling-client/*` 请求头及活跃分片上传会话）与 `get_pipeline_live_telemetry`，在 `GET /api/v1/ingest/stats` 中返回 `clients`（在线客户端数、推送中数量）与 `pipeline_live`（三路接收通道活跃任务数、任务队列/总任务数、本地活跃任务实时进度、影像数据库归档景数）。
+  3. **五段式动态拓扑渲染（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - **接收服务（三入口）**：自动盯盘（实时显示运行/巡检/暂停/未配置状态）、客户端推送（实时显示在线客户端台数）、外部目录拉取（自动按需通道，不显示冗余数字，拉取任务活跃时自动点亮流向线）；
+     - **任务中心**：汇入三路入口，实时展示**当前队列数**与**总任务数**（有待审任务时显示可点击的待审角标）；
+     - **工作终端 + 专属流水线（`1..K` 动态扇出）**：按实际在线外部 Worker 数量动态生成 `K` 行工作终端；当无外部连接终端时自动显示 `1` 个**本地终端**；每个终端后方串联一条**专属流水线**（`解包预检 ▸ 配准正射 ▸ COG封装` 三段状态胶囊 + 实时进度条）；
+     - **影像数据库（扇入汇聚）**：所有终端流水线最终汇聚至右侧影像数据库节点，活跃链路实时驱动虚线流向与数据包脉冲，空闲链路保持静稳。
+  4. **面板视觉统一为 `anatomy` 精密制图板风格（`.anatomy-pipeline-plate`）**：
+     - 对齐 `anatomy` `.iso-plate` 设计规范：直角 `1px` 细线外框（`border-radius: 0`，去除内部嵌套子框，暗色 `#131313` / 亮色 `#fbfbfa`）、四角等宽铭牌布局（左上 `Fig 1 · Pipeline · 自动流水线` + 雷达开关、右上监听路径与直角细线按钮、左下监控状态提示、右下 `tabular-nums` 实时工况读数）、顶部 `01..05` 工位刻度基准尺，以及带正交底座厚度唇边与端口焊盘的四阶单色细线立体图元。
+
+
+---
+
+## #135（2026-12-23）
+
+- **议题**：主控台全界面精密制图板（`/anatomy`）样式统一及「处理信息」四区块等轴测精密仪器化升级
+- **核心结论与变更**：
+  1. **全界面制图板规范与顶栏/检索/底图交互精简（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)）**：
+     - 去除节点底部阴影唇边，统一所有面板标题字号（`14px`）、直角 `1px` 细线边框与右上角紧贴分段按钮组（`.anat-btn-group`），盯盘路径显示完整服务端目录，移除「处理信息」底部冗余 Worker 条；
+     - 顶栏管理员胶囊与设置齿轮按钮统一为 `30px` 等高，设置菜单精简个人项；「影像检索」移除条目「查看标准元数据」按钮并补充「搜索结果」栏标题；地图工具栏底图配置改为右侧紧凑图层图标按钮并在弹出框底部新增「关闭」按钮；
+     - 「自动流水线 → 影像数据库」升级为双行上下分栏指标（`今日新增 / 全部`、`仓库规模` 自动换算 `MB/GB/TB/PB/EB`），彻底消除大数值水平挤压冲突。
+  2. **「处理信息」4 个状态区块升级为 `/anatomy` 等轴测精密仪器图元（[build-kpi-icons.mjs](file:///zjs/satway/dev/cangling-catalog/docs/anatomy-pipeline/build-kpi-icons.mjs)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 基于 `anatomy` 几何内核（`iso-kit.mjs` + `lathe.mjs` + `audit.mjs` + `lines.mjs` 零碰撞/零悬空线端审计通过）构建四台微缩等轴测实体仪器，替代原有卡通光栅 PNG 图标：
+       - `01 · 待处理`：四柱重力进料卡匣与滚花弹簧擒纵旋钮台（32 个实体构件）；
+       - `02 · 正在处理`：双轨龙门正射扫描台（23 个实体构件，任务处理中或悬停时载物滑台沿等轴测导轨平顺往复扫描）；
+       - `03 · 待人工审核`：十字游标光学检视放大镜台（20 个实体构件）；
+       - `04 · 已标准化入库`：三抽屉 COG 归档柜与刻度密封转塔（29 个实体构件）；
+     - 注入完整 `--anatomy-*` 四阶明暗面与 `0.62px` `non-scaling-stroke` 细线变量，原生联动深色（`#131313/#161616`）与亮色（`#fbfbfa/#ffffff`）双主题切换。
+
+
+---
+
+## #136（2026-12-23）
+
+- **议题**：新增管理员「系统参数」双栏配置对话框（基础数据目录 + 瓦片缓存配置）及分页组件多页折叠优化
+- **核心结论与变更**：
+  1. **分页组件放大与多页折叠（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 放大 `‹` / `›` 翻页导航字号至 `19px` 并统一抽离 `buildCompactPaginationHtml`，当总页数 `> 6` 时自动折叠为最多 `7` 槽位（首尾页直达 + 可点击 `±5` 页快跳省略号 `…`）。
+  2. **管理员「系统参数」菜单与左右双栏配置对话框（[02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md)、[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/lib.rs)、[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)）**：
+     - 顶栏设置菜单对管理员角色开放「系统参数」入口，打开左右两列配置对话框（左侧导航分类列表，右侧对应参数表单与实时状态巡检，便于后续持续横向扩展其他系统参数分类）；
+     - **基础数据目录**：配置并持久化 `CANGLING_BASE_DATA_DIR` 根目录及可选默认 DEM / 基准正射影像覆盖路径，支持一键在线检测 `dem/`（`china_cop30.vrt`、`global_etopo2022.vrt`、`custom/`）、`geoid/`（`us_nga_egm08_25.tif` / `egm96_15.gtx`）与 `ref/` 基准 DOM 资源清单并实时热同步至 `catalog-ingest`；
+     - **瓦片缓存配置**：支持在线启停并热更新 `cangling-tile` 远程瓦片缓存（服务地址、缓存库名、脱敏 Bearer Token 与连通性测试）以及三维地球底图本地磁盘缓存（`earth_cache` 启停、占用统计与一键清理），统一持久化于 `cc_system_settings`（`setting_key = 'system_params_config'`）。

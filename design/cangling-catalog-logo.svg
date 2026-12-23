@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-labelledby="cc-logo-title">
+  <title id="cc-logo-title">Cangling Catalog · 苍灵数据资产</title>
+  <style>
+    :root { --cc-ink: #1b1f23; --cc-accent: #299764; }
+    @media (prefers-color-scheme: dark) {
+      :root { --cc-ink: #eceef0; --cc-accent: #38c080; }
+    }
+  </style>
+  <path d="M 54.55 40.21 A 24 24 0 1 1 48.06 14.16" fill="none" stroke="var(--cc-ink)" stroke-width="4" stroke-linecap="round"/>
+  <path d="M 30.8 15.9 L 38.1 23.2 L 30.8 30.5 L 23.5 23.2 Z" fill="var(--cc-ink)"/>
+  <path d="M 22 24.7 L 29.3 32 L 22 39.3 L 14.7 32 Z" fill="var(--cc-ink)"/>
+  <path d="M 30.8 33.5 L 38.1 40.8 L 30.8 48.1 L 23.5 40.8 Z" fill="var(--cc-ink)"/>
+  <path d="M 40.4 24.7 L 47.7 32 L 40.4 39.3 L 33.1 32 Z" fill="var(--cc-accent)"/>
+  <path d="M 55.29 22.09 L 59.39 26.19 L 55.29 30.29 L 51.19 26.19 Z" fill="var(--cc-accent)"/>
+</svg>

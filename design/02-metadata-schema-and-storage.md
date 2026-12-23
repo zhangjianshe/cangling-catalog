@@ -360,6 +360,9 @@ CREATE TABLE IF NOT EXISTS cc_system_settings (
   1. **部署级硬开关（`CATALOG_ALLOW_ONLINE_SEARCH`）**：设为 `false` 时（涉密/纯内网隔离部署），系统在进程级硬锁定禁止一切外部在线检索与 STAC 联网发现，管理员亦不可在界面越权开启。
   2. **管理员全局持久化开关（`setting_key = 'online_search_enabled'`）**：当 `CATALOG_ALLOW_ONLINE_SEARCH=true` 时，默认允许联网检索；管理员可在「卫星与接口」页或顶栏系统信息面板通过 `POST /api/v1/settings/online-search` 动态开启或关闭全站在线搜索策略，状态持久化至 `cc_system_settings`。
   3. **公开卫星数据源列表（`setting_key = 'public_stac_sources'`）**：以 JSONB 数组持久化配置的免费公开 STAC 1.0+ 数据源（包含 `id`、`name`、`vendor_code`、`search_url`、`collections`、`enabled`），默认内置 Element84 Earth Search (AWS Open Data) 与 Microsoft Planetary Computer 预设；管理员可通过 `POST /api/v1/settings/public-sources` 与 `DELETE /api/v1/settings/public-sources/{id}` 在线增删改及启停各数据源（所有 `search_url` 均强制经过 HTTPS 与内网/元数据地址 SSRF 校验）。
+  4. **全局系统运行参数（`setting_key = 'system_params_config'`）**：管理员可通过顶栏「系统参数」双栏配置对话框（`GET/POST /api/v1/settings/system-params`）在线维护并热更新：
+     - **基础数据目录（`base_data`）**：`base_data_dir`（覆盖 `CANGLING_BASE_DATA_DIR`，供 `cangling-data` 自动匹配 `dem/`、`geoid/` 与 `ref/` 基准影像）、可选显式 `default_dem` 与 `default_ref_raster`，支持 `POST /api/v1/settings/system-params/probe-base-data` 在线巡检目录资源就绪状态；
+     - **瓦片缓存配置（`tile_cache`）**：`remote_enabled`、`base_url`（`CANGLING_TILE_URL`）、`database`（`CANGLING_TILE_DATABASE`）、脱敏存储的 `auth_token`（`CANGLING_TILE_AUTH_TOKEN`，GET 接口仅返回 `has_auth_token`）以及三维地球底图本地磁盘缓存开关 `earth_disk_cache_enabled`，支持 `POST /api/v1/settings/system-params/test-tile-cache` 连通性探测与 `POST /api/v1/settings/system-params/clear-earth-cache` 磁盘缓存清理。
 - **入库与远程拉取任务细粒度进度（`cc_ingest_jobs.expected_bytes` + `cc_ingest_jobs.review_context`）**：
   - `REMOTE_PULL` 在通过本地 Range 代理探测远端 COG 头与空间窗口后自动写入预估总字节数 `expected_bytes`，并在分条带（`512` 行 Strip）/分波段拉取及本地 COG 金字塔转码各阶段向 `review_context` 增量合并 `{ "progress_pct": 0..100, "progress_stage": "...", "bands_done": k, "bands_total": n }`，供任务队列与详情面板展示实时进度条、百分比、当前波段阶段与传输速率。
 

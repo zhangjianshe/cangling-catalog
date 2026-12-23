@@ -1364,10 +1364,14 @@ function updateCustomBasemapPopoverUi(errorMsg = "", { syncInputs = true } = {})
   });
 
   if (cfgBtn) {
-    cfgBtn.textContent =
+    const bmLabel =
       state.earthBasemapSource === 2
         ? `地球底图 · ${custom.name || "自定义"}`
-        : "地球底图";
+        : state.earthBasemapSource === 1
+          ? "地球底图 · OpenStreetMap 街道"
+          : "地球底图 · 苍灵全球卫星影像";
+    cfgBtn.title = bmLabel;
+    cfgBtn.setAttribute("aria-label", bmLabel);
   }
 
   if (statusEl) {
@@ -2128,6 +2132,7 @@ function applyAuthState(auth) {
   const myTokensBtn = $("btn-my-tokens");
   const usersMgmtBtn = $("btn-users-mgmt");
   const ldapSettingsBtn = $("btn-ldap-settings");
+  const sysParamsBtn = $("btn-system-params");
   const whoBox = $("user-menu-who-box");
   const whoEl = $("who");
   const notice = $("ingest-auth-notice");
@@ -2143,7 +2148,7 @@ function applyAuthState(auth) {
         ? `${state.displayName} (${state.username})`
         : state.username;
     const srcSuffix = state.authSource === "ldap" ? " · LDAP" : "";
-    whoEl.textContent = `${displayLabel} · ${roleLabel}${srcSuffix}`;
+    if (whoEl) whoEl.textContent = `${displayLabel} · ${roleLabel}${srcSuffix}`;
     if (whoBox) {
       whoBox.classList.add("is-clickable");
       whoBox.title = "点击打开用户信息与 Token 管理";
@@ -2155,10 +2160,11 @@ function applyAuthState(auth) {
       )}<span class="role-badge${isAdminUser() ? " is-admin" : ""}">${roleLabel}</span>`;
     }
     if (userProfileBtn) userProfileBtn.hidden = false;
-    passBtn.hidden = false;
+    if (passBtn) passBtn.hidden = false;
     if (myTokensBtn) myTokensBtn.hidden = false;
     if (usersMgmtBtn) usersMgmtBtn.hidden = !isAdminUser();
     if (ldapSettingsBtn) ldapSettingsBtn.hidden = !isAdminUser();
+    if (sysParamsBtn) sysParamsBtn.hidden = !isAdminUser();
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.remove("hidden");
     if ($("auth-action-label")) $("auth-action-label").textContent = "退出";
     else menuAuthBtn.textContent = "退出";
@@ -2181,16 +2187,17 @@ function applyAuthState(auth) {
       headerUserPill.classList.add("hidden");
       headerUserPill.innerHTML = "";
     }
-    whoEl.textContent = "访客只读";
+    if (whoEl) whoEl.textContent = "访客只读";
     if (whoBox) {
       whoBox.classList.remove("is-clickable");
       whoBox.removeAttribute("title");
     }
     if (userProfileBtn) userProfileBtn.hidden = true;
-    passBtn.hidden = true;
+    if (passBtn) passBtn.hidden = true;
     if (myTokensBtn) myTokensBtn.hidden = true;
     if (usersMgmtBtn) usersMgmtBtn.hidden = true;
     if (ldapSettingsBtn) ldapSettingsBtn.hidden = true;
+    if (sysParamsBtn) sysParamsBtn.hidden = true;
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.add("hidden");
     if ($("auth-action-label")) $("auth-action-label").textContent = "账号登录";
     else menuAuthBtn.textContent = "账号登录";
@@ -2868,6 +2875,348 @@ async function handleSaveLdapSettings(evt) {
     );
   } catch (err) {
     setLdapTestFeedback(`保存 LDAP 配置异常: ${err}`, false);
+  } finally {
+    if (saveBtn) saveBtn.disabled = false;
+  }
+}
+
+function setSystemParamsFeedback(elId, msg, isOk = true) {
+  const el = $(elId);
+  if (!el) return;
+  if (!msg) {
+    el.textContent = "";
+    el.classList.add("hidden");
+    return;
+  }
+  el.textContent = msg;
+  el.className = `flash ${isOk ? "ok" : "err"}`;
+}
+
+function switchSystemParamsTab(tabId) {
+  const target = tabId === "tile-cache" ? "tile-cache" : "base-data";
+  document.querySelectorAll("[data-sysparam-tab]").forEach((btn) => {
+    const active = btn.dataset.sysparamTab === target;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  document.querySelectorAll("[data-sysparam-pane]").forEach((pane) => {
+    const active = pane.dataset.sysparamPane === target;
+    pane.hidden = !active;
+  });
+  setSystemParamsFeedback("sysparams-flash", "", true);
+}
+
+function renderBaseDataInventory(inv) {
+  const badge = $("sysparam-basedata-badge");
+  const demEl = $("sysparam-inv-dem");
+  const geoidEl = $("sysparam-inv-geoid");
+  const refEl = $("sysparam-inv-ref");
+  const navSub = $("sysparam-nav-sub-basedata");
+  if (!inv || typeof inv !== "object") return;
+
+  if (badge) {
+    if (!inv.configured) {
+      badge.textContent = "未配置";
+      badge.className = "sysparams-status-tag";
+    } else if (!inv.exists) {
+      badge.textContent = "目录不存在";
+      badge.className = "sysparams-status-tag is-warn";
+    } else if (inv.dem_ready) {
+      badge.textContent = "已就绪";
+      badge.className = "sysparams-status-tag is-ok";
+    } else {
+      badge.textContent = "缺少高程";
+      badge.className = "sysparams-status-tag is-warn";
+    }
+  }
+
+  const demParts = [];
+  if (inv.china_cop30_vrt) demParts.push("china_cop30.vrt (30m)");
+  if (inv.global_etopo_vrt) demParts.push("global_etopo2022.vrt");
+  if (Array.isArray(inv.custom_dem_files) && inv.custom_dem_files.length > 0) {
+    demParts.push(`custom×${inv.custom_dem_files.length}`);
+  }
+  if (inv.dem_override_exists) demParts.push("显式覆盖文件就绪");
+  if (demEl) {
+    demEl.textContent = demParts.length > 0 ? demParts.join(" · ") : "未检测到 DEM";
+  }
+
+  const geoidFiles = Array.isArray(inv.geoid_files) ? inv.geoid_files : [];
+  if (geoidEl) {
+    geoidEl.textContent = geoidFiles.length > 0 ? geoidFiles.join(" · ") : "未检测到水准面格网";
+  }
+
+  const refFiles = Array.isArray(inv.ref_dom_files) ? inv.ref_dom_files : [];
+  if (refEl) {
+    if (refFiles.length > 0) {
+      refEl.textContent =
+        refFiles.length <= 2
+          ? refFiles.join(" · ")
+          : `${refFiles.slice(0, 2).join(" · ")} 等 ${refFiles.length} 项`;
+    } else if (inv.ref_override_exists) {
+      refEl.textContent = "显式覆盖文件就绪";
+    } else {
+      refEl.textContent = "未放置（仅执行 RPC+DEM 正射）";
+    }
+  }
+
+  if (navSub) {
+    if (inv.configured && inv.exists && inv.dem_ready) {
+      navSub.textContent = `已就绪 · DEM${refFiles.length > 0 ? " + 基准DOM" : ""}`;
+    } else if (inv.configured && !inv.exists) {
+      navSub.textContent = "路径不存在";
+    } else {
+      navSub.textContent = "DEM · 水准面 · 基准影像";
+    }
+  }
+}
+
+function populateSystemParamsForm(data) {
+  const bd = (data && data.base_data) || {};
+  const tc = (data && data.tile_cache) || {};
+
+  if ($("sysparam-base-data-dir")) $("sysparam-base-data-dir").value = bd.base_data_dir || "";
+  if ($("sysparam-default-dem")) $("sysparam-default-dem").value = bd.default_dem || "";
+  if ($("sysparam-default-ref")) $("sysparam-default-ref").value = bd.default_ref_raster || "";
+  renderBaseDataInventory(bd.inventory || {});
+
+  if ($("sysparam-tile-remote-enabled")) {
+    $("sysparam-tile-remote-enabled").checked = Boolean(tc.remote_enabled);
+  }
+  if ($("sysparam-tile-url")) $("sysparam-tile-url").value = tc.base_url || "";
+  if ($("sysparam-tile-db")) $("sysparam-tile-db").value = tc.database || "catalog";
+  if ($("sysparam-tile-token")) {
+    $("sysparam-tile-token").value = "";
+    $("sysparam-tile-token").placeholder = tc.has_auth_token
+      ? "已保存 Token（留空保持不变，输入新值即更新）"
+      : "免鉴权只读或未启用写入可留空";
+  }
+  if ($("sysparam-tile-token-label")) {
+    $("sysparam-tile-token-label").textContent = tc.has_auth_token
+      ? "写入鉴权 Bearer Token（已配置）"
+      : "写入鉴权 Bearer Token（可选）";
+  }
+  if ($("sysparam-tile-clear-token")) $("sysparam-tile-clear-token").checked = false;
+  $("sysparam-tile-clear-token-wrap")?.classList.toggle("hidden", !tc.has_auth_token);
+
+  if ($("sysparam-earth-cache-enabled")) {
+    $("sysparam-earth-cache-enabled").checked = tc.earth_disk_cache_enabled !== false;
+  }
+  const filesCount = Number(tc.earth_cache_files) || 0;
+  const bytesCount = Number(tc.earth_cache_bytes) || 0;
+  if ($("sysparam-earth-cache-stats")) {
+    $("sysparam-earth-cache-stats").textContent = `本地已缓存 ${filesCount} 个瓦片 · 占用 ${formatBytes(
+      bytesCount
+    )}`;
+  }
+  const navTileSub = $("sysparam-nav-sub-tilecache");
+  if (navTileSub) {
+    navTileSub.textContent = tc.remote_effective
+      ? `远程已启用 · ${tc.database || "catalog"}`
+      : tc.earth_disk_cache_enabled !== false
+      ? "仅本地磁盘缓存"
+      : "缓存已停用";
+  }
+}
+
+function collectSystemParamsPayload() {
+  return {
+    base_data: {
+      base_data_dir: ($("sysparam-base-data-dir")?.value || "").trim(),
+      default_dem: ($("sysparam-default-dem")?.value || "").trim(),
+      default_ref_raster: ($("sysparam-default-ref")?.value || "").trim(),
+    },
+    tile_cache: {
+      remote_enabled: Boolean($("sysparam-tile-remote-enabled")?.checked),
+      base_url: ($("sysparam-tile-url")?.value || "").trim(),
+      database: ($("sysparam-tile-db")?.value || "").trim() || "catalog",
+      auth_token: ($("sysparam-tile-token")?.value || "").trim(),
+      clear_auth_token: Boolean($("sysparam-tile-clear-token")?.checked),
+      earth_disk_cache_enabled: Boolean($("sysparam-earth-cache-enabled")?.checked),
+    },
+  };
+}
+
+async function openSystemParamsModal(initialTab = "base-data") {
+  if (!isAdminUser()) {
+    showToast("仅管理员可配置系统参数");
+    return;
+  }
+  setSystemParamsFeedback("sysparams-flash", "", true);
+  setSystemParamsFeedback("sysparam-tile-test-result", "", true);
+  switchSystemParamsTab(initialTab);
+  openModal("modal-system-params");
+  try {
+    const resp = await fetch("/api/v1/settings/system-params");
+    const data = await resp.json();
+    if (!resp.ok) {
+      setSystemParamsFeedback(
+        "sysparams-flash",
+        data.error || `读取系统参数失败 (HTTP ${resp.status})`,
+        false
+      );
+      return;
+    }
+    populateSystemParamsForm(data);
+  } catch (err) {
+    setSystemParamsFeedback("sysparams-flash", `读取系统参数异常: ${err}`, false);
+  }
+}
+
+async function handleProbeBaseDataDir() {
+  const btn = $("btn-sysparam-probe-basedata");
+  const payload = collectSystemParamsPayload().base_data;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "检测中...";
+  }
+  setSystemParamsFeedback("sysparams-flash", "", true);
+  try {
+    const resp = await fetch("/api/v1/settings/system-params/probe-base-data", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const inv = await resp.json();
+    if (!resp.ok) {
+      setSystemParamsFeedback(
+        "sysparams-flash",
+        inv.error || `目录检测失败 (HTTP ${resp.status})`,
+        false
+      );
+      return;
+    }
+    renderBaseDataInventory(inv);
+  } catch (err) {
+    setSystemParamsFeedback("sysparams-flash", `目录检测异常: ${err}`, false);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "检测目录";
+    }
+  }
+}
+
+async function handleTestTileCacheService() {
+  const btn = $("btn-sysparam-test-tile");
+  const tc = collectSystemParamsPayload().tile_cache;
+  if (!tc.base_url) {
+    setSystemParamsFeedback("sysparam-tile-test-result", "请先填写 cangling-tile 服务地址", false);
+    $("sysparam-tile-url")?.focus();
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = "测试中...";
+  }
+  setSystemParamsFeedback("sysparam-tile-test-result", "", true);
+  try {
+    const resp = await fetch("/api/v1/settings/system-params/test-tile-cache", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(tc),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setSystemParamsFeedback(
+        "sysparam-tile-test-result",
+        data.error || `连接 cangling-tile 失败 (HTTP ${resp.status})`,
+        false
+      );
+      return;
+    }
+    setSystemParamsFeedback(
+      "sysparam-tile-test-result",
+      data.message || "cangling-tile 服务连接测试成功",
+      true
+    );
+  } catch (err) {
+    setSystemParamsFeedback("sysparam-tile-test-result", `测试连接异常: ${err}`, false);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "测试连接";
+    }
+  }
+}
+
+async function handleClearEarthCache() {
+  const confirmed = await showConfirmDialog({
+    title: "清理三维地球本地瓦片缓存",
+    message: "确定清理服务端本地缓存的三维地球底图与高程瓦片吗？清理后浏览区域时将自动重新拉取。",
+    confirmLabel: "确认清理",
+    cancelLabel: "取消",
+    danger: true,
+  });
+  if (!confirmed) return;
+
+  const btn = $("btn-sysparam-clear-earth-cache");
+  if (btn) btn.disabled = true;
+  try {
+    const resp = await fetch("/api/v1/settings/system-params/clear-earth-cache", {
+      method: "POST",
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setSystemParamsFeedback(
+        "sysparams-flash",
+        data.error || `清理缓存失败 (HTTP ${resp.status})`,
+        false
+      );
+      return;
+    }
+    if ($("sysparam-earth-cache-stats")) {
+      $("sysparam-earth-cache-stats").textContent = "本地已缓存 0 个瓦片 · 占用 0 B";
+    }
+    showToast(
+      `已清理 ${Number(data.removed_files) || 0} 个本地缓存瓦片（释放 ${formatBytes(
+        Number(data.removed_bytes) || 0
+      )}）`
+    );
+  } catch (err) {
+    setSystemParamsFeedback("sysparams-flash", `清理缓存异常: ${err}`, false);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function handleSaveSystemParams(evt) {
+  evt.preventDefault();
+  const saveBtn = $("btn-sysparams-save");
+  const payload = collectSystemParamsPayload();
+  if (payload.tile_cache.remote_enabled && !payload.tile_cache.base_url) {
+    switchSystemParamsTab("tile-cache");
+    setSystemParamsFeedback(
+      "sysparams-flash",
+      "启用 cangling-tile 远程瓦片缓存时，请填写服务地址",
+      false
+    );
+    $("sysparam-tile-url")?.focus();
+    return;
+  }
+  if (saveBtn) saveBtn.disabled = true;
+  setSystemParamsFeedback("sysparams-flash", "", true);
+  try {
+    const resp = await fetch("/api/v1/settings/system-params", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      setSystemParamsFeedback(
+        "sysparams-flash",
+        data.error || `保存系统参数失败 (HTTP ${resp.status})`,
+        false
+      );
+      return;
+    }
+    populateSystemParamsForm(data);
+    closeModal("modal-system-params");
+    await refreshHealthAndAuth();
+    showToast("系统参数已保存并实时生效");
+  } catch (err) {
+    setSystemParamsFeedback("sysparams-flash", `保存系统参数异常: ${err}`, false);
   } finally {
     if (saveBtn) saveBtn.disabled = false;
   }
@@ -4608,7 +4957,6 @@ function renderSearchResults() {
                 <span class="scene-time-mono" translate="no">${escapeHtml(acqShort)}</span>${covHtml}
               </span>
               <div class="scene-tools">
-                <button type="button" class="scene-icon-btn btn-view-stac" data-id="${escapeHtml(it.id)}" title="查看标准元数据" aria-label="查看标准元数据">${METADATA_SVG_ICON}</button>
                 <label class="scene-check-wrap" title="勾选加入数据集">
                   <input type="checkbox" class="chk-select-scene" data-id="${escapeHtml(it.id)}" ${isChecked ? "checked" : ""} aria-label="勾选影像 ${escapeHtml(it.stac_id)}" />
                 </label>
@@ -4633,16 +4981,6 @@ function renderSearchResults() {
       if (e.target.checked) state.selectedIds.add(id);
       else state.selectedIds.delete(id);
       updateSelectionToolbar();
-    });
-  });
-
-  wrap.querySelectorAll(".btn-view-stac").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const id = btn.dataset.id;
-      const resp = await fetch(`/stac/v1/items/${encodeURIComponent(id)}`);
-      const stac = await resp.json();
-      openJsonModal(`影像标准元数据 — ${stac.id || id}`, stac);
     });
   });
 
@@ -5804,6 +6142,81 @@ function formatHistoryCompactTime(iso) {
   return full.startsWith(`${curYear}-`) ? full.slice(5) : full;
 }
 
+function buildCompactPaginationHtml(currentPage, totalPages, dataAttr) {
+  const cur = Math.max(1, Math.min(totalPages, Number(currentPage) || 1));
+  const btns = [];
+  const pushPage = (p) => {
+    btns.push(
+      `<button type="button" class="ds-page-btn${
+        p === cur ? " active" : ""
+      }" ${dataAttr}="${p}">${p}</button>`
+    );
+  };
+  const pushEllipsis = (dir) => {
+    const target =
+      dir === "prev" ? Math.max(1, cur - 5) : Math.min(totalPages, cur + 5);
+    const label = dir === "prev" ? "向前跳 5 页" : "向后跳 5 页";
+    const arrow = dir === "prev" ? "«" : "»";
+    btns.push(
+      `<button type="button" class="ds-page-btn ds-page-ellipsis" ${dataAttr}="${target}" title="${label}（第 ${target} 页）" aria-label="${label}"><span class="pg-dots">…</span><span class="pg-jump-arrow">${arrow}</span></button>`
+    );
+  };
+
+  btns.push(
+    `<button type="button" class="ds-page-btn ds-page-nav" ${dataAttr}="${cur - 1}" ${
+      cur <= 1 ? "disabled" : ""
+    } title="上一页" aria-label="上一页">‹</button>`
+  );
+
+  if (totalPages <= 6) {
+    for (let p = 1; p <= totalPages; p += 1) {
+      pushPage(p);
+    }
+  } else {
+    let winStart;
+    let winEnd;
+    if (cur <= 3) {
+      winStart = 1;
+      winEnd = 4;
+    } else if (cur >= totalPages - 2) {
+      winStart = totalPages - 3;
+      winEnd = totalPages;
+    } else {
+      winStart = cur - 1;
+      winEnd = cur + 1;
+    }
+
+    if (winStart > 1) {
+      pushPage(1);
+      if (winStart === 3) {
+        pushPage(2);
+      } else if (winStart > 3) {
+        pushEllipsis("prev");
+      }
+    }
+
+    for (let p = winStart; p <= winEnd; p += 1) {
+      pushPage(p);
+    }
+
+    if (winEnd < totalPages) {
+      if (winEnd === totalPages - 2) {
+        pushPage(totalPages - 1);
+      } else if (winEnd < totalPages - 2) {
+        pushEllipsis("next");
+      }
+      pushPage(totalPages);
+    }
+  }
+
+  btns.push(
+    `<button type="button" class="ds-page-btn ds-page-nav" ${dataAttr}="${cur + 1}" ${
+      cur >= totalPages ? "disabled" : ""
+    } title="下一页" aria-label="下一页">›</button>`
+  );
+  return btns.join("");
+}
+
 function renderDatasetInspectorHistoryPage(logs) {
   const listEl = $("ds-insp-history-list");
   const sumEl = $("ds-insp-history-summary");
@@ -5856,30 +6269,11 @@ function renderDatasetInspectorHistoryPage(logs) {
 
   pagWrap.classList.remove("hidden");
   pageInfoEl.textContent = `第 ${state.mosaicHistoryPage}/${totalPages} 页`;
-  const btns = [];
-  btns.push(
-    `<button type="button" class="ds-page-btn" data-insp-hist-page="${state.mosaicHistoryPage - 1}" ${
-      state.mosaicHistoryPage <= 1 ? "disabled" : ""
-    } title="上一页" aria-label="上一页">‹</button>`
+  pageCtrlEl.innerHTML = buildCompactPaginationHtml(
+    state.mosaicHistoryPage,
+    totalPages,
+    "data-insp-hist-page"
   );
-  let pStart = Math.max(1, state.mosaicHistoryPage - 2);
-  let pEnd = Math.min(totalPages, pStart + 4);
-  if (pEnd - pStart < 4) {
-    pStart = Math.max(1, pEnd - 4);
-  }
-  for (let p = pStart; p <= pEnd; p += 1) {
-    btns.push(
-      `<button type="button" class="ds-page-btn${
-        p === state.mosaicHistoryPage ? " active" : ""
-      }" data-insp-hist-page="${p}">${p}</button>`
-    );
-  }
-  btns.push(
-    `<button type="button" class="ds-page-btn" data-insp-hist-page="${state.mosaicHistoryPage + 1}" ${
-      state.mosaicHistoryPage >= totalPages ? "disabled" : ""
-    } title="下一页" aria-label="下一页">›</button>`
-  );
-  pageCtrlEl.innerHTML = btns.join("");
   pageCtrlEl.querySelectorAll(".ds-page-btn").forEach((b) => {
     b.addEventListener("click", () => {
       const nextP = Number(b.dataset.inspHistPage);
@@ -6028,31 +6422,11 @@ function renderDatasetInspectorScenesPage(scenes) {
 
   pagWrap.classList.remove("hidden");
   pageInfoEl.textContent = `第 ${state.mosaicScenesPage}/${totalPages} 页`;
-
-  const btns = [];
-  btns.push(
-    `<button type="button" class="ds-page-btn" data-insp-scene-page="${state.mosaicScenesPage - 1}" ${
-      state.mosaicScenesPage <= 1 ? "disabled" : ""
-    } title="上一页" aria-label="上一页">‹</button>`
+  pageCtrlEl.innerHTML = buildCompactPaginationHtml(
+    state.mosaicScenesPage,
+    totalPages,
+    "data-insp-scene-page"
   );
-  let pStart = Math.max(1, state.mosaicScenesPage - 2);
-  let pEnd = Math.min(totalPages, pStart + 4);
-  if (pEnd - pStart < 4) {
-    pStart = Math.max(1, pEnd - 4);
-  }
-  for (let p = pStart; p <= pEnd; p += 1) {
-    btns.push(
-      `<button type="button" class="ds-page-btn${
-        p === state.mosaicScenesPage ? " active" : ""
-      }" data-insp-scene-page="${p}">${p}</button>`
-    );
-  }
-  btns.push(
-    `<button type="button" class="ds-page-btn" data-insp-scene-page="${state.mosaicScenesPage + 1}" ${
-      state.mosaicScenesPage >= totalPages ? "disabled" : ""
-    } title="下一页" aria-label="下一页">›</button>`
-  );
-  pageCtrlEl.innerHTML = btns.join("");
 
   pageCtrlEl.querySelectorAll(".ds-page-btn").forEach((b) => {
     b.addEventListener("click", () => {
@@ -6418,14 +6792,23 @@ function buildAssetTiffBandSummary(asset) {
 
   let bandItems = [];
   if (Array.isArray(extra.bands) && extra.bands.length > 0) {
-    bandItems = extra.bands.map((b, i) => ({
-      index: Number(b.index) || i + 1,
-      name: b.name || `B${i + 1}`,
-      common_name: b.common_name || "",
-      label: b.label || b.description || b.common_name || `波段${i + 1}`,
-      data_type: normalizeBandDataTypeLabel(b.data_type),
-      description: b.description || "",
-    }));
+    bandItems = extra.bands.map((b, i) => {
+      const baseLabel = b.label || b.description || b.common_name || `波段${i + 1}`;
+      const wlNm = Number(b.wavelength_nm) || (Number(b.center_wavelength_um) > 0 ? Math.round(Number(b.center_wavelength_um) * 1000) : 0);
+      return {
+        index: Number(b.index) || i + 1,
+        name: b.name || `B${i + 1}`,
+        common_name: b.common_name || "",
+        label: baseLabel,
+        wavelength_nm: wlNm > 0 ? wlNm : null,
+        band_range_nm: b.band_range_nm || "",
+        unit: b.unit || "",
+        haze_floor_dn: b.haze_floor_dn ?? null,
+        stretch_range_dn: b.stretch_range_dn || "",
+        data_type: normalizeBandDataTypeLabel(b.data_type),
+        description: b.description || "",
+      };
+    });
   } else if (Array.isArray(extra["eo:bands"]) && extra["eo:bands"].length > 0) {
     const rasBands = Array.isArray(extra["raster:bands"]) ? extra["raster:bands"] : [];
     bandItems = extra["eo:bands"].map((eb, i) => {
@@ -6487,6 +6870,16 @@ function buildAssetTiffBandSummary(asset) {
   if (dtype) headParts.push(dtype);
   const headBadge = headParts.join(" · ");
 
+  const cg = extra.cangling && typeof extra.cangling === "object" ? extra.cangling : null;
+  let canglingBadge = "";
+  if (cg) {
+    if (cg.coreg_applied && Number.isFinite(Number(cg.coreg_rmse_m))) {
+      canglingBadge = `TAG · RMSE ${Number(cg.coreg_rmse_m).toFixed(2)}m`;
+    } else if (cg.schema) {
+      canglingBadge = `CANGLING TAG v${cg.schema}`;
+    }
+  }
+
   const tooltipLines = [];
   if (headBadge) tooltipLines.push(`波段规格: ${headBadge}`);
   if (dimsText) tooltipLines.push(`像素尺寸: ${dimsText}`);
@@ -6494,12 +6887,50 @@ function buildAssetTiffBandSummary(asset) {
   if (compressText) tooltipLines.push(`压缩编码: ${compressText}`);
   if (bandItems.length > 0) {
     tooltipLines.push(
-      `通道顺序: ${bandItems.map((b) => `${b.name}=${b.label}${b.data_type ? ` (${b.data_type})` : ""}`).join(" | ")}`
+      `通道顺序: ${bandItems
+        .map((b) => {
+          const wlPart = b.band_range_nm
+            ? ` [${b.band_range_nm}nm]`
+            : b.wavelength_nm
+              ? ` [${b.wavelength_nm}nm]`
+              : "";
+          return `${b.name}=${b.label}${wlPart}${b.data_type ? ` (${b.data_type})` : ""}`;
+        })
+        .join(" | ")}`
     );
+  }
+  if (cg) {
+    tooltipLines.push("── GeoTIFF 内嵌 CANGLING 扩展 TAG ──");
+    if (cg.processor) {
+      tooltipLines.push(
+        `处理引擎: ${cg.processor}${cg.compute_backend ? ` (${cg.compute_backend})` : ""}`
+      );
+    }
+    if (cg.dem_source) {
+      tooltipLines.push(
+        `高程模型: ${cg.dem_source}${cg.elev_min_max_mean_m ? ` (高程 ${cg.elev_min_max_mean_m} m)` : ""}`
+      );
+    }
+    if (cg.coreg_applied && Number.isFinite(Number(cg.coreg_rmse_m))) {
+      const beforePart = Number.isFinite(Number(cg.coreg_rmse_before_m))
+        ? `${Number(cg.coreg_rmse_before_m).toFixed(2)}m → `
+        : "";
+      const inlierPart = cg.coreg_inliers ? ` · 内点 ${cg.coreg_inliers}` : "";
+      const refPart = cg.coreg_ref ? ` · 基准 ${cg.coreg_ref}` : "";
+      tooltipLines.push(
+        `几何精配准: RMSE ${beforePart}${Number(cg.coreg_rmse_m).toFixed(2)}m${inlierPart}${refPart}`
+      );
+    }
+    if (cg.pan_sharpen || cg.radiometric) {
+      tooltipLines.push(
+        `融合/辐射: ${[cg.pan_sharpen, cg.radiometric].filter(Boolean).join(" · ")}`
+      );
+    }
   }
 
   return {
     headBadge,
+    canglingBadge,
     dimsText,
     crsText,
     compressText,
@@ -6544,7 +6975,8 @@ function buildAssetTiffBandSummary(asset) {
             .map((b) => {
               const sw = bandSwatchClass(b.common_name, b.label);
               const swHtml = sw ? `<span class="insp-band-swatch ${sw}"></span>` : "";
-              return `<span class="insp-band-chip">${swHtml}<span class="insp-band-chip-idx">${escapeHtml(b.name)}</span><span>${escapeHtml(b.label)}</span></span>`;
+              const wlHtml = b.wavelength_nm ? ` ${b.wavelength_nm}nm` : "";
+              return `<span class="insp-band-chip">${swHtml}<span class="insp-band-chip-idx">${escapeHtml(b.name)}</span><span>${escapeHtml(`${b.label}${wlHtml}`)}</span></span>`;
             })
             .join("");
           const moreHtml =
@@ -6554,6 +6986,7 @@ function buildAssetTiffBandSummary(asset) {
           bandStripHtml = `
             <span class="insp-band-strip">
               ${bandSummary.headBadge ? `<span class="insp-band-head">${escapeHtml(bandSummary.headBadge)}</span>` : ""}
+              ${bandSummary.canglingBadge ? `<span class="insp-cangling-tag">${escapeHtml(bandSummary.canglingBadge)}</span>` : ""}
               ${chipsHtml}${moreHtml}
             </span>
           `;
@@ -7151,7 +7584,7 @@ async function loadIngestStats({ silent = false } = {}) {
     const aw = data.auto_watch || {};
     renderAutoWatchControlBar(aw);
     const gfw = data.gf_workers || {};
-    renderGfWorkersBar(gfw);
+    renderLiveIngestPipelineTopology(data);
     renderDailyIngestChart(Array.isArray(data.daily) ? data.daily : []);
 
     const activeTotal =
@@ -7251,6 +7684,641 @@ function renderGfWorkersBar(gfw) {
   }
 }
 
+function resolvePipelineStageIndex(isBusy, pct, stageText) {
+  if (!isBusy) return -1;
+  const s = String(stageText || "");
+  if (/COG|金字塔|切片|快视图|入库|归档|封装/i.test(s) || pct >= 72) return 2;
+  if (/配准|正射|RPC|融合|高程|DEM|精校|重采样|几何/i.test(s) || pct >= 26) return 1;
+  return 0;
+}
+
+function truncateTopoText(str, maxChars) {
+  const s = String(str || "").trim();
+  if (s.length <= maxChars) return s;
+  return `${s.slice(0, Math.max(1, maxChars - 1))}…`;
+}
+
+function formatWorkerTopoTitle(str, maxChars = 10) {
+  const s = String(str || "").trim();
+  if (s.length <= maxChars) return s;
+  const tailLen = Math.min(4, Math.floor((maxChars - 1) / 2));
+  const headLen = Math.max(2, maxChars - 1 - tailLen);
+  return `${s.slice(0, headLen)}…${s.slice(-tailLen)}`;
+}
+
+function formatRepoStorageScale(bytes) {
+  const b = Math.max(0, Number(bytes) || 0);
+  const MB = 1024 ** 2;
+  const GB = 1024 ** 3;
+  const TB = 1024 ** 4;
+  const PB = 1024 ** 5;
+  const EB = 1024 ** 6;
+  if (b <= 0) return "0.0 GB";
+  if (b >= EB) return `${(b / EB).toFixed(2)} EB`;
+  if (b >= PB) return `${(b / PB).toFixed(b >= 100 * PB ? 1 : 2)} PB`;
+  if (b >= TB) return `${(b / TB).toFixed(b >= 100 * TB ? 1 : 2)} TB`;
+  if (b >= 0.1 * GB) return `${(b / GB).toFixed(b >= 100 * GB ? 1 : 2)} GB`;
+  return `${(b / MB).toFixed(1)} MB`;
+}
+
+function cubicEdgePath(x1, y1, x2, y2) {
+  const dx = Math.max(14, (x2 - x1) * 0.52);
+  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+}
+
+function renderTopoAnimatedEdge(
+  id,
+  d,
+  x1,
+  y1,
+  x2,
+  y2,
+  { isActive = false, isReady = false, isComplete = false, dur = "1.45s" } = {}
+) {
+  const trackCls = isReady || isActive ? "pipe-edge-track is-ready" : "pipe-edge-track";
+  const pinCls = isActive
+    ? "pipe-wire-end is-active"
+    : isReady
+      ? "pipe-wire-end is-ready"
+      : "pipe-wire-end";
+  let out = `<path id="${id}" class="${trackCls}" d="${d}" />`;
+  if (isActive) {
+    const flowCls = isComplete ? "pipe-edge-flow is-complete" : "pipe-edge-flow";
+    const pktCls = isComplete ? "pipe-packet is-complete" : "pipe-packet";
+    out += `<path class="${flowCls}" d="${d}" />`;
+    out += `<circle class="${pktCls}" r="2.1"><animateMotion dur="${dur}" repeatCount="indefinite" path="${d}" /></circle>`;
+  }
+  out += `<circle class="${pinCls}" cx="${x1.toFixed(1)}" cy="${y1.toFixed(1)}" r="1.7" />`;
+  out += `<circle class="${pinCls}" cx="${x2.toFixed(1)}" cy="${y2.toFixed(1)}" r="1.7" />`;
+  return out;
+}
+
+function renderAnatSlabRect(x, y, w, h) {
+  return `<rect class="pipe-node-box" x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" />`;
+}
+
+function renderLiveIngestPipelineTopology(data) {
+  const container = $("ingest-live-pipeline");
+  if (!container) return;
+
+  const hasData = Boolean(data);
+  const sum = data?.summary || {};
+  const aw = data?.auto_watch || {};
+  const gfw = data?.gf_workers || {};
+  const clients = data?.clients || {};
+  const pl = data?.pipeline_live || {};
+
+  const pending = Number(sum.pending_count) || 0;
+  const processing = Number(sum.processing_count) || 0;
+  const review = Number(sum.needs_review_count) || 0;
+  const completed = Number(sum.completed_count) || 0;
+  const failed = (Number(sum.failed_count) || 0) + (Number(sum.rejected_count) || 0);
+  const todayCompleted = Number(sum.today_completed) || 0;
+
+  const queueCount =
+    pl.queue_jobs_count != null ? Number(pl.queue_jobs_count) || 0 : pending + processing;
+  const totalJobs =
+    pl.total_jobs_count != null
+      ? Number(pl.total_jobs_count) || 0
+      : pending + processing + review + completed + failed;
+
+  const onlineClients = Number(clients.online_count) || 0;
+  const uploadingClients = Number(clients.uploading_count) || 0;
+  const activeWatchJobs = Number(pl.active_watch_jobs) || 0;
+  const activeClientJobs = Number(pl.active_client_jobs) || 0;
+  const activeRemoteJobs =
+    (Number(pl.active_remote_pull_jobs) || 0) + (state.activePullJobs?.size || 0);
+
+  const localItemsCount =
+    pl.catalog_local_items_count != null ? Number(pl.catalog_local_items_count) || 0 : completed;
+  const totalItemsCount =
+    pl.catalog_total_items_count != null
+      ? Number(pl.catalog_total_items_count) || 0
+      : localItemsCount;
+  const todayLocalItemsCount =
+    pl.catalog_today_local_items_count != null
+      ? Number(pl.catalog_today_local_items_count) || 0
+      : 0;
+  const catalogStorageBytes = Number(pl.catalog_storage_bytes) || 0;
+
+  // 1) 三路接收服务状态判定
+  const watchConfigured = hasData ? Boolean(aw.configured) : true;
+  const watchEnabled = hasData ? Boolean(aw.enabled) : true;
+  const watchSweeping = Boolean(aw.running_sweep) || activeWatchJobs > 0;
+  const watchInterval = Number(aw.interval_secs) || 30;
+
+  let watchSubText = "状态同步中";
+  let watchSubCls = "";
+  let watchDotCls = "";
+  let watchNodeCls = "is-clickable";
+  if (hasData) {
+    if (!watchConfigured) {
+      watchSubText = "未配置目录";
+      watchSubCls = "is-warn";
+      watchDotCls = "is-warn";
+    } else if (watchSweeping) {
+      watchSubText = activeWatchJobs > 0 ? `处理中 · ${activeWatchJobs} 项` : "正在巡检扫描";
+      watchSubCls = "is-accent";
+      watchDotCls = "is-busy";
+      watchNodeCls += " is-active";
+    } else if (watchEnabled) {
+      watchSubText = `运行中 · ${watchInterval}s`;
+      watchSubCls = "is-ok";
+      watchDotCls = "is-ok";
+      watchNodeCls += " is-ready";
+    } else {
+      watchSubText = "已暂停监控";
+      watchSubCls = "is-warn";
+      watchDotCls = "is-warn";
+    }
+  }
+
+  const clientFlowActive = uploadingClients > 0 || activeClientJobs > 0;
+  const clientReady = onlineClients > 0;
+  const shownClients = clientFlowActive ? Math.max(onlineClients, 1) : onlineClients;
+  const clientSubText = clientFlowActive
+    ? `在线 ${shownClients} 台 · 推送中`
+    : `在线 ${shownClients} 台`;
+  const clientSubCls = clientFlowActive ? "is-accent" : clientReady ? "is-ok" : "";
+  const clientDotCls = clientFlowActive ? "is-busy" : clientReady ? "is-ok" : "";
+  const clientNodeCls = clientFlowActive ? "is-active" : clientReady ? "is-ready" : "";
+
+  const remoteFlowActive = activeRemoteJobs > 0;
+  const remoteNodeCls = remoteFlowActive ? "is-active" : "";
+
+  // 2) 工作终端列表（实际连接外部终端 N 台；若无外部连接终端，则显示 1 台本地终端）
+  const rawNodes = Array.isArray(gfw.nodes) ? gfw.nodes : [];
+  const externalConnected = rawNodes.filter(
+    (n) => !n.is_local_fallback && String(n.status || "").toUpperCase() !== "OFFLINE"
+  );
+
+  const terminals = [];
+  if (externalConnected.length > 0) {
+    const hostCounts = new Map();
+    for (const n of externalConnected) {
+      const h = String(n.hostname || "").trim();
+      if (h) hostCounts.set(h, (hostCounts.get(h) || 0) + 1);
+    }
+    for (const n of externalConnected) {
+      const isBusy = String(n.status || "").toUpperCase() === "BUSY";
+      const pct = isBusy ? Math.max(2, Math.min(100, Number(n.progress_pct) || 8)) : 0;
+      const stageText = isBusy ? String(n.progress_stage || "流水线处理中") : "";
+      const hasGpu = Array.isArray(n.gpu_adapters) && n.gpu_adapters.length > 0;
+      const host = String(n.hostname || "").trim();
+      const wid = String(n.worker_id || "").trim();
+      const preferId = !host || (hostCounts.get(host) || 0) > 1 || (wid && wid.length <= 14);
+      const rawLabel = (preferId ? wid || host : host || wid) || "工作终端";
+      terminals.push({
+        key: String(wid || host || terminals.length),
+        title: formatWorkerTopoTitle(rawLabel, 10),
+        hwBadge: hasGpu ? "GPU" : "CPU",
+        isLocal: false,
+        isBusy,
+        pct,
+        stageText,
+        stageIdx: resolvePipelineStageIndex(isBusy, pct, stageText),
+        fileName: n.active_file_name || "",
+        tooltip: `${wid || host}${host && wid && host !== wid ? ` @ ${host}` : ""}${hasGpu ? ` (${n.gpu_adapters.join(", ")})` : " (CPU)"}${isBusy && n.active_file_name ? ` · 正在处理: ${n.active_file_name}` : " · 空闲待命"}`,
+      });
+    }
+  } else {
+    const localBusyNode = rawNodes.find(
+      (n) => n.is_local_fallback && String(n.status || "").toUpperCase() === "BUSY"
+    );
+    const activeLocalJob = pl.active_local_job || null;
+    const isBusy =
+      Boolean(localBusyNode) ||
+      Boolean(gfw.local_fallback_running) ||
+      (processing > 0 && Boolean(activeLocalJob));
+    const rawPct =
+      localBusyNode?.progress_pct ??
+      activeLocalJob?.progress_pct ??
+      (isBusy ? 18 : 0);
+    const pct = isBusy ? Math.max(3, Math.min(100, Number(rawPct) || 12)) : 0;
+    const stageText =
+      localBusyNode?.progress_stage ||
+      activeLocalJob?.progress_stage ||
+      (isBusy ? "本机流水线处理中" : "");
+    const fileName = localBusyNode?.active_file_name || activeLocalJob?.file_name || "";
+    const hasGpu =
+      Array.isArray(localBusyNode?.gpu_adapters) && localBusyNode.gpu_adapters.length > 0;
+    const localReady = gfw.local_binary_available !== false;
+    terminals.push({
+      key: "local-terminal",
+      title: "本地终端",
+      hwBadge: hasGpu ? "GPU" : localReady ? "本机" : "内置",
+      isLocal: true,
+      isBusy,
+      pct,
+      stageText,
+      stageIdx: resolvePipelineStageIndex(isBusy, pct, stageText),
+      fileName,
+      tooltip: isBusy
+        ? `本地终端处理中${fileName ? `: ${fileName}` : ""} (${pct}%)`
+        : "当前无外部连接终端，由本机终端按需自动执行入库流水线",
+    });
+  }
+
+  const maxVisibleRows = 4;
+  const visibleTerminals = terminals.slice(0, maxVisibleRows);
+  const overflowCount = Math.max(0, terminals.length - maxVisibleRows);
+  const rowCount = visibleTerminals.length;
+  const anyTerminalBusy = terminals.some((t) => t.isBusy);
+  const busyTerm = terminals.find((t) => t.isBusy) || null;
+  const dbPrimaryCount = localItemsCount > 0 ? localItemsCount : totalItemsCount;
+  const todayAddedCount = Math.max(todayCompleted, todayLocalItemsCount);
+  const repoScaleLabel = formatRepoStorageScale(catalogStorageBytes);
+
+  // 更新右下角 Anatomy 风格实时工况读数铭牌
+  const readoutEl = $("pipeline-anatomy-readout");
+  if (readoutEl) {
+    const pad2 = (n) => String(Math.max(0, Number(n) || 0)).padStart(2, "0");
+    if (busyTerm) {
+      const stageShort = truncateTopoText(busyTerm.stageText || "流水线运行", 10);
+      readoutEl.textContent = `${busyTerm.title} · ${stageShort} ${busyTerm.pct}% · 库藏 ${dbPrimaryCount} 景 (${repoScaleLabel})`;
+    } else {
+      const termTag =
+        externalConnected.length > 0
+          ? `${pad2(externalConnected.length)} 工作终端`
+          : "01 本地终端";
+      readoutEl.textContent = `${termTag} · 队列 ${queueCount}/${totalJobs} · 库藏 ${dbPrimaryCount} 景 (${repoScaleLabel})`;
+    }
+  }
+
+  // 签名去重：状态未变化时不重建 SVG DOM，保证脉冲动画连续丝滑不跳帧
+  const topoSig = JSON.stringify({
+    hasData,
+    watchConfigured,
+    watchEnabled,
+    watchSweeping,
+    watchInterval,
+    activeWatchJobs,
+    shownClients,
+    clientFlowActive,
+    remoteFlowActive,
+    queueCount,
+    totalJobs,
+    review,
+    localItemsCount,
+    totalItemsCount,
+    todayAddedCount,
+    repoScaleLabel,
+    overflowCount,
+    rows: visibleTerminals.map((t) => [t.key, t.title, t.hwBadge, t.isBusy, t.pct, t.stageIdx, t.stageText]),
+  });
+  if (container.dataset.topoSig === topoSig) {
+    return;
+  }
+  container.dataset.topoSig = topoSig;
+
+  // 3) 自适应几何布局计算（720 宽基准坐标系，顶部含刻度基准线）
+  const svgW = 720;
+  const rowH = rowCount === 1 ? 54 : rowCount === 2 ? 47 : rowCount === 3 ? 43 : 40;
+  const rowGap = rowCount === 1 ? 0 : rowCount === 2 ? 12 : rowCount === 3 ? 8 : 7;
+  const svgH = rowCount <= 2 ? 186 : rowCount === 3 ? 198 : 220;
+  const topBandH = 26;
+  const midY = topBandH + (svgH - topBandH - 6) / 2;
+
+  // 左列 3 入口几何
+  const ingX = 8;
+  const ingW = 118;
+  const ingH = 38;
+  const ingGap = 9;
+  const ingTotalH = ingH * 3 + ingGap * 2;
+  const ingTopY = midY - ingTotalH / 2;
+  const ingY1 = ingTopY;
+  const ingY2 = ingTopY + ingH + ingGap;
+  const ingY3 = ingTopY + (ingH + ingGap) * 2;
+  const ingCy1 = ingY1 + ingH / 2;
+  const ingCy2 = ingY2 + ingH / 2;
+  const ingCy3 = ingY3 + ingH / 2;
+
+  // 第 2 列 任务中心几何
+  const hubX = 156;
+  const hubW = 102;
+  const hubH = 114;
+  const hubY = midY - hubH / 2;
+
+  // 第 3 列 工作终端 & 第 4 列 专属流水线 几何
+  const termX = 278;
+  const termW = 120;
+  const pipeX = 412;
+  const pipeW = 148;
+  const rowsTotalH = rowCount * rowH + (rowCount - 1) * rowGap;
+  const rowsTopY = midY - rowsTotalH / 2;
+
+  // 第 5 列 影像数据库几何
+  const dbX = 588;
+  const dbW = 124;
+  const dbH = 114;
+  const dbY = midY - dbH / 2;
+
+  // 4) 构建连线层（底层细线 + 端口焊盘）与节点层
+  const edges = [];
+  const nodes = [];
+
+  // 三入口 -> 任务中心 汇流曲线
+  edges.push(
+    renderTopoAnimatedEdge(
+      "pipe-e-in-1",
+      cubicEdgePath(ingX + ingW, ingCy1, hubX, midY - 16),
+      ingX + ingW,
+      ingCy1,
+      hubX,
+      midY - 16,
+      { isActive: watchSweeping, isReady: watchConfigured && watchEnabled, dur: "1.4s" }
+    )
+  );
+  edges.push(
+    renderTopoAnimatedEdge(
+      "pipe-e-in-2",
+      cubicEdgePath(ingX + ingW, ingCy2, hubX, midY),
+      ingX + ingW,
+      ingCy2,
+      hubX,
+      midY,
+      { isActive: clientFlowActive, isReady: clientReady, dur: "1.3s" }
+    )
+  );
+  edges.push(
+    renderTopoAnimatedEdge(
+      "pipe-e-in-3",
+      cubicEdgePath(ingX + ingW, ingCy3, hubX, midY + 16),
+      ingX + ingW,
+      ingCy3,
+      hubX,
+      midY + 16,
+      { isActive: remoteFlowActive, isReady: false, dur: "1.45s" }
+    )
+  );
+
+  // 入口 1：自动盯盘
+  nodes.push(`
+    <g class="pipe-node ${watchNodeCls}" data-pipe-action="watch-config">
+      <title>自动盯盘入口（点击打开监听目录与周期配置）</title>
+      ${renderAnatSlabRect(ingX, ingY1, ingW, ingH)}
+      <g transform="translate(${ingX + 10}, ${(ingY1 + 10.5).toFixed(1)})">
+        <circle class="pipe-icon" cx="7" cy="7" r="5.8" />
+        <path class="pipe-icon" d="M7 7 L10.8 4.2" />
+        <circle cx="7" cy="7" r="1.2" fill="currentColor" style="color: var(--anat-mid)" />
+      </g>
+      <text class="pipe-node-title" x="${ingX + 29}" y="${(ingY1 + 15.5).toFixed(1)}">自动盯盘</text>
+      <circle class="pipe-status-dot ${watchDotCls}" cx="${ingX + 32.5}" cy="${(ingY1 + 27.5).toFixed(1)}" r="2.1" />
+      <text class="pipe-node-sub pipe-num ${watchSubCls}" x="${ingX + 39}" y="${(ingY1 + 31).toFixed(1)}">${escapeHtml(watchSubText)}</text>
+    </g>
+  `);
+
+  // 入口 2：客户端推送
+  nodes.push(`
+    <g class="pipe-node ${clientNodeCls}">
+      <title>cangling-client 桌面客户端实时连接数与推送通道</title>
+      ${renderAnatSlabRect(ingX, ingY2, ingW, ingH)}
+      <g transform="translate(${ingX + 10}, ${(ingY2 + 10.5).toFixed(1)})">
+        <rect class="pipe-icon" x="1" y="2" width="12" height="8.5" rx="1" />
+        <path class="pipe-icon" d="M4.5 13 H9.5 M7 10.5 V13 M7 4.2 V8.2 M5.2 6 L7 4.2 L8.8 6" />
+      </g>
+      <text class="pipe-node-title" x="${ingX + 29}" y="${(ingY2 + 15.5).toFixed(1)}">客户端推送</text>
+      <circle class="pipe-status-dot ${clientDotCls}" cx="${ingX + 32.5}" cy="${(ingY2 + 27.5).toFixed(1)}" r="2.1" />
+      <text class="pipe-node-sub pipe-num ${clientSubCls}" x="${ingX + 39}" y="${(ingY2 + 31).toFixed(1)}">${escapeHtml(clientSubText)}</text>
+    </g>
+  `);
+
+  // 入口 3：外部目录拉取（自动按需通道，不显示冗余数字）
+  nodes.push(`
+    <g class="pipe-node ${remoteNodeCls}">
+      <title>外部共享目录与远端编目按需自动拉取通道</title>
+      ${renderAnatSlabRect(ingX, ingY3, ingW, ingH)}
+      <g transform="translate(${ingX + 10}, ${(ingY3 + 12).toFixed(1)})">
+        <path class="pipe-icon" d="M1.5 4.5 H5.5 L7 6 H12.5 V12 H1.5 Z" />
+        <path class="pipe-icon" d="M7 2 V8.5 M4.8 6.5 L7 8.7 L9.2 6.5" />
+      </g>
+      <text class="pipe-node-title" x="${ingX + 29}" y="${(ingY3 + 23).toFixed(1)}">外部目录拉取</text>
+    </g>
+  `);
+
+  // 第 2 列：任务中心
+  const hubCls = queueCount > 0 ? "is-clickable is-active" : "is-clickable is-ready";
+  const queueValCls = queueCount > 0 ? "pipe-metric-val pipe-num is-accent" : "pipe-metric-val pipe-num";
+  const reviewPillSvg =
+    review > 0
+      ? `<g class="pipe-review-badge" data-pipe-action="filter-review">
+           <title>有 ${review} 个任务待人工补充空间信息（点击筛选）</title>
+           <rect x="${hubX + hubW - 44}" y="${(hubY + 5.5).toFixed(1)}" width="38" height="14.5" />
+           <text class="pipe-num" x="${hubX + hubW - 25}" y="${(hubY + 15.8).toFixed(1)}" text-anchor="middle">待审 ${review}</text>
+         </g>`
+      : "";
+
+  nodes.push(`
+    <g class="pipe-node ${hubCls}" data-pipe-action="filter-queue">
+      <title>任务中心：当前队列 ${queueCount} · 累计总任务 ${totalJobs}（点击查看任务队列）</title>
+      ${renderAnatSlabRect(hubX, hubY, hubW, hubH)}
+      <text class="pipe-node-title" x="${hubX + 9}" y="${(hubY + 17.5).toFixed(1)}">任务中心</text>
+      ${reviewPillSvg}
+      <rect class="pipe-metric-card" x="${hubX + 8}" y="${(hubY + 24.5).toFixed(1)}" width="${hubW - 16}" height="39" />
+      <text class="pipe-metric-lbl" x="${hubX + 12.5}" y="${(hubY + 37).toFixed(1)}">当前队列</text>
+      <text class="${queueValCls}" style="font-size:12.5px" x="${hubX + 12.5}" y="${(hubY + 56.5).toFixed(1)}">${queueCount}</text>
+      <rect class="pipe-metric-card" x="${hubX + 8}" y="${(hubY + 68).toFixed(1)}" width="${hubW - 16}" height="39" />
+      <text class="pipe-metric-lbl" x="${hubX + 12.5}" y="${(hubY + 80.5).toFixed(1)}">总任务数</text>
+      <text class="pipe-metric-val pipe-num" style="font-size:12.5px" x="${hubX + 12.5}" y="${(hubY + 100).toFixed(1)}">${totalJobs}</text>
+    </g>
+  `);
+
+  // 第 3 列（工作终端 1..K）+ 第 4 列（每台终端专属流水线）
+  const stageNames = ["解包预检", "配准正射", "COG封装"];
+  visibleTerminals.forEach((term, idx) => {
+    const ry = rowsTopY + idx * (rowH + rowGap);
+    const rcy = ry + rowH / 2;
+
+    const fanOutOffset =
+      rowCount === 1 ? 0 : ((idx / (rowCount - 1)) - 0.5) * Math.min(30, rowCount * 9);
+    const hubOutY = midY + fanOutOffset;
+
+    // 任务中心 -> 工作终端 #idx
+    edges.push(
+      renderTopoAnimatedEdge(
+        `pipe-e-term-${idx}`,
+        cubicEdgePath(hubX + hubW, hubOutY, termX, rcy),
+        hubX + hubW,
+        hubOutY,
+        termX,
+        rcy,
+        { isActive: term.isBusy, isReady: true, dur: "1.25s" }
+      )
+    );
+
+    // 工作终端 #idx -> 专属流水线 #idx 短直连轴
+    const linkPath = `M ${termX + termW} ${rcy.toFixed(1)} L ${pipeX} ${rcy.toFixed(1)}`;
+    edges.push(
+      renderTopoAnimatedEdge(
+        `pipe-e-mid-${idx}`,
+        linkPath,
+        termX + termW,
+        rcy,
+        pipeX,
+        rcy,
+        { isActive: term.isBusy, isReady: true, dur: "0.85s" }
+      )
+    );
+
+    // 专属流水线 #idx -> 影像数据库 汇流曲线
+    edges.push(
+      renderTopoAnimatedEdge(
+        `pipe-e-db-${idx}`,
+        cubicEdgePath(pipeX + pipeW, rcy, dbX, hubOutY),
+        pipeX + pipeW,
+        rcy,
+        dbX,
+        hubOutY,
+        { isActive: term.isBusy, isReady: true, isComplete: true, dur: "1.35s" }
+      )
+    );
+
+    const termNodeCls = term.isBusy ? "is-active" : "is-ready";
+    const termDotCls = term.isBusy ? "is-busy" : "is-ok";
+    const termSubText = term.isBusy
+      ? `处理中 ${term.pct}%`
+      : term.isLocal
+        ? "本地待命"
+        : "空闲待命";
+    const termSubCls = term.isBusy ? "is-accent" : "is-ok";
+
+    nodes.push(`
+      <g class="pipe-node ${termNodeCls}">
+        <title>${escapeHtml(term.tooltip)}</title>
+        ${renderAnatSlabRect(termX, ry, termW, rowH)}
+        <g transform="translate(${termX + 8}, ${(ry + (rowH - 16) / 2).toFixed(1)})">
+          <rect class="pipe-icon" x="1" y="2" width="13" height="10" rx="1" />
+          <path class="pipe-icon" d="M4.5 14.5 H10.5 M7.5 12 V14.5" />
+        </g>
+        <text class="pipe-node-title" style="${term.title.length > 7 ? "font-size:10.3px" : ""}" x="${termX + 25}" y="${(ry + rowH * 0.42).toFixed(1)}">${escapeHtml(term.title)}</text>
+        <rect class="pipe-metric-card" x="${termX + termW - 31}" y="${(ry + 5).toFixed(1)}" width="25" height="13" />
+        <text class="pipe-metric-lbl" x="${termX + termW - 18.5}" y="${(ry + 14.2).toFixed(1)}" text-anchor="middle" style="font-size:8.4px">${escapeHtml(term.hwBadge)}</text>
+        <circle class="pipe-status-dot ${termDotCls}" cx="${termX + 29.5}" cy="${(ry + rowH * 0.74 - 3).toFixed(1)}" r="2.1" />
+        <text class="pipe-node-sub pipe-num ${termSubCls}" x="${termX + 36}" y="${(ry + rowH * 0.74).toFixed(1)}">${escapeHtml(termSubText)}</text>
+      </g>
+    `);
+
+    // 专属流水线 #idx
+    const pipeCls = term.isBusy ? "is-active" : "is-ready";
+    const segGap = 4;
+    const padX = 6;
+    const segW = (pipeW - padX * 2 - segGap * 2) / 3;
+    const segH = rowCount >= 3 ? 18.5 : 20.5;
+    const segY = term.isBusy ? ry + 5 : ry + (rowH - segH) / 2;
+
+    const segSvg = stageNames
+      .map((sName, sIdx) => {
+        const sx = pipeX + padX + sIdx * (segW + segGap);
+        let boxCls = "pipe-stage-box";
+        let txtCls = "pipe-stage-txt";
+        if (term.isBusy) {
+          if (sIdx < term.stageIdx) {
+            boxCls += " is-done";
+            txtCls += " is-done";
+          } else if (sIdx === term.stageIdx) {
+            boxCls += " is-current";
+            txtCls += " is-current";
+          }
+        }
+        return `
+          <rect class="${boxCls}" x="${sx.toFixed(1)}" y="${segY.toFixed(1)}" width="${segW.toFixed(1)}" height="${segH}" />
+          <text class="${txtCls}" x="${(sx + segW / 2).toFixed(1)}" y="${(segY + segH / 2 + 3.2).toFixed(1)}" text-anchor="middle">${sName}</text>
+        `;
+      })
+      .join("");
+
+    let pipeBottomSvg = "";
+    if (term.isBusy) {
+      const barX = pipeX + padX;
+      const barW = pipeW - padX * 2;
+      const barY = ry + rowH - 7.5;
+      const fillW = Math.max(4, (barW * term.pct) / 100);
+      const stageHint = truncateTopoText(term.stageText || "标准化处理中", 15);
+      if (rowH >= 45) {
+        pipeBottomSvg += `<text class="pipe-node-sub is-accent" style="font-size:9px" x="${barX}" y="${(barY - 3).toFixed(1)}">${escapeHtml(stageHint)}</text>`;
+        pipeBottomSvg += `<text class="pipe-node-sub pipe-num is-accent" style="font-size:9px" x="${barX + barW}" y="${(barY - 3).toFixed(1)}" text-anchor="end">${term.pct}%</text>`;
+      }
+      pipeBottomSvg += `<rect class="pipe-prog-track" x="${barX}" y="${barY.toFixed(1)}" width="${barW}" height="2.8" rx="0.5" />`;
+      pipeBottomSvg += `<rect class="pipe-prog-fill" x="${barX}" y="${barY.toFixed(1)}" width="${fillW.toFixed(1)}" height="2.8" rx="0.5" />`;
+    }
+
+    nodes.push(`
+      <g class="pipe-node ${pipeCls}">
+        <title>${escapeHtml(term.title)} 专属流水线：解包预检 ▸ 配准正射 ▸ COG封装${term.isBusy && term.stageText ? `（当前：${term.stageText} ${term.pct}%）` : ""}</title>
+        ${renderAnatSlabRect(pipeX, ry, pipeW, rowH)}
+        ${segSvg}
+        ${pipeBottomSvg}
+      </g>
+    `);
+  });
+
+  if (overflowCount > 0) {
+    nodes.push(
+      `<text class="pipe-node-sub pipe-num is-ok" x="${termX + termW / 2}" y="${svgH - 2}" text-anchor="middle">+${overflowCount} 台在线终端并行运行中</text>`
+    );
+  }
+
+  // 第 5 列：影像数据库（上下分行显示提示与数值，大数字永不冲突）
+  const dbCls = anyTerminalBusy ? "is-clickable is-success" : "is-clickable is-ready";
+  const todayAllVal = `${todayAddedCount > 0 ? `+${todayAddedCount}` : "0"} / ${dbPrimaryCount}`;
+
+  nodes.push(`
+    <g class="pipe-node ${dbCls}" data-pipe-action="open-search">
+      <title>影像数据库：今日新增 ${todayAddedCount} 景 / 全部本地归档 ${dbPrimaryCount} 景（总编目 ${totalItemsCount} 景） · 仓库规模 ${repoScaleLabel}（点击跳转影像检索）</title>
+      ${renderAnatSlabRect(dbX, dbY, dbW, dbH)}
+      <g transform="translate(${dbX + 9}, ${(dbY + 6.5).toFixed(1)})">
+        <ellipse class="pipe-icon is-ok" cx="6.5" cy="3" rx="5.3" ry="2.1" />
+        <path class="pipe-icon is-ok" d="M1.2 3 V11.2 C1.2 12.4 3.6 13.3 6.5 13.3 C9.4 13.3 11.8 12.4 11.8 11.2 V3" />
+        <path class="pipe-icon is-ok" d="M1.2 7.1 C1.2 8.3 3.6 9.2 6.5 9.2 C9.4 9.2 11.8 8.3 11.8 7.1" />
+      </g>
+      <text class="pipe-node-title" x="${dbX + 26}" y="${(dbY + 17.5).toFixed(1)}">影像数据库</text>
+      <rect class="pipe-metric-card" x="${dbX + 8}" y="${(dbY + 24.5).toFixed(1)}" width="${dbW - 16}" height="39" />
+      <text class="pipe-metric-lbl" x="${dbX + 12.5}" y="${(dbY + 37).toFixed(1)}">今日新增 / 全部</text>
+      <text class="pipe-metric-val pipe-num is-ok" style="font-size:12.5px" x="${dbX + 12.5}" y="${(dbY + 56.5).toFixed(1)}">${escapeHtml(todayAllVal)}</text>
+      <rect class="pipe-metric-card" x="${dbX + 8}" y="${(dbY + 68).toFixed(1)}" width="${dbW - 16}" height="39" />
+      <text class="pipe-metric-lbl" x="${dbX + 12.5}" y="${(dbY + 80.5).toFixed(1)}">仓库规模</text>
+      <text class="pipe-metric-val pipe-num" style="font-size:12.5px" x="${dbX + 12.5}" y="${(dbY + 100).toFixed(1)}">${escapeHtml(repoScaleLabel)}</text>
+    </g>
+  `);
+
+  const termHeaderLabel =
+    externalConnected.length > 0
+      ? `03 · 工作终端 (${externalConnected.length})`
+      : "03 · 工作终端 (本地)";
+
+  const stationCenters = [
+    ingX + ingW / 2,
+    hubX + hubW / 2,
+    termX + termW / 2,
+    pipeX + pipeW / 2,
+    dbX + dbW / 2,
+  ];
+  const minorTicks = [];
+  for (let tx = 12; tx <= svgW - 12; tx += 18) {
+    minorTicks.push(`<line class="anat-datum-rule" x1="${tx}" y1="18" x2="${tx}" y2="20.2" />`);
+  }
+  const majorTicks = stationCenters
+    .map((cx) => `<line class="anat-datum-tick" x1="${cx.toFixed(1)}" y1="15.5" x2="${cx.toFixed(1)}" y2="21.5" />`)
+    .join("");
+
+  container.innerHTML = `
+    <svg class="pipe-topo-svg" viewBox="0 0 ${svgW} ${svgH}" preserveAspectRatio="xMidYMid meet" aria-label="接收服务、任务中心、工作终端、专属流水线至影像数据库动态拓扑图">
+      <g class="pipe-lane-headers">
+        <text class="pipe-lane-label" x="${stationCenters[0]}" y="11" text-anchor="middle">01 · 接收服务</text>
+        <text class="pipe-lane-label" x="${stationCenters[1]}" y="11" text-anchor="middle">02 · 任务中心</text>
+        <text class="pipe-lane-label pipe-num" x="${stationCenters[2]}" y="11" text-anchor="middle">${escapeHtml(termHeaderLabel)}</text>
+        <text class="pipe-lane-label" x="${stationCenters[3]}" y="11" text-anchor="middle">04 · 专属流水线</text>
+        <text class="pipe-lane-label" x="${stationCenters[4]}" y="11" text-anchor="middle">05 · 影像数据库</text>
+        <line class="anat-datum-rule" x1="8" y1="18" x2="${svgW - 8}" y2="18" />
+        ${minorTicks.join("")}
+        ${majorTicks}
+      </g>
+      <g class="pipe-edges-layer">${edges.join("")}</g>
+      <g class="pipe-nodes-layer">${nodes.join("")}</g>
+    </svg>
+  `;
+}
+
 function formatLocalHms(iso) {
   if (!iso) return "";
   const d = new Date(iso);
@@ -7310,16 +8378,16 @@ function renderAutoWatchControlBar(aw) {
     if (lr.last_error) {
       subEl.textContent = `上次巡检 ${tStr} 异常: ${lr.last_error}`;
     } else {
-      const statePrefix = enabled ? `每 ${interval} 秒自动监控` : "自动监控已暂停";
+      const statePrefix = enabled ? `盯盘 ${interval}s` : "监控已暂停";
       const movedNote =
         Number(lr.moved_processed_count) > 0
-          ? ` / 已归档移出 ${lr.moved_processed_count}`
+          ? ` / 归档 ${lr.moved_processed_count}`
           : "";
       const transferringNote =
         Number(lr.skipped_transferring_count) > 0
-          ? ` / 传输中暂缓 ${lr.skipped_transferring_count}`
+          ? ` / 暂缓 ${lr.skipped_transferring_count}`
           : "";
-      subEl.textContent = `${statePrefix} · 上次 ${tStr}（扫描 ${lr.scanned_files || 0} / 入库 ${lr.ingested_count || 0}${movedNote}${transferringNote} / 待审 ${lr.needs_review_count || 0}）`;
+      subEl.textContent = `${statePrefix} · 上次 ${tStr} · 扫描 ${lr.scanned_files || 0} / 入库 ${lr.ingested_count || 0}${movedNote}${transferringNote}`;
     }
   } else {
     subEl.textContent = enabled
@@ -7777,6 +8845,7 @@ async function handleSavePipelineConfig(e) {
   }
 }
 
+
 function buildJobStageTrailHtml(job) {
   const st = String(job.status || "").toUpperCase();
   if (st === "COMPLETED") {
@@ -8220,30 +9289,11 @@ function renderIngestJobsListAndPagination() {
   pagWrap.classList.remove("hidden");
   pageInfoEl.textContent = `共 ${jobs.length} 条 · 第 ${state.ingestJobsPage}/${totalPages} 页`;
 
-  const btns = [];
-  btns.push(
-    `<button type="button" class="ds-page-btn" data-job-page="${state.ingestJobsPage - 1}" ${
-      state.ingestJobsPage <= 1 ? "disabled" : ""
-    } title="上一页" aria-label="上一页">‹</button>`
+  const nextPagHtml = buildCompactPaginationHtml(
+    state.ingestJobsPage,
+    totalPages,
+    "data-job-page"
   );
-  let pStart = Math.max(1, state.ingestJobsPage - 2);
-  let pEnd = Math.min(totalPages, pStart + 4);
-  if (pEnd - pStart < 4) {
-    pStart = Math.max(1, pEnd - 4);
-  }
-  for (let p = pStart; p <= pEnd; p += 1) {
-    btns.push(
-      `<button type="button" class="ds-page-btn${
-        p === state.ingestJobsPage ? " active" : ""
-      }" data-job-page="${p}">${p}</button>`
-    );
-  }
-  btns.push(
-    `<button type="button" class="ds-page-btn" data-job-page="${state.ingestJobsPage + 1}" ${
-      state.ingestJobsPage >= totalPages ? "disabled" : ""
-    } title="下一页" aria-label="下一页">›</button>`
-  );
-  const nextPagHtml = btns.join("");
   if (pageCtrlEl._lastPagHtml !== nextPagHtml) {
     pageCtrlEl._lastPagHtml = nextPagHtml;
     pageCtrlEl.innerHTML = nextPagHtml;
@@ -8836,31 +9886,11 @@ function renderDatasetsListAndPagination() {
       ? `匹配 ${filtered.length} 条 · 第 ${state.datasetsPage}/${totalPages} 页`
       : `共 ${filtered.length} 条 · 第 ${state.datasetsPage}/${totalPages} 页`;
 
-    const pageBtns = [];
-    pageBtns.push(
-      `<button type="button" class="ds-page-btn" data-ds-page="${state.datasetsPage - 1}" ${
-        state.datasetsPage <= 1 ? "disabled" : ""
-      } title="上一页" aria-label="上一页">‹</button>`
+    pageCtrlEl.innerHTML = buildCompactPaginationHtml(
+      state.datasetsPage,
+      totalPages,
+      "data-ds-page"
     );
-
-    // 紧凑页码序列（最多显示 5 个页码按钮）
-    let pStart = Math.max(1, state.datasetsPage - 2);
-    let pEnd = Math.min(totalPages, pStart + 4);
-    if (pEnd - pStart < 4) {
-      pStart = Math.max(1, pEnd - 4);
-    }
-    for (let p = pStart; p <= pEnd; p += 1) {
-      pageBtns.push(
-        `<button type="button" class="ds-page-btn${p === state.datasetsPage ? " active" : ""}" data-ds-page="${p}">${p}</button>`
-      );
-    }
-
-    pageBtns.push(
-      `<button type="button" class="ds-page-btn" data-ds-page="${state.datasetsPage + 1}" ${
-        state.datasetsPage >= totalPages ? "disabled" : ""
-      } title="下一页" aria-label="下一页">›</button>`
-    );
-    pageCtrlEl.innerHTML = pageBtns.join("");
 
     pageCtrlEl.querySelectorAll(".ds-page-btn").forEach((b) => {
       b.addEventListener("click", () => {
@@ -10181,6 +11211,7 @@ async function handleEditDatasetSubmit(evt) {
   }
 }
 
+
 // ---------------- 公开卫星数据源配置与星座载荷字典 ----------------
 
 async function loadPublicSourcesSettings() {
@@ -11128,26 +12159,36 @@ function syncDatasetsSidebarVisibility({ skipResize = false } = {}) {
 
 function switchTab(tabName) {
   const prevTab = document.querySelector(".tab.active")?.dataset.tab;
+  if (prevTab === tabName) {
+    return;
+  }
   const prevCollapsed = state.datasetsSidebarCollapsed;
+  const nextCollapsed = tabName === "datasets";
+  const isIngest = tabName === "ingest";
+  const prevWasIngest = prevTab === "ingest";
+  const willResizeEarth = prevCollapsed !== nextCollapsed || prevWasIngest !== isIngest;
+
+  if (willResizeEarth) {
+    try {
+      $("earth-frame")?.contentWindow?.catalogEarth?.freezeFrameForResize?.();
+    } catch {
+      // ignore if iframe is still initializing
+    }
+  }
+
   document.querySelectorAll(".tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
   });
   document.querySelectorAll(".tab-pane").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
-  const isIngest = tabName === "ingest";
-  const prevWasIngest = prevTab === "ingest";
   $("app-shell")?.classList.toggle("mode-ingest", isIngest);
   $("ingest-top-band")?.classList.toggle("hidden", !isIngest);
 
-  if (prevTab !== tabName) {
-    clearEarthAllOverlaysAndDrawers();
-  } else {
-    syncEarthVectorScene();
-  }
+  clearEarthAllOverlaysAndDrawers();
   syncDatasetsSidebarVisibility({ skipResize: true });
 
-  if (prevCollapsed !== state.datasetsSidebarCollapsed || prevWasIngest !== isIngest) {
+  if (willResizeEarth) {
     requestAnimationFrame(() => {
       window.dispatchEvent(new Event("resize"));
       $("earth-frame")?.contentWindow?.dispatchEvent(new Event("resize"));
@@ -11155,7 +12196,7 @@ function switchTab(tabName) {
   }
   if (isIngest) refreshIngestDashboard();
   syncIngestPollingMode();
-  if (tabName === "datasets") loadModelDatasets({ preservePage: prevTab === "datasets" });
+  if (tabName === "datasets") loadModelDatasets({ preservePage: false });
 }
 
 function bindEvents() {
@@ -11206,7 +12247,7 @@ function bindEvents() {
     openUserProfileModal("profile");
   });
 
-  $("btn-pass").addEventListener("click", () => {
+  $("btn-pass")?.addEventListener("click", () => {
     setUserMenuOpen(false);
     openUserProfileModal("password");
   });
@@ -11239,6 +12280,19 @@ function bindEvents() {
     setUserMenuOpen(false);
     openUsersManagementModal();
   });
+  $("btn-system-params")?.addEventListener("click", () => {
+    setUserMenuOpen(false);
+    openSystemParamsModal();
+  });
+  document.querySelectorAll("[data-sysparam-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchSystemParamsTab(btn.dataset.sysparamTab || "base-data");
+    });
+  });
+  $("btn-sysparam-probe-basedata")?.addEventListener("click", handleProbeBaseDataDir);
+  $("btn-sysparam-test-tile")?.addEventListener("click", handleTestTileCacheService);
+  $("btn-sysparam-clear-earth-cache")?.addEventListener("click", handleClearEarthCache);
+  $("form-system-params")?.addEventListener("submit", handleSaveSystemParams);
   $("btn-ldap-settings")?.addEventListener("click", () => {
     setUserMenuOpen(false);
     openLdapSettingsModal();
@@ -11888,6 +12942,9 @@ function bindEvents() {
   };
 
   $("btn-apply-custom-basemap")?.addEventListener("click", applyCustomBasemapFromInputs);
+  $("btn-close-basemap-popover")?.addEventListener("click", () => {
+    $("basemap-popover")?.classList.add("hidden");
+  });
   $("inp-custom-basemap-url")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
@@ -11988,12 +13045,29 @@ function bindEvents() {
       showToast("已复制到剪贴板");
     });
   });
+
+  $("ingest-live-pipeline")?.addEventListener("click", (e) => {
+    const actionEl = e.target.closest?.("[data-pipe-action]");
+    if (!actionEl) return;
+    e.stopPropagation();
+    const act = actionEl.getAttribute("data-pipe-action");
+    if (act === "watch-config") {
+      $("btn-watch-config")?.click();
+    } else if (act === "filter-review") {
+      setJobFilterAndReload("NEEDS_REVIEW");
+    } else if (act === "filter-queue") {
+      setJobFilterAndReload("");
+    } else if (act === "open-search") {
+      document.querySelector('.tab[data-tab="search"]')?.click();
+    }
+  });
 }
 
 // ---------------- 启动入口 ----------------
 
 initMap();
 bindEvents();
+renderLiveIngestPipelineTopology(null);
 refreshHealthAndAuth();
 loadDictionary();
 syncIngestPollingMode();

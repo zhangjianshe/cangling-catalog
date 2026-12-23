@@ -45,3 +45,22 @@
    - 请求体：`{ "worker_id": "...", "success": true, "report": { ... }, "error": null }`
    - 行为：校验 `PreprocessReport` 与 `stac_item.json`，严格执行 `NormalizedFootprint` WGS84 `MultiPolygon` 空间红线校验，将 `analytic_cog`、`visual_cog`、`quicklook`、`raw_archive` 归档入库并原子更新 `imagery_items` + `imagery_assets`，将任务标记为 `COMPLETED`（失败则标记为 `FAILED` 并记录错误详情）。
 5. **`GET /api/v1/ingest/gf-preproc/workers`**：查询近期活跃的分布式 GPU Worker 节点列表及最后心跳状态。
+
+---
+
+## 4. COG 内嵌 `CANGLING` 扩展 GeoTIFF Tag 自描述规范（`cangling.cog.v1`）
+
+为保证单个处理后的 `analytic_cog.tif` 或 `visual_cog.tif` 在脱离同目录 `stac_item.json` / `.xml` 后仍具备完整的身份溯源、精确有效边界与精度质量背书，`cangling-data` 在未压缩暂存阶段（`TiledGeoTiffStaging`）向数据集与各波段注入三层扩展 Tag，并由 GDAL `COG` 驱动一次性流式打包进文件头前 `16 KB` 主 IFD 区（严禁在 COG 生成后以 `GA_Update` 追加以免破坏 `LAYOUT=COG` 头部结构）：
+
+1. **第一层：TIFF 标准基线 Tag**
+   - `TIFFTAG_SOFTWARE` (`305`)：`cangling-data/<ver> (<backend>)`
+   - `TIFFTAG_DATETIME` (`306`)：采集时间 UTC（`YYYY:MM:DD HH:MM:SS`）
+   - `TIFFTAG_IMAGEDESCRIPTION` (`270`)：单行人类可读摘要（含卫星、传感器、UTC 时间、GSD 与几何配准 RMSE）
+2. **第二层：Dataset 级 `TIFF Tag 42112 (GDAL_METADATA)` 默认域 `CANGLING_*` 键值 + `CANGLING_JSON` 载荷**
+   - **键名约束**：GDAL 底层 `Name=Value` 解析器同时以 `=` 和 `:` 分隔键值，故 TIFF Tag 键名统一采用大写下划线 `CANGLING_*`（QGIS / ArcGIS / `gdalinfo` 开箱可读），包括：`CANGLING_SCHEMA` (`1.0`)、`CANGLING_SCENE_ID`、`CANGLING_ASSET_ROLE`、`CANGLING_SATELLITE`、`CANGLING_SENSOR`、`CANGLING_PRODUCT_LEVEL`、`CANGLING_ACQ_TIME_UTC`、`CANGLING_GSD_M`、`CANGLING_AREA_KM2`、`CANGLING_CLOUD_COVER_PCT`、`CANGLING_OFF_NADIR_DEG`、`CANGLING_SUN_ELEV_DEG`、`CANGLING_SUN_AZIM_DEG`、`CANGLING_DEM_SOURCE`、`CANGLING_ELEV_MIN_MAX_MEAN_M`、`CANGLING_COREG_APPLIED`、`CANGLING_COREG_REF`、`CANGLING_COREG_INLIERS`、`CANGLING_COREG_RMSE_BEFORE_M`、`CANGLING_COREG_RMSE_M`、`CANGLING_PAN_SHARPEN`、`CANGLING_RADIOMETRIC`、`CANGLING_PROCESSOR`。
+   - **`CANGLING_JSON` 结构化载荷**：内嵌符合 `AGENTS.md` 红线的紧凑 JSON（`< 3 KB`），包含精确 Level-0 四角有效边界 `footprint_epsg4326`（`EPSG:4326 [lon, lat]` `MultiPolygon`）、`bbox_epsg4326`、UTC 起止时间以及对齐 STAC 1.0+ 的 `properties`（`eo:*`、`view:*`、`cangling:*`）。
+3. **第三层：Band 级逐波段光谱与辐射元数据**
+   - 每个 `RasterBand` 写入可读 `Description`（如 `Blue (B1, 450-520nm)`）及默认域 `CANGLING_COMMON_NAME`、`CANGLING_WAVELENGTH_UM`、`CANGLING_FWHM_UM`、`CANGLING_BAND_RANGE_NM`、`CANGLING_UNIT`、`CANGLING_HAZE_FLOOR_DN`、`CANGLING_STRETCH_RANGE_DN`。
+4. **`cangling-catalog` 自描述识别与 UI 联动**
+   - 单文件 `.tif` 独立入库时，若探查到 `CANGLING_JSON`（且栅格四至未发生二次裁剪），自动无损恢复真实卫星/星座、UTC 采集时间、精确四角有效 `footprint`（消除外包矩形 `NoData` 黑边）、云量、侧摆角与全部 `cangling:*` 几何/高程精度属性；
+   - 详情面板 **「数据文件」** 列表项自动提取并展示波段波长信息及 COG 内嵌几何配准精度徽标（如 `RMSE 2.25m`）。

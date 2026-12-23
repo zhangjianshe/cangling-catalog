@@ -7,11 +7,11 @@ pub mod remote_pull;
 pub mod stac_sync;
 pub use gf_preproc::{
     GfCliProgressLine, GfDispatchMode, GfPreprocSettings, compute_gf_input_sha256,
-    finalize_gf_output_dir_to_bundle, has_rpc_camera_model, is_gf_archive_name,
-    is_tar_archive_name, is_unpacked_gf_scene_dir, is_zip_archive_name, normalize_gf_target_crs,
-    run_local_gf_preproc_and_archive, run_local_gf_preproc_with_overrides, safe_unpack_zip_to_dir,
-    should_route_to_gf_preproc, translate_gf_stage_cn, update_gf_runtime_overrides,
-    zip_contains_rpc_sidecar,
+    current_gf_base_data_config, finalize_gf_output_dir_to_bundle, has_rpc_camera_model,
+    is_gf_archive_name, is_tar_archive_name, is_unpacked_gf_scene_dir, is_zip_archive_name,
+    normalize_gf_target_crs, run_local_gf_preproc_and_archive, run_local_gf_preproc_with_overrides,
+    safe_unpack_zip_to_dir, should_route_to_gf_preproc, translate_gf_stage_cn,
+    update_gf_base_data_overrides, update_gf_runtime_overrides, zip_contains_rpc_sidecar,
 };
 pub use multiband_scene::{
     DiscoveredMultibandScene, compute_multiband_scene_sha256, detect_multiband_scene_dir,
@@ -453,9 +453,12 @@ struct BlockingNormalizedOutput {
     raw_raster_meta: RasterMeta,
     raw_data_type: String,
     raw_bands: Vec<Value>,
+    raw_cangling_tags: Option<Value>,
     raster_meta: RasterMeta,
     cog_data_type: String,
     cog_bands: Vec<Value>,
+    cog_cangling_tags: Option<Value>,
+    embedded_cangling_payload: Option<Value>,
     footprint: NormalizedFootprint,
     measured_gsd_m: f64,
     quicklook_webp: Vec<u8>,
@@ -486,6 +489,9 @@ fn classify_band_semantics(
 ) -> (&'static str, String) {
     let d_low = desc.trim().to_ascii_lowercase();
     if !d_low.is_empty() {
+        if d_low.contains("alpha") || d_low.contains("opacity") {
+            return ("alpha", "透明".into());
+        }
         if d_low.contains("cloud mask") || d_low.contains("scl") || d_low.contains("mask") {
             return ("mask", "云掩膜".into());
         }
@@ -508,7 +514,11 @@ fn classify_band_semantics(
         if d_low.contains("b8a") {
             return ("nir08", "窄近红外(B8A)".into());
         }
-        if d_low.contains("b05") || d_low.contains("b06") || d_low.contains("b07") || d_low.contains("rededge") {
+        if d_low.contains("b05")
+            || d_low.contains("b06")
+            || d_low.contains("b07")
+            || d_low.contains("rededge")
+        {
             return ("rededge", desc.trim().to_string());
         }
         if d_low.contains("swir") || d_low.contains("b11") || d_low.contains("b12") {
@@ -566,7 +576,119 @@ fn classify_band_semantics(
     }
 }
 
-/// 从已打开的 GDAL `Dataset` 中提取逐波段真实数据类型、颜色解释与语义波段清单（对齐 STAC `eo:bands` / `raster:bands`）。
+fn map_common_name_to_cn_label(cn: &str) -> Option<(&'static str, &'static str)> {
+    match cn.trim().to_ascii_lowercase().as_str() {
+        "blue" => Some(("blue", "蓝光")),
+        "green" => Some(("green", "绿光")),
+        "red" => Some(("red", "红光")),
+        "nir" => Some(("nir", "近红外")),
+        "nir08" => Some(("nir08", "窄近红外")),
+        "rededge" => Some(("rededge", "红边")),
+        "swir" | "swir16" | "swir22" => Some(("swir", "短波红外")),
+        "pan" => Some(("pan", "全色")),
+        "alpha" => Some(("alpha", "透明")),
+        "mask" => Some(("mask", "云掩膜")),
+        "vv" => Some(("vv", "VV 极化")),
+        "vh" => Some(("vh", "VH 极化")),
+        _ => None,
+    }
+}
+
+/// 从已打开的 GDAL `Dataset` 中读取 `cangling.cog.v1` 内嵌 `CANGLING_*` GeoTIFF 扩展 Tag（返回紧凑展示摘要与可选完整 `CANGLING_JSON` 载荷）。
+pub fn probe_cangling_dataset_tags(ds: &Dataset) -> (Option<Value>, Option<Value>) {
+    let schema = ds.metadata_item("CANGLING_SCHEMA", "");
+    let raw_json = ds.metadata_item("CANGLING_JSON", "");
+    if schema.is_none() && raw_json.is_none() && ds.metadata_item("CANGLING_SCENE_ID", "").is_none()
+    {
+        return (None, None);
+    }
+
+    let parsed_payload: Option<Value> = raw_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+
+    let mut summary = serde_json::Map::new();
+    let copy_str = |m: &mut serde_json::Map<String, Value>, tag: &str, key: &str| {
+        if let Some(v) = ds.metadata_item(tag, "") {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                m.insert(key.to_string(), Value::String(trimmed.to_string()));
+            }
+        }
+    };
+
+    copy_str(&mut summary, "CANGLING_SCHEMA", "schema");
+    copy_str(&mut summary, "CANGLING_SCENE_ID", "scene_id");
+    copy_str(&mut summary, "CANGLING_ASSET_ROLE", "asset_role");
+    copy_str(&mut summary, "CANGLING_PROCESSOR", "processor");
+    copy_str(&mut summary, "CANGLING_COMPUTE_BACKEND", "compute_backend");
+    copy_str(&mut summary, "CANGLING_SATELLITE", "satellite");
+    copy_str(&mut summary, "CANGLING_SENSOR", "sensor");
+    copy_str(&mut summary, "CANGLING_PRODUCT_LEVEL", "product_level");
+    copy_str(&mut summary, "CANGLING_ACQ_TIME_UTC", "acq_time_utc");
+    copy_str(&mut summary, "CANGLING_TARGET_CRS", "target_crs");
+    copy_str(&mut summary, "CANGLING_DEM_SOURCE", "dem_source");
+    copy_str(
+        &mut summary,
+        "CANGLING_ELEV_MIN_MAX_MEAN_M",
+        "elev_min_max_mean_m",
+    );
+    copy_str(&mut summary, "CANGLING_COREG_REF", "coreg_ref");
+    copy_str(&mut summary, "CANGLING_COREG_INLIERS", "coreg_inliers");
+    copy_str(&mut summary, "CANGLING_PAN_SHARPEN", "pan_sharpen");
+    copy_str(&mut summary, "CANGLING_RADIOMETRIC", "radiometric");
+    copy_str(&mut summary, "CANGLING_COG_COMPRESS", "cog_compress");
+
+    if let Some(v) = ds.metadata_item("CANGLING_GEOID_APPLIED", "") {
+        summary.insert(
+            "geoid_applied".into(),
+            Value::Bool(v.trim().eq_ignore_ascii_case("true")),
+        );
+    }
+    if let Some(v) = ds.metadata_item("CANGLING_COREG_APPLIED", "") {
+        summary.insert(
+            "coreg_applied".into(),
+            Value::Bool(v.trim().eq_ignore_ascii_case("true")),
+        );
+    }
+    for (tag, key) in [
+        ("CANGLING_GSD_M", "gsd_m"),
+        ("CANGLING_AREA_KM2", "area_km2"),
+        ("CANGLING_COREG_RMSE_BEFORE_M", "coreg_rmse_before_m"),
+        ("CANGLING_COREG_RMSE_M", "coreg_rmse_m"),
+        ("CANGLING_COREG_RMSE_PX", "coreg_rmse_px"),
+    ] {
+        if let Some(v) = ds
+            .metadata_item(tag, "")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+        {
+            summary.insert(key.into(), json!(v));
+        }
+    }
+
+    if summary.is_empty()
+        && let Some(ref p) = parsed_payload
+    {
+        if let Some(s) = p.get("schema").and_then(Value::as_str) {
+            summary.insert("schema".into(), Value::String(s.to_string()));
+        }
+        if let Some(r) = p
+            .pointer("/properties/cangling:coregistration_rmse_m")
+            .and_then(Value::as_f64)
+        {
+            summary.insert("coreg_rmse_m".into(), json!(r));
+        }
+    }
+
+    let summary_val = if summary.is_empty() {
+        None
+    } else {
+        Some(Value::Object(summary))
+    };
+    (summary_val, parsed_payload)
+}
+
+/// 从已打开的 GDAL `Dataset` 中提取逐波段真实数据类型、颜色解释、语义波段清单及内嵌 `CANGLING_*` 光谱定标属性。
 pub fn probe_gdal_dataset_bands(ds: &Dataset) -> (String, Vec<Value>) {
     let count = ds.raster_count();
     if count == 0 {
@@ -580,21 +702,68 @@ pub fn probe_gdal_dataset_bands(ds: &Dataset) -> (String, Vec<Value>) {
             let dt = format_gdal_dtype(rb.band_type());
             let desc = rb.description().unwrap_or_default().trim().to_string();
             let nodata = rb.no_data_value();
+            let tag_cn = rb.metadata_item("CANGLING_COMMON_NAME", "");
+            let tag_wl_um = rb
+                .metadata_item("CANGLING_WAVELENGTH_UM", "")
+                .and_then(|s| s.trim().parse::<f64>().ok());
+            let tag_fwhm_um = rb
+                .metadata_item("CANGLING_FWHM_UM", "")
+                .and_then(|s| s.trim().parse::<f64>().ok());
+            let tag_range_nm = rb.metadata_item("CANGLING_BAND_RANGE_NM", "");
+            let tag_unit = rb.metadata_item("CANGLING_UNIT", "");
+            let tag_haze = rb
+                .metadata_item("CANGLING_HAZE_FLOOR_DN", "")
+                .and_then(|s| s.trim().parse::<u64>().ok());
+            let tag_stretch = rb.metadata_item("CANGLING_STRETCH_RANGE_DN", "");
             all_cis.push(ci);
-            raw_bands.push((idx, dt, desc, nodata));
+            raw_bands.push((
+                idx,
+                dt,
+                desc,
+                nodata,
+                tag_cn,
+                tag_wl_um,
+                tag_fwhm_um,
+                tag_range_nm,
+                tag_unit,
+                tag_haze,
+                tag_stretch,
+            ));
         }
     }
 
     let primary_dtype = raw_bands
         .first()
-        .map(|(_, dt, _, _)| (*dt).to_string())
+        .map(|(_, dt, _, _, _, _, _, _, _, _, _)| (*dt).to_string())
         .unwrap_or_else(|| "Unknown".into());
 
     let mut out = Vec::with_capacity(raw_bands.len());
-    for ((idx, dt, desc, nodata), ci) in raw_bands.into_iter().zip(all_cis.iter()) {
-        let (common_name, label) = classify_band_semantics(idx, count, ci, &desc, &all_cis);
+    for (
+        (
+            idx,
+            dt,
+            desc,
+            nodata,
+            tag_cn,
+            tag_wl_um,
+            tag_fwhm_um,
+            tag_range_nm,
+            tag_unit,
+            tag_haze,
+            tag_stretch,
+        ),
+        ci,
+    ) in raw_bands.into_iter().zip(all_cis.iter())
+    {
+        let (common_name, label) =
+            if let Some((cn, lbl)) = tag_cn.as_deref().and_then(map_common_name_to_cn_label) {
+                (cn, lbl.to_string())
+            } else {
+                classify_band_semantics(idx, count, ci, &desc, &all_cis)
+            };
         let ci_name = format!("{ci:?}");
-        out.push(json!({
+        let wl_nm = tag_wl_um.map(|um| (um * 1000.0).round() as u32);
+        let mut band_obj = json!({
             "index": idx,
             "name": format!("B{idx}"),
             "common_name": if common_name.is_empty() { Value::Null } else { Value::String(common_name.into()) },
@@ -603,27 +772,53 @@ pub fn probe_gdal_dataset_bands(ds: &Dataset) -> (String, Vec<Value>) {
             "color_interp": ci_name,
             "description": if desc.is_empty() { Value::Null } else { Value::String(desc) },
             "nodata": nodata,
-        }));
+        });
+        if let Some(obj) = band_obj.as_object_mut() {
+            if let Some(um) = tag_wl_um {
+                obj.insert("center_wavelength_um".into(), json!(um));
+            }
+            if let Some(nm) = wl_nm {
+                obj.insert("wavelength_nm".into(), json!(nm));
+            }
+            if let Some(fwhm) = tag_fwhm_um {
+                obj.insert("fwhm_um".into(), json!(fwhm));
+            }
+            if let Some(rng) = tag_range_nm.filter(|s| !s.trim().is_empty()) {
+                obj.insert("band_range_nm".into(), Value::String(rng));
+            }
+            if let Some(unit) = tag_unit.filter(|s| !s.trim().is_empty()) {
+                obj.insert("unit".into(), Value::String(unit));
+            }
+            if let Some(haze) = tag_haze {
+                obj.insert("haze_floor_dn".into(), json!(haze));
+            }
+            if let Some(st) = tag_stretch.filter(|s| !s.trim().is_empty()) {
+                obj.insert("stretch_range_dn".into(), Value::String(st));
+            }
+        }
+        out.push(band_obj);
     }
     (primary_dtype, out)
 }
 
-/// 打开指定 GeoTIFF / COG 路径（支持本地路径或 `/vsis3/`），一次性读取 `RasterMeta`、主数据类型及逐波段详情。
-pub fn probe_raster_file_meta_and_bands(
+/// 打开指定 GeoTIFF / COG 路径（支持本地路径或 `/vsis3/`），一次性读取 `RasterMeta`、主数据类型、逐波段详情及内嵌 `CANGLING` 扩展 Tag 摘要。
+pub fn probe_raster_file_cangling_meta(
     path: &Path,
-) -> Result<(RasterMeta, String, Vec<Value>), CatalogError> {
-    let ds = Dataset::open(path).map_err(|e| {
-        CatalogError::Internal(format!("无法打开栅格文件 {}: {e}", path.display()))
-    })?;
+) -> Result<(RasterMeta, String, Vec<Value>, Option<Value>), CatalogError> {
+    let ds = Dataset::open(path)
+        .map_err(|e| CatalogError::Internal(format!("无法打开栅格文件 {}: {e}", path.display())))?;
     let (w, h) = ds.raster_size();
     let bands = ds.raster_count();
-    let gt = ds.geo_transform().unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+    let gt = ds
+        .geo_transform()
+        .unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
     let crs = ds
         .spatial_ref()
         .ok()
         .and_then(|s| s.authority().or_else(|_| s.to_wkt()).ok())
         .unwrap_or_else(|| "EPSG:4326".into());
     let (dtype, band_items) = probe_gdal_dataset_bands(&ds);
+    let (cangling_summary, _) = probe_cangling_dataset_tags(&ds);
     Ok((
         RasterMeta {
             width: w as u32,
@@ -634,7 +829,16 @@ pub fn probe_raster_file_meta_and_bands(
         },
         dtype,
         band_items,
+        cangling_summary,
     ))
+}
+
+/// 打开指定 GeoTIFF / COG 路径（支持本地路径或 `/vsis3/`），一次性读取 `RasterMeta`、主数据类型及逐波段详情。
+pub fn probe_raster_file_meta_and_bands(
+    path: &Path,
+) -> Result<(RasterMeta, String, Vec<Value>), CatalogError> {
+    let (rm, dt, bands, _) = probe_raster_file_cangling_meta(path)?;
+    Ok((rm, dt, bands))
 }
 
 /// 使用 `cangling-gdal-core` 进程内探查本地栅格数据集的原生坐标系与包络框。
@@ -702,6 +906,23 @@ pub async fn prepare_local_raster_archive(
     .await
 }
 
+fn infer_constellation_from_sat_code(sat: &str) -> &'static str {
+    let u = sat.trim().to_ascii_uppercase();
+    if u.starts_with("GF") {
+        "GAOFEN"
+    } else if u.starts_with("S2") || u.starts_with("SENTINEL-2") || u.starts_with("SENTINEL2") {
+        "SENTINEL-2"
+    } else if u.starts_with("S1") || u.starts_with("SENTINEL-1") || u.starts_with("SENTINEL1") {
+        "SENTINEL-1"
+    } else if u.starts_with("LC0") || u.starts_with("LE0") || u.starts_with("LANDSAT") {
+        "LANDSAT"
+    } else if u.starts_with("ZY") {
+        "ZIYUAN"
+    } else {
+        "JILIN-1"
+    }
+}
+
 /// 支持可选传入本地磁盘临时源路径 `local_source_hint`（避免 S3 模式下转码前重复回读刚上传的 `raw/` 对象），
 /// 转码完成后自动归档至当前激活后端（`POSIX_SHARED` 或 `S3_INTERNAL`），并在 S3 模式下伴随生成 `.stac.json` 灾备身份证。
 pub async fn prepare_local_raster_archive_with_source(
@@ -718,8 +939,6 @@ pub async fn prepare_local_raster_archive_with_source(
         None => storage.resolve_gdal_dataset_path(raw_href)?,
     };
     let item_id = opts.target_item_id.unwrap_or_else(Uuid::new_v4);
-    let acq_time = opts.acquisition_time.unwrap_or_else(Utc::now);
-    let date_prefix = acq_time.format("%Y/%m").to_string();
 
     let cog_staging_path = storage
         .root()
@@ -732,6 +951,27 @@ pub async fn prepare_local_raster_archive_with_source(
     })
     .await
     .map_err(|e| CatalogError::Internal(format!("栅格标准化工作线程异常退出: {e}")))??;
+
+    let emb_payload = norm_out.embedded_cangling_payload.as_ref();
+    let emb_props = emb_payload
+        .and_then(|p| p.get("properties"))
+        .and_then(Value::as_object);
+
+    let parse_dt = |key: &str| -> Option<DateTime<Utc>> {
+        emb_payload
+            .and_then(|p| p.get(key))
+            .and_then(Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+    };
+
+    let acq_time = opts
+        .acquisition_time
+        .or_else(|| parse_dt("datetime"))
+        .unwrap_or_else(Utc::now);
+    let start_datetime = parse_dt("start_datetime");
+    let end_datetime = parse_dt("end_datetime");
+    let date_prefix = acq_time.format("%Y/%m").to_string();
 
     // 计算新生成 COG 的精确字节大小与 SHA-256，并归档至当前激活后端（本地 cog/YYYY/MM/ 或 S3 桶）
     let cog_rel = format!("cog/{date_prefix}/{item_id}.tif");
@@ -750,11 +990,17 @@ pub async fn prepare_local_raster_archive_with_source(
         .await?;
 
     let sensor_type = opts.sensor_type.unwrap_or(SensorType::Optical);
+    let emb_sat = emb_props
+        .and_then(|m| m.get("platform"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let satellite_id = opts
         .satellite_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .or(emb_sat)
         .unwrap_or("JL1GF02A")
         .to_ascii_uppercase();
     let constellation = opts
@@ -762,8 +1008,14 @@ pub async fn prepare_local_raster_archive_with_source(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("JILIN-1")
-        .to_ascii_uppercase();
+        .map(str::to_ascii_uppercase)
+        .unwrap_or_else(|| {
+            if emb_sat.is_some() {
+                infer_constellation_from_sat_code(&satellite_id).to_string()
+            } else {
+                "JILIN-1".to_string()
+            }
+        });
 
     let stem = Path::new(file_name)
         .file_stem()
@@ -773,6 +1025,11 @@ pub async fn prepare_local_raster_archive_with_source(
             |c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-',
             "_",
         );
+    let emb_scene_id = emb_payload
+        .and_then(|p| p.get("scene_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let stac_id = opts
         .stac_id
         .as_deref()
@@ -780,22 +1037,35 @@ pub async fn prepare_local_raster_archive_with_source(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| {
-            format!(
-                "{}_{}_{}_{}",
-                satellite_id,
-                stem.to_ascii_uppercase(),
-                acq_time.format("%Y%m%dT%H%M%SZ"),
-                &item_id.simple().to_string()[..8]
-            )
+            if let Some(sid) = emb_scene_id {
+                format!("{}_{}", sid, &item_id.simple().to_string()[..8])
+            } else {
+                format!(
+                    "{}_{}_{}_{}",
+                    satellite_id,
+                    stem.to_ascii_uppercase(),
+                    acq_time.format("%Y%m%dT%H%M%SZ"),
+                    &item_id.simple().to_string()[..8]
+                )
+            }
         });
 
     let [center_lon, center_lat] = norm_out.footprint.center_lon_lat();
     let canonical_hash = compute_canonical_hash(&satellite_id, acq_time, center_lon, center_lat);
 
-    let mut props = match opts.properties {
-        Some(Value::Object(map)) => map,
-        _ => serde_json::Map::new(),
-    };
+    let mut props = serde_json::Map::new();
+    if let Some(ep) = emb_props {
+        for (k, v) in ep {
+            if !v.is_null() {
+                props.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    if let Some(Value::Object(map)) = opts.properties {
+        for (k, v) in map {
+            props.insert(k, v);
+        }
+    }
     props.insert(
         "cangling:native_crs".into(),
         Value::String(norm_out.raster_meta.crs.clone()),
@@ -808,6 +1078,28 @@ pub async fn prepare_local_raster_archive_with_source(
         "cangling:band_count".into(),
         json!(norm_out.raster_meta.bands),
     );
+    if emb_payload.is_some() {
+        props.insert("cangling:self_describing_cog".into(), Value::Bool(true));
+    }
+
+    let emb_product_level = emb_props
+        .and_then(|m| m.get("cangling:product_level"))
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let emb_cloud = emb_props
+        .and_then(|m| m.get("eo:cloud_cover"))
+        .and_then(Value::as_f64)
+        .filter(|v| (0.0..=100.0).contains(v));
+    let emb_off_nadir = emb_props
+        .and_then(|m| m.get("view:off_nadir"))
+        .and_then(Value::as_f64);
+    let emb_sun_elev = emb_props
+        .and_then(|m| m.get("view:sun_elevation"))
+        .and_then(Value::as_f64);
+    let emb_gsd = emb_props
+        .and_then(|m| m.get("gsd"))
+        .and_then(Value::as_f64)
+        .filter(|&v| v > 0.0 && v.is_finite());
 
     let now = Utc::now();
     let item = ImageryItem {
@@ -819,21 +1111,24 @@ pub async fn prepare_local_raster_archive_with_source(
         sensor_type,
         parent_strip_id: None,
         geometry_granularity: GeometryGranularity::Scene,
-        product_level: opts.product_level.or_else(|| Some("L2A_COG".into())),
+        product_level: opts
+            .product_level
+            .or(emb_product_level)
+            .or_else(|| Some("L2A_COG".into())),
         acquisition_time: acq_time,
-        start_datetime: None,
-        end_datetime: None,
+        start_datetime,
+        end_datetime,
         footprint_geojson: norm_out.footprint.to_geojson(),
         bbox: norm_out.footprint.bbox,
         area_km2: norm_out.footprint.area_km2,
-        gsd: norm_out.measured_gsd_m,
+        gsd: emb_gsd.unwrap_or(norm_out.measured_gsd_m),
         cloud_cover: if sensor_type == SensorType::Sar {
             None
         } else {
-            opts.cloud_cover
+            opts.cloud_cover.or(emb_cloud)
         },
-        off_nadir: opts.off_nadir,
-        sun_elevation: None,
+        off_nadir: opts.off_nadir.or(emb_off_nadir),
+        sun_elevation: emb_sun_elev,
         incidence_angle: None,
         properties: Value::Object(props),
         availability_status: AvailabilityStatus::LocalArchive,
@@ -850,6 +1145,26 @@ pub async fn prepare_local_raster_archive_with_source(
         StorageBackendKind::PosixShared
     };
 
+    let mut raw_extra = json!({
+        "original_file_name": file_name,
+        "data_type": norm_out.raw_data_type,
+        "bands": norm_out.raw_bands
+    });
+    if let (Some(obj), Some(ct)) = (raw_extra.as_object_mut(), norm_out.raw_cangling_tags) {
+        obj.insert("cangling".into(), ct);
+    }
+
+    let mut cog_extra = json!({
+        "profile": "COG",
+        "compress": "ZSTD",
+        "blocksize": 512,
+        "data_type": norm_out.cog_data_type,
+        "bands": norm_out.cog_bands
+    });
+    if let (Some(obj), Some(ct)) = (cog_extra.as_object_mut(), norm_out.cog_cangling_tags) {
+        obj.insert("cangling".into(), ct);
+    }
+
     let assets = vec![
         ImageryAsset {
             asset_id: Uuid::new_v4(),
@@ -863,11 +1178,7 @@ pub async fn prepare_local_raster_archive_with_source(
             file_size_bytes: Some(raw_size_bytes as i64),
             checksum_sha256: Some(raw_sha256.to_string()),
             raster_meta: Some(norm_out.raw_raster_meta),
-            extra_metadata: json!({
-                "original_file_name": file_name,
-                "data_type": norm_out.raw_data_type,
-                "bands": norm_out.raw_bands
-            }),
+            extra_metadata: raw_extra,
         },
         ImageryAsset {
             asset_id: Uuid::new_v4(),
@@ -881,13 +1192,7 @@ pub async fn prepare_local_raster_archive_with_source(
             file_size_bytes: Some(cog_size as i64),
             checksum_sha256: Some(cog_sha256),
             raster_meta: Some(norm_out.raster_meta),
-            extra_metadata: json!({
-                "profile": "COG",
-                "compress": "ZSTD",
-                "blocksize": 512,
-                "data_type": norm_out.cog_data_type,
-                "bands": norm_out.cog_bands
-            }),
+            extra_metadata: cog_extra,
         },
         ImageryAsset {
             asset_id: Uuid::new_v4(),
@@ -990,7 +1295,26 @@ fn inspect_convert_cog_and_quicklook(
 
     let perim_count = pixel_pts.len();
     let ring: Vec<[f64; 2]> = (0..perim_count).map(|i| [xs[i], ys[i]]).collect();
-    let footprint = NormalizedFootprint::from_exterior_ring(ring)?;
+    let rect_footprint = NormalizedFootprint::from_exterior_ring(ring)?;
+
+    let (raw_cangling_tags, embedded_cangling_payload) = probe_cangling_dataset_tags(&src_ds);
+    // 若单文件 GeoTIFF 内嵌了 `cangling.cog.v1` 精确四角有效 `footprint_epsg4326` 且外包框未发生二次空间裁剪，优先采用真实有效景边界
+    let footprint = if let Some(ref payload) = embedded_cangling_payload
+        && let Some(emb_fp_val) = payload.get("footprint_epsg4326")
+        && let Ok(emb_norm_fp) = NormalizedFootprint::from_geojson(emb_fp_val)
+    {
+        let within_canvas = (emb_norm_fp.bbox[0] >= rect_footprint.bbox[0] - 0.05)
+            && (emb_norm_fp.bbox[1] >= rect_footprint.bbox[1] - 0.05)
+            && (emb_norm_fp.bbox[2] <= rect_footprint.bbox[2] + 0.05)
+            && (emb_norm_fp.bbox[3] <= rect_footprint.bbox[3] + 0.05);
+        if within_canvas {
+            emb_norm_fp
+        } else {
+            rect_footprint
+        }
+    } else {
+        rect_footprint
+    };
 
     let c0 = [xs[perim_count], ys[perim_count]];
     let cx1 = [xs[perim_count + 1], ys[perim_count + 1]];
@@ -1012,20 +1336,37 @@ fn inspect_convert_cog_and_quicklook(
     };
     let (raw_data_type, raw_bands) = probe_gdal_dataset_bands(&src_ds);
 
-    // 进程内调用 GDAL COG 驱动生成含内部块与金字塔的 Cloud Optimized GeoTIFF
-    let cog_driver = DriverManager::get_driver_by_name("COG")
-        .map_err(|e| CatalogError::Internal(format!("当前 GDAL 未启用 COG 驱动: {e}")))?;
-    let cog_opts = RasterCreationOptions::from_iter([
-        "COMPRESS=ZSTD",
-        "LEVEL=3",
-        "BLOCKSIZE=512",
-        "OVERVIEWS=IGNORE_EXISTING",
-        "RESAMPLING=BILINEAR",
-        "NUM_THREADS=ALL_CPUS",
-    ]);
-    let cog_ds = src_ds
-        .create_copy(&cog_driver, cog_dest_path, &cog_opts)
-        .map_err(|e| CatalogError::Internal(format!("进程内转码 COG 失败: {e}")))?;
+    let already_zstd_cog = src_ds.metadata_item("LAYOUT", "IMAGE_STRUCTURE").as_deref()
+        == Some("COG")
+        && src_ds
+            .metadata_item("COMPRESSION", "IMAGE_STRUCTURE")
+            .is_some_and(|c| c.eq_ignore_ascii_case("ZSTD"));
+
+    let cog_ds = if already_zstd_cog && raw_path.is_file() {
+        if let Some(parent) = cog_dest_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CatalogError::Internal(format!("创建 COG 暂存父目录失败: {e}")))?;
+        }
+        std::fs::copy(raw_path, cog_dest_path)
+            .map_err(|e| CatalogError::Internal(format!("复用原生 ZSTD COG 文件拷贝失败: {e}")))?;
+        Dataset::open(cog_dest_path)
+            .map_err(|e| CatalogError::Internal(format!("打开复用的 COG 失败: {e}")))?
+    } else {
+        // 进程内调用 GDAL COG 驱动生成含内部块与金字塔的 Cloud Optimized GeoTIFF
+        let cog_driver = DriverManager::get_driver_by_name("COG")
+            .map_err(|e| CatalogError::Internal(format!("当前 GDAL 未启用 COG 驱动: {e}")))?;
+        let cog_opts = RasterCreationOptions::from_iter([
+            "COMPRESS=ZSTD",
+            "LEVEL=3",
+            "BLOCKSIZE=512",
+            "OVERVIEWS=AUTO",
+            "RESAMPLING=BILINEAR",
+            "NUM_THREADS=ALL_CPUS",
+        ]);
+        src_ds
+            .create_copy(&cog_driver, cog_dest_path, &cog_opts)
+            .map_err(|e| CatalogError::Internal(format!("进程内转码 COG 失败: {e}")))?
+    };
 
     let (cog_w, cog_h) = cog_ds.raster_size();
     let cog_bands = cog_ds.raster_count();
@@ -1048,6 +1389,7 @@ fn inspect_convert_cog_and_quicklook(
         geotransform: cog_gt,
     };
     let (cog_data_type, cog_bands_meta) = probe_gdal_dataset_bands(&cog_ds);
+    let (cog_cangling_tags, _) = probe_cangling_dataset_tags(&cog_ds);
     drop(cog_ds);
     drop(src_ds);
 
@@ -1066,9 +1408,12 @@ fn inspect_convert_cog_and_quicklook(
         raw_raster_meta,
         raw_data_type,
         raw_bands,
+        raw_cangling_tags,
         raster_meta,
         cog_data_type,
         cog_bands: cog_bands_meta,
+        cog_cangling_tags,
+        embedded_cangling_payload,
         footprint,
         measured_gsd_m,
         quicklook_webp,
@@ -3002,5 +3347,131 @@ mod tests {
         );
         let primary = find_primary_raster_in_unpacked_dir(&unwrapped).unwrap();
         assert_eq!(primary.file_name().unwrap().to_str().unwrap(), "scene.tif");
+    }
+
+    #[tokio::test]
+    async fn ingests_self_describing_cangling_cog_preserving_metadata_and_footprint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = PosixStorage::init(tmp.path()).await.unwrap();
+        let staging_tif = tmp.path().join("src_staging.tif");
+        let self_cog = tmp.path().join("GF7_SELF_DESC_COG.tif");
+
+        {
+            let gtiff = DriverManager::get_driver_by_name("GTiff").unwrap();
+            let mut ds = gtiff
+                .create_with_band_type::<u16, _>(&staging_tif, 64, 64, 4)
+                .unwrap();
+            ds.set_geo_transform(&[117.0, 0.001, 0.0, 37.5, 0.0, -0.001])
+                .unwrap();
+            let mut srs = SpatialRef::from_epsg(4490).unwrap();
+            srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+            ds.set_spatial_ref(&srs).unwrap();
+
+            ds.set_metadata_item("CANGLING_SCHEMA", "1.0", "").unwrap();
+            ds.set_metadata_item("CANGLING_SCENE_ID", "GF7_BWD_SHANGHE_TEST", "")
+                .unwrap();
+            ds.set_metadata_item("CANGLING_SATELLITE", "GF7", "")
+                .unwrap();
+            ds.set_metadata_item("CANGLING_COREG_APPLIED", "true", "")
+                .unwrap();
+            ds.set_metadata_item("CANGLING_COREG_RMSE_M", "2.25", "")
+                .unwrap();
+            // Embedded tilted 4-corner footprint strictly inside the [117.0..117.064, 37.436..37.5] canvas
+            let payload = json!({
+                "schema": "cangling.cog.v1",
+                "scene_id": "GF7_BWD_SHANGHE_TEST",
+                "asset_role": "analytic_cog",
+                "datetime": "2025-01-17T02:49:12Z",
+                "bbox_epsg4326": [117.008, 37.442, 117.058, 37.495],
+                "footprint_epsg4326": {
+                    "type": "MultiPolygon",
+                    "coordinates": [[[[117.012, 37.495], [117.058, 37.488], [117.052, 37.442], [117.008, 37.449], [117.012, 37.495]]]]
+                },
+                "properties": {
+                    "platform": "GF7",
+                    "instruments": ["BWD"],
+                    "gsd": 0.65,
+                    "eo:cloud_cover": 1.5,
+                    "view:off_nadir": 0.25,
+                    "view:sun_elevation": 30.4,
+                    "cangling:product_level": "L2A_ORTHO",
+                    "cangling:coregistered": true,
+                    "cangling:coregistration_rmse_m": 2.25,
+                    "cangling:dem_source": "china_cop30.vrt"
+                }
+            });
+            ds.set_metadata_item("CANGLING_JSON", &payload.to_string(), "")
+                .unwrap();
+            for (i, (desc, cn, wl)) in [
+                ("Blue (B1, 450-520nm)", "blue", "0.485"),
+                ("Green (B2, 520-590nm)", "green", "0.555"),
+                ("Red (B3, 630-690nm)", "red", "0.660"),
+                ("NIR (B4, 770-890nm)", "nir", "0.830"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut rb = ds.rasterband(i + 1).unwrap();
+                rb.set_description(desc).unwrap();
+                rb.set_metadata_item("CANGLING_COMMON_NAME", cn, "")
+                    .unwrap();
+                rb.set_metadata_item("CANGLING_WAVELENGTH_UM", wl, "")
+                    .unwrap();
+                let mut buf = gdal::raster::Buffer::new((64, 64), vec![800u16; 64 * 64]);
+                rb.write((0, 0), (64, 64), &mut buf).unwrap();
+            }
+            let cog_drv = DriverManager::get_driver_by_name("COG").unwrap();
+            let opts = RasterCreationOptions::from_iter(["COMPRESS=ZSTD", "BLOCKSIZE=512"]);
+            ds.create_copy(&cog_drv, &self_cog, &opts).unwrap();
+        }
+
+        let (raw_bytes, sha) = compute_file_sha256(&self_cog).await.unwrap();
+        let raw_href = self_cog.display().to_string();
+
+        let bundle = prepare_local_raster_archive_with_source(
+            &storage,
+            &raw_href,
+            Some(&self_cog),
+            raw_bytes,
+            &sha,
+            "GF7_SELF_DESC_COG.tif",
+            LocalRasterIngestOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(bundle.item.satellite_id, "GF7");
+        assert_eq!(bundle.item.constellation, "GAOFEN");
+        assert_eq!(bundle.item.product_level.as_deref(), Some("L2A_ORTHO"));
+        assert_eq!(
+            bundle.item.acquisition_time.to_rfc3339(),
+            "2025-01-17T02:49:12+00:00"
+        );
+        assert!((bundle.item.gsd - 0.65).abs() < 1e-6);
+        assert_eq!(bundle.item.cloud_cover, Some(1.5));
+        assert_eq!(bundle.item.off_nadir, Some(0.25));
+        // Must adopt the tilted inner footprint rather than the [117.0..117.064] outer canvas bbox!
+        assert!((bundle.item.bbox[0] - 117.008).abs() < 1e-5);
+        assert_eq!(
+            bundle.item.properties["cangling:coregistration_rmse_m"],
+            json!(2.25)
+        );
+        assert_eq!(
+            bundle.item.properties["cangling:self_describing_cog"],
+            json!(true)
+        );
+        let cog_asset = bundle
+            .assets
+            .iter()
+            .find(|a| a.asset_key == "visual_cog")
+            .unwrap();
+        assert_eq!(
+            cog_asset.extra_metadata["cangling"]["coreg_rmse_m"],
+            json!(2.25)
+        );
+        assert_eq!(
+            cog_asset.extra_metadata["bands"][0]["wavelength_nm"],
+            json!(485)
+        );
     }
 }

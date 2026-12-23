@@ -10,8 +10,8 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        OnceLock, RwLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -311,7 +311,8 @@ pub struct CanglingTileCacheConfig {
 pub struct CatalogTileService {
     http: reqwest::Client,
     earth_http: reqwest::Client,
-    remote_cache: Option<CanglingTileCacheConfig>,
+    remote_cache: Arc<RwLock<Option<CanglingTileCacheConfig>>>,
+    earth_disk_cache_enabled: Arc<AtomicBool>,
 }
 
 #[derive(Serialize)]
@@ -344,7 +345,85 @@ impl CatalogTileService {
         Self {
             http,
             earth_http,
-            remote_cache,
+            remote_cache: Arc::new(RwLock::new(remote_cache)),
+            earth_disk_cache_enabled: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    pub fn remote_cache_snapshot(&self) -> Option<CanglingTileCacheConfig> {
+        self.remote_cache.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_remote_cache(&self, next: Option<CanglingTileCacheConfig>) {
+        if let Ok(mut guard) = self.remote_cache.write() {
+            *guard = next;
+        }
+    }
+
+    pub fn earth_disk_cache_enabled(&self) -> bool {
+        self.earth_disk_cache_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_earth_disk_cache_enabled(&self, enabled: bool) {
+        self.earth_disk_cache_enabled
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    /// 探测远程 `cangling-tile` 服务连通性（依次尝试 `/health` 与根路径，返回 HTTP 状态与耗时毫秒数）。
+    pub async fn probe_remote_cache_service(
+        &self,
+        base_url: &str,
+        database: &str,
+        auth_token: Option<&str>,
+    ) -> Result<(u16, u64), CatalogError> {
+        let base = base_url.trim().trim_end_matches('/');
+        if base.is_empty() || !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(CatalogError::InvalidInput(
+                "cangling-tile 服务地址须以 http:// 或 https:// 开头".into(),
+            ));
+        }
+        let start = std::time::Instant::now();
+        let health_url = format!("{base}/health");
+        let mut req = self.http.get(&health_url);
+        if let Some(tok) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(tok);
+        }
+        match req.send().await {
+            Ok(resp) if resp.status().as_u16() != 404 => {
+                let code = resp.status().as_u16();
+                let ms = start.elapsed().as_millis() as u64;
+                if code >= 500 {
+                    return Err(CatalogError::Internal(format!(
+                        "cangling-tile 服务返回异常状态 HTTP {code}"
+                    )));
+                }
+                Ok((code, ms))
+            }
+            Ok(_) => {
+                // 回退探测瓦片只读路径（404 亦说明 HTTP 服务本身在线可达）
+                let probe_tile = format!(
+                    "{base}/tiles/{}/__probe__/0/0/0.webp",
+                    if database.trim().is_empty() {
+                        "catalog"
+                    } else {
+                        database.trim()
+                    }
+                );
+                let resp2 = self.http.get(&probe_tile).send().await.map_err(|e| {
+                    CatalogError::Internal(format!("连接 cangling-tile 服务失败 ({base}): {e}"))
+                })?;
+                let code = resp2.status().as_u16();
+                let ms = start.elapsed().as_millis() as u64;
+                if code >= 500 {
+                    return Err(CatalogError::Internal(format!(
+                        "cangling-tile 服务返回异常状态 HTTP {code}"
+                    )));
+                }
+                Ok((code, ms))
+            }
+            Err(e) => Err(CatalogError::Internal(format!(
+                "连接 cangling-tile 服务失败 ({base}): {e}"
+            ))),
         }
     }
 
@@ -369,11 +448,13 @@ impl CatalogTileService {
             ));
         }
 
+        let use_disk_cache = self.earth_disk_cache_enabled();
         let sha = hex_encode(&Sha256::digest(url.as_bytes()));
         let bucket_dir = data_root.join("earth_cache").join(&sha[..2]);
         let cache_file = bucket_dir.join(format!("{sha}.bin"));
 
-        if let Ok(bytes) = tokio::fs::read(&cache_file).await
+        if use_disk_cache
+            && let Ok(bytes) = tokio::fs::read(&cache_file).await
             && !bytes.is_empty()
         {
             return Ok((bytes, true));
@@ -404,7 +485,7 @@ impl CatalogTileService {
         }
         let vec = bytes.to_vec();
 
-        if tokio::fs::create_dir_all(&bucket_dir).await.is_ok() {
+        if use_disk_cache && tokio::fs::create_dir_all(&bucket_dir).await.is_ok() {
             let seq = NEXT_VSI_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_path = bucket_dir.join(format!(".{sha}.{}.{seq}.tmp", std::process::id()));
             if tokio::fs::write(&tmp_path, &vec).await.is_ok() {
@@ -416,7 +497,7 @@ impl CatalogTileService {
     }
 
     pub fn remote_cache_enabled(&self) -> bool {
-        self.remote_cache.is_some()
+        self.remote_cache_snapshot().is_some()
     }
 
     /// 渲染或从 `cangling-tile` 缓存穿透获取单景 XYZ 动态栅格瓦片（支持 16-bit 多光谱波段重组与拉伸）。
@@ -486,7 +567,8 @@ impl CatalogTileService {
         }
 
         // 1. Read-Through: 尝试命中 cangling-tile 持久化缓存
-        if let Some(ref cfg) = self.remote_cache {
+        let remote_cfg = self.remote_cache_snapshot();
+        if let Some(ref cfg) = remote_cfg {
             let url = format!(
                 "{}/tiles/{}/{}/{}/{}/{}.{}",
                 cfg.base_url.trim_end_matches('/'),
@@ -526,7 +608,7 @@ impl CatalogTileService {
         .map_err(|e| CatalogError::Internal(format!("瓦片渲染线程异常终止: {e}")))??;
 
         // 3. Write-Back: 异步写回 cangling-tile（仅当有实际栅格源参与且配置了写入 Token 时）
-        if let Some(cfg) = self.remote_cache.clone()
+        if let Some(cfg) = remote_cfg
             && let Some(token) = cfg.auth_token.clone().filter(|t| !t.trim().is_empty())
         {
             let http = self.http.clone();
