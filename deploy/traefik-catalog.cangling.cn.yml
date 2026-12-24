@@ -1,6 +1,5 @@
 # Traefik dynamic router configuration (`/etc/traefik/dynamic/catalog.cangling.cn.yml`)
-# Routes `https://catalog.cangling.cn` (including `/auth/`, `/tilecache/`, `/msg/`) to the front Nginx gateway,
-# while `auth.cangling.cn.yml` continues routing `https://auth.cangling.cn` directly to `10.0.0.149:7608`.
+# Routes `https://catalog.cangling.cn` (including `/auth/`, `/tilecache/`, `/msg/`) to the front Nginx gateway.
 
 http:
   routers:

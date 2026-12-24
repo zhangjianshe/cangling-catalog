@@ -1338,3 +1338,14 @@
   2. **RP-Initiated Logout 1.0 联动登出（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
      - `POST /api/v1/auth/logout` 在销毁本地 `cc_admin_sessions` 的同时，基于 OIDC Discovery `end_session_endpoint`（`/oauth2/logout`）返回携带 `client_id`、`post_logout_redirect_uri`、`id_token_hint` 与 `state=oidc_logout_ok` 的 `sso_logout_url`；
      - 前端收到 `sso_logout_url` 后自动导航至 `cangling-auth` 销毁 `ca_sso_sid` 全局 SSO 会话并回跳至编目中心首页，同时在 `cangling-auth` `v0.1.6` 支持已注册 `redirect_uris` 同源根路径 `/` 的安全回跳放行。
+
+
+---
+
+## #141 — 2026-12-24：统一认证中心切换至 `https://catalog.cangling.cn/auth` 并下线独立 `auth.cangling.cn`
+
+- **时间**：2026-12-24
+- **议题**：将统一身份认证中心（`cangling-auth`）正式收敛至 `https://catalog.cangling.cn/auth` 同域子路径对外提供 OIDC 1.0 / OAuth 2.1 服务，并在外层 Traefik 网关与容器端口映射中禁用 `auth.cangling.cn`。
+- **核心结论与变更**：
+  1. **同域子路径 OIDC Issuer 收敛**：将 `AUTH_ISSUER_URL` 与 `CATALOG_OIDC_ISSUER_URL`（含持久化 `cc_system_settings.oidc_auth_config`）统一切换为 `https://catalog.cangling.cn/auth`，所有标准端点（`/.well-known/openid-configuration`、`/oauth2/authorize`、`/oauth2/token`、`/oauth2/userinfo`、`/oauth2/jwks`、`/oauth2/logout`）均收敛于 `https://catalog.cangling.cn/auth/*` 下。
+  2. **禁用 `auth.cangling.cn` 与收敛端口暴露**：在 `10.0.0.149` Traefik 动态路由中移出 `auth.cangling.cn.yml` 停用独立域名访问，并在 `deploy/docker-compose.yaml` 中移除 `cangling-auth` 宿主机 `7608` 端口直通映射，仅保留内部网络由前置 Nginx `/auth/` 反向代理暴露。

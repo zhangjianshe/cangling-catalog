@@ -5,7 +5,7 @@
 #   - cangling-data-worker : Distributed satellite L1A orthorectification & COG preprocessing worker
 #   - cangling-tile        : Centralized SQLite-sharded raster tile cache (`/tilecache`)
 #   - cangling-broker      : Durable gRPC + MQTT message dispatcher (`/msg`, `:7500`, `:7883`)
-#   - cangling-auth        : Unified OIDC 1.0 & OAuth 2.1 identity provider (`auth.cangling.cn` & `catalog.cangling.cn/auth`)
+#   - cangling-auth        : Unified OIDC 1.0 & OAuth 2.1 identity provider (`https://catalog.cangling.cn/auth`)
 #   - openldap             : Upstream enterprise LDAP directory (`dc=cangling,dc=cn`)
 #   - postgis              : PostgreSQL 17 + PostGIS 3.5 spatial metadata database
 
@@ -77,19 +77,15 @@ services:
       - ./openldap-data:/bitnami/openldap
 
   cangling-auth:
-    image: harbor.cangling.cn:22002/cangling/cangling-auth:${AUTH_IMAGE_TAG:-latest}
+    image: harbor.cangling.cn:22002/cangling/cangling-auth:${AUTH_IMAGE_TAG:-0.1.6}
     container_name: cangling-auth
     restart: unless-stopped
     depends_on:
       - openldap
-    # Direct port 7608 kept intact for standalone `https://auth.cangling.cn` Traefik router
-    # while Nginx also exposes the exact same service under `https://catalog.cangling.cn/auth/`
-    ports:
-      - "${HOST_BIND_IP:-10.0.0.149}:7608:7608"
     environment:
       - AUTH_LISTEN_ADDR=0.0.0.0:7608
       - AUTH_DB_PATH=/app/data/cangling-auth.db
-      - AUTH_ISSUER_URL=${AUTH_ISSUER_URL:-https://auth.cangling.cn}
+      - AUTH_ISSUER_URL=${AUTH_ISSUER_URL:-https://catalog.cangling.cn/auth}
       - AUTH_DEFAULT_SIGNING_ALG=RS256
       - AUTH_ADMIN_USERNAME=${AUTH_ADMIN_USERNAME:-admin}
       - AUTH_ADMIN_PASSWORD=${AUTH_ADMIN_PASSWORD:?AUTH_ADMIN_PASSWORD is required}
@@ -162,7 +158,6 @@ services:
       cangling-auth:
         condition: service_started
     extra_hosts:
-      - "auth.cangling.cn:${HOST_BIND_IP:-10.0.0.149}"
       - "catalog.cangling.cn:${HOST_BIND_IP:-10.0.0.149}"
     environment:
       - DATABASE_URL=postgres://${POSTGRES_USER:-cangling}:${POSTGRES_PASSWORD}@postgis:5432/${POSTGRES_DB:-cangling_catalog}
@@ -184,7 +179,7 @@ services:
       - CATALOG_GF_COG_COMPRESS=${CATALOG_GF_COG_COMPRESS:-zstd}
       - CATALOG_ALLOW_ONLINE_SEARCH=${CATALOG_ALLOW_ONLINE_SEARCH:-true}
       - CATALOG_OIDC_ENABLED=${CATALOG_OIDC_ENABLED:-true}
-      - CATALOG_OIDC_ISSUER_URL=${CATALOG_OIDC_ISSUER_URL:-https://auth.cangling.cn}
+      - CATALOG_OIDC_ISSUER_URL=${CATALOG_OIDC_ISSUER_URL:-https://catalog.cangling.cn/auth}
       - CATALOG_OIDC_CLIENT_ID=${CATALOG_OIDC_CLIENT_ID:-}
       - CATALOG_OIDC_CLIENT_SECRET=${CATALOG_OIDC_CLIENT_SECRET:-}
       - CATALOG_OIDC_SCOPES=${CATALOG_OIDC_SCOPES:-openid profile email roles org catalog:read catalog:write}
