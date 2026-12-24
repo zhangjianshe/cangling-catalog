@@ -151,7 +151,7 @@ services:
       - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/broker:/data
 
   cangling-catalog:
-    image: harbor.cangling.cn:22002/cangling/cangling-catalog:${CATALOG_IMAGE_TAG:-0.2.2}
+    image: harbor.cangling.cn:22002/cangling/cangling-catalog:${CATALOG_IMAGE_TAG:-0.2.3}
     container_name: cangling-catalog
     restart: unless-stopped
     depends_on:

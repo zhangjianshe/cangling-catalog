@@ -1324,3 +1324,17 @@
 - **核心结论与变更**：
   1. **`cangling-auth` 双路径原生挂载（`v0.1.5`）**：在 `cangling-auth` 服务端同时注册根路径 `/` 与 `.nest("/auth", ...)` 路由，配合前端 `BASE_PATH` 自适应与 `X-Forwarded-Prefix` 重定向保持，使同一 `cangling-auth` 实例同时支持 `https://auth.cangling.cn` 与 `https://catalog.cangling.cn/auth/`。
   2. **项目 `deploy/` 部署模板沉淀（`v0.2.2`）**：在 `deploy/` 下新增 `docker-compose.yaml`、`nginx.conf`、`.env.example`、`traefik-catalog.cangling.cn.yml` 与 `README.md`，通过前置 Nginx 统一分发 `/`（Catalog）、`/auth/`（Auth）、`/tilecache/`（Tile Cache）、`/msg/` 与 `/events/mqtt`（Broker），并将外部空间基准数据目录（`BASE_DATA_DIR`）以只读卷挂载至编目服务与 `cangling-data-worker` 供后续热补充。
+
+
+---
+
+## #140 — 2026-12-24：接入 OIDC RP-Initiated Logout 1.0 实现编目与 `cangling-auth` 单点联动退出
+
+- **时间**：2026-12-24
+- **议题**：在 `cangling-catalog` 点击「退出」时同步销毁 SSO 认证中心（`cangling-auth`）上的登录会话，避免只清除本地会话后重新点击统一登录又被静默免密放行。
+- **核心结论与变更**：
+  1. **OIDC 会话来源与 `id_token_hint` 追踪（[oidc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/oidc.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 通过 `HttpOnly; SameSite=Lax` 的 `cc_oidc_sess` Cookie 区分本地密码登录（`local`）与统一身份登录（保存 `id_token` 或 `oidc` 标识），解决同名 `admin` 本地账号通过 SSO 登录时 `auth_source` 仍为 `local` 的识别问题。
+  2. **RP-Initiated Logout 1.0 联动登出（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `POST /api/v1/auth/logout` 在销毁本地 `cc_admin_sessions` 的同时，基于 OIDC Discovery `end_session_endpoint`（`/oauth2/logout`）返回携带 `client_id`、`post_logout_redirect_uri`、`id_token_hint` 与 `state=oidc_logout_ok` 的 `sso_logout_url`；
+     - 前端收到 `sso_logout_url` 后自动导航至 `cangling-auth` 销毁 `ca_sso_sid` 全局 SSO 会话并回跳至编目中心首页，同时在 `cangling-auth` `v0.1.6` 支持已注册 `redirect_uris` 同源根路径 `/` 的安全回跳放行。

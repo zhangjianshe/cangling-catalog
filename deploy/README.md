@@ -7,8 +7,8 @@
 | 服务名称 | 容器镜像 | 内部端口 | Nginx 前置路由 (`catalog.cangling.cn`) | 说明 |
 | --- | --- | --- | --- | --- |
 | `nginx` | `harbor.cangling.cn:22002/cangling/nginx-rtmp:v4.2.35` | `80` (宿主机 `7600`) | 统一入口 | 支持 `20GB` 原图流式上传、WebSocket 升级与多子路径分发 |
-| `cangling-catalog` | `harbor.cangling.cn:22002/cangling/cangling-catalog:0.2.2` | `7605` | `/` | 空间数据编目中心、STAC 1.0、MCP、流水线调度与实时瓦片渲染 |
-| `cangling-auth` | `harbor.cangling.cn:22002/cangling/cangling-auth:0.1.5` | `7608` (宿主机 `7608`) | `/auth/`（同时保留独立域名 `https://auth.cangling.cn`） | 统一 OIDC 1.0 / OAuth 2.1 认证中心（双路径原生挂载） |
+| `cangling-catalog` | `harbor.cangling.cn:22002/cangling/cangling-catalog:0.2.3` | `7605` | `/` | 空间数据编目中心、STAC 1.0、MCP、流水线调度与实时瓦片渲染 |
+| `cangling-auth` | `harbor.cangling.cn:22002/cangling/cangling-auth:0.1.6` | `7608` (宿主机 `7608`) | `/auth/`（同时保留独立域名 `https://auth.cangling.cn`） | 统一 OIDC 1.0 / OAuth 2.1 认证中心（双路径原生挂载与 RP-Initiated Logout 联动退出） |
 | `openldap` | `hub.cangling.cn/cangling/openldap:latest` | `1389` / `1636` | 内网 LDAP | 企业多级组织（OU）与人员目录源 |
 | `cangling-data-worker` | `harbor.cangling.cn:22002/cangling/cangling-data:0.1.8` | Worker 拉取模式 | 挂载于编目流水线 | 自动拉取 L1A 景执行 RPC+DEM 正射精校正与 COG 封装 |
 | `cangling-tile` | `harbor.cangling.cn:22002/cangling/cangling-tile:0.1.24` | `7601` | `/tilecache/` | SQLite 分片持久化栅格瓦片缓存与管理面板 |

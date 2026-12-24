@@ -17,7 +17,9 @@ use crate::auth::{MACHINE_PRINCIPAL, Principal};
 type HmacSha256 = Hmac<Sha256>;
 
 pub const OIDC_TX_COOKIE_NAME: &str = "cc_oidc_tx";
+pub const OIDC_SESSION_COOKIE_NAME: &str = "cc_oidc_sess";
 pub const OIDC_TX_TTL_SECS: i64 = 300;
+pub const OIDC_SESSION_MARKER_TTL_SECS: i64 = 2 * 60 * 60;
 pub const DEFAULT_OIDC_SCOPES: &str = "openid profile email roles org catalog:read catalog:write";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -261,6 +263,72 @@ impl OidcRuntimeHandle {
         format!("{OIDC_TX_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_flag}")
     }
 
+    pub fn build_session_marker_cookie(&self, marker_or_id_token: &str) -> String {
+        let secure_flag = if self.secure_cookies { "; Secure" } else { "" };
+        let val = if marker_or_id_token.len() <= 3200
+            && !marker_or_id_token.contains(';')
+            && !marker_or_id_token.contains('\r')
+            && !marker_or_id_token.contains('\n')
+        {
+            marker_or_id_token
+        } else {
+            "oidc"
+        };
+        format!(
+            "{OIDC_SESSION_COOKIE_NAME}={val}; HttpOnly; SameSite=Lax; Path=/; Max-Age={OIDC_SESSION_MARKER_TTL_SECS}{secure_flag}"
+        )
+    }
+
+    pub fn build_clear_session_marker_cookie(&self) -> String {
+        let secure_flag = if self.secure_cookies { "; Secure" } else { "" };
+        format!(
+            "{OIDC_SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{secure_flag}"
+        )
+    }
+
+    pub fn extract_session_marker<'a>(&self, headers: &'a HeaderMap) -> Option<&'a str> {
+        extract_named_cookie(headers, OIDC_SESSION_COOKIE_NAME)
+    }
+
+    /// 构造 OIDC RP-Initiated Logout 1.0 (`end_session_endpoint`) 浏览器登出跳转地址，
+    /// 同步销毁 `cangling-auth` 上的 `ca_sso_sid` 单点登录会话并跳回编目中心。
+    pub async fn build_rp_logout_url(
+        &self,
+        post_logout_redirect_uri: &str,
+        id_token_hint: Option<&str>,
+    ) -> Option<String> {
+        let cfg = self.current_config().await;
+        if !cfg.is_effective() {
+            return None;
+        }
+        let end_session = match self.get_or_discover().await {
+            Ok((_, client)) => {
+                let ep = client.discovery().end_session_endpoint.trim();
+                if ep.is_empty() {
+                    format!("{}/oauth2/logout", cfg.issuer_url.trim().trim_end_matches('/'))
+                } else {
+                    ep.to_string()
+                }
+            }
+            Err(_) => format!("{}/oauth2/logout", cfg.issuer_url.trim().trim_end_matches('/')),
+        };
+
+        let sep = if end_session.contains('?') { '&' } else { '?' };
+        let mut url = format!(
+            "{end_session}{sep}client_id={}&post_logout_redirect_uri={}&state=oidc_logout_ok",
+            percent_encode_component(cfg.client_id.trim()),
+            percent_encode_component(post_logout_redirect_uri),
+        );
+        if let Some(hint) = id_token_hint
+            .map(str::trim)
+            .filter(|t| t.split('.').count() == 3)
+        {
+            url.push_str("&id_token_hint=");
+            url.push_str(&percent_encode_component(hint));
+        }
+        Some(url)
+    }
+
     pub fn verify_tx_cookie(&self, headers: &HeaderMap) -> Result<OidcBrowserTx, CatalogError> {
         let raw = extract_named_cookie(headers, OIDC_TX_COOKIE_NAME).ok_or_else(|| {
             CatalogError::Unauthorized("OIDC 登录会话已过期或丢失，请重新发起登录".into())
@@ -421,6 +489,18 @@ pub async fn probe_oidc_issuer(issuer_url: &str) -> Result<Value, CatalogError> 
             algs.join(", ")
         ),
     }))
+}
+
+fn percent_encode_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn extract_named_cookie<'a>(headers: &'a HeaderMap, cookie_name: &str) -> Option<&'a str> {

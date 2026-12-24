@@ -2113,16 +2113,25 @@ function consumeOidcCallbackQueryNotice() {
   const url = new URL(window.location.href);
   const loginOk = url.searchParams.get("oidc_login");
   const oidcErr = url.searchParams.get("oidc_error");
-  if (!loginOk && !oidcErr) return;
+  const logoutOk =
+    url.searchParams.get("state") === "oidc_logout_ok" ||
+    url.searchParams.get("oidc_logout") === "ok";
+  if (!loginOk && !oidcErr && !logoutOk) return;
 
   url.searchParams.delete("oidc_login");
   url.searchParams.delete("oidc_error");
+  url.searchParams.delete("oidc_logout");
+  if (url.searchParams.get("state") === "oidc_logout_ok") {
+    url.searchParams.delete("state");
+  }
   const cleanSearch = url.searchParams.toString();
   const cleanHref = `${url.pathname}${cleanSearch ? `?${cleanSearch}` : ""}${url.hash}`;
   window.history.replaceState({}, "", cleanHref);
 
   if (loginOk === "ok") {
     showToast("已通过苍灵统一身份认证 (SSO) 登录");
+  } else if (logoutOk) {
+    showToast("已同步退出编目中心与苍灵统一身份会话");
   } else if (oidcErr) {
     openModal("modal-login");
     const errEl = $("login-error");
@@ -2316,9 +2325,20 @@ async function handlePasswordChangeSubmit(evt) {
 }
 
 async function handleLogout() {
-  await fetch("/api/v1/auth/logout", { method: "POST" });
+  let ssoLogoutUrl = null;
+  try {
+    const resp = await fetch("/api/v1/auth/logout", { method: "POST" });
+    const data = await resp.json().catch(() => ({}));
+    if (data && typeof data.sso_logout_url === "string" && data.sso_logout_url.trim()) {
+      ssoLogoutUrl = data.sso_logout_url.trim();
+    }
+  } catch (_) {}
   if (state.activeMosaicDatasetCode) {
     exitDatasetMosaic();
+  }
+  if (ssoLogoutUrl) {
+    window.location.assign(ssoLogoutUrl);
+    return;
   }
   await refreshHealthAndAuth();
   refreshIngestDashboard({ silent: true });

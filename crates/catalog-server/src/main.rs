@@ -1858,9 +1858,9 @@ async fn api_auth_login(
     let cookie = state.admin_auth.build_session_set_cookie(&token);
     let cookie_val = HeaderValue::from_str(&cookie)
         .map_err(|_| CatalogError::Internal("生成会话 Cookie 头失败".into()))?;
-    Ok((
+    let local_marker = state.oidc_runtime.build_session_marker_cookie("local");
+    let mut resp = (
         StatusCode::OK,
-        [(header::SET_COOKIE, cookie_val)],
         Json(json!({
             "authenticated": true,
             "username": principal.username,
@@ -1869,7 +1869,59 @@ async fn api_auth_login(
             "auth_source": principal.auth_source,
         })),
     )
-        .into_response())
+        .into_response();
+    resp.headers_mut().append(header::SET_COOKIE, cookie_val);
+    if let Ok(mv) = HeaderValue::from_str(&local_marker) {
+        resp.headers_mut().append(header::SET_COOKIE, mv);
+    }
+    Ok(resp)
+}
+
+fn resolve_browser_origin(headers: &HeaderMap, fallback_public_base_url: &str) -> String {
+    let fallback = fallback_public_base_url.trim().trim_end_matches('/');
+    let candidate = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .map(|s| s.trim_end_matches('/').to_string())
+        .or_else(|| {
+            let host = headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get(header::HOST))
+                .and_then(|v| v.to_str().ok())?
+                .split(',')
+                .next()?
+                .trim();
+            if host.is_empty() {
+                return None;
+            }
+            let proto = headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|p| *p == "https" || *p == "http")
+                .unwrap_or_else(|| {
+                    if fallback.starts_with("https://") {
+                        "https"
+                    } else {
+                        "http"
+                    }
+                });
+            Some(format!("{proto}://{host}"))
+        });
+
+    if let Some(orig) = candidate {
+        let is_loopback = orig.starts_with("http://127.0.0.1:")
+            || orig == "http://127.0.0.1"
+            || orig.starts_with("http://localhost:")
+            || orig == "http://localhost";
+        if orig.eq_ignore_ascii_case(fallback) || is_loopback {
+            return orig;
+        }
+    }
+    fallback.to_string()
 }
 
 fn encode_uri_query_val(raw: &str) -> String {
@@ -1893,12 +1945,13 @@ fn build_oidc_error_redirect(state: &AppState, msg: &str) -> Response {
     resp
 }
 
-async fn api_auth_oidc_login(State(state): State<AppState>) -> Result<Response, ApiError> {
+async fn api_auth_oidc_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
     let (cfg, client) = state.oidc_runtime.get_or_discover().await?;
-    let redirect_uri = format!(
-        "{}/api/v1/auth/oidc/callback",
-        state.public_base_url.trim_end_matches('/')
-    );
+    let origin = resolve_browser_origin(&headers, &state.public_base_url);
+    let redirect_uri = format!("{origin}/api/v1/auth/oidc/callback");
     let scopes = if cfg.scopes.trim().is_empty() {
         DEFAULT_OIDC_SCOPES
     } else {
@@ -2059,9 +2112,15 @@ async fn api_auth_oidc_callback(
 
     let session_cookie = state.admin_auth.build_session_set_cookie(&session_token);
     let clear_tx_cookie = state.oidc_runtime.build_tx_clear_cookie();
+    let sso_marker = state
+        .oidc_runtime
+        .build_session_marker_cookie(token_resp.id_token.as_deref().unwrap_or("oidc"));
     let mut resp = Redirect::to("/?oidc_login=ok").into_response();
     if let Ok(v) = HeaderValue::from_str(&session_cookie) {
         resp.headers_mut().append(header::SET_COOKIE, v);
+    }
+    if let Ok(mv) = HeaderValue::from_str(&sso_marker) {
+        resp.headers_mut().append(header::SET_COOKIE, mv);
     }
     if let Ok(v) = HeaderValue::from_str(&clear_tx_cookie) {
         resp.headers_mut().append(header::SET_COOKIE, v);
@@ -2610,16 +2669,52 @@ async fn api_auth_logout(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let oidc_marker = state
+        .oidc_runtime
+        .extract_session_marker(&headers)
+        .map(ToOwned::to_owned);
+    let prev_principal = state
+        .admin_auth
+        .validate_request_cookie(&headers)
+        .await
+        .ok()
+        .flatten();
+
     state.admin_auth.logout_headers(&headers).await?;
+
+    let should_sso_logout = oidc_marker.as_deref() != Some("local")
+        || prev_principal
+            .as_ref()
+            .is_some_and(|p| p.auth_source == "oidc");
+    let sso_logout_url = if should_sso_logout {
+        let origin = resolve_browser_origin(&headers, &state.public_base_url);
+        let post_logout_uri = format!("{origin}/");
+        state
+            .oidc_runtime
+            .build_rp_logout_url(&post_logout_uri, oidc_marker.as_deref())
+            .await
+    } else {
+        None
+    };
+
     let clear_cookie = state.admin_auth.build_clear_session_cookie();
     let cookie_val = HeaderValue::from_str(&clear_cookie)
         .map_err(|_| CatalogError::Internal("生成注销 Cookie 头失败".into()))?;
-    Ok((
+    let clear_marker = state.oidc_runtime.build_clear_session_marker_cookie();
+
+    let mut resp = (
         StatusCode::OK,
-        [(header::SET_COOKIE, cookie_val)],
-        Json(json!({ "authenticated": false })),
+        Json(json!({
+            "authenticated": false,
+            "sso_logout_url": sso_logout_url,
+        })),
     )
-        .into_response())
+        .into_response();
+    resp.headers_mut().append(header::SET_COOKIE, cookie_val);
+    if let Ok(mv) = HeaderValue::from_str(&clear_marker) {
+        resp.headers_mut().append(header::SET_COOKIE, mv);
+    }
+    Ok(resp)
 }
 
 #[derive(Debug, Deserialize, Default)]
