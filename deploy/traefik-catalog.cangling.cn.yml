@@ -35,4 +35,4 @@ http:
           interval: 15s
           timeout: 5s
         servers:
-          - url: http://10.0.0.149:7600
+          - url: http://10.0.0.150:7600

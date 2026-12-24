@@ -24,7 +24,7 @@ services:
         soft: 65535
         hard: 65535
     ports:
-      - "${HOST_BIND_IP:-10.0.0.149}:${NGINX_HTTP_PORT:-7600}:80"
+      - "${HOST_BIND_IP:-10.0.0.150}:${NGINX_HTTP_PORT:-7600}:80"
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
     healthcheck:
@@ -44,7 +44,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       TZ: Asia/Shanghai
     volumes:
-      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/postgis:/var/lib/postgresql/data
+      - ${DATA_ROOT:-/data/cangling-catalog}/postgis:/var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cangling} -d ${POSTGRES_DB:-cangling_catalog}"]
       interval: 10s
@@ -59,8 +59,8 @@ services:
     container_name: cangling-openldap
     restart: unless-stopped
     ports:
-      - "${HOST_BIND_IP:-10.0.0.149}:1389:1389"
-      - "${HOST_BIND_IP:-10.0.0.149}:1636:1636"
+      - "${HOST_BIND_IP:-10.0.0.150}:1389:1389"
+      - "${HOST_BIND_IP:-10.0.0.150}:1636:1636"
     environment:
       - LDAP_ENABLE_TLS=yes
       - LDAP_TLS_CERT_FILE=/bitnami/openldap/tls/fullchain.pem
@@ -112,8 +112,8 @@ services:
       - CANGLING_TILE_SECURE_COOKIES=${SECURE_COOKIES:-true}
       - CANGLING_TILE_RETENTION_DAYS=${CANGLING_TILE_RETENTION_DAYS:-30}
     volumes:
-      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/tiledata:/app/tiledata
-      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/tile-config:/app/config
+      - ${DATA_ROOT:-/data/cangling-catalog}/tiledata:/app/tiledata
+      - ${DATA_ROOT:-/data/cangling-catalog}/tile-config:/app/config
     healthcheck:
       test: ["CMD", "cangling-tile", "healthcheck"]
       interval: 15s
@@ -130,8 +130,8 @@ services:
         soft: 65535
         hard: 65535
     ports:
-      - "${HOST_BIND_IP:-10.0.0.149}:${CL_BROKER_PORT:-7500}:7500"
-      - "${HOST_BIND_IP:-10.0.0.149}:${CL_BROKER_MQTT_PORT:-7883}:7883"
+      - "${HOST_BIND_IP:-10.0.0.150}:${CL_BROKER_PORT:-7500}:7500"
+      - "${HOST_BIND_IP:-10.0.0.150}:${CL_BROKER_MQTT_PORT:-7883}:7883"
     environment:
       - CL_BROKER_DATA=/data
       - CL_BROKER_PORT=7500
@@ -144,7 +144,7 @@ services:
       - CL_BROKER_ADMIN_PASSWORD=${CL_BROKER_ADMIN_PASSWORD:?CL_BROKER_ADMIN_PASSWORD is required}
       - CL_BROKER_SECURE_COOKIES=${SECURE_COOKIES:-true}
     volumes:
-      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/broker:/data
+      - ${DATA_ROOT:-/data/cangling-catalog}/broker:/data
 
   cangling-catalog:
     image: harbor.cangling.cn:22002/cangling/cangling-catalog:${CATALOG_IMAGE_TAG:-0.2.3}
@@ -158,7 +158,7 @@ services:
       cangling-auth:
         condition: service_started
     extra_hosts:
-      - "catalog.cangling.cn:${HOST_BIND_IP:-10.0.0.149}"
+      - "catalog.cangling.cn:${TRAEFIK_INTERNAL_IP:-10.0.0.149}"
     environment:
       - DATABASE_URL=postgres://${POSTGRES_USER:-cangling}:${POSTGRES_PASSWORD}@postgis:5432/${POSTGRES_DB:-cangling_catalog}
       - CATALOG_LISTEN_ADDR=0.0.0.0:7605
@@ -184,9 +184,9 @@ services:
       - CATALOG_OIDC_CLIENT_SECRET=${CATALOG_OIDC_CLIENT_SECRET:-}
       - CATALOG_OIDC_SCOPES=${CATALOG_OIDC_SCOPES:-openid profile email roles org catalog:read catalog:write}
     volumes:
-      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/catalog-data:/app/data
-      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/ingest:/data/ingest
-      - ${BASE_DATA_DIR:-/mnt/cangling/disk2/cangling-base-data}:/cangling-base-data:ro
+      - ${DATA_ROOT:-/data/cangling-catalog}/catalog-data:/app/data
+      - ${DATA_ROOT:-/data/cangling-catalog}/ingest:/data/ingest
+      - ${BASE_DATA_DIR:-/data/cangling-base-data}:/cangling-base-data:ro
 
   cangling-data-worker:
     image: harbor.cangling.cn:22002/cangling/cangling-data:${DATA_IMAGE_TAG:-0.1.8}
@@ -197,11 +197,11 @@ services:
     command: ["worker"]
     environment:
       - GF_COORDINATOR_URL=http://cangling-catalog:7605
-      - GF_WORKER_ID=${GF_WORKER_ID:-worker-149-01}
+      - GF_WORKER_ID=${GF_WORKER_ID:-worker-150-01}
       - GF_WORKER_AUTH_TOKEN=${CATALOG_AUTH_TOKEN}
       - GF_WORKER_DIR=/app/work
       - GF_COMPUTE_DEVICE=${GF_COMPUTE_DEVICE:-auto}
       - CANGLING_BASE_DATA_DIR=/cangling-base-data
     volumes:
-      - ${DATA_ROOT:-/mnt/cangling/disk2/cangling-catalog}/worker-work:/app/work
-      - ${BASE_DATA_DIR:-/mnt/cangling/disk2/cangling-base-data}:/cangling-base-data:ro
+      - ${DATA_ROOT:-/data/cangling-catalog}/worker-work:/app/work
+      - ${BASE_DATA_DIR:-/data/cangling-base-data}:/cangling-base-data:ro

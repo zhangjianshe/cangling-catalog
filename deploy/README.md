@@ -19,8 +19,8 @@
 
 1. **准备存储目录（建议放置在大容量数据盘）**：
    ```bash
-   export DATA_ROOT=/mnt/cangling/disk2/cangling-catalog
-   export BASE_DATA_DIR=/mnt/cangling/disk2/cangling-base-data
+   export DATA_ROOT=/data/cangling-catalog
+   export BASE_DATA_DIR=/data/cangling-base-data
 
    mkdir -p "${DATA_ROOT}"/{postgis,catalog-data,ingest,tiledata,tile-config,broker,worker-work}
    mkdir -p "${BASE_DATA_DIR}"/{dem,geoid,ref}
@@ -43,4 +43,4 @@
 
 4. **接入外层 Traefik TLS 网关**：
    - 将 `traefik-catalog.cangling.cn.yml` 放入 Traefik 动态配置目录（如 `/root/traefik/config/dynamic/catalog.cangling.cn.yml`）。
-   - 在 DNS（如 Cloudflare）中将 `catalog.cangling.cn` 解析至网关公网 IP，Traefik 将自动签发 Let's Encrypt 证书并转发至 `http://10.0.0.149:7600`。
+   - 在 DNS（如 Cloudflare）中将 `catalog.cangling.cn` 解析至网关公网 IP，Traefik 将自动签发 Let's Encrypt 证书并转发至 `http://10.0.0.150:7600`。

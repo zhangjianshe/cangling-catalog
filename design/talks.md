@@ -1349,3 +1349,14 @@
 - **核心结论与变更**：
   1. **同域子路径 OIDC Issuer 收敛**：将 `AUTH_ISSUER_URL` 与 `CATALOG_OIDC_ISSUER_URL`（含持久化 `cc_system_settings.oidc_auth_config`）统一切换为 `https://catalog.cangling.cn/auth`，所有标准端点（`/.well-known/openid-configuration`、`/oauth2/authorize`、`/oauth2/token`、`/oauth2/userinfo`、`/oauth2/jwks`、`/oauth2/logout`）均收敛于 `https://catalog.cangling.cn/auth/*` 下。
   2. **禁用 `auth.cangling.cn` 与收敛端口暴露**：在 `10.0.0.149` Traefik 动态路由中移出 `auth.cangling.cn.yml` 停用独立域名访问，并在 `deploy/docker-compose.yaml` 中移除 `cangling-auth` 宿主机 `7608` 端口直通映射，仅保留内部网络由前置 Nginx `/auth/` 反向代理暴露。
+
+
+---
+
+## #142 — 2026-12-24：`10.0.0.150` 数据盘在线无损扩容至 `4T` 并整体迁移统一编目与认证服务栈
+
+- **时间**：2026-12-24
+- **议题**：将 `10.0.0.150`（PVE `VM 103`）的数据盘 `/data` 从 `2T` 在线扩容为 `4T`，并将整套统一服务栈（`nginx`、`cangling-catalog`、`cangling-data-worker`、`cangling-tile`、`cangling-broker`、`cangling-auth`、`openldap`、`postgis`）从系统盘较紧的 `10.0.0.149` 整体迁移至 `10.0.0.150`，`10.0.0.149` 仅保留外层 Traefik 网关转发至 `http://10.0.0.150:7600`。
+- **核心结论与变更**：
+  1. **在线无损扩容至 `4T`**：在宿主机 PVE `c4d2` 卷组将 `vm-103-disk-0` 扩容至 `4096G`，并在 `10.0.0.150` 内通过 `growpart /dev/vda 1` + `resize2fs /dev/vda1` 在线将 `/data` 扩容至 `4.0T`（可用余量 `3.6T`）。
+  2. **跨节点 Traefik 解耦与全栈迁移**：在 `deploy/docker-compose.yaml` 中将容器内 `catalog.cangling.cn` 解析地址解耦为 `TRAEFIK_INTERNAL_IP`（默认 `10.0.0.149`），使部署于 `10.0.0.150`（`HOST_BIND_IP=10.0.0.150`）的编目容器在拉取同域 `/auth` OIDC Discovery/Token 时直达外层 Traefik TLS 网关；完整迁移 LDAP 目录与 SQLite 认证数据至 `/data/cangling-stack`，落盘数据统一置于 `/data/cangling-catalog` 与 `/data/cangling-base-data`，并下线 `10.0.0.149` 上的重复容器。
