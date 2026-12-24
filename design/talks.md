@@ -1360,3 +1360,49 @@
 - **核心结论与变更**：
   1. **在线无损扩容至 `4T`**：在宿主机 PVE `c4d2` 卷组将 `vm-103-disk-0` 扩容至 `4096G`，并在 `10.0.0.150` 内通过 `growpart /dev/vda 1` + `resize2fs /dev/vda1` 在线将 `/data` 扩容至 `4.0T`（可用余量 `3.6T`）。
   2. **跨节点 Traefik 解耦与全栈迁移**：在 `deploy/docker-compose.yaml` 中将容器内 `catalog.cangling.cn` 解析地址解耦为 `TRAEFIK_INTERNAL_IP`（默认 `10.0.0.149`），使部署于 `10.0.0.150`（`HOST_BIND_IP=10.0.0.150`）的编目容器在拉取同域 `/auth` OIDC Discovery/Token 时直达外层 Traefik TLS 网关；完整迁移 LDAP 目录与 SQLite 认证数据至 `/data/cangling-stack`，落盘数据统一置于 `/data/cangling-catalog` 与 `/data/cangling-base-data`，并下线 `10.0.0.149` 上的重复容器。
+
+
+---
+
+## #143 — 2026-12-24：数据集影像镶嵌叠加顺序（人工调整 + 一键自动排序）及默认展开影像标签页
+
+- **时间**：2026-12-24
+- **议题**：为数据集关联影像增加持久化的镶嵌叠加顺序，支持人工拖拽/上下移动调整顺序与一键「自动排序」（后拍摄在上、云多在下），同时将数据集浮动卡片打开时的初始标签页设为「影像」。
+- **核心结论与变更**：
+  1. **数据库与镶嵌引擎顺序持久化（[0021_dataset_items_mosaic_order.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0021_dataset_items_mosaic_order.sql)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)）**：
+     - `cc_model_dataset_items` 新增 `sort_order` 与索引 `idx_cc_dataset_items_sort_order`，扩展 `cc_dataset_activity_logs_action_type_check` 支持 `'REORDER_ITEMS'`；
+     - `list_dataset_mosaic_scenes`、`resolve_dataset_mosaic_tile_sources`、`resolve_dataset_mosaic_window_sources` 与 `get_model_dataset_manifest` 统一按 `di.sort_order ASC` 返回，调整顺序后浏览器与 `cangling-tile` 瓦片修订哈希自动刷新重绘。
+  2. **人工调序与自动排序接口及卡片交互（[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 新增 `POST /api/v1/model/datasets/{code_or_id}/items/reorder`，支持人工拖拽/上下移动（`item_ids`）与一键「自动排序」（`auto_sort: true`，按云量由少到多、拍摄时间由近到远重排）；
+     - 打开数据集卡片时默认选中「影像」子标签页，并在列表中直观展示镶嵌层序号（`1..N`）、云量及拖拽/上下移操作按钮。
+
+
+---
+
+## #144 — 2026-12-24：三维地球 GPU 硬件级「卷帘对比」（数据集/单景影像 vs 地球底图）
+
+- **时间**：2026-12-24
+- **议题**：在地图画布上增加窗帘（卷帘）拉动对比功能，将数据集镶嵌影像（或当前预览单景影像）与地球底图进行左右实时对比显示。
+- **核心结论与变更**：
+  1. **三维地球 GPU 硬件裁剪（`cangling-desktop` WASM `overlay_split`）**：
+     - 在三维渲染通道绘制完地球底图与 DEM 地形后，对 `images` 与 `overlay_tiles` 施加 `wgpu::RenderPass::set_scissor_rect(0, 0, split_w, fb_h)` 硬件裁剪，随后立即恢复全视口裁剪框以保证行政区划蓝线、经纬网格与景范围框横跨卷帘两侧连续显示；零额外瓦片请求、零显存翻倍，支持倾斜三维地形视角下严丝合缝对齐。
+  2. **前端地图工具栏与双向互斥窗帘拉杆交互（[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在地图顶部工具栏（`行政疆界`、`经纬网格` 旁）新增互斥的 `左右卷帘对比`（`#btn-layer-swipe`）与 `上下卷帘对比`（`#btn-layer-swipe-y`）两个按下/弹起图标开关；
+     - 新增 `#map-swipe-curtain` 悬浮分隔线、显示侧一键互换按钮（`#btn-swipe-swap`，支持左/右或上/下翻转数据集与底图显示位置）及拖拽手柄（支持双击复位、方向键微调及动态图层标签），非手柄区域完全透传三维地球交互。
+
+
+---
+
+## #145 — 2026-12-24：三维地球空载与漫游帧率（FPS）性能优化
+
+- **时间**：2026-12-24
+- **议题**：排查并消除三维地球在空载状态下 FPS 于 `50~70` 区间波动微掉帧、漫游加载时帧率偏低的性能瓶颈。
+- **核心结论与变更**：
+  1. **恢复 WebGL2 零拷贝双缓冲交换（[earth/index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/index.html)、[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)）**：
+     - 移除全局 `preserveDrawingBuffer: true` 强制全屏帧缓冲拷贝；改为在主 TAB 切换尺寸变更前通过同步 `render_now` 指令在同一 JS 任务内抓取帧快照，兼顾无闪烁切换与每帧零拷贝上屏。
+  2. **静止射线缓存、HUD 文字脏标记与隐藏图层短路（`cangling-desktop` WASM）**：
+     - 相机与 DEM 未变化时直接复用 `visible_terrain_samples` 160 条射线采样结果与 GPU 相机 Uniform，避免静止时每帧重复求交与骨骼角色 JSON 重建；
+     - `boundaries_visible == false` 时跳过后台 `administration.update()` 多级行政区矢量瓦片与乡镇标注轮询；
+     - 为 `Hud::prepare()` / `Hud::trim()`（`glyphon` 文字排版与图集裁剪）引入脏标记，文字与屏幕坐标未变化时零 CPU 排版、零顶点重传。
+  3. **按需跨界帧事件与平滑 FPS 计量（`web.rs`、[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)）**：
+     - 引入 `watch_frames` 按需开关：仅在交互与惯性运动窗口内派发 `cangling-earth-frame` 并同步视角，静止空闲时零 WASM↔JS DOM 事件与 `setTimeout` JSON 轮询；FPS 统计窗口升级为 `1.0s` 平滑计量消除半秒量化跳变。

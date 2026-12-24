@@ -1,4 +1,4 @@
-import { keeper_command, keeper_image } from "./pkg/cangling_desktop.js";
+import { keeper_command, keeper_image } from "./pkg/cangling_desktop.js?v=8";
 
 let ready = false;
 let activeBackend = "webgl2";
@@ -6,19 +6,62 @@ let gpuRendererName = "WebGL2";
 let lastViewJson = "";
 let lastCameraSampleTs = 0;
 let lastPointerPickTs = 0;
+let lastPointerPickX = -1000;
+let lastPointerPickY = -1000;
 let lastCameraMoveTs = 0;
 let pointerDownPos = null;
 let fpsFrameCount = 0;
 let fpsWindowStart = performance.now();
-let measuredFps = 0;
+let measuredFps = 60;
 let resizeCurtainEl = null;
 let resizeCurtainFramesLeft = 0;
 let resizeCurtainPreWidth = 0;
 let resizeCurtainPreHeight = 0;
 let resizeCurtainTimer = null;
+let watchingFrames = false;
+let cameraWatchStopTimer = null;
+
+function syncNativeFrameWatch(wantWatch) {
+  const next = Boolean(wantWatch);
+  if (watchingFrames === next || !ready) return;
+  watchingFrames = next;
+  try {
+    callNative("watch_frames", { active: next });
+  } catch {
+    // ignore
+  }
+}
+
+function beginCameraWatch(durationMs = 2400) {
+  if (!ready) return;
+  syncNativeFrameWatch(true);
+  if (cameraWatchStopTimer) {
+    clearTimeout(cameraWatchStopTimer);
+  }
+  cameraWatchStopTimer = setTimeout(() => {
+    cameraWatchStopTimer = null;
+    try {
+      const view = callNative("get_view");
+      const encoded = JSON.stringify(view);
+      if (encoded !== lastViewJson) {
+        lastViewJson = encoded;
+        schedulePersistCameraView(view);
+        emit("camera", view);
+      }
+    } catch {
+      // ignore
+    }
+    if (resizeCurtainFramesLeft <= 0) {
+      syncNativeFrameWatch(false);
+    }
+  }, durationMs);
+}
 
 function hideResizeCurtain() {
   resizeCurtainFramesLeft = 0;
+  if (!cameraWatchStopTimer) {
+    syncNativeFrameWatch(false);
+  }
   if (resizeCurtainTimer) {
     clearTimeout(resizeCurtainTimer);
     resizeCurtainTimer = null;
@@ -117,6 +160,7 @@ function schedulePersistCameraView(view) {
 
 let pendingVectorScene = null;
 let pendingOverlayTileLayers = [];
+let pendingOverlaySplit = { enabled: false, axis: "x", ratio: 0.5, flipped: false };
 let pendingLayersConfig = { boundaries: false, graticule: false, source: 0 };
 let pendingBackground = "#090e14";
 let pendingInitialCamera = loadSavedInitialCamera();
@@ -367,7 +411,9 @@ const catalogEarth = {
   flyHome() {
     if (!ready) return null;
     try {
-      return callNative("fly_home");
+      const res = callNative("fly_home");
+      beginCameraWatch(3200);
+      return res;
     } catch (err) {
       console.warn("[catalogEarth:fly_home]", err);
       return null;
@@ -413,6 +459,33 @@ const catalogEarth = {
     if (!ready) return null;
     return callNative("overlay_tiles", pendingOverlayTileLayers);
   },
+  setOverlaySplit(config = {}) {
+    const enabled = Boolean(config?.enabled);
+    const axis = config?.axis === "y" ? "y" : config?.axis === "x" ? "x" : pendingOverlaySplit.axis || "x";
+    const rawRatio = Number(config?.ratio);
+    const ratio = Number.isFinite(rawRatio)
+      ? Math.min(1, Math.max(0, rawRatio))
+      : pendingOverlaySplit.ratio;
+    const flipped =
+      typeof config?.flipped === "boolean"
+        ? config.flipped
+        : config?.side === "right" || config?.side === "bottom"
+          ? true
+          : config?.side === "left" || config?.side === "top"
+            ? false
+            : Boolean(pendingOverlaySplit.flipped);
+    pendingOverlaySplit = { enabled, axis, ratio, flipped };
+    if (!ready) return { ...pendingOverlaySplit };
+    try {
+      return callNative("overlay_split", pendingOverlaySplit);
+    } catch (err) {
+      console.warn("[catalogEarth:overlay_split]", err);
+      return { ...pendingOverlaySplit };
+    }
+  },
+  getOverlaySplit() {
+    return { ...pendingOverlaySplit };
+  },
   setImageOverlays(descriptors = []) {
     return applyImageOverlays(descriptors);
   },
@@ -427,6 +500,13 @@ const catalogEarth = {
       document.body.appendChild(resizeCurtainEl);
     }
     try {
+      // With preserveDrawingBuffer=false (zero-copy swapchain), synchronously render one frame
+      // in this JS turn so the drawing buffer is guaranteed populated right before drawImage.
+      try {
+        callNative("render_now");
+      } catch {
+        // ignore if renderer is mid-frame
+      }
       resizeCurtainEl.width = glCanvas.width;
       resizeCurtainEl.height = glCanvas.height;
       const ctx = resizeCurtainEl.getContext("2d");
@@ -438,6 +518,7 @@ const catalogEarth = {
       resizeCurtainPreWidth = window.innerWidth;
       resizeCurtainPreHeight = window.innerHeight;
       resizeCurtainFramesLeft = 2;
+      syncNativeFrameWatch(true);
       if (resizeCurtainTimer) clearTimeout(resizeCurtainTimer);
       resizeCurtainTimer = setTimeout(hideResizeCurtain, 220);
       return true;
@@ -467,6 +548,7 @@ window.addEventListener("cangling-earth-ready", () => {
       if (pendingOverlayTileLayers.length > 0) {
         callNative("overlay_tiles", pendingOverlayTileLayers);
       }
+      callNative("overlay_split", pendingOverlaySplit);
       ready = true;
       lastViewJson = JSON.stringify(view);
       emit("ready", view);
@@ -548,13 +630,34 @@ window.addEventListener("pagehide", () => {
 window.addEventListener("pointerdown", (e) => {
   if (e.target?.tagName !== "CANVAS") return;
   pointerDownPos = { x: e.clientX, y: e.clientY, button: e.button };
+  beginCameraWatch(2600);
+});
+
+window.addEventListener(
+  "wheel",
+  (e) => {
+    if (e.target?.tagName !== "CANVAS") return;
+    beginCameraWatch(2600);
+  },
+  { passive: true }
+);
+
+window.addEventListener("keydown", () => {
+  beginCameraWatch(2600);
 });
 
 window.addEventListener("pointermove", (e) => {
-  if (!ready || e.buttons !== 0 || e.target?.tagName !== "CANVAS") return;
+  if (!ready || e.target?.tagName !== "CANVAS") return;
+  if (e.buttons !== 0) {
+    beginCameraWatch(2600);
+    return;
+  }
+  if (Math.hypot(e.clientX - lastPointerPickX, e.clientY - lastPointerPickY) < 3) return;
   const now = performance.now();
-  if (now - lastPointerPickTs < 150 || now - lastCameraMoveTs < 220) return;
+  if (now - lastPointerPickTs < 220 || now - lastCameraMoveTs < 260) return;
   lastPointerPickTs = now;
+  lastPointerPickX = e.clientX;
+  lastPointerPickY = e.clientY;
   const hit = catalogEarth.pickClientPoint(e.clientX, e.clientY);
   emit("pointer", hit);
 });
@@ -589,6 +692,7 @@ window.addEventListener("click", (e) => {
 
 window.addEventListener("dblclick", (e) => {
   if (!ready || e.target?.tagName !== "CANVAS") return;
+  beginCameraWatch(2800);
   const pt = catalogEarth.pickClientPoint(e.clientX, e.clientY);
   if (pt) {
     emit("dblclickLocation", pt);

@@ -660,6 +660,10 @@ pub struct DatasetMosaicSceneEntry {
     pub satellite_id: Option<String>,
     #[serde(default)]
     pub file_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub cloud_cover: Option<f64>,
+    #[serde(default)]
+    pub sort_order: i32,
     /// 若该景当前正在后台自动拉取原图，返回任务状态（如 `"UPLOADING"` / `"NORMALIZING"`）
     #[serde(default)]
     pub pull_job_status: Option<String>,

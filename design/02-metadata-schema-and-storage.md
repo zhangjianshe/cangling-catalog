@@ -580,3 +580,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_cc_admin_users_oidc_sub
 - **Bearer JWT 离线公钥验签与系统参数持久化**：
   - API 鉴权链支持直接离线校验 `cangling-auth` 签发的 `RS256` / `ES256` Bearer Access Token（基于内存缓存的 `/oauth2/jwks` 公钥与未知 `kid` 自动热刷新），按 `roles` 与 `scope`（`catalog:read`、`catalog:write`、`data:worker`）映射操作权限。
   - OIDC 运行参数统一纳入 `cc_system_settings`（`setting_key = 'system_params_config'` 下的 `oidc` 子对象），支持在管理员「系统参数配置 → 统一身份认证」中在线探测 Discovery 端点并实时热生效。
+
+
+### 3.17 数据集影像镶嵌叠加顺序与自动排序（迁移 `0021`）
+
+```sql
+ALTER TABLE cc_model_dataset_items
+    ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0;
+
+CREATE INDEX IF NOT EXISTS idx_cc_dataset_items_sort_order
+    ON cc_model_dataset_items (dataset_id, sort_order ASC, item_id ASC);
+
+ALTER TABLE cc_dataset_activity_logs
+    ADD CONSTRAINT cc_dataset_activity_logs_action_type_check
+    CHECK (action_type IN (
+        'CREATE', 'ADD_ITEMS', 'REMOVE_ITEMS', 'REORDER_ITEMS',
+        'LOCK', 'UNLOCK', 'SET_PUBLIC', 'SET_PRIVATE', 'UPDATE_META'
+    ));
+```
+
+- **镶嵌层级语义（`sort_order`）**：`0, 1, 2, ...` 从上至下依次对应镶嵌叠加的第 `1` 层（最顶层优先显示）至底层；动态镶嵌 XYZ 瓦片（`resolve_dataset_mosaic_tile_sources`）、整幅镶嵌窗口（`resolve_dataset_mosaic_window_sources`）、数据集清单（`get_model_dataset_manifest`）及详情面板列表统一按 `di.sort_order ASC` 渲染，调整顺序后瓦片修订摘要自动变更并刷新缓存。
+- **人工调序与一键自动排序**：
+  - `POST /api/v1/model/datasets/{code_or_id}/items/reorder` 支持传入显式 `item_ids` 序列进行拖拽/上下移动持久化，或传入 `auto_sort: true` 按 **`COALESCE(ROUND(cloud_cover, 0), 0) ASC, acquisition_time DESC`**（云量越少越靠上、云多置底；同云量档位下越新拍摄的影像越靠上）自动重排并记录 `REORDER_ITEMS` 生命周期日志。

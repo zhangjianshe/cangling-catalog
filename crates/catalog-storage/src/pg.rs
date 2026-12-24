@@ -2275,6 +2275,33 @@ impl CatalogRepository {
             })?;
         }
 
+        if !resolved_items.is_empty() {
+            sqlx::query(
+                "WITH ranked AS (
+                    SELECT
+                        di.item_id,
+                        (ROW_NUMBER() OVER (
+                            ORDER BY
+                                COALESCE(ROUND(i.cloud_cover::numeric, 0), 0) ASC,
+                                i.acquisition_time DESC NULLS LAST,
+                                di.item_id ASC
+                        ) - 1)::int4 AS seq
+                    FROM cc_model_dataset_items di
+                    LEFT JOIN cc_imagery_items i
+                      ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+                    WHERE di.dataset_id = $1
+                 )
+                 UPDATE cc_model_dataset_items di
+                 SET sort_order = ranked.seq
+                 FROM ranked
+                 WHERE di.dataset_id = $1 AND di.item_id = ranked.item_id",
+            )
+            .bind(dataset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("初始化数据集影像镶嵌顺序失败: {e}")))?;
+        }
+
         let init_count = resolved_items.len() as i32;
         let vis_label = if req.is_public {
             "开放共享"
@@ -3182,7 +3209,8 @@ impl CatalogRepository {
         }
 
         let mut actual_added: u64 = 0;
-        for (item_id, acq_time) in &resolved_add_items {
+        let add_base_offset = -(resolved_add_items.len() as i32) - 10;
+        for (add_idx, (item_id, acq_time)) in resolved_add_items.iter().enumerate() {
             let label_asset_id: Option<Uuid> = sqlx::query_scalar(
                 "SELECT asset_id FROM cc_imagery_assets
                  WHERE item_id = $1 AND (asset_role = 'labels' OR asset_key = 'derived_mask')
@@ -3193,10 +3221,11 @@ impl CatalogRepository {
             .await
             .map_err(|e| CatalogError::Internal(format!("查询关联标注资产失败: {e}")))?;
 
+            let temp_sort_order = add_base_offset + (add_idx as i32);
             let res = sqlx::query(
                 "INSERT INTO cc_model_dataset_items (
-                    dataset_id, item_id, item_acq_time, role, label_asset_id
-                ) VALUES ($1, $2, $3, $4, $5)
+                    dataset_id, item_id, item_acq_time, role, label_asset_id, sort_order
+                ) VALUES ($1, $2, $3, $4, $5, $6)
                 ON CONFLICT (dataset_id, item_id) DO NOTHING",
             )
             .bind(ds.dataset_id)
@@ -3204,10 +3233,40 @@ impl CatalogRepository {
             .bind(acq_time)
             .bind(role)
             .bind(label_asset_id)
+            .bind(temp_sort_order)
             .execute(&mut *tx)
             .await
             .map_err(|e| CatalogError::Internal(format!("追加数据集关联影像失败: {e}")))?;
             actual_added += res.rows_affected();
+        }
+
+        if actual_added > 0 || actual_removed > 0 {
+            sqlx::query(
+                "WITH ranked AS (
+                    SELECT
+                        di.item_id,
+                        (ROW_NUMBER() OVER (
+                            ORDER BY
+                                CASE WHEN di.sort_order < 0 THEN 0 ELSE 1 END ASC,
+                                CASE WHEN di.sort_order < 0 THEN COALESCE(ROUND(i.cloud_cover::numeric, 0), 0) ELSE 0 END ASC,
+                                CASE WHEN di.sort_order < 0 THEN EXTRACT(EPOCH FROM i.acquisition_time) ELSE 0 END DESC NULLS LAST,
+                                di.sort_order ASC,
+                                di.item_id ASC
+                        ) - 1)::int4 AS seq
+                    FROM cc_model_dataset_items di
+                    LEFT JOIN cc_imagery_items i
+                      ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+                    WHERE di.dataset_id = $1
+                 )
+                 UPDATE cc_model_dataset_items di
+                 SET sort_order = ranked.seq
+                 FROM ranked
+                 WHERE di.dataset_id = $1 AND di.item_id = ranked.item_id",
+            )
+            .bind(ds.dataset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("重整数据集影像镶嵌序号失败: {e}")))?;
         }
 
         if need_reset_lock {
@@ -3604,13 +3663,13 @@ impl CatalogRepository {
 
         let rows = sqlx::query(
             "SELECT
-                di.item_id, di.role,
+                di.item_id, di.role, di.sort_order,
                 i.stac_id, i.satellite_id, i.acquisition_time,
                 i.gsd::float8 AS gsd, i.bbox
              FROM cc_model_dataset_items di
              JOIN cc_imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
              WHERE di.dataset_id = $1
-             ORDER BY i.acquisition_time ASC, di.item_id ASC",
+             ORDER BY di.sort_order ASC, i.acquisition_time DESC, di.item_id ASC",
         )
         .bind(ds.dataset_id)
         .fetch_all(&self.pool)
@@ -3643,12 +3702,14 @@ impl CatalogRepository {
             };
             let stac_id: String = r.get("stac_id");
             let role: String = r.get("role");
+            let sort_order: i32 = r.try_get("sort_order").unwrap_or(0);
             let data_sha = data_asset.and_then(|a| a.checksum_sha256.clone());
             let label_sha = label_asset.and_then(|a| a.checksum_sha256.clone());
 
             digest_hasher.update(b"\n");
             digest_hasher.update(item_id.as_bytes());
             digest_hasher.update(role.as_bytes());
+            digest_hasher.update(sort_order.to_le_bytes());
             if let Some(ref s) = data_sha {
                 digest_hasher.update(s.as_bytes());
             }
@@ -3727,6 +3788,8 @@ impl CatalogRepository {
                 ST_AsGeoJSON(i.footprint)::jsonb AS footprint_geojson,
                 i.has_quicklook,
                 i.gsd::float8 AS gsd,
+                i.cloud_cover::float8 AS cloud_cover,
+                di.sort_order,
                 i.acquisition_time,
                 i.satellite_id,
                 (
@@ -3771,7 +3834,7 @@ impl CatalogRepository {
                  LIMIT 1
              ) aj ON TRUE
              WHERE di.dataset_id = $1 AND i.is_visible = TRUE
-             ORDER BY has_local_cog DESC, i.cloud_cover ASC NULLS LAST, i.acquisition_time DESC",
+             ORDER BY di.sort_order ASC, COALESCE(ROUND(i.cloud_cover::numeric, 0), 0) ASC, i.acquisition_time DESC, i.id ASC",
         )
         .bind(ds.dataset_id)
         .fetch_all(&self.pool)
@@ -3823,6 +3886,8 @@ impl CatalogRepository {
                 acquisition_time: r.try_get("acquisition_time").ok(),
                 satellite_id: r.try_get("satellite_id").ok(),
                 file_size_bytes: r.try_get("file_size_bytes").ok().flatten(),
+                cloud_cover: r.try_get("cloud_cover").ok().flatten(),
+                sort_order: r.try_get("sort_order").unwrap_or(0),
                 pull_job_status: if has_local_cog {
                     None
                 } else {
@@ -3883,7 +3948,7 @@ impl CatalogRepository {
              WHERE di.dataset_id = $1
                AND i.is_visible = TRUE
                AND ST_Intersects(i.footprint, te.geom_4326)
-             ORDER BY i.cloud_cover ASC NULLS LAST, i.acquisition_time DESC
+             ORDER BY di.sort_order ASC, COALESCE(ROUND(i.cloud_cover::numeric, 0), 0) ASC, i.acquisition_time DESC, i.id ASC
              LIMIT 16",
         )
         .bind(ds.dataset_id)
@@ -3958,7 +4023,7 @@ impl CatalogRepository {
              WHERE di.dataset_id = $1
                AND i.is_visible = TRUE
                AND ST_Intersects(i.footprint, ST_MakeEnvelope($2, $3, $4, $5, 4326))
-             ORDER BY i.cloud_cover ASC NULLS LAST, i.acquisition_time DESC
+             ORDER BY di.sort_order ASC, COALESCE(ROUND(i.cloud_cover::numeric, 0), 0) ASC, i.acquisition_time DESC, i.id ASC
              LIMIT 16",
         )
         .bind(ds.dataset_id)
@@ -3975,6 +4040,174 @@ impl CatalogRepository {
             hrefs.push(r.get::<String, _>("href"));
         }
         Ok((bbox, hrefs))
+    }
+
+    /// 人工调整或一键自动排序（后拍摄在上、云多在下）数据集影像的镶嵌叠加顺序。
+    pub async fn reorder_model_dataset_items(
+        &self,
+        code_or_id: &str,
+        ordered_item_ids: &[Uuid],
+        auto_sort: bool,
+        actor: &str,
+    ) -> Result<usize, CatalogError> {
+        let ds = self
+            .get_model_dataset(code_or_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到模型数据集: {code_or_id}")))?;
+        if ds.is_frozen {
+            return Err(CatalogError::Conflict(
+                "数据集当前处于锁定版本状态，请先解锁为草稿后再调整镶嵌顺序".into(),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启调整数据集镶嵌顺序事务失败: {e}")))?;
+
+        let existing_rows = sqlx::query(
+            "SELECT item_id, sort_order
+             FROM cc_model_dataset_items
+             WHERE dataset_id = $1
+             ORDER BY sort_order ASC, item_id ASC",
+        )
+        .bind(ds.dataset_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("读取数据集现有影像顺序失败: {e}")))?;
+
+        if existing_rows.len() <= 1 {
+            tx.commit().await.ok();
+            return Ok(0);
+        }
+
+        let before_order: Vec<(Uuid, i32)> = existing_rows
+            .iter()
+            .map(|r| (r.get::<Uuid, _>("item_id"), r.get::<i32, _>("sort_order")))
+            .collect();
+        let before_map: HashMap<Uuid, i32> = before_order.iter().copied().collect();
+
+        if auto_sort {
+            sqlx::query(
+                "WITH ranked AS (
+                    SELECT
+                        di.item_id,
+                        (ROW_NUMBER() OVER (
+                            ORDER BY
+                                COALESCE(ROUND(i.cloud_cover::numeric, 0), 0) ASC,
+                                i.acquisition_time DESC NULLS LAST,
+                                di.added_at DESC,
+                                di.item_id ASC
+                        ) - 1)::int4 AS seq
+                    FROM cc_model_dataset_items di
+                    LEFT JOIN cc_imagery_items i
+                      ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+                    WHERE di.dataset_id = $1
+                 )
+                 UPDATE cc_model_dataset_items di
+                 SET sort_order = ranked.seq
+                 FROM ranked
+                 WHERE di.dataset_id = $1 AND di.item_id = ranked.item_id",
+            )
+            .bind(ds.dataset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("自动重排数据集影像镶嵌顺序失败: {e}")))?;
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(before_order.len());
+            let mut final_ids = Vec::with_capacity(before_order.len());
+            for id in ordered_item_ids {
+                if before_map.contains_key(id) && seen.insert(*id) {
+                    final_ids.push(*id);
+                }
+            }
+            for (id, _) in &before_order {
+                if seen.insert(*id) {
+                    final_ids.push(*id);
+                }
+            }
+            let seqs: Vec<i32> = (0..(final_ids.len() as i32)).collect();
+            sqlx::query(
+                "UPDATE cc_model_dataset_items di
+                 SET sort_order = u.seq
+                 FROM UNNEST($2::uuid[], $3::int4[]) AS u(item_id, seq)
+                 WHERE di.dataset_id = $1 AND di.item_id = u.item_id",
+            )
+            .bind(ds.dataset_id)
+            .bind(&final_ids)
+            .bind(&seqs)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("保存人工影像镶嵌顺序失败: {e}")))?;
+        }
+
+        let after_rows = sqlx::query(
+            "SELECT item_id, sort_order
+             FROM cc_model_dataset_items
+             WHERE dataset_id = $1
+             ORDER BY sort_order ASC, item_id ASC",
+        )
+        .bind(ds.dataset_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("校验更新后影像镶嵌顺序失败: {e}")))?;
+
+        let mut changed_count = 0usize;
+        for (idx, r) in after_rows.iter().enumerate() {
+            let id: Uuid = r.get("item_id");
+            let new_ord: i32 = r.get("sort_order");
+            let prev_at_idx = before_order.get(idx).map(|(bid, _)| *bid);
+            if prev_at_idx != Some(id) || before_map.get(&id) != Some(&new_ord) {
+                changed_count += 1;
+            }
+        }
+
+        if changed_count > 0 {
+            sqlx::query(
+                "UPDATE cc_model_datasets
+                 SET manifest_sha256 = NULL
+                 WHERE dataset_id = $1 AND is_frozen = FALSE",
+            )
+            .bind(ds.dataset_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("清理草稿数据集旧校验码失败: {e}")))?;
+
+            let actor_clean = if actor.trim().is_empty() {
+                "admin"
+            } else {
+                actor.trim()
+            };
+            let total_cnt = after_rows.len();
+            let summary = if auto_sort {
+                format!("自动排序镶嵌顺序（共 {total_cnt} 景 · 后拍摄在上、云多在下）")
+            } else {
+                format!("人工调整影像镶嵌叠加顺序（共 {total_cnt} 景）")
+            };
+            let details = json!({
+                "mode": if auto_sort { "auto_sort" } else { "manual" },
+                "changed_count": changed_count,
+                "item_count": total_cnt,
+            });
+            sqlx::query(
+                "INSERT INTO cc_dataset_activity_logs (
+                    dataset_id, action_type, actor, item_delta, summary, details
+                 ) VALUES ($1, 'REORDER_ITEMS', $2, 0, $3, $4)",
+            )
+            .bind(ds.dataset_id)
+            .bind(actor_clean)
+            .bind(&summary)
+            .bind(&details)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入镶嵌顺序变更日志失败: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交镶嵌顺序变更事务失败: {e}")))?;
+        Ok(changed_count)
     }
 
     /// PostGIS 直出景框覆盖网 MVT 矢量瓦片（支撑百万级景边界实时预览）。

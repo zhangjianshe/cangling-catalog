@@ -122,7 +122,7 @@
   <body>
     <div id="status" role="status">正在加载苍灵三维地球 (WASM)…</div>
     <script type="module" src="./navigation-mode.js"></script>
-    <script type="module" src="./catalog-bridge.js"></script>
+    <script type="module" src="./catalog-bridge.js?v=8"></script>
     <script type="module">
       window.addEventListener(
         "keydown",
@@ -155,19 +155,6 @@
         { once: true }
       );
 
-      // Keep the last rendered WebGL2 color buffer intact so parent layout resizes (e.g. main tab switches)
-      // can snapshot the current GPU frame onto #resize-curtain before winit reallocates canvas dimensions.
-      const origGetContext = HTMLCanvasElement.prototype.getContext;
-      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
-        if ((type === "webgl2" || type === "webgl") && !this.dataset.probe) {
-          return origGetContext.call(this, type, {
-            ...(attrs || {}),
-            preserveDrawingBuffer: true,
-          });
-        }
-        return origGetContext.call(this, type, attrs);
-      };
-
       function detectWebGl2RendererName() {
         try {
           const probeCanvas = document.createElement("canvas");
@@ -188,8 +175,8 @@
       try {
         const { startDataWorker } = await import("./data-worker-client.js");
         startDataWorker();
-        const { default: init, start } = await import("./pkg/cangling_desktop.js");
-        await init({ module_or_path: "./pkg/cangling_desktop_bg.wasm?v=4" });
+        const { default: init, start } = await import("./pkg/cangling_desktop.js?v=8");
+        await init({ module_or_path: "./pkg/cangling_desktop_bg.wasm?v=8" });
         const requested = new URL(document.baseURI).searchParams.get("backend");
         if (requested === "webgpu" && navigator.gpu) {
           const adapter = await navigator.gpu.requestAdapter({

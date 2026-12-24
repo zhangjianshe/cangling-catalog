@@ -61,7 +61,7 @@ const state = {
   activeMosaicDatasetBbox: null,
   activeMosaicInfo: null,
   activeMosaicScenes: [],
-  mosaicInspectorTab: "info",
+  mosaicInspectorTab: "scenes",
   mosaicScenesPage: 1,
   mosaicScenesPageSize: 10,
   mosaicHistoryPage: 1,
@@ -73,7 +73,7 @@ const state = {
   dsAddLocalSort: "date_desc",
   dsAddLocalCheckedIds: new Set(),
   dsAddLocalScopeLabel: "",
-  mosaicMemberSort: "date_desc",
+  mosaicReorderBusy: false,
   datasetsAll: [],
   datasetsQuery: "",
   datasetsScope: "all",
@@ -96,6 +96,12 @@ const state = {
     name: "自定义地图",
     maxLevel: 19,
   },
+  overlaySwipeEnabled: false,
+  overlaySwipeAxis: "x",
+  overlaySwipeRatioX: null,
+  overlaySwipeRatioY: null,
+  overlaySwipeFlippedX: false,
+  overlaySwipeFlippedY: false,
   aoiOverlay: null,
   earthSearchVectorsVisible: true,
   gotoPinCoords: null,
@@ -1390,12 +1396,313 @@ function updateCustomBasemapPopoverUi(errorMsg = "", { syncInputs = true } = {})
   }
 }
 
+function isHudIconTogglePressed(btnId) {
+  const el = $(btnId);
+  return Boolean(el && el.getAttribute("aria-pressed") === "true");
+}
+
+function setHudIconTogglePressed(btnId, pressed) {
+  const el = $(btnId);
+  if (!el) return;
+  const on = Boolean(pressed);
+  el.setAttribute("aria-pressed", on ? "true" : "false");
+  el.classList.toggle("is-pressed", on);
+  if (btnId === "btn-layer-boundaries") {
+    el.title = on
+      ? "行政疆界（已按下开启 · 点击弹起关闭）"
+      : "行政疆界（未按下 · 点击显示全国省市县多级行政边界线）";
+  } else if (btnId === "btn-layer-graticule") {
+    el.title = on
+      ? "经纬网格（已按下开启 · 点击弹起关闭）"
+      : "经纬网格（未按下 · 点击显示三维地球经纬度参考网格线）";
+  } else if (btnId === "btn-layer-swipe") {
+    el.title = on
+      ? "左右卷帘对比（已按下开启 · 点击弹起关闭）"
+      : "左右卷帘对比（未按下 · 点击开启数据集/影像与地球底图左右拉动对比，与上下卷帘互斥）";
+  } else if (btnId === "btn-layer-swipe-y") {
+    el.title = on
+      ? "上下卷帘对比（已按下开启 · 点击弹起关闭）"
+      : "上下卷帘对比（未按下 · 点击开启数据集/影像与地球底图上下拉动对比，与左右卷帘互斥）";
+  }
+}
+
+function computeExposedMapCenterRatioX() {
+  const areaEl = document.querySelector(".map-canvas-area");
+  const dsCardEl = $("dataset-inspector-card");
+  const areaWidth = areaEl ? areaEl.clientWidth : 0;
+  if (areaWidth > 640 && dsCardEl && !dsCardEl.classList.contains("hidden")) {
+    const cardRight = dsCardEl.offsetLeft + dsCardEl.offsetWidth;
+    if (cardRight > 0 && cardRight < areaWidth - 180) {
+      const visualCenterRatio = (cardRight + areaWidth) / (2 * areaWidth);
+      return Math.min(0.75, Math.max(0.35, visualCenterRatio));
+    }
+  }
+  return 0.5;
+}
+
+function computeDefaultOverlaySwipeRatio(axis = state.overlaySwipeAxis) {
+  if (axis === "y") {
+    return 0.5;
+  }
+  return computeExposedMapCenterRatioX();
+}
+
+function getCurrentBasemapShortLabel() {
+  const custom = state.earthCustomBasemap || {};
+  if (state.earthBasemapSource === 2 && custom.url) {
+    return custom.name ? `底图 · ${custom.name}` : "地球底图";
+  }
+  if (state.earthBasemapSource === 1) {
+    return "底图 · OpenStreetMap";
+  }
+  return "地球底图";
+}
+
+function getCurrentOverlaySwipeOverlayLabel() {
+  if (state.activeMosaicDatasetCode) {
+    const dsName = (state.activeMosaicDatasetName || state.activeMosaicDatasetCode || "").trim();
+    return dsName ? `数据集 · ${dsName}` : "数据集影像";
+  }
+  if (state.activeItemId) {
+    return "当前预览影像";
+  }
+  return "叠加影像层";
+}
+
+function syncOverlaySwipeState() {
+  const enabled = Boolean(state.overlaySwipeEnabled);
+  const axis = state.overlaySwipeAxis === "y" ? "y" : "x";
+  const isAxisY = axis === "y";
+
+  if (enabled) {
+    if (isAxisY && !Number.isFinite(state.overlaySwipeRatioY)) {
+      state.overlaySwipeRatioY = computeDefaultOverlaySwipeRatio("y");
+    } else if (!isAxisY && !Number.isFinite(state.overlaySwipeRatioX)) {
+      state.overlaySwipeRatioX = computeDefaultOverlaySwipeRatio("x");
+    }
+  }
+  const rawRatio = isAxisY ? state.overlaySwipeRatioY : state.overlaySwipeRatioX;
+  const ratio = Number.isFinite(rawRatio)
+    ? Math.min(0.985, Math.max(0.015, rawRatio))
+    : 0.5;
+  const isSwapped = Boolean(
+    isAxisY ? state.overlaySwipeFlippedY : state.overlaySwipeFlippedX
+  );
+
+  // 左右卷帘与上下卷帘互斥按下状态
+  setHudIconTogglePressed("btn-layer-swipe", enabled && !isAxisY);
+  setHudIconTogglePressed("btn-layer-swipe-y", enabled && isAxisY);
+
+  const curtainEl = $("map-swipe-curtain");
+  const lineEl = $("map-swipe-line");
+  const handleEl = $("map-swipe-handle");
+  const swapBtnEl = $("btn-swipe-swap");
+  const leftBadgeEl = $("map-swipe-badge-left");
+  const rightBadgeEl = $("map-swipe-badge-right");
+  if (curtainEl) {
+    curtainEl.classList.toggle("hidden", !enabled);
+    curtainEl.classList.toggle("is-axis-y", isAxisY);
+  }
+  if (lineEl) {
+    lineEl.style.setProperty("--swipe-pct", `${(ratio * 100).toFixed(2)}%`);
+    if (isAxisY) {
+      const centerX = computeExposedMapCenterRatioX();
+      // 避让右侧上下标签列（约距右边缘 108px）
+      const safeCenterX = Math.min(0.66, centerX);
+      lineEl.style.setProperty("--swipe-center-x", `${(safeCenterX * 100).toFixed(2)}%`);
+    }
+  }
+  if (handleEl) {
+    handleEl.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+    handleEl.setAttribute(
+      "aria-label",
+      isAxisY ? "上下拖动对比数据集影像与地球底图" : "左右拖动对比数据集影像与地球底图"
+    );
+    handleEl.title = isAxisY
+      ? "上下拖动卷帘对比（双击恢复垂直居中）"
+      : "左右拖动卷帘对比（双击恢复可视居中）";
+  }
+  if (swapBtnEl) {
+    swapBtnEl.setAttribute("aria-pressed", isSwapped ? "true" : "false");
+    swapBtnEl.classList.toggle("is-swapped", isSwapped);
+    swapBtnEl.setAttribute(
+      "aria-label",
+      isAxisY ? "上下切换数据集与底图显示位置" : "左右切换数据集与底图显示位置"
+    );
+    if (isAxisY) {
+      swapBtnEl.title = isSwapped
+        ? "当前：上方底图 / 下方数据集（点击切换为上方数据集 / 下方底图）"
+        : "当前：上方数据集 / 下方底图（点击上下互换显示侧）";
+    } else {
+      swapBtnEl.title = isSwapped
+        ? "当前：左侧底图 / 右侧数据集（点击切换为左侧数据集 / 右侧底图）"
+        : "当前：左侧数据集 / 右侧底图（点击左右互换显示侧）";
+    }
+  }
+  const overlayLabel = getCurrentOverlaySwipeOverlayLabel();
+  const basemapLabel = getCurrentBasemapShortLabel();
+  if (leftBadgeEl) {
+    leftBadgeEl.textContent = isSwapped ? basemapLabel : overlayLabel;
+    leftBadgeEl.style.opacity = ratio < 0.08 ? "0" : "1";
+  }
+  if (rightBadgeEl) {
+    rightBadgeEl.textContent = isSwapped ? overlayLabel : basemapLabel;
+    rightBadgeEl.style.opacity = ratio > 0.91 ? "0" : "1";
+  }
+
+  const earth = getEarth();
+  if (earth && typeof earth.setOverlaySplit === "function") {
+    earth.setOverlaySplit({ enabled, axis, ratio, flipped: isSwapped });
+  }
+}
+
+function setOverlaySwipeEnabled(nextEnabled, options = {}) {
+  const on = Boolean(nextEnabled);
+  const wasOn = Boolean(state.overlaySwipeEnabled);
+  const prevAxis = state.overlaySwipeAxis === "y" ? "y" : "x";
+  const nextAxis = options.axis === "y" ? "y" : options.axis === "x" ? "x" : prevAxis;
+  state.overlaySwipeAxis = nextAxis;
+  state.overlaySwipeEnabled = on;
+  if (on) {
+    if (nextAxis === "y" && (!Number.isFinite(state.overlaySwipeRatioY) || options.resetCenter)) {
+      state.overlaySwipeRatioY = computeDefaultOverlaySwipeRatio("y");
+    } else if (
+      nextAxis === "x" &&
+      (!wasOn || !Number.isFinite(state.overlaySwipeRatioX) || options.resetCenter)
+    ) {
+      if (!Number.isFinite(state.overlaySwipeRatioX) || options.resetCenter) {
+        state.overlaySwipeRatioX = computeDefaultOverlaySwipeRatio("x");
+      }
+    }
+  }
+  syncOverlaySwipeState();
+  if (on && !wasOn && !options.silent && !state.activeMosaicDatasetCode && !state.activeItemId) {
+    showToast("已开启卷帘对比 · 打开数据集或预览影像即可比对底图");
+  }
+}
+
+function toggleOverlaySwipeAxis(targetAxis) {
+  const axis = targetAxis === "y" ? "y" : "x";
+  if (state.overlaySwipeEnabled && state.overlaySwipeAxis === axis) {
+    setOverlaySwipeEnabled(false);
+    return;
+  }
+  setOverlaySwipeEnabled(true, { axis });
+}
+
+function initOverlaySwipeDragController() {
+  const handleEl = $("map-swipe-handle");
+  const curtainEl = $("map-swipe-curtain");
+  const areaEl = document.querySelector(".map-canvas-area");
+  if (!handleEl || !curtainEl || !areaEl || handleEl.__swipeBound) return;
+  handleEl.__swipeBound = true;
+
+  let activePointerId = null;
+
+  const updateRatioFromPointer = (clientX, clientY) => {
+    const rect = areaEl.getBoundingClientRect();
+    if (!rect || rect.width <= 1 || rect.height <= 1) return;
+    if (state.overlaySwipeAxis === "y") {
+      const rawY = (clientY - rect.top) / rect.height;
+      state.overlaySwipeRatioY = Math.min(0.985, Math.max(0.015, rawY));
+    } else {
+      const rawX = (clientX - rect.left) / rect.width;
+      state.overlaySwipeRatioX = Math.min(0.985, Math.max(0.015, rawX));
+    }
+    syncOverlaySwipeState();
+  };
+
+  const endDrag = (evt) => {
+    if (activePointerId === null) return;
+    if (evt && evt.pointerId !== undefined && evt.pointerId !== activePointerId) return;
+    try {
+      if (handleEl.hasPointerCapture?.(activePointerId)) {
+        handleEl.releasePointerCapture(activePointerId);
+      }
+    } catch {
+      // ignore pointer capture release error
+    }
+    activePointerId = null;
+    curtainEl.classList.remove("is-dragging");
+    areaEl.classList.remove("is-swipe-dragging", "is-swipe-dragging-y");
+  };
+
+  handleEl.addEventListener("pointerdown", (evt) => {
+    if (evt.button !== 0 && evt.pointerType === "mouse") return;
+    evt.preventDefault();
+    evt.stopPropagation();
+    activePointerId = evt.pointerId;
+    curtainEl.classList.add("is-dragging");
+    areaEl.classList.add(
+      state.overlaySwipeAxis === "y" ? "is-swipe-dragging-y" : "is-swipe-dragging"
+    );
+    try {
+      handleEl.setPointerCapture(evt.pointerId);
+    } catch {
+      // ignore
+    }
+    updateRatioFromPointer(evt.clientX, evt.clientY);
+  });
+
+  handleEl.addEventListener("pointermove", (evt) => {
+    if (activePointerId === null || evt.pointerId !== activePointerId) return;
+    evt.preventDefault();
+    updateRatioFromPointer(evt.clientX, evt.clientY);
+  });
+
+  handleEl.addEventListener("pointerup", endDrag);
+  handleEl.addEventListener("pointercancel", endDrag);
+  handleEl.addEventListener("lostpointercapture", endDrag);
+
+  handleEl.addEventListener("dblclick", (evt) => {
+    evt.preventDefault();
+    evt.stopPropagation();
+    if (state.overlaySwipeAxis === "y") {
+      state.overlaySwipeRatioY = computeDefaultOverlaySwipeRatio("y");
+    } else {
+      state.overlaySwipeRatioX = computeDefaultOverlaySwipeRatio("x");
+    }
+    syncOverlaySwipeState();
+  });
+
+  handleEl.addEventListener("keydown", (evt) => {
+    if (!state.overlaySwipeEnabled) return;
+    const step = evt.shiftKey ? 0.05 : 0.02;
+    const isY = state.overlaySwipeAxis === "y";
+    if ((!isY && evt.key === "ArrowLeft") || (isY && evt.key === "ArrowUp")) {
+      evt.preventDefault();
+      if (isY) {
+        state.overlaySwipeRatioY = Math.max(0.015, (state.overlaySwipeRatioY ?? 0.5) - step);
+      } else {
+        state.overlaySwipeRatioX = Math.max(0.015, (state.overlaySwipeRatioX ?? 0.5) - step);
+      }
+      syncOverlaySwipeState();
+    } else if ((!isY && evt.key === "ArrowRight") || (isY && evt.key === "ArrowDown")) {
+      evt.preventDefault();
+      if (isY) {
+        state.overlaySwipeRatioY = Math.min(0.985, (state.overlaySwipeRatioY ?? 0.5) + step);
+      } else {
+        state.overlaySwipeRatioX = Math.min(0.985, (state.overlaySwipeRatioX ?? 0.5) + step);
+      }
+      syncOverlaySwipeState();
+    } else if (evt.key === "Home" || evt.key === "0") {
+      evt.preventDefault();
+      if (isY) {
+        state.overlaySwipeRatioY = computeDefaultOverlaySwipeRatio("y");
+      } else {
+        state.overlaySwipeRatioX = computeDefaultOverlaySwipeRatio("x");
+      }
+      syncOverlaySwipeState();
+    }
+  });
+}
+
 function syncEarthBaseLayers() {
   updateCustomBasemapPopoverUi();
   const earth = getEarth();
   if (!earth) return;
-  const boundaries = $("chk-layer-boundaries") ? $("chk-layer-boundaries").checked : false;
-  const graticule = $("chk-layer-graticule") ? $("chk-layer-graticule").checked : false;
+  const boundaries = isHudIconTogglePressed("btn-layer-boundaries");
+  const graticule = isHudIconTogglePressed("btn-layer-graticule");
   const custom = state.earthCustomBasemap || { url: "", name: "自定义地图", maxLevel: 19 };
   const effectiveSource =
     state.earthBasemapSource === 2 && !custom.url ? 0 : state.earthBasemapSource;
@@ -1414,6 +1721,9 @@ function syncEarthBaseLayers() {
   } catch (err) {
     console.warn("[syncEarthBaseLayers]", err);
     updateCustomBasemapPopoverUi(String(err?.message || err));
+  }
+  if (state.overlaySwipeEnabled) {
+    syncOverlaySwipeState();
   }
 }
 
@@ -1714,6 +2024,7 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
     updateEarthStatusBarFromCamera(cam);
     syncEarthVectorScene();
     applyActiveRasterLayers();
+    syncOverlaySwipeState();
     if (
       !state.initialEarthViewportSearchDone &&
       document.querySelector(".tab.active")?.dataset.tab === "search" &&
@@ -5150,6 +5461,9 @@ function applyActiveRasterLayers() {
 
     earth.setOverlayTileLayers?.(tileOverlays);
     earth.setImageOverlays(imageOverlays);
+    if (state.overlaySwipeEnabled) {
+      syncOverlaySwipeState();
+    }
     return;
   }
 
@@ -5179,6 +5493,9 @@ function applyActiveRasterLayers() {
 
   earth.setOverlayTileLayers?.(tileOverlays);
   earth.setImageOverlays(imageOverlays);
+  if (state.overlaySwipeEnabled) {
+    syncOverlaySwipeState();
+  }
 }
 
 let activeDatasetPullPollTimer = null;
@@ -5309,7 +5626,7 @@ async function activateDatasetMosaic(
     state.activeMosaicInfo = info;
     state.activeMosaicScenes = scenes;
     if (isSwitchingDataset) {
-      state.mosaicInspectorTab = "info";
+      state.mosaicInspectorTab = "scenes";
       state.mosaicScenesPage = 1;
       state.mosaicHistoryPage = 1;
       state.dsAddLocalOpen = false;
@@ -5419,7 +5736,7 @@ function renderDatasetMosaicInspector(info) {
     $("ds-insp-tab-history-count").textContent =
       activityLogs.length > 0 ? String(activityLogs.length) : "";
   }
-  switchDatasetInspectorTab(state.mosaicInspectorTab || "info");
+  switchDatasetInspectorTab(state.mosaicInspectorTab || "scenes");
 
   const ps = info.patchSpec || {};
   const tileSize = ps.tile_size || 512;
@@ -5660,24 +5977,26 @@ function getLocalCandSortButtonLabel(mode) {
 
 function syncDatasetScenesAddPanelUi(canManageScenes, memberCount = 0) {
   const plusBtn = $("btn-ds-scenes-add-toggle");
-  const memberSortBtn = $("btn-ds-member-sort");
+  const autoSortBtn = $("btn-ds-auto-sort");
   const panel = $("ds-scenes-add-panel");
   const memberHead = $("ds-insp-scenes-member-head");
   const listEl = $("ds-insp-scenes-list");
+  const isFrozen = Boolean(state.activeMosaicInfo?.isFrozen);
+  const canEditUnlocked = Boolean(canManageScenes && !isFrozen);
   if (plusBtn) {
-    plusBtn.classList.toggle("hidden", !canManageScenes);
-    const open = Boolean(state.dsAddLocalOpen && canManageScenes);
+    plusBtn.classList.toggle("hidden", !canEditUnlocked);
+    const open = Boolean(state.dsAddLocalOpen && canEditUnlocked);
     plusBtn.classList.toggle("is-active", open);
     plusBtn.setAttribute("aria-expanded", open ? "true" : "false");
     plusBtn.title = open
       ? "收起本地影像检索面板"
       : "按关联行政区划检索并添加本地影像";
   }
-  if (memberSortBtn) {
-    memberSortBtn.classList.toggle("hidden", memberCount <= 1);
-    memberSortBtn.textContent = state.mosaicMemberSort === "date_asc" ? "日期 ↑" : "日期 ↓";
+  if (autoSortBtn) {
+    autoSortBtn.classList.toggle("hidden", !(canEditUnlocked && memberCount > 1));
+    autoSortBtn.disabled = Boolean(state.mosaicReorderBusy);
   }
-  const showPanel = Boolean(state.dsAddLocalOpen && canManageScenes);
+  const showPanel = Boolean(state.dsAddLocalOpen && canEditUnlocked);
   panel?.classList.toggle("hidden", !showPanel);
   memberHead?.classList.toggle("hidden", !(showPanel && memberCount > 0));
   if (listEl) {
@@ -6101,6 +6420,11 @@ function getDatasetHistoryActionIcon(actionType) {
         cls: "is-remove",
         svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="1.4"/><path d="M5.4 8h5.2"/></svg>',
       };
+    case "REORDER_ITEMS":
+      return {
+        cls: "is-meta",
+        svg: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h6.6M2.5 8h4.8M2.5 11.8h3"/><path d="M12.2 3.4v9.2M9.9 10.2l2.3 2.3 2.3-2.3"/></svg>',
+      };
     case "LOCK":
       return {
         cls: "is-lock",
@@ -6285,6 +6609,85 @@ function renderDatasetInspectorHistoryPage(logs) {
   });
 }
 
+const DS_MOVE_UP_ICON =
+  '<svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 12.6V3.6M4.4 7.1 8 3.5l3.6 3.6"/></svg>';
+const DS_MOVE_DOWN_ICON =
+  '<svg viewBox="0 0 16 16" width="12.5" height="12.5" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3.4v9M4.4 8.9 8 12.5l3.6-3.6"/></svg>';
+const DS_DRAG_GRIP_ICON =
+  '<svg viewBox="0 0 10 16" width="9" height="14" fill="currentColor" aria-hidden="true"><circle cx="3" cy="3.5" r="1.05"/><circle cx="7" cy="3.5" r="1.05"/><circle cx="3" cy="8" r="1.05"/><circle cx="7" cy="8" r="1.05"/><circle cx="3" cy="12.5" r="1.05"/><circle cx="7" cy="12.5" r="1.05"/></svg>';
+
+async function persistDatasetScenesOrder({ autoSort = false, orderedIds = null } = {}) {
+  const code = state.activeMosaicDatasetCode;
+  if (!code || state.mosaicReorderBusy) return;
+  state.mosaicReorderBusy = true;
+  const autoBtn = $("btn-ds-auto-sort");
+  if (autoBtn) autoBtn.disabled = true;
+
+  try {
+    const body = autoSort
+      ? { auto_sort: true }
+      : { auto_sort: false, item_ids: Array.isArray(orderedIds) ? orderedIds : [] };
+    const resp = await fetch(
+      `/api/v1/model/datasets/${encodeURIComponent(code)}/items/reorder`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showToast(data.error || `调整影像镶嵌顺序失败 (HTTP ${resp.status})`);
+      return;
+    }
+    await activateDatasetMosaic(code, { preserveCamera: true, silent: true });
+    renderDatasetMosaicInspector(state.activeMosaicInfo);
+    applyActiveRasterLayers();
+    if (autoSort) {
+      showToast(
+        Number(data.changedCount) > 0
+          ? "已自动重排镶嵌顺序（后拍摄在上 · 云多在下）"
+          : "当前镶嵌顺序已是最优（后拍摄在上 · 云多在下）"
+      );
+    } else if (Number(data.changedCount) > 0) {
+      showToast("已更新数据集影像镶嵌叠加顺序");
+    }
+  } catch (err) {
+    showToast(`调整影像镶嵌顺序异常: ${err}`);
+  } finally {
+    state.mosaicReorderBusy = false;
+    if (autoBtn) autoBtn.disabled = false;
+  }
+}
+
+async function moveDatasetSceneAtIndex(fromIdx, toIdx) {
+  const scenes = Array.isArray(state.activeMosaicScenes) ? state.activeMosaicScenes.slice() : [];
+  if (
+    fromIdx < 0 ||
+    fromIdx >= scenes.length ||
+    toIdx < 0 ||
+    toIdx >= scenes.length ||
+    fromIdx === toIdx
+  ) {
+    return;
+  }
+  const [moved] = scenes.splice(fromIdx, 1);
+  scenes.splice(toIdx, 0, moved);
+  // Optimistically reflect new mosaic stacking order in UI & globe tile revision immediately
+  state.activeMosaicScenes = scenes;
+  if (state.activeMosaicInfo) {
+    state.activeMosaicInfo.scenes = scenes;
+  }
+  const pageSize = state.mosaicScenesPageSize || 10;
+  state.mosaicScenesPage = Math.floor(toIdx / pageSize) + 1;
+  renderDatasetInspectorScenesPage(scenes);
+  applyActiveRasterLayers();
+  await persistDatasetScenesOrder({
+    autoSort: false,
+    orderedIds: scenes.map((s) => s.id),
+  });
+}
+
 function renderDatasetInspectorScenesPage(scenes) {
   const listEl = $("ds-insp-scenes-list");
   const pagWrap = $("ds-insp-scenes-pagination");
@@ -6298,36 +6701,38 @@ function renderDatasetInspectorScenesPage(scenes) {
     return;
   }
 
-  const sortedScenes = scenes.slice().sort((a, b) => {
-    const ta = Date.parse(a?.acquisition_time || "") || 0;
-    const tb = Date.parse(b?.acquisition_time || "") || 0;
-    if (ta !== tb) {
-      return state.mosaicMemberSort === "date_asc" ? ta - tb : tb - ta;
-    }
-    return 0;
-  });
+  // 直接按持久化镶嵌叠加顺序（sort_order 0..N-1，第 1 项在镶嵌最顶层）展示，不再由前端重排覆盖真实层级
+  const orderedScenes = scenes;
 
-  const pageSize = state.mosaicScenesPageSize || 5;
-  const totalPages = Math.max(1, Math.ceil(sortedScenes.length / pageSize));
+  const pageSize = state.mosaicScenesPageSize || 10;
+  const totalPages = Math.max(1, Math.ceil(orderedScenes.length / pageSize));
   if (state.mosaicScenesPage > totalPages) state.mosaicScenesPage = totalPages;
   if (state.mosaicScenesPage < 1) state.mosaicScenesPage = 1;
 
   const startIdx = (state.mosaicScenesPage - 1) * pageSize;
-  const pageSlice = sortedScenes.slice(startIdx, startIdx + pageSize);
+  const pageSlice = orderedScenes.slice(startIdx, startIdx + pageSize);
 
   const canManageScenes =
     isAdminUser() ||
     state.activeMosaicInfo?.myPermission === "owner" ||
     state.activeMosaicInfo?.myPermission === "write" ||
     (state.authenticated && (state.activeMosaicInfo?.createdBy || "admin") === state.username);
+  const isFrozen = Boolean(state.activeMosaicInfo?.isFrozen);
+  const canReorder = Boolean(canManageScenes && !isFrozen && orderedScenes.length > 1);
+  const canRemove = Boolean(canManageScenes && !isFrozen);
 
   listEl.innerHTML = pageSlice
     .map((sc, relIdx) => {
       const globalIdx = startIdx + relIdx;
+      const layerNum = globalIdx + 1;
       const isPreviewing = String(state.activeItemId || "") === String(sc.id || "");
       const titleText = formatSceneAcqDateTitle(sc.acquisition_time, sc.stac_id);
       const satPart = sc.satellite_id ? `${sc.satellite_id} · ` : "";
       const gsdStr = sc.gsd != null ? `${Number(sc.gsd).toFixed(2)} m` : "-";
+      const cloudVal = sc.cloud_cover != null ? Number(sc.cloud_cover) : NaN;
+      const cloudPart = Number.isFinite(cloudVal)
+        ? ` · 云 ${cloudVal % 1 === 0 ? cloudVal.toFixed(0) : cloudVal.toFixed(1)}%`
+        : "";
       const isPulling = !sc.has_local_cog && Boolean(sc.pull_job_status);
       const pullPctText =
         isPulling && Number.isFinite(Number(sc.pull_progress_pct))
@@ -6339,7 +6744,7 @@ function renderDatasetInspectorScenesPage(scenes) {
         sc.file_size_bytes != null && sc.file_size_bytes > 0
           ? ` · ${formatCompactBytes(sc.file_size_bytes)}`
           : pullPctText;
-      const rowSubStr = `${satPart}${gsdStr}${sizePart}`;
+      const rowSubStr = `${satPart}${gsdStr}${cloudPart}${sizePart}`;
       const statusTitle = sc.has_local_cog
         ? "本地高清原图"
         : isPulling
@@ -6353,7 +6758,30 @@ function renderDatasetInspectorScenesPage(scenes) {
       const previewIndHtml = isPreviewing
         ? `<span class="ds-preview-ind"><i class="ds-preview-ind-dot" aria-hidden="true"></i>预览中</span>`
         : "";
-      const removeBtnHtml = canManageScenes
+      const gripHtml = canReorder
+        ? `<span class="ds-scene-grip" title="按住拖拽调整镶嵌叠加顺序" aria-hidden="true">${DS_DRAG_GRIP_ICON}</span>`
+        : "";
+      const layerTitle =
+        layerNum === 1
+          ? "镶嵌第 1 层（最上层优先覆盖显示）"
+          : `镶嵌第 ${layerNum} 层（数值越小图层越靠上）`;
+      const orderBadgeHtml = `<span class="ds-scene-order-badge${
+        layerNum === 1 ? " is-top-layer" : ""
+      }" title="${layerTitle}" translate="no">${layerNum}</span>`;
+
+      const reorderBtnsHtml = canReorder
+        ? `<button type="button" class="scene-icon-btn ds-scene-move-btn btn-ds-scene-move-up" data-idx="${globalIdx}" ${
+            globalIdx === 0 ? "disabled" : ""
+          } title="上移一层（提升镶嵌覆盖层级）" aria-label="上移 ${escapeHtml(
+            titleText
+          )}">${DS_MOVE_UP_ICON}</button><button type="button" class="scene-icon-btn ds-scene-move-btn btn-ds-scene-move-down" data-idx="${globalIdx}" ${
+            globalIdx === orderedScenes.length - 1 ? "disabled" : ""
+          } title="下移一层（降低镶嵌覆盖层级）" aria-label="下移 ${escapeHtml(
+            titleText
+          )}">${DS_MOVE_DOWN_ICON}</button>`
+        : "";
+
+      const removeBtnHtml = canRemove
         ? `<button type="button" class="scene-icon-btn ds-scene-remove-btn btn-ds-scene-remove" data-scene-id="${escapeHtml(
             sc.id
           )}" data-scene-stac="${escapeHtml(
@@ -6362,11 +6790,20 @@ function renderDatasetInspectorScenesPage(scenes) {
             titleText
           )}">${DS_TRASH_ICON}</button>`
         : "";
+      const actionsWrapHtml =
+        reorderBtnsHtml || removeBtnHtml
+          ? `<div class="ds-scene-row-actions">${reorderBtnsHtml}${removeBtnHtml}</div>`
+          : "";
+
       return `
-        <div class="insp-flat-row ds-scene-row-wrap${isPreviewing ? " is-previewing" : ""}">
-          <button type="button" class="ds-scene-fly-hit btn-ds-scene-fly" data-idx="${globalIdx}" title="点击预览/定位（景号: ${escapeHtml(
+        <div class="insp-flat-row ds-scene-row-wrap${isPreviewing ? " is-previewing" : ""}${
+          canReorder ? " is-draggable" : ""
+        }" data-idx="${globalIdx}" ${canReorder ? 'draggable="true"' : ""}>
+          ${gripHtml}
+          <button type="button" class="ds-scene-fly-hit btn-ds-scene-fly" data-idx="${globalIdx}" title="点击预览/定位（镶嵌第 ${layerNum} 层 · 景号: ${escapeHtml(
             sc.stac_id
           )} · ${statusTitle}）">
+            ${orderBadgeHtml}
             <span class="insp-dot ${dotClass}" title="${statusTitle}"></span>
             <span class="insp-row-body">
               <span class="insp-row-top">
@@ -6376,7 +6813,7 @@ function renderDatasetInspectorScenesPage(scenes) {
               <span class="insp-row-sub is-mono" translate="no">${escapeHtml(rowSubStr)}</span>
             </span>
           </button>
-          ${removeBtnHtml}
+          ${actionsWrapHtml}
         </div>
       `;
     })
@@ -6384,21 +6821,102 @@ function renderDatasetInspectorScenesPage(scenes) {
 
   listEl.querySelectorAll(".btn-ds-scene-fly").forEach((btn) => {
     btn.addEventListener("click", async () => {
-      const sc = sortedScenes[Number(btn.dataset.idx)];
+      const sc = orderedScenes[Number(btn.dataset.idx)];
       if (!sc) return;
       if (sc.id && String(state.activeItemId || "") === String(sc.id)) {
         restoreActiveDatasetInspector();
-        renderDatasetInspectorScenesPage(scenes);
+        renderDatasetInspectorScenesPage(orderedScenes);
         return;
       }
       if (sc.id) {
         await selectAndInspectScene(sc.id, { flyTo: true, preserveDatasetMosaic: true });
-        renderDatasetInspectorScenesPage(scenes);
+        renderDatasetInspectorScenesPage(orderedScenes);
       } else if (Array.isArray(sc.bbox)) {
         flyEarthToBbox(sc.bbox, { padFactor: 1.55 });
       }
     });
   });
+
+  if (canReorder) {
+    listEl.querySelectorAll(".btn-ds-scene-move-up").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.idx);
+        if (Number.isFinite(idx) && idx > 0) {
+          await moveDatasetSceneAtIndex(idx, idx - 1);
+        }
+      });
+    });
+    listEl.querySelectorAll(".btn-ds-scene-move-down").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const idx = Number(btn.dataset.idx);
+        if (Number.isFinite(idx) && idx < orderedScenes.length - 1) {
+          await moveDatasetSceneAtIndex(idx, idx + 1);
+        }
+      });
+    });
+
+    let dragFromIdx = null;
+    const clearDropMarkers = () => {
+      listEl.querySelectorAll(".ds-scene-row-wrap").forEach((el) => {
+        el.classList.remove("is-drop-above", "is-drop-below", "is-dragging");
+      });
+    };
+    listEl.querySelectorAll(".ds-scene-row-wrap.is-draggable").forEach((rowEl) => {
+      rowEl.addEventListener("dragstart", (e) => {
+        dragFromIdx = Number(rowEl.dataset.idx);
+        rowEl.classList.add("is-dragging");
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", String(dragFromIdx));
+        }
+      });
+      rowEl.addEventListener("dragend", () => {
+        dragFromIdx = null;
+        clearDropMarkers();
+      });
+      rowEl.addEventListener("dragover", (e) => {
+        if (dragFromIdx == null) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+        const overIdx = Number(rowEl.dataset.idx);
+        listEl.querySelectorAll(".ds-scene-row-wrap").forEach((el) => {
+          el.classList.remove("is-drop-above", "is-drop-below");
+        });
+        if (!Number.isFinite(overIdx) || overIdx === dragFromIdx) return;
+        const rect = rowEl.getBoundingClientRect();
+        const isLowerHalf = e.clientY > rect.top + rect.height / 2;
+        rowEl.classList.add(isLowerHalf ? "is-drop-below" : "is-drop-above");
+      });
+      rowEl.addEventListener("dragleave", () => {
+        rowEl.classList.remove("is-drop-above", "is-drop-below");
+      });
+      rowEl.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        const fromIdx =
+          dragFromIdx != null
+            ? dragFromIdx
+            : Number(e.dataTransfer?.getData("text/plain"));
+        const overIdx = Number(rowEl.dataset.idx);
+        const rect = rowEl.getBoundingClientRect();
+        const isLowerHalf = e.clientY > rect.top + rect.height / 2;
+        clearDropMarkers();
+        dragFromIdx = null;
+        if (!Number.isFinite(fromIdx) || !Number.isFinite(overIdx) || fromIdx === overIdx) {
+          return;
+        }
+        let targetIdx = isLowerHalf ? overIdx + 1 : overIdx;
+        if (fromIdx < targetIdx) {
+          targetIdx -= 1;
+        }
+        targetIdx = Math.max(0, Math.min(orderedScenes.length - 1, targetIdx));
+        if (targetIdx !== fromIdx) {
+          await moveDatasetSceneAtIndex(fromIdx, targetIdx);
+        }
+      });
+    });
+  }
 
   listEl.querySelectorAll(".btn-ds-scene-remove").forEach((btn) => {
     btn.addEventListener("click", async (e) => {
@@ -12883,8 +13401,34 @@ function bindEvents() {
   $("chk-layer-mvt").addEventListener("change", () => syncEarthVectorScene());
   $("chk-layer-quicklook").addEventListener("change", () => applyActiveRasterLayers());
   $("chk-layer-cog").addEventListener("change", () => applyActiveRasterLayers());
-  $("chk-layer-boundaries")?.addEventListener("change", () => syncEarthBaseLayers());
-  $("chk-layer-graticule").addEventListener("change", () => syncEarthBaseLayers());
+  $("btn-layer-boundaries")?.addEventListener("click", () => {
+    setHudIconTogglePressed("btn-layer-boundaries", !isHudIconTogglePressed("btn-layer-boundaries"));
+    syncEarthBaseLayers();
+  });
+  $("btn-layer-graticule")?.addEventListener("click", () => {
+    setHudIconTogglePressed("btn-layer-graticule", !isHudIconTogglePressed("btn-layer-graticule"));
+    syncEarthBaseLayers();
+  });
+  initOverlaySwipeDragController();
+  $("btn-layer-swipe")?.addEventListener("click", () => {
+    toggleOverlaySwipeAxis("x");
+  });
+  $("btn-layer-swipe-y")?.addEventListener("click", () => {
+    toggleOverlaySwipeAxis("y");
+  });
+  $("btn-swipe-swap")?.addEventListener("pointerdown", (e) => {
+    e.stopPropagation();
+  });
+  $("btn-swipe-swap")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (state.overlaySwipeAxis === "y") {
+      state.overlaySwipeFlippedY = !state.overlaySwipeFlippedY;
+    } else {
+      state.overlaySwipeFlippedX = !state.overlaySwipeFlippedX;
+    }
+    syncOverlaySwipeState();
+  });
 
   $("sel-band-preset").addEventListener("change", (e) => {
     const isCustom = e.target.value === "custom";
@@ -13008,11 +13552,8 @@ function bindEvents() {
     });
   });
   $("btn-ds-scenes-add-toggle")?.addEventListener("click", toggleDatasetLocalScenesAddPanel);
-  $("btn-ds-member-sort")?.addEventListener("click", () => {
-    state.mosaicMemberSort = state.mosaicMemberSort === "date_asc" ? "date_desc" : "date_asc";
-    const btn = $("btn-ds-member-sort");
-    if (btn) btn.textContent = state.mosaicMemberSort === "date_asc" ? "日期 ↑" : "日期 ↓";
-    renderDatasetInspectorScenesPage(state.activeMosaicScenes || []);
+  $("btn-ds-auto-sort")?.addEventListener("click", async () => {
+    await persistDatasetScenesOrder({ autoSort: true });
   });
   $("btn-ds-add-local-sort")?.addEventListener("click", () => {
     const cur = state.dsAddLocalSort || "date_desc";

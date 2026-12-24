@@ -1601,6 +1601,10 @@ pub fn build_router(state: AppState) -> Router {
             get(api_get_dataset_mosaic_info),
         )
         .route(
+            "/api/v1/model/datasets/{code_or_id}/items/reorder",
+            post(api_reorder_model_dataset_items),
+        )
+        .route(
             "/api/v1/model/datasets/{code_or_id}/logs",
             get(api_list_dataset_activity_logs),
         )
@@ -7464,6 +7468,56 @@ async fn api_get_dataset_mosaic_info(
         "earthImagePolygon": earth_polygon,
         "earthOverlayPngUrl": format!("{base}/api/v1/model/datasets/{}/earth-overlay.png{tok_suffix}", ds.code),
         "mosaicTileUrlTemplate": format!("{base}/tiles/dataset/{}/{{z}}/{{x}}/{{y}}.webp{tok_suffix}", ds.code)
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ReorderDatasetItemsRequest {
+    #[serde(default)]
+    auto_sort: bool,
+    #[serde(default)]
+    item_ids: Vec<Uuid>,
+}
+
+async fn api_reorder_model_dataset_items(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<ReorderDatasetItemsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let existing = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
+    if !grant.can_manage_security && grant.effective_permission != "write" {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或可写协作者可调整影像镶嵌叠加顺序".into(),
+        )
+        .into());
+    }
+    if !req.auto_sort && req.item_ids.is_empty() {
+        return Err(CatalogError::InvalidInput(
+            "调整镶嵌顺序需指定 item_ids 序列或设置 auto_sort = true".into(),
+        )
+        .into());
+    }
+
+    let changed = repo
+        .reorder_model_dataset_items(
+            &code_or_id,
+            &req.item_ids,
+            req.auto_sort,
+            &grant.actor_username,
+        )
+        .await?;
+    Ok(Json(json!({
+        "ok": true,
+        "changedCount": changed,
+        "autoSort": req.auto_sort,
     })))
 }
 

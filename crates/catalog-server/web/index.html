@@ -31,7 +31,7 @@
           </svg>
           <div class="brand-copy">
             <h1>数据资产</h1>
-            <span id="app-ver" class="app-ver">v0.2.1</span>
+            <span id="app-ver" class="app-ver">v0.2.4</span>
           </div>
         </a>
 
@@ -676,14 +676,63 @@
             </select>
           </label>
           <span class="hud-divider" aria-hidden="true"></span>
-          <label class="hud-toggle" title="显示全国省市县多级行政边界白线（地名注记始终自动显示，关闭边界线可大幅提升高帧率流畅度）">
-            <input id="chk-layer-boundaries" type="checkbox" />
-            <span>行政疆界</span>
-          </label>
-          <label class="hud-toggle" title="显示三维地球经度与纬度球面参考网格线">
-            <input id="chk-layer-graticule" type="checkbox" />
-            <span>经纬网格</span>
-          </label>
+          <div class="hud-icon-toggles" role="group" aria-label="地球参考图层开关">
+            <button
+              id="btn-layer-boundaries"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="行政疆界"
+              title="行政疆界（未按下 · 点击显示全国省市县多级行政边界线）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.2 4.1 6 2.3l4 1.9 3.8-1.6v9.3L10 13.7l-4-1.9-3.8 1.6V4.1Z" />
+                <path d="M6 2.3v9.5M10 4.2v9.5" stroke-dasharray="1.6 1.5" />
+              </svg>
+            </button>
+            <button
+              id="btn-layer-graticule"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="经纬网格"
+              title="经纬网格（未按下 · 点击显示三维地球经纬度参考网格线）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="6" />
+                <ellipse cx="8" cy="8" rx="2.7" ry="6" />
+                <path d="M2.3 6.1h11.4M2.3 9.9h11.4" />
+              </svg>
+            </button>
+            <button
+              id="btn-layer-swipe"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="左右卷帘对比"
+              title="左右卷帘对比（未按下 · 点击开启数据集/影像与地球底图左右拉动对比，与上下卷帘互斥）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="1.9" y="2.4" width="12.2" height="11.2" rx="1.3" />
+                <line x1="8" y1="1.6" x2="8" y2="14.4" stroke-width="1.5" />
+                <path d="M5.5 6.4 3.9 8l1.6 1.6M10.5 6.4 12.1 8l-1.6 1.6" />
+              </svg>
+            </button>
+            <button
+              id="btn-layer-swipe-y"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="上下卷帘对比"
+              title="上下卷帘对比（未按下 · 点击开启数据集/影像与地球底图上下拉动对比，与左右卷帘互斥）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="1.9" y="2.4" width="12.2" height="11.2" rx="1.3" />
+                <line x1="1.4" y1="8" x2="14.6" y2="8" stroke-width="1.5" />
+                <path d="M6.4 5.5 8 3.9l1.6 1.6M6.4 10.5 8 12.1l1.6-1.6" />
+              </svg>
+            </button>
+          </div>
           <button id="btn-basemap-cfg" type="button" class="btn btn-icon hud-basemap-btn" title="地球底图" aria-label="地球底图">
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polygon points="8 2 14.5 5.4 8 8.8 1.5 5.4 8 2" />
@@ -696,9 +745,45 @@
         <!-- 三维地球画布与悬浮浮层容器 -->
         <div class="map-canvas-area">
           <div id="map" class="ol-map-canvas earth-stage-wrap">
-            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html" title="苍灵三维地球"></iframe>
+            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=8" title="苍灵三维地球"></iframe>
             <div id="aoi-drag-glass" class="aoi-drag-glass hidden" aria-hidden="true">
               <div id="aoi-drag-rect" class="aoi-drag-rect hidden"></div>
+            </div>
+          </div>
+
+          <!-- 影像/数据集与地球底图卷帘对比拉杆（支持点击顶部互换按钮左右切换显示侧，仅中间手柄与互换按钮捕获事件） -->
+          <div id="map-swipe-curtain" class="map-swipe-curtain hidden" aria-label="影像与地球底图卷帘对比">
+            <div id="map-swipe-line" class="map-swipe-line">
+              <span id="map-swipe-badge-left" class="map-swipe-badge map-swipe-badge-left">数据集影像</span>
+              <button
+                id="btn-swipe-swap"
+                type="button"
+                class="map-swipe-swap-btn"
+                aria-pressed="false"
+                aria-label="左右切换数据集与底图显示位置"
+                title="点击左右互换数据集与地球底图的显示侧"
+              >
+                <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.5 5.3h10.5M10.4 2.9l2.8 2.4-2.8 2.4" />
+                  <path d="M13.5 10.7H3M5.6 8.3l-2.8 2.4 2.8 2.4" />
+                </svg>
+              </button>
+              <span id="map-swipe-badge-right" class="map-swipe-badge map-swipe-badge-right">地球底图</span>
+              <button
+                id="map-swipe-handle"
+                type="button"
+                class="map-swipe-handle"
+                role="slider"
+                aria-label="左右拖动对比数据集影像与地球底图"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="50"
+                title="左右拖动卷帘对比（双击恢复可视居中）"
+              >
+                <svg viewBox="0 0 18 18" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6.4 5.6 3 9l3.4 3.4M11.6 5.6 15 9l-3.4 3.4" />
+                </svg>
+              </button>
             </div>
           </div>
 
@@ -757,21 +842,27 @@
             </div>
             <div class="ds-insp-tabbar">
               <div class="ds-insp-tabs" role="tablist" aria-label="数据集详情标签页">
-                <button type="button" class="ds-insp-tab active" role="tab" aria-selected="true" data-ds-insp-tab="info">基本信息</button>
-                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="scenes">影像<span id="ds-insp-tab-scenes-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="info">基本信息</button>
+                <button type="button" class="ds-insp-tab active" role="tab" aria-selected="true" data-ds-insp-tab="scenes">影像<span id="ds-insp-tab-scenes-count" class="ds-insp-tab-count"></span></button>
                 <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="history">历史记录<span id="ds-insp-tab-history-count" class="ds-insp-tab-count"></span></button>
               </div>
               <div id="ds-insp-links" class="ds-insp-icon-actions" role="toolbar" aria-label="数据集操作"></div>
             </div>
             <div class="inspector-scroll ds-inspector-scroll">
-              <div id="ds-insp-pane-info" class="ds-insp-pane" role="tabpanel">
+              <div id="ds-insp-pane-info" class="ds-insp-pane" role="tabpanel" hidden>
                 <dl id="ds-insp-meta-grid" class="insp-props ds-insp-props"></dl>
               </div>
-              <div id="ds-insp-pane-scenes" class="ds-insp-pane" role="tabpanel" hidden>
+              <div id="ds-insp-pane-scenes" class="ds-insp-pane" role="tabpanel">
                 <div class="ds-insp-pane-head">
                   <span id="ds-insp-scenes-summary" class="insp-section-meta"></span>
                   <div class="ds-local-add-actions">
-                    <button type="button" id="btn-ds-member-sort" class="ds-sort-pill hidden" title="切换已关联影像按获取日期排序">日期 ↓</button>
+                    <button type="button" id="btn-ds-auto-sort" class="ds-sort-pill ds-auto-sort-btn hidden" title="自动排序镶嵌顺序：后拍摄的影像在上面，云多的在下面">
+                      <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M2.3 4.2h6.8M2.3 8h4.8M2.3 11.8h3" />
+                        <path d="M12.2 3.3v9.2M9.9 10.2l2.3 2.3 2.3-2.3" />
+                      </svg>
+                      <span>自动排序</span>
+                    </button>
                     <button type="button" id="btn-ds-scenes-add-toggle" class="btn btn-icon ds-scenes-plus-btn hidden" title="按关联行政区划检索并添加本地影像" aria-label="添加本地影像" aria-expanded="false">
                       <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" aria-hidden="true">
                         <path d="M8 3v10M3 8h10" />
