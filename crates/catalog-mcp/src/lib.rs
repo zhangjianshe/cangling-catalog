@@ -542,6 +542,7 @@ async fn dispatch_tool_call(
                 region_name: None,
                 region_id: None,
                 region_revision: None,
+                label_classes: None,
             };
 
             let ds = repo.create_model_dataset(&req, "mcp").await?;

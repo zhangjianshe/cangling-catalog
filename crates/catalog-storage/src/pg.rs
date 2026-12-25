@@ -1,14 +1,21 @@
 use std::collections::HashMap;
 
 use catalog_core::{
-    AvailabilityStatus, CatalogError, CatalogSearchFilter, CatalogSearchHit, ConsoleUser,
-    Constellation, CreateModelDatasetRequest, DailyIngestStatRow, DatasetAccessTokenView,
-    DatasetActivityLog, DatasetCollaborator, DatasetMosaicSceneEntry, GeometryGranularity,
-    ImageryAsset, ImageryItem, ImageryOffering, IngestJob, IngestJobQueueSummary, IngestJobStatus,
-    IngestStatsResponse, ModelDataset, ModelDatasetManifest, ModelDatasetManifestItem, RasterMeta,
-    Satellite, SatelliteTleRecord, SensorType, StorageBackendKind, UpdateModelDatasetRequest,
-    UserDirectoryEntry, UserIssuedDatasetTokenView, UserPersonalTokenView, UserProfileView,
-    hex_encode,
+    AvailabilityStatus, CandidateWorkGridCell, CatalogError, CatalogSearchFilter, CatalogSearchHit,
+    ConsoleUser, Constellation, CreateModelDatasetRequest, DailyIngestStatRow,
+    DatasetAccessTokenView, DatasetActivityLog, DatasetAsset, DatasetCollaborator, DatasetGridCell,
+    DatasetGridSpec, DatasetLabelClass, DatasetMosaicSceneEntry, DatasetPermissionSet,
+    DatasetSampleFeature, DatasetWorkGridConfig, GeometryGranularity, GlobalSampleLabelCatalogItem,
+    ImageryAsset, ImageryItem, ImageryOffering,
+    IngestJob, IngestJobQueueSummary, IngestJobStatus, IngestStatsResponse, ModelDataset,
+    ModelDatasetManifest, ModelDatasetManifestItem, NewDatasetSampleInput, RasterMeta,
+    SampleProject, SampleProjectMember, SampleProjectPermissionSet, SampleProjectSourceInput,
+    SampleProjectSourceView, Satellite,
+    SatelliteTleRecord, SensorType, StorageBackendKind, UpdateDatasetSampleInput,
+    UpdateModelDatasetRequest, UpdateSampleProjectInput, UpsertDatasetAssetInput,
+    UpsertGlobalSampleLabelInput, CreateSampleProjectInput, UserDirectoryEntry,
+    UserIssuedDatasetTokenView, UserPersonalTokenView, UserProfileView,
+    default_label_classes_for_task_type, hex_encode, normalize_sample_task_type,
 };
 use catalog_geo::NormalizedFootprint;
 use chrono::{DateTime, Utc};
@@ -1361,8 +1368,16 @@ impl CatalogRepository {
              WHERE job_id IN (
                  SELECT job_id FROM cc_ingest_jobs
                  WHERE source_kind = 'REMOTE_PULL'
-                   AND status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
-                   AND updated_at < NOW() - make_interval(secs => $1::double precision)
+                   AND (
+                       (NOT COALESCE((review_context->>'data_queue')::boolean, (review_context->>'gf_queue')::boolean, FALSE)
+                        AND status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
+                        AND updated_at < NOW() - make_interval(secs => $1::double precision))
+                       OR
+                       (COALESCE((review_context->>'data_queue')::boolean, (review_context->>'gf_queue')::boolean, FALSE)
+                        AND status = 'NORMALIZING'
+                        AND lease_expires_at IS NOT NULL
+                        AND lease_expires_at < NOW())
+                   )
                  ORDER BY created_at
                  LIMIT $2
                  FOR UPDATE SKIP LOCKED
@@ -1414,6 +1429,10 @@ impl CatalogRepository {
              WHERE source_kind <> 'REMOTE_PULL'
                AND status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
                AND NOT (source_kind = 'KEEPER_UPLOAD' AND status = 'UPLOADING')
+               AND NOT (
+                   status = 'PENDING'
+                   AND COALESCE((review_context->>'data_queue')::boolean, (review_context->>'gf_queue')::boolean, FALSE)
+               )
                AND updated_at < NOW() - make_interval(secs => $1::double precision)",
         )
         .bind(stale_secs as f64)
@@ -1599,7 +1618,7 @@ impl CatalogRepository {
             "gf_worker_gpus": gpu_adapters,
             "gf_claimed_at": Utc::now().to_rfc3339(),
             "progress_pct": 2,
-            "progress_stage": format!("已由节点 {} 认领，准备解包高分原始景", worker_id),
+            "progress_stage": format!("已由工作终端 {} 认领，准备启动 cangling-data 处理流水线", worker_id),
         });
 
         let row = sqlx::query(
@@ -1608,8 +1627,12 @@ impl CatalogRepository {
                 FROM cc_ingest_jobs
                 WHERE status = 'PENDING'
                   AND (
-                      source_kind = 'GF_PREPROC'
-                      OR COALESCE((review_context->>'gf_queue')::boolean, FALSE)
+                      source_kind IN ('GF_PREPROC', 'DATA_PREPROC')
+                      OR COALESCE(
+                          (review_context->>'data_queue')::boolean,
+                          (review_context->>'gf_queue')::boolean,
+                          FALSE
+                      )
                   )
                 ORDER BY created_at ASC
                 FOR UPDATE SKIP LOCKED
@@ -1773,13 +1796,19 @@ impl CatalogRepository {
             Some(ref g) if g == "NEEDS_REVIEW" => {
                 qb.push(" WHERE status = 'NEEDS_REVIEW'");
             }
-            Some(ref g) if g == "ACTIVE" || g == "PROCESSING" => {
+            Some(ref g) if g == "RECEIVING" || g == "UPLOADING" => {
+                qb.push(" WHERE status IN ('UPLOADING', 'VERIFYING')");
+            }
+            Some(ref g) if g == "QUEUED" => {
+                qb.push(" WHERE status = 'PENDING'");
+            }
+            Some(ref g) if g == "ACTIVE" => {
                 qb.push(" WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')");
             }
             Some(ref g) if g == "PENDING" => {
                 qb.push(" WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING')");
             }
-            Some(ref g) if g == "NORMALIZING" => {
+            Some(ref g) if g == "NORMALIZING" || g == "PROCESSING" => {
                 qb.push(" WHERE status = 'NORMALIZING'");
             }
             Some(ref g) if g == "COMPLETED" => {
@@ -1832,6 +1861,8 @@ impl CatalogRepository {
         let sum_row = sqlx::query(
             "SELECT
                 COUNT(*) FILTER (WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING')) AS pending_count,
+                COUNT(*) FILTER (WHERE status IN ('UPLOADING', 'VERIFYING')) AS receiving_count,
+                COUNT(*) FILTER (WHERE status = 'PENDING') AS queued_count,
                 COUNT(*) FILTER (WHERE status = 'NORMALIZING') AS processing_count,
                 COUNT(*) FILTER (WHERE status = 'NEEDS_REVIEW') AS needs_review_count,
                 COUNT(*) FILTER (WHERE status = 'COMPLETED') AS completed_count,
@@ -1856,6 +1887,8 @@ impl CatalogRepository {
 
         let summary = IngestJobQueueSummary {
             pending_count: sum_row.get("pending_count"),
+            receiving_count: sum_row.get("receiving_count"),
+            queued_count: sum_row.get("queued_count"),
             processing_count: sum_row.get("processing_count"),
             needs_review_count: sum_row.get("needs_review_count"),
             completed_count: sum_row.get("completed_count"),
@@ -1939,7 +1972,7 @@ impl CatalogRepository {
                 ) AS queue_jobs_count,
                 COUNT(*) FILTER (
                     WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
-                      AND source_kind IN ('AUTO_WATCH_DIR', 'LOCAL_SCAN')
+                      AND source_kind IN ('AUTO_WATCH_DIR', 'LOCAL_SCAN', 'SHARED_DIR_SCAN')
                 ) AS active_watch_jobs,
                 COUNT(*) FILTER (
                     WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')
@@ -2230,10 +2263,17 @@ impl CatalogRepository {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(128).collect::<String>());
+        let init_classes = req
+            .label_classes
+            .clone()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| default_label_classes_for_task_type(req.task_type.trim()));
+        let init_classes_json = serde_json::to_value(&init_classes)
+            .map_err(|e| CatalogError::Internal(format!("序列化数据集默认类别字典失败: {e}")))?;
         sqlx::query(
             "UPDATE cc_model_datasets
              SET created_by = $2, description = $3, is_public = $4,
-                 region_code = $5, region_name = $6
+                 region_code = $5, region_name = $6, label_classes = $7
              WHERE dataset_id = $1",
         )
         .bind(dataset_id)
@@ -2242,6 +2282,7 @@ impl CatalogRepository {
         .bind(req.is_public)
         .bind(region_code)
         .bind(region_name)
+        .bind(init_classes_json)
         .execute(&mut *tx)
         .await
         .map_err(|e| CatalogError::Internal(format!("写入数据集创建人与区划信息失败: {e}")))?;
@@ -2377,6 +2418,9 @@ impl CatalogRepository {
                     md.region_area_km2::float8 AS region_area_km2,
                     md.coverage_pct::float8 AS coverage_pct,
                     md.overlap_pct::float8 AS overlap_pct,
+                    md.label_classes,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_samples ds WHERE ds.dataset_id = md.dataset_id) AS sample_count,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_assets da WHERE da.dataset_id = md.dataset_id AND da.asset_category = 'INFERENCE') AS inference_count,
                     COALESCE((
                         SELECT SUM(pa.file_size_bytes)::bigint
                         FROM cc_model_dataset_items mdi
@@ -2410,7 +2454,7 @@ impl CatalogRepository {
              WHERE (
                     $2 = 'all'
                     OR ($2 = 'mine' AND $1::text IS NOT NULL AND (md.created_by = $1 OR dc.permission IS NOT NULL))
-                    OR ($2 = 'appendable' AND $1::text IS NOT NULL AND (md.created_by = $1 OR md.is_public = TRUE OR dc.permission = 'write'))
+                    OR ($2 = 'appendable' AND $1::text IS NOT NULL AND (md.created_by = $1 OR md.is_public = TRUE OR substr(COALESCE(dc.permission, ''), 2, 1) = '1' OR dc.permission = 'write'))
                     OR ($2 = 'visible' AND $1::text IS NOT NULL AND (md.created_by = $1 OR md.is_public = TRUE OR dc.permission IS NOT NULL))
              )
                AND (
@@ -2600,7 +2644,7 @@ impl CatalogRepository {
              FROM cc_dataset_collaborators dc
              JOIN cc_admin_users u ON u.username = dc.username
              WHERE dc.dataset_id = $1
-             ORDER BY (dc.permission = 'write') DESC, dc.created_at ASC",
+             ORDER BY (dc.permission = '01') DESC, dc.created_at ASC",
         )
         .bind(dataset_id)
         .fetch_all(&self.pool)
@@ -2630,11 +2674,7 @@ impl CatalogRepository {
         permission: &str,
         added_by: &str,
     ) -> Result<Vec<DatasetCollaborator>, CatalogError> {
-        if permission != "read" && permission != "write" {
-            return Err(CatalogError::InvalidInput(
-                "协作者权限仅支持 read（可读）或 write（可写）".into(),
-            ));
-        }
+        let canonical_perm = DatasetPermissionSet::parse_for_storage(permission)?.to_canonical_string();
         let mut tx = self
             .pool
             .begin()
@@ -2670,7 +2710,7 @@ impl CatalogRepository {
             )
             .bind(dataset_id)
             .bind(uname)
-            .bind(permission)
+            .bind(&canonical_perm)
             .bind(added_by)
             .execute(&mut *tx)
             .await
@@ -2745,11 +2785,7 @@ impl CatalogRepository {
         expires_at: Option<DateTime<Utc>>,
         created_by: &str,
     ) -> Result<DatasetAccessTokenView, CatalogError> {
-        if permission != "read" && permission != "write" {
-            return Err(CatalogError::InvalidInput(
-                "AccessToken 权限仅支持 read（可读）或 write（可写）".into(),
-            ));
-        }
+        let canonical_perm = DatasetPermissionSet::parse_for_storage(permission)?.to_canonical_string();
         let clean_name = name.trim();
         if clean_name.is_empty() || clean_name.chars().count() > 64 {
             return Err(CatalogError::InvalidInput(
@@ -2767,12 +2803,47 @@ impl CatalogRepository {
         .bind(clean_name)
         .bind(token_prefix)
         .bind(token_hash)
-        .bind(permission)
+        .bind(&canonical_perm)
         .bind(expires_at)
         .bind(created_by)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| CatalogError::Internal(format!("创建数据集 AccessToken 失败: {e}")))?;
+
+        Ok(DatasetAccessTokenView {
+            token_id: row.get("token_id"),
+            dataset_id: row.get("dataset_id"),
+            name: row.get("name"),
+            token_prefix: row.get("token_prefix"),
+            permission: row.get("permission"),
+            expires_at: row.get("expires_at"),
+            last_used_at: row.get("last_used_at"),
+            created_by: row.get("created_by"),
+            created_at: row.get("created_at"),
+        })
+    }
+
+    pub async fn update_dataset_access_token_permission(
+        &self,
+        dataset_id: Uuid,
+        token_id: Uuid,
+        permission: &str,
+    ) -> Result<DatasetAccessTokenView, CatalogError> {
+        let canonical_perm = DatasetPermissionSet::parse_for_storage(permission)?.to_canonical_string();
+        let row = sqlx::query(
+            "UPDATE cc_dataset_access_tokens
+             SET permission = $3
+             WHERE dataset_id = $1 AND token_id = $2
+             RETURNING token_id, dataset_id, name, token_prefix, permission,
+                       expires_at, last_used_at, created_by, created_at",
+        )
+        .bind(dataset_id)
+        .bind(token_id)
+        .bind(&canonical_perm)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("更新数据集 AccessToken 权限失败: {e}")))?
+        .ok_or_else(|| CatalogError::NotFound("未找到对应的 AccessToken".into()))?;
 
         Ok(DatasetAccessTokenView {
             token_id: row.get("token_id"),
@@ -2843,6 +2914,9 @@ impl CatalogRepository {
                         md.region_area_km2::float8 AS region_area_km2,
                         md.coverage_pct::float8 AS coverage_pct,
                         md.overlap_pct::float8 AS overlap_pct,
+                        md.label_classes,
+                        (SELECT COUNT(*)::bigint FROM cc_dataset_samples ds WHERE ds.dataset_id = md.dataset_id) AS sample_count,
+                        (SELECT COUNT(*)::bigint FROM cc_dataset_assets da WHERE da.dataset_id = md.dataset_id AND da.asset_category = 'INFERENCE') AS inference_count,
                         COALESCE((
                             SELECT SUM(pa.file_size_bytes)::bigint
                             FROM cc_model_dataset_items mdi
@@ -2880,6 +2954,9 @@ impl CatalogRepository {
                         md.region_area_km2::float8 AS region_area_km2,
                         md.coverage_pct::float8 AS coverage_pct,
                         md.overlap_pct::float8 AS overlap_pct,
+                        md.label_classes,
+                        (SELECT COUNT(*)::bigint FROM cc_dataset_samples ds WHERE ds.dataset_id = md.dataset_id) AS sample_count,
+                        (SELECT COUNT(*)::bigint FROM cc_dataset_assets da WHERE da.dataset_id = md.dataset_id AND da.asset_category = 'INFERENCE') AS inference_count,
                         COALESCE((
                             SELECT SUM(pa.file_size_bytes)::bigint
                             FROM cc_model_dataset_items mdi
@@ -3733,6 +3810,61 @@ impl CatalogRepository {
             });
         }
 
+        // 若数据集内已有交互标注样本，将其确定性摘要一并纳入版本指纹
+        let sample_digest_rows = sqlx::query(
+            "SELECT sample_id, feature_kind, class_id, sample_split, ST_AsText(geom) AS wkt
+             FROM cc_dataset_samples
+             WHERE dataset_id = $1
+             ORDER BY sample_id ASC",
+        )
+        .bind(ds.dataset_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集样本指纹失败: {e}")))?;
+
+        if !sample_digest_rows.is_empty() {
+            if let Ok(cls_str) = serde_json::to_string(&ds.label_classes) {
+                digest_hasher.update(b"\n#classes:");
+                digest_hasher.update(cls_str.as_bytes());
+            }
+            for sr in sample_digest_rows {
+                let sid: Uuid = sr.get("sample_id");
+                let kind: String = sr.get("feature_kind");
+                let cid: i32 = sr.get("class_id");
+                let split: String = sr.get("sample_split");
+                let wkt: String = sr.get("wkt");
+                digest_hasher.update(b"\n#sample:");
+                digest_hasher.update(sid.as_bytes());
+                digest_hasher.update(kind.as_bytes());
+                digest_hasher.update(cid.to_le_bytes());
+                digest_hasher.update(split.as_bytes());
+                digest_hasher.update(wkt.as_bytes());
+            }
+        }
+
+        let grid_digest_rows = sqlx::query(
+            "SELECT grid_row, grid_col, status, sample_split
+             FROM cc_dataset_grid_cells
+             WHERE dataset_id = $1 AND status IN ('COMPLETED', 'APPROVED')
+             ORDER BY grid_row ASC, grid_col ASC",
+        )
+        .bind(ds.dataset_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集已完成网格指纹失败: {e}")))?;
+
+        for gr in grid_digest_rows {
+            let r_idx: i32 = gr.get("grid_row");
+            let c_idx: i32 = gr.get("grid_col");
+            let st: String = gr.get("status");
+            let sp: String = gr.get("sample_split");
+            digest_hasher.update(b"\n#grid:");
+            digest_hasher.update(r_idx.to_le_bytes());
+            digest_hasher.update(c_idx.to_le_bytes());
+            digest_hasher.update(st.as_bytes());
+            digest_hasher.update(sp.as_bytes());
+        }
+
         let fresh_sha = hex_encode(&digest_hasher.finalize());
         let computed_sha = if ds.is_frozen {
             ds.manifest_sha256.clone().unwrap_or(fresh_sha)
@@ -3914,6 +4046,7 @@ impl CatalogRepository {
         z: u32,
         x: u32,
         y: u32,
+        exclude_item_ids: &[Uuid],
     ) -> Result<(String, Vec<String>), CatalogError> {
         let _ = catalog_geo::xyz_tile_bounds_3857(z, x, y)?;
         let ds = self
@@ -3947,6 +4080,7 @@ impl CatalogRepository {
              ) a ON TRUE
              WHERE di.dataset_id = $1
                AND i.is_visible = TRUE
+               AND NOT (i.id = ANY($5))
                AND ST_Intersects(i.footprint, te.geom_4326)
              ORDER BY di.sort_order ASC, COALESCE(ROUND(i.cloud_cover::numeric, 0), 0) ASC, i.acquisition_time DESC, i.id ASC
              LIMIT 16",
@@ -3955,6 +4089,7 @@ impl CatalogRepository {
         .bind(z as i32)
         .bind(x as i32)
         .bind(y as i32)
+        .bind(exclude_item_ids)
         .fetch_all(&self.pool)
         .await
         .map_err(|e| CatalogError::Internal(format!("查询数据集镶嵌命中景失败: {e}")))?;
@@ -5078,11 +5213,20 @@ fn map_imagery_item_row(row: sqlx::postgres::PgRow) -> Result<ImageryItem, Catal
 }
 
 fn map_model_dataset_row(row: sqlx::postgres::PgRow) -> ModelDataset {
+    let task_type: String = row.get("task_type");
+    let mut label_classes: Vec<DatasetLabelClass> = row
+        .try_get::<Value, _>("label_classes")
+        .ok()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    if label_classes.is_empty() {
+        label_classes = default_label_classes_for_task_type(&task_type);
+    }
     ModelDataset {
         dataset_id: row.get("dataset_id"),
         code: row.get("code"),
         name: row.get("name"),
-        task_type: row.get("task_type"),
+        task_type,
         aoi_geojson: row.get("aoi_geojson"),
         filter_criteria: row.get("filter_criteria"),
         patch_spec: row.get("patch_spec"),
@@ -5104,5 +5248,5065 @@ fn map_model_dataset_row(row: sqlx::postgres::PgRow) -> ModelDataset {
         my_permission: row.try_get("my_permission").ok().flatten(),
         auto_pull_queued: 0,
         auto_pull_active: 0,
+        label_classes,
+        sample_count: row.try_get("sample_count").ok().unwrap_or(0),
+        inference_count: row.try_get("inference_count").ok().unwrap_or(0),
     }
+}
+
+fn strip_geojson_z_coords(val: &Value) -> Value {
+    match val {
+        Value::Array(arr) => {
+            if arr.len() >= 2 && arr.iter().all(Value::is_number) {
+                Value::Array(vec![arr[0].clone(), arr[1].clone()])
+            } else {
+                Value::Array(arr.iter().map(strip_geojson_z_coords).collect())
+            }
+        }
+        other => other.clone(),
+    }
+}
+
+fn validate_wgs84_coord_array(val: &Value) -> Result<(), CatalogError> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| CatalogError::InvalidInput("GeoJSON coordinates 必须为数组".into()))?;
+    if arr.is_empty() {
+        return Err(CatalogError::InvalidInput(
+            "GeoJSON coordinates 不能为空".into(),
+        ));
+    }
+    if arr[0].is_number() {
+        if arr.len() < 2 {
+            return Err(CatalogError::InvalidInput(
+                "GeoJSON 坐标点至少包含 [lon, lat]".into(),
+            ));
+        }
+        let lon = arr[0]
+            .as_f64()
+            .ok_or_else(|| CatalogError::InvalidInput("经度不是有效浮点数".into()))?;
+        let lat = arr[1]
+            .as_f64()
+            .ok_or_else(|| CatalogError::InvalidInput("纬度不是有效浮点数".into()))?;
+        if !lon.is_finite() || !(-180.0..=180.0).contains(&lon) {
+            return Err(CatalogError::InvalidInput(format!(
+                "样本经度超出 WGS84 [-180, 180] 范围: {lon}"
+            )));
+        }
+        if !lat.is_finite() || !(-90.0..=90.0).contains(&lat) {
+            return Err(CatalogError::InvalidInput(format!(
+                "样本纬度超出 WGS84 [-90, 90] 范围: {lat}"
+            )));
+        }
+        Ok(())
+    } else {
+        for sub in arr {
+            validate_wgs84_coord_array(sub)?;
+        }
+        Ok(())
+    }
+}
+
+/// 校验并清洗交互样本 GeoJSON Geometry（统一 WGS84 `EPSG:4326` `[lon, lat]` 2D 坐标，多边形自动闭合与跨反子午线切分）。
+pub fn normalize_sample_geometry_geojson(raw_geom: &Value) -> Result<String, CatalogError> {
+    let geom_type = raw_geom
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CatalogError::InvalidInput("样本 geometry 缺少 type 字段".into()))?;
+    let raw_coords = raw_geom
+        .get("coordinates")
+        .ok_or_else(|| CatalogError::InvalidInput("样本 geometry 缺少 coordinates 字段".into()))?;
+    let coords_2d = strip_geojson_z_coords(raw_coords);
+    let cleaned_obj = json!({
+        "type": geom_type,
+        "coordinates": coords_2d,
+    });
+    match geom_type {
+        "Polygon" | "MultiPolygon" => {
+            let norm = NormalizedFootprint::from_geojson(&cleaned_obj)?;
+            if geom_type == "Polygon" && !norm.crossed_antimeridian && norm.coordinates.len() == 1 {
+                Ok(json!({
+                    "type": "Polygon",
+                    "coordinates": norm.coordinates[0],
+                })
+                .to_string())
+            } else {
+                Ok(norm.to_geojson().to_string())
+            }
+        }
+        "Point" | "MultiPoint" | "LineString" | "MultiLineString" => {
+            validate_wgs84_coord_array(&cleaned_obj["coordinates"])?;
+            Ok(cleaned_obj.to_string())
+        }
+        other => Err(CatalogError::InvalidInput(format!(
+            "不支持的样本空间几何类型: {other}"
+        ))),
+    }
+}
+
+fn map_dataset_sample_row(row: sqlx::postgres::PgRow) -> Result<DatasetSampleFeature, CatalogError> {
+    let bbox_vec: Vec<f64> = row.get("bbox");
+    let bbox = if bbox_vec.len() >= 4 {
+        [bbox_vec[0], bbox_vec[1], bbox_vec[2], bbox_vec[3]]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    };
+    Ok(DatasetSampleFeature {
+        sample_id: row.get("sample_id"),
+        dataset_id: row.get("dataset_id"),
+        project_id: row.try_get("project_id").ok().flatten(),
+        source_id: row.try_get("source_id").ok().flatten(),
+        feature_kind: row.get("feature_kind"),
+        class_id: row.get("class_id"),
+        class_name: row.get("class_name"),
+        class_color: row.get("class_color"),
+        sample_split: row.get("sample_split"),
+        geometry: row.get("geometry"),
+        bbox,
+        area_m2: row.get("area_m2"),
+        source_item_id: row.get("source_item_id"),
+        notes: row.get("notes"),
+        properties: row.get("properties"),
+        created_by: row.get("created_by"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
+}
+
+fn map_dataset_asset_row(row: sqlx::postgres::PgRow) -> Result<DatasetAsset, CatalogError> {
+    let bbox_opt: Option<Vec<f64>> = row.get("bbox");
+    let bbox = bbox_opt.and_then(|v| {
+        if v.len() >= 4 {
+            Some([v[0], v[1], v[2], v[3]])
+        } else {
+            None
+        }
+    });
+    let backend_str: String = row.get("storage_backend");
+    let storage_backend = StorageBackendKind::parse_db(&backend_str)?;
+    let rm_val: Value = row.get("raster_meta");
+    let raster_meta: Option<RasterMeta> = if rm_val.is_object()
+        && rm_val
+            .as_object()
+            .is_some_and(|m| m.contains_key("width") && m.contains_key("height"))
+    {
+        serde_json::from_value(rm_val).ok()
+    } else {
+        None
+    };
+    Ok(DatasetAsset {
+        asset_id: row.get("asset_id"),
+        dataset_id: row.get("dataset_id"),
+        asset_category: row.get("asset_category"),
+        asset_key: row.get("asset_key"),
+        title: row.get("title"),
+        data_format: row.get("data_format"),
+        model_name: row.get("model_name"),
+        source_item_id: row.get("source_item_id"),
+        footprint_geojson: row.get("footprint_geojson"),
+        bbox,
+        area_km2: row.get("area_km2"),
+        feature_count: row.get("feature_count"),
+        storage_backend,
+        href: row.get("href"),
+        mime_type: row.get("mime_type"),
+        file_size_bytes: row.get("file_size_bytes"),
+        checksum_sha256: row.get("checksum_sha256"),
+        raster_meta,
+        extra_metadata: row.get("extra_metadata"),
+        created_by: row.get("created_by"),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
+}
+
+fn validate_and_normalize_label_classes(
+    classes: &[DatasetLabelClass],
+) -> Result<Vec<DatasetLabelClass>, CatalogError> {
+    if classes.is_empty() {
+        return Err(CatalogError::InvalidInput(
+            "分类体系至少需保留 1 个类别".into(),
+        ));
+    }
+    let mut normalized = Vec::with_capacity(classes.len());
+    let mut seen_ids = std::collections::HashSet::new();
+    for c in classes {
+        if !(0..=254).contains(&c.id) {
+            return Err(CatalogError::InvalidInput(format!(
+                "类别 ID 必须位于 0..=254 区间（255 保留为 ignore_index），收到: {}",
+                c.id
+            )));
+        }
+        if !seen_ids.insert(c.id) {
+            return Err(CatalogError::InvalidInput(format!(
+                "类别 ID {} 重复",
+                c.id
+            )));
+        }
+        let name = c.name.trim();
+        if name.is_empty() {
+            return Err(CatalogError::InvalidInput("类别名称不能为空".into()));
+        }
+        let key = if c.key.trim().is_empty() {
+            format!("class_{}", c.id)
+        } else {
+            c.key.trim().chars().take(48).collect()
+        };
+        let color = if c.color.trim().starts_with('#') && c.color.trim().len() >= 4 {
+            c.color.trim().chars().take(16).collect()
+        } else {
+            "#2ecc71".to_string()
+        };
+        let icon = c
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(16).collect());
+        let category_group = c
+            .category_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(32).collect());
+        normalized.push(DatasetLabelClass {
+            id: c.id,
+            key,
+            name: name.chars().take(64).collect(),
+            color,
+            icon,
+            category_group,
+        });
+    }
+    Ok(normalized)
+}
+
+impl CatalogRepository {
+    /// 读取全局预定义 `1..=254` 遥感样本分类字典（按 `class_id ASC` 排序）。
+    pub async fn list_global_sample_label_catalog(
+        &self,
+    ) -> Result<Vec<GlobalSampleLabelCatalogItem>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT class_id, class_key, name, category_group, color, icon,
+                    recommended_tasks, description, is_builtin, sort_order
+             FROM cc_sample_label_catalog
+             ORDER BY class_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询全局样本分类字典失败: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| GlobalSampleLabelCatalogItem {
+                class_id: r.get("class_id"),
+                class_key: r.get("class_key"),
+                name: r.get("name"),
+                category_group: r.get("category_group"),
+                color: r.get("color"),
+                icon: r.get("icon"),
+                recommended_tasks: r.try_get("recommended_tasks").unwrap_or_default(),
+                description: r.get("description"),
+                is_builtin: r.get("is_builtin"),
+                sort_order: r.get("sort_order"),
+            })
+            .collect())
+    }
+
+    /// 查询单条全局样本分类字典项。
+    pub async fn get_global_sample_label_catalog_item(
+        &self,
+        class_id: i32,
+    ) -> Result<Option<GlobalSampleLabelCatalogItem>, CatalogError> {
+        let row = sqlx::query(
+            "SELECT class_id, class_key, name, category_group, color, icon,
+                    recommended_tasks, description, is_builtin, sort_order
+             FROM cc_sample_label_catalog
+             WHERE class_id = $1",
+        )
+        .bind(class_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("读取全局样本分类项失败: {e}")))?;
+
+        Ok(row.map(|r| GlobalSampleLabelCatalogItem {
+            class_id: r.get("class_id"),
+            class_key: r.get("class_key"),
+            name: r.get("name"),
+            category_group: r.get("category_group"),
+            color: r.get("color"),
+            icon: r.get("icon"),
+            recommended_tasks: r.try_get("recommended_tasks").unwrap_or_default(),
+            description: r.get("description"),
+            is_builtin: r.get("is_builtin"),
+            sort_order: r.get("sort_order"),
+        }))
+    }
+
+    /// 新增或更新全局预定义样本分类字典项（`1..=254`）。
+    pub async fn upsert_global_sample_label_catalog_item(
+        &self,
+        input: &UpsertGlobalSampleLabelInput,
+    ) -> Result<GlobalSampleLabelCatalogItem, CatalogError> {
+        if !(1..=254).contains(&input.class_id) {
+            return Err(CatalogError::InvalidInput(format!(
+                "全局类别编号须位于 1..=254（0 保留为背景，255 保留为忽略区），当前: {}",
+                input.class_id
+            )));
+        }
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(CatalogError::InvalidInput("类别名称不能为空".into()));
+        }
+        let clean_name: String = name.chars().take(64).collect();
+        let raw_key = input
+            .class_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                s.chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                            ch.to_ascii_lowercase()
+                        } else {
+                            '_'
+                        }
+                    })
+                    .take(48)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.trim_matches('_').is_empty())
+            .unwrap_or_else(|| format!("class_{}", input.class_id));
+
+        let valid_groups = [
+            "agri_forest",
+            "water_wetland",
+            "building_facility",
+            "energy_industry",
+            "transport_target",
+            "terrain_change",
+            "custom",
+        ];
+        let default_group = if input.class_id >= 200 {
+            "custom"
+        } else if input.class_id >= 130 {
+            "terrain_change"
+        } else if input.class_id >= 90 {
+            "transport_target"
+        } else if input.class_id >= 70 {
+            "energy_industry"
+        } else if input.class_id >= 50 {
+            "building_facility"
+        } else if input.class_id >= 30 {
+            "water_wetland"
+        } else {
+            "agri_forest"
+        };
+        let group = input
+            .category_group
+            .as_deref()
+            .map(str::trim)
+            .filter(|g| valid_groups.contains(g))
+            .unwrap_or(default_group);
+
+        let color = input
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| c.starts_with('#') && c.len() >= 4)
+            .map(|c| c.chars().take(16).collect::<String>())
+            .unwrap_or_else(|| "#ec4899".to_string());
+        let icon = input
+            .icon
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.chars().take(16).collect::<String>())
+            .unwrap_or_default();
+        let tasks: Vec<String> = input
+            .recommended_tasks
+            .as_ref()
+            .map(|list| {
+                list.iter()
+                    .map(|t| normalize_sample_task_type(t).to_string())
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| {
+                vec![
+                    "segmentation".into(),
+                    "detection".into(),
+                    "change_detection".into(),
+                    "classification".into(),
+                ]
+            });
+        let desc = input
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(200).collect::<String>());
+        let sort_order = input.sort_order.unwrap_or(input.class_id);
+
+        let row = sqlx::query(
+            "INSERT INTO cc_sample_label_catalog (
+                class_id, class_key, name, category_group, color, icon,
+                recommended_tasks, description, is_builtin, sort_order, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, NOW())
+             ON CONFLICT (class_id) DO UPDATE SET
+                class_key = EXCLUDED.class_key,
+                name = EXCLUDED.name,
+                category_group = EXCLUDED.category_group,
+                color = EXCLUDED.color,
+                icon = EXCLUDED.icon,
+                recommended_tasks = EXCLUDED.recommended_tasks,
+                description = COALESCE(EXCLUDED.description, cc_sample_label_catalog.description),
+                sort_order = EXCLUDED.sort_order,
+                updated_at = NOW()
+             RETURNING class_id, class_key, name, category_group, color, icon,
+                       recommended_tasks, description, is_builtin, sort_order",
+        )
+        .bind(input.class_id)
+        .bind(&raw_key)
+        .bind(&clean_name)
+        .bind(group)
+        .bind(&color)
+        .bind(&icon)
+        .bind(&tasks)
+        .bind(desc)
+        .bind(sort_order)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("cc_sample_label_catalog_key_unique") {
+                CatalogError::Conflict(format!(
+                    "全局类别英文标识 '{raw_key}' 已被其他编号占用，请更换英文 Key"
+                ))
+            } else {
+                CatalogError::Internal(format!("保存全局样本分类项失败: {e}"))
+            }
+        })?;
+
+        Ok(GlobalSampleLabelCatalogItem {
+            class_id: row.get("class_id"),
+            class_key: row.get("class_key"),
+            name: row.get("name"),
+            category_group: row.get("category_group"),
+            color: row.get("color"),
+            icon: row.get("icon"),
+            recommended_tasks: row.try_get("recommended_tasks").unwrap_or_default(),
+            description: row.get("description"),
+            is_builtin: row.get("is_builtin"),
+            sort_order: row.get("sort_order"),
+        })
+    }
+
+    /// 删除单条全局样本分类字典项。
+    pub async fn delete_global_sample_label_catalog_item(
+        &self,
+        class_id: i32,
+    ) -> Result<bool, CatalogError> {
+        let res = sqlx::query("DELETE FROM cc_sample_label_catalog WHERE class_id = $1")
+            .bind(class_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("删除全局样本分类项失败: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    /// 更新数据集分类体系色板字典（`cc_model_datasets.label_classes`），并同步刷新已有样本要素的类别名称与配色。
+    pub async fn update_dataset_label_classes(
+        &self,
+        dataset_id: Uuid,
+        classes: &[DatasetLabelClass],
+    ) -> Result<Vec<DatasetLabelClass>, CatalogError> {
+        let normalized = validate_and_normalize_label_classes(classes)?;
+
+        let classes_json = serde_json::to_value(&normalized)
+            .map_err(|e| CatalogError::Internal(format!("序列化类别字典失败: {e}")))?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启更新类别字典事务失败: {e}")))?;
+
+        sqlx::query("UPDATE cc_model_datasets SET label_classes = $2 WHERE dataset_id = $1")
+            .bind(dataset_id)
+            .bind(&classes_json)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("更新数据集类别字典失败: {e}")))?;
+
+        for cls in &normalized {
+            sqlx::query(
+                "UPDATE cc_dataset_samples
+                 SET class_name = $3, class_color = $4
+                 WHERE dataset_id = $1 AND class_id = $2 AND feature_kind = 'ANNOTATION'",
+            )
+            .bind(dataset_id)
+            .bind(cls.id)
+            .bind(&cls.name)
+            .bind(&cls.color)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("同步样本类别名称与颜色失败: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交更新类别字典事务失败: {e}")))?;
+
+        Ok(normalized)
+    }
+
+    /// 查询数据集下的交互标注样本列表（可选按样本工程 `project_id` 与 `bbox` 空间窗口过滤）。
+    pub async fn list_dataset_samples(
+        &self,
+        dataset_id: Uuid,
+        bbox_filter: Option<[f64; 4]>,
+    ) -> Result<Vec<DatasetSampleFeature>, CatalogError> {
+        self.list_dataset_samples_scoped(dataset_id, None, bbox_filter)
+            .await
+    }
+
+    pub async fn list_dataset_samples_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        bbox_filter: Option<[f64; 4]>,
+    ) -> Result<Vec<DatasetSampleFeature>, CatalogError> {
+        self.list_dataset_samples_for_cell_or_bbox_scoped(
+            dataset_id,
+            project_id,
+            None,
+            None,
+            bbox_filter,
+        )
+        .await
+    }
+
+    pub async fn count_dataset_annotations_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+    ) -> Result<i64, CatalogError> {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint
+             FROM cc_dataset_samples
+             WHERE dataset_id = $1
+               AND ($2::uuid IS NULL OR project_id = $2)
+               AND ($3::uuid IS NULL OR source_id = $3)
+               AND feature_kind = 'ANNOTATION'",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .bind(source_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("统计样本标注总数失败: {e}")))
+    }
+
+    pub async fn get_dataset_grid_cell_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        cell_id: Uuid,
+    ) -> Result<Option<DatasetGridCell>, CatalogError> {
+        let row = sqlx::query(
+            "SELECT gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id, gc.class_ids,
+                    gc.quad_level, gc.grid_row, gc.grid_col, gc.cell_code,
+                    gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
+                    gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
+                    gc.reviewed_by, gc.reviewed_at, gc.notes, gc.estimated_targets,
+                    gc.created_at, gc.updated_at,
+                    GREATEST(
+                        COALESCE(cardinality(gc.class_ids), 0)::bigint,
+                        (
+                            SELECT COUNT(*)::bigint
+                            FROM cc_dataset_samples s
+                            WHERE s.dataset_id = gc.dataset_id
+                              AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
+                              AND s.feature_kind = 'ANNOTATION'
+                              AND ST_Intersects(s.geom, gc.core_geom)
+                        )
+                    ) AS annotation_count
+             FROM cc_dataset_grid_cells gc
+             WHERE gc.dataset_id = $1
+               AND gc.cell_id = $2
+               AND ($3::uuid IS NULL OR gc.project_id = $3)",
+        )
+        .bind(dataset_id)
+        .bind(cell_id)
+        .bind(project_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询单个责任格详情失败: {e}")))?;
+
+        row.map(map_dataset_grid_cell_row).transpose()
+    }
+
+    /// 按选中责任格（`cell_id`，基于含缓冲区的 `patch_bbox` 空间相交 `ST_Intersects` 命中 GiST 索引）或显式 `bbox_filter` 查询样本要素。
+    pub async fn list_dataset_samples_for_cell_or_bbox_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        cell_id: Option<Uuid>,
+        bbox_filter: Option<[f64; 4]>,
+    ) -> Result<Vec<DatasetSampleFeature>, CatalogError> {
+        let effective_bbox = if let Some(cid) = cell_id {
+            let cell = self
+                .get_dataset_grid_cell_scoped(dataset_id, project_id, cid)
+                .await?
+                .ok_or_else(|| CatalogError::NotFound(format!("未找到指定的责任格: {cid}")))?;
+            let pb = cell.patch_bbox;
+            let box4 = if pb[2] > pb[0] && pb[3] > pb[1] {
+                pb
+            } else {
+                cell.core_bbox
+            };
+            Some(box4)
+        } else {
+            bbox_filter
+        };
+
+        let rows = if let Some([w, s, e, n]) = effective_bbox {
+            sqlx::query(
+                "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                        area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                        created_by, created_at, updated_at
+                 FROM cc_dataset_samples
+                 WHERE dataset_id = $1
+                   AND ($6::uuid IS NULL OR project_id = $6)
+                   AND ($7::uuid IS NULL OR source_id = $7)
+                   AND ST_Intersects(geom, ST_MakeEnvelope($2, $3, $4, $5, 4326))
+                 ORDER BY created_at DESC, sample_id ASC",
+            )
+            .bind(dataset_id)
+            .bind(w)
+            .bind(s)
+            .bind(e)
+            .bind(n)
+            .bind(project_id)
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                        area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                        created_by, created_at, updated_at
+                 FROM cc_dataset_samples
+                 WHERE dataset_id = $1
+                   AND ($2::uuid IS NULL OR project_id = $2)
+                   AND ($3::uuid IS NULL OR source_id = $3)
+                 ORDER BY created_at DESC, sample_id ASC",
+            )
+            .bind(dataset_id)
+            .bind(project_id)
+            .bind(source_id)
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(|e| CatalogError::Internal(format!("查询数据集交互样本失败: {e}")))?;
+
+        rows.into_iter().map(map_dataset_sample_row).collect()
+    }
+
+    pub async fn get_dataset_sample(
+        &self,
+        dataset_id: Uuid,
+        sample_id: Uuid,
+    ) -> Result<Option<DatasetSampleFeature>, CatalogError> {
+        let row = sqlx::query(
+            "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                    sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                    area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                    created_by, created_at, updated_at
+             FROM cc_dataset_samples
+             WHERE dataset_id = $1 AND sample_id = $2",
+        )
+        .bind(dataset_id)
+        .bind(sample_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询单条样本详情失败: {e}")))?;
+
+        row.map(map_dataset_sample_row).transpose()
+    }
+
+    /// 批量或单条写入数据集交互样本（在 PostGIS 内完成 `ST_MakeValid` 几何修复及 `::geography` 椭球平方米面积计算）。
+    pub async fn insert_dataset_samples_batch(
+        &self,
+        dataset_id: Uuid,
+        classes: &[DatasetLabelClass],
+        inputs: &[NewDatasetSampleInput],
+        created_by: &str,
+    ) -> Result<Vec<DatasetSampleFeature>, CatalogError> {
+        self.insert_dataset_samples_batch_scoped(
+            dataset_id, None, None, classes, inputs, created_by,
+        )
+        .await
+    }
+
+    pub async fn insert_dataset_samples_batch_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        classes: &[DatasetLabelClass],
+        inputs: &[NewDatasetSampleInput],
+        created_by: &str,
+    ) -> Result<Vec<DatasetSampleFeature>, CatalogError> {
+        let (inserted, _, _) = self
+            .insert_dataset_samples_batch_scoped_full(
+                dataset_id, project_id, source_id, classes, inputs, created_by, false, false,
+            )
+            .await?;
+        Ok(inserted)
+    }
+
+    /// 批量或单条写入数据集标注样本，可选开启 `avoid_overlap`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_dataset_samples_batch_scoped_opts(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        classes: &[DatasetLabelClass],
+        inputs: &[NewDatasetSampleInput],
+        created_by: &str,
+        avoid_overlap: bool,
+    ) -> Result<(Vec<DatasetSampleFeature>, usize), CatalogError> {
+        let (inserted, _replaced, clipped_count) = self
+            .insert_dataset_samples_batch_scoped_full(
+                dataset_id,
+                project_id,
+                source_id,
+                classes,
+                inputs,
+                created_by,
+                avoid_overlap,
+                false,
+            )
+            .await?;
+        Ok((inserted, clipped_count))
+    }
+
+    /// 在已开启事务中，对新绘或编辑后的闭合多边形 `B` 与当前作用域内所有存在真实二维面积重叠（`>= 0.12 m²`）的已有 `ANNOTATION` 多边形 `A_i` 执行**相互平面拓扑分割（Planar Mutual Divide）**：
+    /// - 每个原多边形 `A_i` 被拆散为 `A_i \ B` 的各个连通 `Polygon` 子对象（保留 `A_i` 原有类别与属性）；
+    /// - 重叠交集区 `rem_B ∩ A_i` 被拆散为各个连通 `Polygon` 子对象（赋予新多边形 `B` 的类别与属性），并从 `rem_B` 中递减扣除以保证多邻接重叠时输出 100% 互不重叠；
+    /// - 最终外侧剩余区 `B \ ∪A_i` 被拆散为各个连通 `Polygon` 子对象（赋予 `B` 的类别与属性）。
+    /// - 若不存在任何真实二维面积重叠（例如仅共边磁吸贴合或完全分离），返回 `Ok(None)` 走常规快速写入路径。
+    #[allow(clippy::too_many_arguments)]
+    async fn try_planar_mutual_split_polygon_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        exclude_self_id: Option<Uuid>,
+        class_id: i32,
+        class_name: &str,
+        class_color: &str,
+        sample_split: &str,
+        b_geom_geojson_str: &str,
+        source_item_id: Option<Uuid>,
+        notes: Option<&str>,
+        properties: &Value,
+        actor: &str,
+    ) -> Result<Option<(Vec<DatasetSampleFeature>, Vec<DatasetSampleFeature>)>, CatalogError> {
+        let is_poly: bool = sqlx::query_scalar(
+            "SELECT GeometryType(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($1), 4326))) IN ('POLYGON', 'MULTIPOLYGON')",
+        )
+        .bind(b_geom_geojson_str)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("校验待分割多边形几何类型失败: {e}")))?;
+
+        if !is_poly {
+            return Ok(None);
+        }
+
+        let overlapping_neighbors = sqlx::query(
+            "WITH b_src AS (
+                SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5), 4326)) AS bg
+             )
+             SELECT s.sample_id, s.dataset_id, s.project_id, s.source_id, s.feature_kind, s.class_id, s.class_name, s.class_color,
+                    s.sample_split, ST_AsGeoJSON(s.geom)::jsonb AS geometry, s.bbox,
+                    s.area_m2::float8 AS area_m2, s.source_item_id, s.notes, s.properties,
+                    s.created_by, s.created_at, s.updated_at
+             FROM cc_dataset_samples s
+             CROSS JOIN b_src b
+             WHERE s.dataset_id = $1
+               AND ($2::uuid IS NULL OR s.project_id = $2)
+               AND ($3::uuid IS NULL OR s.source_id = $3)
+               AND ($4::uuid IS NULL OR s.sample_id <> $4)
+               AND s.feature_kind = 'ANNOTATION'
+               AND GeometryType(s.geom) IN ('POLYGON', 'MULTIPOLYGON')
+               AND ST_Intersects(s.geom, b.bg)
+               AND COALESCE(
+                   ST_Area(
+                       ST_CollectionExtract(
+                           ST_MakeValid(ST_Intersection(ST_MakeValid(s.geom), b.bg)),
+                           3
+                       )::geography
+                   ),
+                   0.0
+               ) >= 0.12
+             ORDER BY s.created_at ASC, s.sample_id ASC
+             FOR UPDATE OF s",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .bind(source_id)
+        .bind(exclude_self_id)
+        .bind(b_geom_geojson_str)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("检测重叠相邻多边形失败: {e}")))?;
+
+        if overlapping_neighbors.is_empty() {
+            return Ok(None);
+        }
+
+        let mut replaced_samples =
+            Vec::with_capacity(overlapping_neighbors.len() + usize::from(exclude_self_id.is_some()));
+        let mut created_samples = Vec::new();
+
+        if let Some(self_id) = exclude_self_id {
+            if let Some(self_row) = sqlx::query(
+                "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                        area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                        created_by, created_at, updated_at
+                 FROM cc_dataset_samples
+                 WHERE dataset_id = $1 AND sample_id = $2
+                 FOR UPDATE",
+            )
+            .bind(dataset_id)
+            .bind(self_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("锁定被编辑原多边形失败: {e}")))?
+            {
+                let orig_self = map_dataset_sample_row(self_row)?;
+                sqlx::query(
+                    "DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2",
+                )
+                .bind(dataset_id)
+                .bind(self_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("移除被分割的编辑原样本失败: {e}")))?;
+                replaced_samples.push(orig_self);
+            }
+        }
+
+        async fn insert_piece_polygons_in_tx(
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            piece_geojsons: Vec<String>,
+            dataset_id: Uuid,
+            project_id: Option<Uuid>,
+            source_id: Option<Uuid>,
+            class_id: i32,
+            class_name: &str,
+            class_color: &str,
+            sample_split: &str,
+            source_item_id: Option<Uuid>,
+            notes: Option<&str>,
+            properties: &Value,
+            actor: &str,
+            out: &mut Vec<DatasetSampleFeature>,
+        ) -> Result<(), CatalogError> {
+            for piece_str in piece_geojsons {
+                if piece_str.is_empty() {
+                    continue;
+                }
+                let ins_row = sqlx::query(
+                    "WITH raw_parsed AS (
+                        SELECT ST_CollectionExtract(
+                            ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($7), 4326)),
+                            3
+                        ) AS ug
+                     ),
+                     parsed AS (
+                        SELECT CASE
+                            WHEN GeometryType(ug) = 'MULTIPOLYGON' AND ST_NumGeometries(ug) = 1
+                            THEN ST_GeometryN(ug, 1)
+                            ELSE ug
+                        END AS g
+                        FROM raw_parsed
+                     )
+                     INSERT INTO cc_dataset_samples (
+                        dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, geom, bbox, area_m2, source_item_id, notes, properties, created_by
+                     )
+                     SELECT
+                        $1, $2, $3, 'ANNOTATION', $4, $5, $6,
+                        $8, p.g,
+                        ARRAY[ST_XMin(p.g)::float8, ST_YMin(p.g)::float8, ST_XMax(p.g)::float8, ST_YMax(p.g)::float8],
+                        COALESCE(ST_Area(p.g::geography)::float8, 0.0),
+                        $9, $10, $11, $12
+                     FROM parsed p
+                     WHERE p.g IS NOT NULL
+                       AND NOT ST_IsEmpty(p.g)
+                       AND COALESCE(ST_Area(p.g::geography), 0.0) >= 0.12
+                     RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                               sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                               area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                               created_by, created_at, updated_at",
+                )
+                .bind(dataset_id)
+                .bind(project_id)
+                .bind(source_id)
+                .bind(class_id)
+                .bind(class_name)
+                .bind(class_color)
+                .bind(&piece_str)
+                .bind(sample_split)
+                .bind(source_item_id)
+                .bind(notes)
+                .bind(properties)
+                .bind(actor)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("写入重叠自动分割子多边形失败: {e}")))?;
+
+                if let Some(r) = ins_row {
+                    out.push(map_dataset_sample_row(r)?);
+                }
+            }
+            Ok(())
+        }
+
+        let mut rem_b_geojson: Option<String> = Some(b_geom_geojson_str.to_string());
+
+        for cand_row in overlapping_neighbors {
+            let orig_a = map_dataset_sample_row(cand_row)?;
+
+            // 1. A_i \ B_full -> 保留原多边形 A_i 的类别与属性
+            let a_minus_b_rows = sqlx::query(
+                "WITH a_src AS (
+                    SELECT geom FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2
+                 ),
+                 dumped AS (
+                    SELECT (ST_Dump(
+                        ST_CollectionExtract(
+                            ST_MakeValid(
+                                ST_Difference(
+                                    ST_MakeValid(a.geom),
+                                    ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326))
+                                )
+                            ),
+                            3
+                        )
+                    )).geom AS pg
+                    FROM a_src a
+                 )
+                 SELECT ST_AsGeoJSON(ST_MakeValid(pg), 15)::text AS piece_geojson
+                 FROM dumped
+                 WHERE pg IS NOT NULL
+                   AND NOT ST_IsEmpty(pg)
+                   AND COALESCE(ST_Area(pg::geography), 0.0) >= 0.12",
+            )
+            .bind(dataset_id)
+            .bind(orig_a.sample_id)
+            .bind(b_geom_geojson_str)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("计算原图斑差集拆分失败: {e}")))?;
+
+            let a_pieces: Vec<String> = a_minus_b_rows
+                .into_iter()
+                .filter_map(|r| r.try_get::<String, _>("piece_geojson").ok())
+                .collect();
+
+            // 2. rem_B ∩ A_i -> 作为独立重叠子多边形（赋予新多边形 B 的类别），并递减更新 rem_B = rem_B \ A_i
+            let mut inter_pieces: Vec<String> = Vec::new();
+            if let Some(ref cur_rem_str) = rem_b_geojson {
+                let inter_rows = sqlx::query(
+                    "WITH a_src AS (
+                        SELECT geom FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2
+                     ),
+                     dumped AS (
+                        SELECT (ST_Dump(
+                            ST_CollectionExtract(
+                                ST_MakeValid(
+                                    ST_Intersection(
+                                        ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326)),
+                                        ST_MakeValid(a.geom)
+                                    )
+                                ),
+                                3
+                            )
+                        )).geom AS pg
+                        FROM a_src a
+                     )
+                     SELECT ST_AsGeoJSON(ST_MakeValid(pg), 15)::text AS piece_geojson
+                     FROM dumped
+                     WHERE pg IS NOT NULL
+                       AND NOT ST_IsEmpty(pg)
+                       AND COALESCE(ST_Area(pg::geography), 0.0) >= 0.12",
+                )
+                .bind(dataset_id)
+                .bind(orig_a.sample_id)
+                .bind(cur_rem_str)
+                .fetch_all(&mut **tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("计算重叠交集拆分失败: {e}")))?;
+
+                inter_pieces = inter_rows
+                    .into_iter()
+                    .filter_map(|r| r.try_get::<String, _>("piece_geojson").ok())
+                    .collect();
+
+                let next_rem: Option<String> = sqlx::query_scalar(
+                    "WITH a_src AS (
+                        SELECT geom FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2
+                     ),
+                     diffed AS (
+                        SELECT ST_CollectionExtract(
+                            ST_MakeValid(
+                                ST_Difference(
+                                    ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326)),
+                                    ST_MakeValid(a.geom)
+                                )
+                            ),
+                            3
+                        ) AS g
+                        FROM a_src a
+                     )
+                     SELECT ST_AsGeoJSON(g, 15)::text
+                     FROM diffed
+                     WHERE g IS NOT NULL
+                       AND NOT ST_IsEmpty(g)
+                       AND COALESCE(ST_Area(g::geography), 0.0) >= 0.12",
+                )
+                .bind(dataset_id)
+                .bind(orig_a.sample_id)
+                .bind(cur_rem_str)
+                .fetch_optional(&mut **tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("递减新多边形外侧余量失败: {e}")))?
+                .flatten();
+
+                rem_b_geojson = next_rem;
+            }
+
+            // 移除已被拆分的原多边形 A_i
+            sqlx::query("DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2")
+                .bind(dataset_id)
+                .bind(orig_a.sample_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("删除被自动分割的原样本失败: {e}")))?;
+
+            insert_piece_polygons_in_tx(
+                tx,
+                a_pieces,
+                dataset_id,
+                orig_a.project_id,
+                orig_a.source_id,
+                orig_a.class_id,
+                &orig_a.class_name,
+                &orig_a.class_color,
+                &orig_a.sample_split,
+                orig_a.source_item_id,
+                orig_a.notes.as_deref(),
+                &orig_a.properties,
+                actor,
+                &mut created_samples,
+            )
+            .await?;
+
+            insert_piece_polygons_in_tx(
+                tx,
+                inter_pieces,
+                dataset_id,
+                project_id,
+                source_id,
+                class_id,
+                class_name,
+                class_color,
+                sample_split,
+                source_item_id,
+                notes,
+                properties,
+                actor,
+                &mut created_samples,
+            )
+            .await?;
+
+            replaced_samples.push(orig_a);
+        }
+
+        // 3. B \ ∪A_i 外侧剩余各连通块 -> 作为独立子多边形（赋予新多边形 B 的类别）
+        if let Some(ref final_rem_str) = rem_b_geojson {
+            let rem_rows = sqlx::query(
+                "WITH dumped AS (
+                    SELECT (ST_Dump(
+                        ST_CollectionExtract(
+                            ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($1), 4326)),
+                            3
+                        )
+                    )).geom AS pg
+                 )
+                 SELECT ST_AsGeoJSON(ST_MakeValid(pg), 15)::text AS piece_geojson
+                 FROM dumped
+                 WHERE pg IS NOT NULL
+                   AND NOT ST_IsEmpty(pg)
+                   AND COALESCE(ST_Area(pg::geography), 0.0) >= 0.12",
+            )
+            .bind(final_rem_str)
+            .fetch_all(&mut **tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("拆散新多边形外侧余量失败: {e}")))?;
+
+            let rem_pieces: Vec<String> = rem_rows
+                .into_iter()
+                .filter_map(|r| r.try_get::<String, _>("piece_geojson").ok())
+                .collect();
+
+            insert_piece_polygons_in_tx(
+                tx,
+                rem_pieces,
+                dataset_id,
+                project_id,
+                source_id,
+                class_id,
+                class_name,
+                class_color,
+                sample_split,
+                source_item_id,
+                notes,
+                properties,
+                actor,
+                &mut created_samples,
+            )
+            .await?;
+        }
+
+        Ok(Some((created_samples, replaced_samples)))
+    }
+
+    /// 批量或单条写入数据集标注样本，可选开启 `avoid_overlap`（单向避让裁边）或 `split_overlaps`（重叠多边形自动相互平面分割）。
+    /// 返回 `(实际写入的新样本列表, 因相互平面分割被替换移除的原样本快照列表, 被自动拓扑裁边的图斑数)`。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_dataset_samples_batch_scoped_full(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        classes: &[DatasetLabelClass],
+        inputs: &[NewDatasetSampleInput],
+        created_by: &str,
+        avoid_overlap: bool,
+        split_overlaps: bool,
+    ) -> Result<(Vec<DatasetSampleFeature>, Vec<DatasetSampleFeature>, usize), CatalogError> {
+        if inputs.is_empty() {
+            return Ok((Vec::new(), Vec::new(), 0));
+        }
+        if inputs.len() > 20_000 {
+            return Err(CatalogError::InvalidInput(
+                "单批导入交互样本数上限为 20,000 条（超大规模批量成果请作为解译资产导入）".into(),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启样本写入事务失败: {e}")))?;
+
+        let mut inserted: Vec<DatasetSampleFeature> = Vec::with_capacity(inputs.len());
+        let mut replaced_all: Vec<DatasetSampleFeature> = Vec::new();
+        let mut clipped_count: usize = 0;
+        let is_single = inputs.len() == 1;
+
+        for item in inputs {
+            let kind = match item.feature_kind.trim().to_ascii_uppercase().as_str() {
+                "ROI_BOX" | "ROI" => "ROI_BOX",
+                "" | "ANNOTATION" => "ANNOTATION",
+                other => {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "不支持的样本要素类型: {other}（仅允许 ANNOTATION 或 ROI_BOX）"
+                    )));
+                }
+            };
+            let split = match item.sample_split.trim().to_ascii_lowercase().as_str() {
+                "" | "train" => "train",
+                "val" | "valid" | "validation" => "val",
+                "test" => "test",
+                other => {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "不支持的样本集划分: {other}（仅允许 train / val / test）"
+                    )));
+                }
+            };
+            let geom_json_str = normalize_sample_geometry_geojson(&item.geometry)?;
+
+            let matched_cls = classes.iter().find(|c| c.id == item.class_id);
+            let (class_id, class_name, class_color) = if kind == "ROI_BOX" {
+                (0_i32, "采集样方框 (ROI)".to_string(), "#f59e0b".to_string())
+            } else {
+                let cid = item.class_id.clamp(0, 254);
+                let cname = item
+                    .class_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(64).collect::<String>())
+                    .or_else(|| matched_cls.map(|c| c.name.clone()))
+                    .unwrap_or_else(|| format!("类别 {cid}"));
+                let ccolor = item
+                    .class_color
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.starts_with('#'))
+                    .map(|s| s.chars().take(16).collect::<String>())
+                    .or_else(|| matched_cls.map(|c| c.color.clone()))
+                    .unwrap_or_else(|| "#2ecc71".to_string());
+                (cid, cname, ccolor)
+            };
+            let notes = item
+                .notes
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(500).collect::<String>());
+            let props = item
+                .properties
+                .clone()
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+
+            let do_avoid = avoid_overlap && kind == "ANNOTATION";
+            let do_mutual_split = split_overlaps && !avoid_overlap && kind == "ANNOTATION";
+            if do_mutual_split {
+                if let Some((split_created, split_replaced)) =
+                    Self::try_planar_mutual_split_polygon_in_tx(
+                        &mut tx,
+                        dataset_id,
+                        project_id,
+                        source_id,
+                        None,
+                        class_id,
+                        &class_name,
+                        &class_color,
+                        split,
+                        &geom_json_str,
+                        item.source_item_id,
+                        notes.as_deref(),
+                        &props,
+                        created_by,
+                    )
+                    .await?
+                {
+                    let rep_ids: std::collections::HashSet<Uuid> =
+                        split_replaced.iter().map(|s| s.sample_id).collect();
+                    inserted.retain(|s| !rep_ids.contains(&s.sample_id));
+                    for r in split_replaced {
+                        if !replaced_all.iter().any(|x| x.sample_id == r.sample_id) {
+                            replaced_all.push(r);
+                        }
+                    }
+                    inserted.extend(split_created);
+                    continue;
+                }
+            }
+            let row_opt = sqlx::query(
+                "WITH raw_in AS (
+                    SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($7), 4326)) AS vg
+                 ),
+                 parsed AS (
+                    SELECT CASE
+                        WHEN GeometryType(vg) = 'GEOMETRYCOLLECTION' THEN
+                            CASE
+                                WHEN NOT ST_IsEmpty(ST_CollectionExtract(vg, 3)) THEN ST_CollectionExtract(vg, 3)
+                                WHEN NOT ST_IsEmpty(ST_CollectionExtract(vg, 2)) THEN ST_CollectionExtract(vg, 2)
+                                ELSE ST_CollectionExtract(vg, 1)
+                            END
+                        ELSE vg
+                    END AS g
+                    FROM raw_in
+                 ),
+                 neighbors AS (
+                    SELECT ST_UnaryUnion(ST_Collect(ST_MakeValid(s2.geom))) AS ng
+                    FROM cc_dataset_samples s2, parsed p
+                    WHERE $14::bool
+                      AND GeometryType(p.g) IN ('POLYGON', 'MULTIPOLYGON')
+                      AND s2.dataset_id = $1
+                      AND ($12::uuid IS NULL OR s2.project_id = $12)
+                      AND ($13::uuid IS NULL OR s2.source_id = $13)
+                      AND s2.feature_kind = 'ANNOTATION'
+                      AND GeometryType(s2.geom) IN ('POLYGON', 'MULTIPOLYGON')
+                      AND ST_Intersects(s2.geom, p.g)
+                 ),
+                 diffed AS (
+                    SELECT
+                        p.g AS orig_g,
+                        CASE
+                            WHEN $14::bool
+                                 AND GeometryType(p.g) IN ('POLYGON', 'MULTIPOLYGON')
+                                 AND nb.ng IS NOT NULL
+                                 AND NOT ST_IsEmpty(nb.ng)
+                            THEN ST_CollectionExtract(
+                                     ST_MakeValid(ST_Difference(p.g, nb.ng)),
+                                     3
+                                 )
+                            ELSE p.g
+                        END AS raw_g,
+                        (
+                            $14::bool
+                            AND GeometryType(p.g) IN ('POLYGON', 'MULTIPOLYGON')
+                            AND nb.ng IS NOT NULL
+                            AND NOT ST_IsEmpty(nb.ng)
+                        ) AS touched_neighbor
+                    FROM parsed p
+                    CROSS JOIN neighbors nb
+                 ),
+                 filtered_poly AS (
+                    SELECT
+                        d.orig_g,
+                        d.touched_neighbor,
+                        CASE
+                            WHEN d.touched_neighbor AND d.raw_g IS NOT NULL AND NOT ST_IsEmpty(d.raw_g)
+                            THEN (
+                                SELECT ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(dp.geom))), 3)
+                                FROM ST_Dump(d.raw_g) AS dp
+                                WHERE COALESCE(ST_Area(dp.geom::geography), 0.0) >= 0.12
+                            )
+                            ELSE d.raw_g
+                        END AS clean_g
+                    FROM diffed d
+                 ),
+                 norm AS (
+                    SELECT
+                        CASE
+                            WHEN GeometryType(clean_g) = 'MULTIPOLYGON' AND ST_NumGeometries(clean_g) = 1
+                            THEN ST_GeometryN(clean_g, 1)
+                            ELSE clean_g
+                        END AS g,
+                        (
+                            touched_neighbor
+                            AND clean_g IS NOT NULL
+                            AND NOT ST_IsEmpty(clean_g)
+                            AND (COALESCE(ST_Area(orig_g::geography), 0.0) - COALESCE(ST_Area(clean_g::geography), 0.0)) > 0.02
+                        ) AS was_clipped
+                    FROM filtered_poly
+                    WHERE clean_g IS NOT NULL
+                      AND NOT ST_IsEmpty(clean_g)
+                      AND (
+                          GeometryType(orig_g) NOT IN ('POLYGON', 'MULTIPOLYGON')
+                          OR COALESCE(ST_Area(clean_g::geography), 0.0) >= 0.12
+                      )
+                 )
+                 INSERT INTO cc_dataset_samples (
+                    dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                    sample_split, geom, bbox, area_m2, source_item_id, notes, properties, created_by
+                 )
+                 SELECT
+                    $1, $12, $13, $2, $3, $4, $5,
+                    $6, n.g,
+                    ARRAY[ST_XMin(n.g)::float8, ST_YMin(n.g)::float8, ST_XMax(n.g)::float8, ST_YMax(n.g)::float8],
+                    COALESCE(ST_Area(n.g::geography)::float8, 0.0),
+                    $8, $9, $10, $11
+                 FROM norm n
+                 RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                           sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                           area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                           created_by, created_at, updated_at,
+                           (SELECT was_clipped FROM norm LIMIT 1) AS was_clipped",
+            )
+            .bind(dataset_id)
+            .bind(kind)
+            .bind(class_id)
+            .bind(&class_name)
+            .bind(&class_color)
+            .bind(split)
+            .bind(&geom_json_str)
+            .bind(item.source_item_id)
+            .bind(notes)
+            .bind(props)
+            .bind(created_by)
+            .bind(project_id)
+            .bind(source_id)
+            .bind(do_avoid)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入数据集样本要素失败: {e}")))?;
+
+            if let Some(row) = row_opt {
+                let was_clipped: bool = row.try_get("was_clipped").unwrap_or(false);
+                if was_clipped {
+                    clipped_count += 1;
+                }
+                inserted.push(map_dataset_sample_row(row)?);
+            } else if is_single {
+                return Err(CatalogError::InvalidInput(
+                    "新绘多边形完全位于已有图斑内部（防重叠已开启）；如需镂空请使用「挖洞」工具，或临时关闭「防重叠」".into(),
+                ));
+            }
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交样本写入事务失败: {e}")))?;
+
+        Ok((inserted, replaced_all, clipped_count))
+    }
+
+    /// 更新单条交互样本（支持在 `split_overlaps == Some(true)` 且编辑后多边形与其他图斑重叠时，自动相互平面分割为多个无重叠子多边形）。
+    /// 返回 `(最终生效/新生成的样本列表, 若触发相互平面分割则被替换移除的旧样本快照列表)`。
+    pub async fn update_dataset_sample_with_split(
+        &self,
+        dataset_id: Uuid,
+        sample_id: Uuid,
+        classes: &[DatasetLabelClass],
+        req: &UpdateDatasetSampleInput,
+        actor: &str,
+    ) -> Result<(Vec<DatasetSampleFeature>, Vec<DatasetSampleFeature>), CatalogError> {
+        let do_avoid = req.avoid_overlap.unwrap_or(false);
+        let do_split = req.split_overlaps.unwrap_or(false) && !do_avoid;
+
+        if do_split && req.geometry.is_some() {
+            let existing = self
+                .get_dataset_sample(dataset_id, sample_id)
+                .await?
+                .ok_or_else(|| CatalogError::NotFound(format!("未找到样本要素: {sample_id}")))?;
+
+            let kind = req
+                .feature_kind
+                .as_deref()
+                .map(|k| k.trim().to_ascii_uppercase())
+                .unwrap_or_else(|| existing.feature_kind.clone());
+            if kind == "ANNOTATION" {
+                let raw_geom = req.geometry.as_ref().expect("checked is_some");
+                let geom_json_str = normalize_sample_geometry_geojson(raw_geom)?;
+                let split_val = match req
+                    .sample_split
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("train") => "train".to_string(),
+                    Some("val" | "valid" | "validation") => "val".to_string(),
+                    Some("test") => "test".to_string(),
+                    Some(other) => {
+                        return Err(CatalogError::InvalidInput(format!(
+                            "不支持的样本集划分: {other}"
+                        )));
+                    }
+                    None => existing.sample_split.clone(),
+                };
+                let cid = req.class_id.unwrap_or(existing.class_id).clamp(0, 254);
+                let matched = classes.iter().find(|c| c.id == cid);
+                let cname = req
+                    .class_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(64).collect::<String>())
+                    .or_else(|| {
+                        if req.class_id.is_some() {
+                            matched.map(|c| c.name.clone())
+                        } else {
+                            Some(existing.class_name.clone())
+                        }
+                    })
+                    .unwrap_or_else(|| format!("类别 {cid}"));
+                let ccolor = req
+                    .class_color
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| s.starts_with('#'))
+                    .map(|s| s.chars().take(16).collect::<String>())
+                    .or_else(|| {
+                        if req.class_id.is_some() {
+                            matched.map(|c| c.color.clone())
+                        } else {
+                            Some(existing.class_color.clone())
+                        }
+                    })
+                    .unwrap_or_else(|| "#2ecc71".to_string());
+                let notes = match &req.notes {
+                    Some(s) if s.trim().is_empty() => None,
+                    Some(s) => Some(s.trim().chars().take(500).collect::<String>()),
+                    None => existing.notes.clone(),
+                };
+                let props = req
+                    .properties
+                    .clone()
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| existing.properties.clone());
+
+                let mut tx = self
+                    .pool
+                    .begin()
+                    .await
+                    .map_err(|e| CatalogError::Internal(format!("开启样本编辑分割事务失败: {e}")))?;
+
+                if let Some((created_samples, replaced_samples)) =
+                    Self::try_planar_mutual_split_polygon_in_tx(
+                        &mut tx,
+                        dataset_id,
+                        existing.project_id,
+                        existing.source_id,
+                        Some(sample_id),
+                        cid,
+                        &cname,
+                        &ccolor,
+                        &split_val,
+                        &geom_json_str,
+                        existing.source_item_id,
+                        notes.as_deref(),
+                        &props,
+                        actor,
+                    )
+                    .await?
+                {
+                    tx.commit().await.map_err(|e| {
+                        CatalogError::Internal(format!("提交样本编辑分割事务失败: {e}"))
+                    })?;
+                    return Ok((created_samples, replaced_samples));
+                }
+            }
+        }
+
+        let updated = self
+            .update_dataset_sample(dataset_id, sample_id, classes, req)
+            .await?;
+        Ok((vec![updated], Vec::new()))
+    }
+
+    /// 更新单条交互样本（支持地图顶点拖拽微调几何、修改类别、切换划分或更新备注）。
+    pub async fn update_dataset_sample(
+        &self,
+        dataset_id: Uuid,
+        sample_id: Uuid,
+        classes: &[DatasetLabelClass],
+        req: &UpdateDatasetSampleInput,
+    ) -> Result<DatasetSampleFeature, CatalogError> {
+        let existing = self
+            .get_dataset_sample(dataset_id, sample_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到样本要素: {sample_id}")))?;
+
+        let kind = if let Some(ref k) = req.feature_kind {
+            match k.trim().to_ascii_uppercase().as_str() {
+                "ROI_BOX" | "ROI" => "ROI_BOX".to_string(),
+                "ANNOTATION" => "ANNOTATION".to_string(),
+                other => {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "不支持的样本要素类型: {other}"
+                    )));
+                }
+            }
+        } else {
+            existing.feature_kind.clone()
+        };
+
+        let split = if let Some(ref sp) = req.sample_split {
+            match sp.trim().to_ascii_lowercase().as_str() {
+                "train" => "train".to_string(),
+                "val" | "valid" | "validation" => "val".to_string(),
+                "test" => "test".to_string(),
+                other => {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "不支持的样本集划分: {other}"
+                    )));
+                }
+            }
+        } else {
+            existing.sample_split.clone()
+        };
+
+        let (class_id, class_name, class_color) = if kind == "ROI_BOX" {
+            (0_i32, "采集样方框 (ROI)".to_string(), "#f59e0b".to_string())
+        } else {
+            let cid = req.class_id.unwrap_or(existing.class_id).clamp(0, 254);
+            let matched = classes.iter().find(|c| c.id == cid);
+            let cname = req
+                .class_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(64).collect::<String>())
+                .or_else(|| {
+                    if req.class_id.is_some() {
+                        matched.map(|c| c.name.clone())
+                    } else {
+                        Some(existing.class_name.clone())
+                    }
+                })
+                .unwrap_or_else(|| format!("类别 {cid}"));
+            let ccolor = req
+                .class_color
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| s.starts_with('#'))
+                .map(|s| s.chars().take(16).collect::<String>())
+                .or_else(|| {
+                    if req.class_id.is_some() {
+                        matched.map(|c| c.color.clone())
+                    } else {
+                        Some(existing.class_color.clone())
+                    }
+                })
+                .unwrap_or_else(|| "#2ecc71".to_string());
+            (cid, cname, ccolor)
+        };
+
+        let notes = match &req.notes {
+            Some(s) if s.trim().is_empty() => None,
+            Some(s) => Some(s.trim().chars().take(500).collect::<String>()),
+            None => existing.notes.clone(),
+        };
+        let props = req
+            .properties
+            .clone()
+            .filter(Value::is_object)
+            .unwrap_or(existing.properties);
+
+        let row = if let Some(ref raw_geom) = req.geometry {
+            let geom_json_str = normalize_sample_geometry_geojson(raw_geom)?;
+            let do_avoid = req.avoid_overlap.unwrap_or(false) && kind == "ANNOTATION";
+            sqlx::query(
+                "WITH raw_in AS (
+                    SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($8), 4326)) AS vg
+                 ),
+                 parsed AS (
+                    SELECT CASE
+                        WHEN GeometryType(vg) = 'GEOMETRYCOLLECTION' THEN
+                            CASE
+                                WHEN NOT ST_IsEmpty(ST_CollectionExtract(vg, 3)) THEN ST_CollectionExtract(vg, 3)
+                                WHEN NOT ST_IsEmpty(ST_CollectionExtract(vg, 2)) THEN ST_CollectionExtract(vg, 2)
+                                ELSE ST_CollectionExtract(vg, 1)
+                            END
+                        ELSE vg
+                    END AS g
+                    FROM raw_in
+                 ),
+                 neighbors AS (
+                    SELECT ST_UnaryUnion(ST_Collect(ST_MakeValid(s2.geom))) AS ng
+                    FROM cc_dataset_samples s2, parsed p
+                    WHERE $11::bool
+                      AND GeometryType(p.g) IN ('POLYGON', 'MULTIPOLYGON')
+                      AND s2.dataset_id = $1
+                      AND s2.sample_id <> $2
+                      AND ($12::uuid IS NULL OR s2.project_id = $12)
+                      AND ($13::uuid IS NULL OR s2.source_id = $13)
+                      AND s2.feature_kind = 'ANNOTATION'
+                      AND GeometryType(s2.geom) IN ('POLYGON', 'MULTIPOLYGON')
+                      AND ST_Intersects(s2.geom, p.g)
+                 ),
+                 diffed AS (
+                    SELECT
+                        p.g AS orig_g,
+                        CASE
+                            WHEN $11::bool
+                                 AND GeometryType(p.g) IN ('POLYGON', 'MULTIPOLYGON')
+                                 AND nb.ng IS NOT NULL
+                                 AND NOT ST_IsEmpty(nb.ng)
+                            THEN ST_CollectionExtract(
+                                     ST_MakeValid(ST_Difference(p.g, nb.ng)),
+                                     3
+                                 )
+                            ELSE p.g
+                        END AS raw_g,
+                        (
+                            $11::bool
+                            AND GeometryType(p.g) IN ('POLYGON', 'MULTIPOLYGON')
+                            AND nb.ng IS NOT NULL
+                            AND NOT ST_IsEmpty(nb.ng)
+                        ) AS touched_neighbor
+                    FROM parsed p
+                    CROSS JOIN neighbors nb
+                 ),
+                 filtered_poly AS (
+                    SELECT
+                        d.orig_g,
+                        CASE
+                            WHEN d.touched_neighbor AND d.raw_g IS NOT NULL AND NOT ST_IsEmpty(d.raw_g)
+                            THEN (
+                                SELECT ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(dp.geom))), 3)
+                                FROM ST_Dump(d.raw_g) AS dp
+                                WHERE COALESCE(ST_Area(dp.geom::geography), 0.0) >= 0.12
+                            )
+                            ELSE d.raw_g
+                        END AS clean_g
+                    FROM diffed d
+                 ),
+                 norm AS (
+                    SELECT CASE
+                        WHEN GeometryType(clean_g) = 'MULTIPOLYGON' AND ST_NumGeometries(clean_g) = 1
+                        THEN ST_GeometryN(clean_g, 1)
+                        ELSE clean_g
+                    END AS g
+                    FROM filtered_poly
+                    WHERE clean_g IS NOT NULL
+                      AND NOT ST_IsEmpty(clean_g)
+                      AND (
+                          GeometryType(orig_g) NOT IN ('POLYGON', 'MULTIPOLYGON')
+                          OR COALESCE(ST_Area(clean_g::geography), 0.0) >= 0.12
+                      )
+                 )
+                 UPDATE cc_dataset_samples s
+                 SET feature_kind = $3,
+                     class_id = $4,
+                     class_name = $5,
+                     class_color = $6,
+                     sample_split = $7,
+                     geom = n.g,
+                     bbox = ARRAY[ST_XMin(n.g)::float8, ST_YMin(n.g)::float8, ST_XMax(n.g)::float8, ST_YMax(n.g)::float8],
+                     area_m2 = COALESCE(ST_Area(n.g::geography)::float8, 0.0),
+                     notes = $9,
+                     properties = $10,
+                     updated_at = NOW()
+                 FROM norm n
+                 WHERE s.dataset_id = $1 AND s.sample_id = $2
+                 RETURNING s.sample_id, s.dataset_id, s.project_id, s.source_id, s.feature_kind, s.class_id, s.class_name, s.class_color,
+                           s.sample_split, ST_AsGeoJSON(s.geom)::jsonb AS geometry, s.bbox,
+                           s.area_m2::float8 AS area_m2, s.source_item_id, s.notes, s.properties,
+                           s.created_by, s.created_at, s.updated_at",
+            )
+            .bind(dataset_id)
+            .bind(sample_id)
+            .bind(&kind)
+            .bind(class_id)
+            .bind(&class_name)
+            .bind(&class_color)
+            .bind(&split)
+            .bind(&geom_json_str)
+            .bind(notes)
+            .bind(props)
+            .bind(do_avoid)
+            .bind(existing.project_id)
+            .bind(existing.source_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("更新数据集样本要素失败: {e}")))?
+            .ok_or_else(|| {
+                CatalogError::InvalidInput(
+                    "修改后的多边形完全与相邻图斑重叠（防重叠已开启），已取消此次越界修改".into(),
+                )
+            })?
+        } else {
+            sqlx::query(
+                "UPDATE cc_dataset_samples
+                 SET feature_kind = $3,
+                     class_id = $4,
+                     class_name = $5,
+                     class_color = $6,
+                     sample_split = $7,
+                     notes = $8,
+                     properties = $9,
+                     updated_at = NOW()
+                 WHERE dataset_id = $1 AND sample_id = $2
+                 RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                           sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                           area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                           created_by, created_at, updated_at",
+            )
+            .bind(dataset_id)
+            .bind(sample_id)
+            .bind(&kind)
+            .bind(class_id)
+            .bind(&class_name)
+            .bind(&class_color)
+            .bind(&split)
+            .bind(notes)
+            .bind(props)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("更新数据集样本要素失败: {e}")))?
+        };
+
+        map_dataset_sample_row(row)
+    }
+
+    pub async fn delete_dataset_sample(
+        &self,
+        dataset_id: Uuid,
+        sample_id: Uuid,
+    ) -> Result<(), CatalogError> {
+        let res = sqlx::query(
+            "DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2",
+        )
+        .bind(dataset_id)
+        .bind(sample_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("删除单条样本要素失败: {e}")))?;
+        if res.rows_affected() == 0 {
+            return Err(CatalogError::NotFound("样本要素不存在或已被删除".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn clear_dataset_samples(&self, dataset_id: Uuid) -> Result<u64, CatalogError> {
+        self.clear_dataset_samples_scoped(dataset_id, None).await
+    }
+
+    pub async fn clear_dataset_samples_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<u64, CatalogError> {
+        let res = sqlx::query(
+            "DELETE FROM cc_dataset_samples
+             WHERE dataset_id = $1 AND ($2::uuid IS NULL OR project_id = $2)",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("清空数据集样本失败: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
+    /// 基于 PostGIS 椭球地理坐标系（`::geography`）对道路/沟渠中心折线执行精确米宽缓冲并写入样本要素。
+    pub async fn insert_road_buffer_dataset_sample(
+        &self,
+        dataset_id: Uuid,
+        classes: &[DatasetLabelClass],
+        line_geojson: &Value,
+        width_m: f64,
+        class_id: i32,
+        sample_split: &str,
+        created_by: &str,
+    ) -> Result<DatasetSampleFeature, CatalogError> {
+        self.insert_road_buffer_dataset_sample_scoped(
+            dataset_id,
+            None,
+            None,
+            classes,
+            line_geojson,
+            width_m,
+            class_id,
+            sample_split,
+            created_by,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_road_buffer_dataset_sample_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        classes: &[DatasetLabelClass],
+        line_geojson: &Value,
+        width_m: f64,
+        class_id: i32,
+        sample_split: &str,
+        created_by: &str,
+    ) -> Result<DatasetSampleFeature, CatalogError> {
+        self.insert_road_buffer_dataset_sample_scoped_opts(
+            dataset_id,
+            project_id,
+            source_id,
+            classes,
+            line_geojson,
+            width_m,
+            class_id,
+            sample_split,
+            created_by,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_road_buffer_dataset_sample_scoped_opts(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        classes: &[DatasetLabelClass],
+        line_geojson: &Value,
+        width_m: f64,
+        class_id: i32,
+        sample_split: &str,
+        created_by: &str,
+        avoid_overlap: bool,
+    ) -> Result<DatasetSampleFeature, CatalogError> {
+        let (created_list, _replaced_list) = self
+            .insert_road_buffer_dataset_sample_scoped_full(
+                dataset_id,
+                project_id,
+                source_id,
+                classes,
+                line_geojson,
+                width_m,
+                class_id,
+                sample_split,
+                created_by,
+                avoid_overlap,
+                false,
+            )
+            .await?;
+        created_list
+            .into_iter()
+            .next()
+            .ok_or_else(|| CatalogError::Internal("未生成有效的道路缓冲样本".into()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_road_buffer_dataset_sample_scoped_full(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        classes: &[DatasetLabelClass],
+        line_geojson: &Value,
+        width_m: f64,
+        class_id: i32,
+        sample_split: &str,
+        created_by: &str,
+        avoid_overlap: bool,
+        split_overlaps: bool,
+    ) -> Result<(Vec<DatasetSampleFeature>, Vec<DatasetSampleFeature>), CatalogError> {
+        if !width_m.is_finite() || !(0.3..=300.0).contains(&width_m) {
+            return Err(CatalogError::InvalidInput(
+                "道路/线状地物缓冲宽度须在 0.3 ~ 300.0 米之间".into(),
+            ));
+        }
+        let gtype = line_geojson
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if gtype != "LineString" && gtype != "MultiLineString" {
+            return Err(CatalogError::InvalidInput(
+                "道路中心线缓冲须传入 GeoJSON LineString 或 MultiLineString".into(),
+            ));
+        }
+        let line_json_str = normalize_sample_geometry_geojson(line_geojson)?;
+        let split = match sample_split.trim().to_ascii_lowercase().as_str() {
+            "" | "train" => "train",
+            "val" | "valid" | "validation" => "val",
+            "test" => "test",
+            other => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "不支持的样本集划分: {other}"
+                )));
+            }
+        };
+        let cid = class_id.clamp(0, 254);
+        let matched = classes.iter().find(|c| c.id == cid);
+        let cname = matched
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("类别 {cid}"));
+        let ccolor = matched
+            .map(|c| c.color.clone())
+            .unwrap_or_else(|| "#2ecc71".to_string());
+        let half_width_m = width_m * 0.5;
+        let props = json!({
+            "cangling:tool": "road_buffer",
+            "cangling:road_width_m": (width_m * 100.0).round() / 100.0,
+        });
+
+        if split_overlaps && !avoid_overlap {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| CatalogError::Internal(format!("开启道路缓冲分割事务失败: {e}")))?;
+
+            let buffered_geojson_opt: Option<String> = sqlx::query_scalar(
+                "WITH line_src AS (
+                    SELECT ST_SetSRID(ST_GeomFromGeoJSON($1), 4326) AS lg
+                 ),
+                 buffered AS (
+                    SELECT ST_CollectionExtract(
+                        ST_MakeValid(
+                            ST_Buffer(lg::geography, $2::float8, 'endcap=flat join=round quad_segs=6')::geometry
+                        ),
+                        3
+                    ) AS raw_pg
+                    FROM line_src
+                 )
+                 SELECT ST_AsGeoJSON(
+                    CASE
+                        WHEN GeometryType(raw_pg) = 'MULTIPOLYGON' AND ST_NumGeometries(raw_pg) = 1
+                        THEN ST_GeometryN(raw_pg, 1)
+                        ELSE raw_pg
+                    END
+                 )::text
+                 FROM buffered
+                 WHERE raw_pg IS NOT NULL
+                   AND NOT ST_IsEmpty(raw_pg)
+                   AND COALESCE(ST_Area(raw_pg::geography), 0.0) >= 0.12",
+            )
+            .bind(&line_json_str)
+            .bind(half_width_m)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("生成道路缓冲几何失败: {e}")))?
+            .flatten();
+
+            if let Some(ref b_poly_str) = buffered_geojson_opt {
+                if let Some((created_samples, replaced_samples)) =
+                    Self::try_planar_mutual_split_polygon_in_tx(
+                        &mut tx,
+                        dataset_id,
+                        project_id,
+                        source_id,
+                        None,
+                        cid,
+                        &cname,
+                        &ccolor,
+                        split,
+                        b_poly_str,
+                        None,
+                        None,
+                        &props,
+                        created_by,
+                    )
+                    .await?
+                {
+                    tx.commit().await.map_err(|e| {
+                        CatalogError::Internal(format!("提交道路缓冲分割事务失败: {e}"))
+                    })?;
+                    return Ok((created_samples, replaced_samples));
+                }
+            }
+        }
+
+        let row = sqlx::query(
+            "WITH line_src AS (
+                SELECT ST_SetSRID(ST_GeomFromGeoJSON($7), 4326) AS lg
+             ),
+             buffered AS (
+                SELECT ST_CollectionExtract(
+                    ST_MakeValid(
+                        ST_Buffer(lg::geography, $8::float8, 'endcap=flat join=round quad_segs=6')::geometry
+                    ),
+                    3
+                ) AS raw_pg
+                FROM line_src
+             ),
+             neighbors AS (
+                SELECT ST_UnaryUnion(ST_Collect(ST_MakeValid(s2.geom))) AS ng
+                FROM cc_dataset_samples s2, buffered b
+                WHERE $12::bool
+                  AND b.raw_pg IS NOT NULL
+                  AND NOT ST_IsEmpty(b.raw_pg)
+                  AND s2.dataset_id = $1
+                  AND ($10::uuid IS NULL OR s2.project_id = $10)
+                  AND ($11::uuid IS NULL OR s2.source_id = $11)
+                  AND s2.feature_kind = 'ANNOTATION'
+                  AND GeometryType(s2.geom) IN ('POLYGON', 'MULTIPOLYGON')
+                  AND ST_Intersects(s2.geom, b.raw_pg)
+             ),
+             diffed AS (
+                SELECT CASE
+                    WHEN $12::bool AND nb.ng IS NOT NULL AND NOT ST_IsEmpty(nb.ng)
+                    THEN (
+                        SELECT ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(dp.geom))), 3)
+                        FROM ST_Dump(
+                            ST_CollectionExtract(ST_MakeValid(ST_Difference(b.raw_pg, nb.ng)), 3)
+                        ) AS dp
+                        WHERE COALESCE(ST_Area(dp.geom::geography), 0.0) >= 0.12
+                    )
+                    ELSE b.raw_pg
+                END AS clean_pg
+                FROM buffered b
+                CROSS JOIN neighbors nb
+             ),
+             norm AS (
+                SELECT CASE
+                    WHEN GeometryType(clean_pg) = 'MULTIPOLYGON' AND ST_NumGeometries(clean_pg) = 1
+                    THEN ST_GeometryN(clean_pg, 1)
+                    ELSE clean_pg
+                END AS pg
+                FROM diffed
+                WHERE clean_pg IS NOT NULL
+                  AND NOT ST_IsEmpty(clean_pg)
+                  AND COALESCE(ST_Area(clean_pg::geography), 0.0) >= 0.12
+             )
+             INSERT INTO cc_dataset_samples (
+                dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                sample_split, geom, bbox, area_m2, properties, created_by
+             )
+             SELECT
+                $1, $10, $11, 'ANNOTATION', $2, $3, $4,
+                $5, n.pg,
+                ARRAY[ST_XMin(n.pg)::float8, ST_YMin(n.pg)::float8, ST_XMax(n.pg)::float8, ST_YMax(n.pg)::float8],
+                COALESCE(ST_Area(n.pg::geography)::float8, 0.0),
+                $6, $9
+             FROM norm n
+             RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                       sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                       area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                       created_by, created_at, updated_at",
+        )
+        .bind(dataset_id)
+        .bind(cid)
+        .bind(&cname)
+        .bind(&ccolor)
+        .bind(split)
+        .bind(props)
+        .bind(&line_json_str)
+        .bind(half_width_m)
+        .bind(created_by)
+        .bind(project_id)
+        .bind(source_id)
+        .bind(avoid_overlap)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("PostGIS 椭球道路缓冲生成失败: {e}")))?
+        .ok_or_else(|| {
+            CatalogError::InvalidInput(
+                if avoid_overlap {
+                    "道路缓冲区域完全位于已有图斑内部（防重叠已开启），或中心线过短".into()
+                } else {
+                    "中心线长度过短或几何退化，无法生成有效缓冲多边形".into()
+                },
+            )
+        })?;
+
+        Ok((vec![map_dataset_sample_row(row)?], Vec::new()))
+    }
+
+    /// 使用切分刀折线（`LineString`）对相交的样本多边形执行 PostGIS `ST_Split` 零缝隙一刀切分。
+    /// 返回 `(被替换的原始样本列表, 新生成的子多边形样本列表)`。
+    pub async fn split_dataset_samples_by_line(
+        &self,
+        dataset_id: Uuid,
+        blade_geojson: &Value,
+        target_sample_ids: Option<&[Uuid]>,
+        actor: &str,
+    ) -> Result<(Vec<DatasetSampleFeature>, Vec<DatasetSampleFeature>), CatalogError> {
+        self.split_dataset_samples_by_line_scoped(
+            dataset_id,
+            None,
+            blade_geojson,
+            target_sample_ids,
+            actor,
+        )
+        .await
+    }
+
+    pub async fn split_dataset_samples_by_line_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        blade_geojson: &Value,
+        target_sample_ids: Option<&[Uuid]>,
+        actor: &str,
+    ) -> Result<(Vec<DatasetSampleFeature>, Vec<DatasetSampleFeature>), CatalogError> {
+        let gtype = blade_geojson
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if gtype != "LineString" {
+            return Err(CatalogError::InvalidInput(
+                "一刀切分须传入 GeoJSON LineString 切分折线".into(),
+            ));
+        }
+        let blade_str = normalize_sample_geometry_geojson(blade_geojson)?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启样本切分事务失败: {e}")))?;
+
+        let candidates = if let Some(ids) = target_sample_ids.filter(|s| !s.is_empty()) {
+            sqlx::query(
+                "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                        area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                        created_by, created_at, updated_at
+                 FROM cc_dataset_samples
+                 WHERE dataset_id = $1
+                   AND ($4::uuid IS NULL OR project_id = $4)
+                   AND sample_id = ANY($3)
+                   AND feature_kind = 'ANNOTATION'
+                   AND GeometryType(geom) IN ('POLYGON', 'MULTIPOLYGON')
+                   AND ST_Intersects(geom, ST_SetSRID(ST_GeomFromGeoJSON($2), 4326))
+                 FOR UPDATE",
+            )
+            .bind(dataset_id)
+            .bind(&blade_str)
+            .bind(ids)
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                        area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                        created_by, created_at, updated_at
+                 FROM cc_dataset_samples
+                 WHERE dataset_id = $1
+                   AND ($3::uuid IS NULL OR project_id = $3)
+                   AND feature_kind = 'ANNOTATION'
+                   AND GeometryType(geom) IN ('POLYGON', 'MULTIPOLYGON')
+                   AND ST_Intersects(geom, ST_SetSRID(ST_GeomFromGeoJSON($2), 4326))
+                 FOR UPDATE",
+            )
+            .bind(dataset_id)
+            .bind(&blade_str)
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+        }
+        .map_err(|e| CatalogError::Internal(format!("查询待切分样本失败: {e}")))?;
+
+        if candidates.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "切分折线未穿过任何已有样本多边形".into(),
+            ));
+        }
+
+        let mut replaced_originals = Vec::new();
+        let mut created_parts = Vec::new();
+
+        for cand_row in candidates {
+            let orig = map_dataset_sample_row(cand_row)?;
+            let part_rows = sqlx::query(
+                "WITH target AS (
+                    SELECT geom FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2
+                 ),
+                 dumped AS (
+                    SELECT (ST_Dump(
+                        ST_CollectionExtract(
+                            ST_MakeValid(
+                                ST_Split(
+                                    ST_MakeValid(t.geom),
+                                    ST_SetSRID(ST_GeomFromGeoJSON($3), 4326)
+                                )
+                            ),
+                            3
+                        )
+                    )).geom AS pg
+                    FROM target t
+                 )
+                 SELECT ST_AsGeoJSON(ST_MakeValid(pg), 15)::text AS part_json
+                 FROM dumped
+                 WHERE pg IS NOT NULL
+                   AND NOT ST_IsEmpty(pg)
+                   AND COALESCE(ST_Area(pg::geography), 0.0) >= 0.05
+                 ORDER BY ST_XMin(pg) ASC, ST_YMax(pg) DESC",
+            )
+            .bind(dataset_id)
+            .bind(orig.sample_id)
+            .bind(&blade_str)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("执行 ST_Split 多边形切分失败: {e}")))?;
+
+            if part_rows.len() < 2 {
+                continue;
+            }
+
+            sqlx::query("DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2")
+                .bind(dataset_id)
+                .bind(orig.sample_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("替换被切分原样本失败: {e}")))?;
+
+            for pr in part_rows {
+                let part_json: String = pr.get("part_json");
+                let ins_row = sqlx::query(
+                    "WITH raw_parsed AS (
+                        SELECT ST_CollectionExtract(
+                            ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($7), 4326)),
+                            3
+                        ) AS ug
+                     ),
+                     parsed AS (
+                        SELECT CASE
+                            WHEN GeometryType(ug) = 'MULTIPOLYGON' AND ST_NumGeometries(ug) = 1
+                            THEN ST_GeometryN(ug, 1)
+                            ELSE ug
+                        END AS g
+                        FROM raw_parsed
+                     )
+                     INSERT INTO cc_dataset_samples (
+                        dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, geom, bbox, area_m2, source_item_id, notes, properties, created_by
+                     )
+                     SELECT
+                        $1, $12, $13, $2, $3, $4, $5,
+                        $6, p.g,
+                        ARRAY[ST_XMin(p.g)::float8, ST_YMin(p.g)::float8, ST_XMax(p.g)::float8, ST_YMax(p.g)::float8],
+                        COALESCE(ST_Area(p.g::geography)::float8, 0.0),
+                        $8, $9, $10, $11
+                     FROM parsed p
+                     RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                               sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                               area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                               created_by, created_at, updated_at",
+                )
+                .bind(dataset_id)
+                .bind(&orig.feature_kind)
+                .bind(orig.class_id)
+                .bind(&orig.class_name)
+                .bind(&orig.class_color)
+                .bind(&orig.sample_split)
+                .bind(&part_json)
+                .bind(orig.source_item_id)
+                .bind(&orig.notes)
+                .bind(&orig.properties)
+                .bind(actor)
+                .bind(orig.project_id.or(project_id))
+                .bind(orig.source_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("写入切分子图斑失败: {e}")))?;
+
+                created_parts.push(map_dataset_sample_row(ins_row)?);
+            }
+            replaced_originals.push(orig);
+        }
+
+        if replaced_originals.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "切分折线须完整贯穿目标图斑的两侧边界（起点与终点落在多边形外或边界上）方可一刀切分"
+                    .into(),
+            ));
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交样本切分事务失败: {e}")))?;
+
+        Ok((replaced_originals, created_parts))
+    }
+
+    /// 使用擦除多边形执行 PostGIS `ST_Difference` 镂空挖洞（`Hole`）或边缘擦除裁剪。
+    /// 返回 `(变更前的原始样本快照, 裁剪后更新的样本列表, 被完全擦除删除的样本 ID 列表)`。
+    pub async fn erase_dataset_samples_by_polygon(
+        &self,
+        dataset_id: Uuid,
+        eraser_geojson: &Value,
+        target_sample_ids: Option<&[Uuid]>,
+    ) -> Result<
+        (
+            Vec<DatasetSampleFeature>,
+            Vec<DatasetSampleFeature>,
+            Vec<Uuid>,
+        ),
+        CatalogError,
+    > {
+        self.erase_dataset_samples_by_polygon_scoped(
+            dataset_id,
+            None,
+            eraser_geojson,
+            target_sample_ids,
+        )
+        .await
+    }
+
+    pub async fn erase_dataset_samples_by_polygon_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        eraser_geojson: &Value,
+        target_sample_ids: Option<&[Uuid]>,
+    ) -> Result<
+        (
+            Vec<DatasetSampleFeature>,
+            Vec<DatasetSampleFeature>,
+            Vec<Uuid>,
+        ),
+        CatalogError,
+    > {
+        let gtype = eraser_geojson
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if gtype != "Polygon" && gtype != "MultiPolygon" {
+            return Err(CatalogError::InvalidInput(
+                "挖洞/擦除须传入闭合的 GeoJSON Polygon 或 MultiPolygon".into(),
+            ));
+        }
+        let eraser_str = normalize_sample_geometry_geojson(eraser_geojson)?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启样本挖洞擦除事务失败: {e}")))?;
+
+        let candidates = if let Some(ids) = target_sample_ids.filter(|s| !s.is_empty()) {
+            sqlx::query(
+                "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                        area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                        created_by, created_at, updated_at
+                 FROM cc_dataset_samples
+                 WHERE dataset_id = $1
+                   AND ($4::uuid IS NULL OR project_id = $4)
+                   AND sample_id = ANY($3)
+                   AND feature_kind = 'ANNOTATION'
+                   AND GeometryType(geom) IN ('POLYGON', 'MULTIPOLYGON')
+                   AND ST_Intersects(geom, ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($2), 4326)))
+                 FOR UPDATE",
+            )
+            .bind(dataset_id)
+            .bind(&eraser_str)
+            .bind(ids)
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                        area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                        created_by, created_at, updated_at
+                 FROM cc_dataset_samples
+                 WHERE dataset_id = $1
+                   AND ($3::uuid IS NULL OR project_id = $3)
+                   AND feature_kind = 'ANNOTATION'
+                   AND GeometryType(geom) IN ('POLYGON', 'MULTIPOLYGON')
+                   AND ST_Intersects(geom, ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($2), 4326)))
+                 FOR UPDATE",
+            )
+            .bind(dataset_id)
+            .bind(&eraser_str)
+            .bind(project_id)
+            .fetch_all(&mut *tx)
+            .await
+        }
+        .map_err(|e| CatalogError::Internal(format!("查询待挖洞/擦除样本失败: {e}")))?;
+
+        if candidates.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "挖洞/擦除区域未与任何已有样本图斑相交".into(),
+            ));
+        }
+
+        let mut before_snapshots = Vec::new();
+        let mut updated_samples = Vec::new();
+        let mut deleted_ids = Vec::new();
+
+        for cand_row in candidates {
+            let orig = map_dataset_sample_row(cand_row)?;
+            let diff_opt = sqlx::query(
+                "WITH target AS (
+                    SELECT geom FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2
+                 ),
+                 diffed AS (
+                    SELECT ST_CollectionExtract(
+                        ST_MakeValid(
+                            ST_Difference(
+                                ST_MakeValid(t.geom),
+                                ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326))
+                            )
+                        ),
+                        3
+                    ) AS raw_pg
+                    FROM target t
+                 ),
+                 norm AS (
+                    SELECT CASE
+                        WHEN ST_NumGeometries(raw_pg) = 1 THEN ST_GeometryN(raw_pg, 1)
+                        ELSE raw_pg
+                    END AS pg
+                    FROM diffed
+                    WHERE raw_pg IS NOT NULL
+                      AND NOT ST_IsEmpty(raw_pg)
+                      AND COALESCE(ST_Area(raw_pg::geography), 0.0) >= 0.05
+                 )
+                 UPDATE cc_dataset_samples s
+                 SET geom = n.pg,
+                     bbox = ARRAY[ST_XMin(n.pg)::float8, ST_YMin(n.pg)::float8, ST_XMax(n.pg)::float8, ST_YMax(n.pg)::float8],
+                     area_m2 = COALESCE(ST_Area(n.pg::geography)::float8, 0.0),
+                     updated_at = NOW()
+                 FROM norm n
+                 WHERE s.dataset_id = $1 AND s.sample_id = $2
+                 RETURNING s.sample_id, s.dataset_id, s.project_id, s.source_id, s.feature_kind, s.class_id, s.class_name, s.class_color,
+                           s.sample_split, ST_AsGeoJSON(s.geom)::jsonb AS geometry, s.bbox,
+                           s.area_m2::float8 AS area_m2, s.source_item_id, s.notes, s.properties,
+                           s.created_by, s.created_at, s.updated_at",
+            )
+            .bind(dataset_id)
+            .bind(orig.sample_id)
+            .bind(&eraser_str)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("执行 ST_Difference 样本挖洞/擦除失败: {e}")))?;
+
+            if let Some(upd_row) = diff_opt {
+                updated_samples.push(map_dataset_sample_row(upd_row)?);
+            } else {
+                sqlx::query(
+                    "DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2",
+                )
+                .bind(dataset_id)
+                .bind(orig.sample_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("移除完全擦除的样本失败: {e}")))?;
+                deleted_ids.push(orig.sample_id);
+            }
+            before_snapshots.push(orig);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交样本挖洞擦除事务失败: {e}")))?;
+
+        Ok((before_snapshots, updated_samples, deleted_ids))
+    }
+
+    /// 批量自动修齐当前样本工程/采区（或指定责任格 `bbox_filter` 范围内）已存在的重叠多边形。
+    pub async fn resolve_dataset_sample_overlaps_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        target_sample_ids: Option<&[Uuid]>,
+        bbox_filter: Option<[f64; 4]>,
+    ) -> Result<
+        (
+            Vec<DatasetSampleFeature>,
+            Vec<DatasetSampleFeature>,
+            Vec<Uuid>,
+        ),
+        CatalogError,
+    > {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启样本拓扑去重事务失败: {e}")))?;
+
+        let (has_bbox, bw, bs, be, bn) = match bbox_filter {
+            Some([w, s, e, n]) => (true, w, s, e, n),
+            None => (false, 0.0, 0.0, 0.0, 0.0),
+        };
+
+        let overlapping_rows = sqlx::query(
+            "SELECT s.sample_id, s.dataset_id, s.project_id, s.source_id, s.feature_kind, s.class_id, s.class_name, s.class_color,
+                    s.sample_split, ST_AsGeoJSON(s.geom)::jsonb AS geometry, s.bbox,
+                    s.area_m2::float8 AS area_m2, s.source_item_id, s.notes, s.properties,
+                    s.created_by, s.created_at, s.updated_at
+             FROM cc_dataset_samples s
+             WHERE s.dataset_id = $1
+               AND ($2::uuid IS NULL OR s.project_id = $2)
+               AND ($3::uuid IS NULL OR s.source_id = $3)
+               AND ($4::uuid[] IS NULL OR s.sample_id = ANY($4))
+               AND (NOT $5::bool OR ST_Intersects(s.geom, ST_MakeEnvelope($6, $7, $8, $9, 4326)))
+               AND s.feature_kind = 'ANNOTATION'
+               AND GeometryType(s.geom) IN ('POLYGON', 'MULTIPOLYGON')
+               AND EXISTS (
+                   SELECT 1
+                   FROM cc_dataset_samples o
+                   WHERE o.dataset_id = $1
+                     AND ($2::uuid IS NULL OR o.project_id = $2)
+                     AND ($3::uuid IS NULL OR o.source_id = $3)
+                     AND o.sample_id <> s.sample_id
+                     AND o.feature_kind = 'ANNOTATION'
+                     AND GeometryType(o.geom) IN ('POLYGON', 'MULTIPOLYGON')
+                     AND (o.created_at < s.created_at OR (o.created_at = s.created_at AND o.sample_id < s.sample_id))
+                     AND ST_Intersects(s.geom, o.geom)
+                     AND ST_Relate(ST_MakeValid(s.geom), ST_MakeValid(o.geom), '2********')
+               )
+             ORDER BY s.created_at ASC, s.sample_id ASC
+             FOR UPDATE",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .bind(source_id)
+        .bind(target_sample_ids.filter(|ids| !ids.is_empty()))
+        .bind(has_bbox)
+        .bind(bw)
+        .bind(bs)
+        .bind(be)
+        .bind(bn)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询重叠多边形样本失败: {e}")))?;
+
+        if overlapping_rows.is_empty() {
+            tx.commit().await.ok();
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+
+        let mut before_snapshots = Vec::with_capacity(overlapping_rows.len());
+        let mut updated_samples = Vec::new();
+        let mut deleted_ids = Vec::new();
+
+        for cand_row in overlapping_rows {
+            let orig = map_dataset_sample_row(cand_row)?;
+            let diff_opt = sqlx::query(
+                "WITH target AS (
+                    SELECT geom, created_at, sample_id
+                    FROM cc_dataset_samples
+                    WHERE dataset_id = $1 AND sample_id = $2
+                 ),
+                 earlier AS (
+                    SELECT ST_UnaryUnion(ST_Collect(ST_MakeValid(o.geom))) AS eg
+                    FROM cc_dataset_samples o, target t
+                    WHERE o.dataset_id = $1
+                      AND ($3::uuid IS NULL OR o.project_id = $3)
+                      AND ($4::uuid IS NULL OR o.source_id = $4)
+                      AND o.sample_id <> t.sample_id
+                      AND o.feature_kind = 'ANNOTATION'
+                      AND GeometryType(o.geom) IN ('POLYGON', 'MULTIPOLYGON')
+                      AND (o.created_at < t.created_at OR (o.created_at = t.created_at AND o.sample_id < t.sample_id))
+                      AND ST_Intersects(t.geom, o.geom)
+                 ),
+                 diffed AS (
+                    SELECT ST_CollectionExtract(
+                        ST_MakeValid(ST_Difference(ST_MakeValid(t.geom), e.eg)),
+                        3
+                    ) AS raw_pg
+                    FROM target t
+                    CROSS JOIN earlier e
+                    WHERE e.eg IS NOT NULL AND NOT ST_IsEmpty(e.eg)
+                 ),
+                 filtered AS (
+                    SELECT (
+                        SELECT ST_CollectionExtract(ST_MakeValid(ST_UnaryUnion(ST_Collect(dp.geom))), 3)
+                        FROM ST_Dump(d.raw_pg) AS dp
+                        WHERE COALESCE(ST_Area(dp.geom::geography), 0.0) >= 0.12
+                    ) AS clean_pg
+                    FROM diffed d
+                    WHERE d.raw_pg IS NOT NULL AND NOT ST_IsEmpty(d.raw_pg)
+                 ),
+                 norm AS (
+                    SELECT CASE
+                        WHEN GeometryType(clean_pg) = 'MULTIPOLYGON' AND ST_NumGeometries(clean_pg) = 1
+                        THEN ST_GeometryN(clean_pg, 1)
+                        ELSE clean_pg
+                    END AS pg
+                    FROM filtered
+                    WHERE clean_pg IS NOT NULL
+                      AND NOT ST_IsEmpty(clean_pg)
+                      AND COALESCE(ST_Area(clean_pg::geography), 0.0) >= 0.12
+                 )
+                 UPDATE cc_dataset_samples s
+                 SET geom = n.pg,
+                     bbox = ARRAY[ST_XMin(n.pg)::float8, ST_YMin(n.pg)::float8, ST_XMax(n.pg)::float8, ST_YMax(n.pg)::float8],
+                     area_m2 = COALESCE(ST_Area(n.pg::geography)::float8, 0.0),
+                     updated_at = NOW()
+                 FROM norm n
+                 WHERE s.dataset_id = $1 AND s.sample_id = $2
+                 RETURNING s.sample_id, s.dataset_id, s.project_id, s.source_id, s.feature_kind, s.class_id, s.class_name, s.class_color,
+                           s.sample_split, ST_AsGeoJSON(s.geom)::jsonb AS geometry, s.bbox,
+                           s.area_m2::float8 AS area_m2, s.source_item_id, s.notes, s.properties,
+                           s.created_by, s.created_at, s.updated_at",
+            )
+            .bind(dataset_id)
+            .bind(orig.sample_id)
+            .bind(project_id)
+            .bind(source_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("执行重叠多边形拓扑裁齐失败: {e}")))?;
+
+            if let Some(upd_row) = diff_opt {
+                updated_samples.push(map_dataset_sample_row(upd_row)?);
+            } else {
+                sqlx::query(
+                    "DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2",
+                )
+                .bind(dataset_id)
+                .bind(orig.sample_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("移除完全被覆盖的重叠样本失败: {e}")))?;
+                deleted_ids.push(orig.sample_id);
+            }
+            before_snapshots.push(orig);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交样本拓扑去重事务失败: {e}")))?;
+
+        Ok((before_snapshots, updated_samples, deleted_ids))
+    }
+
+    /// 使用多选中最后选中的多边形（`cutter_sample_id`）对其余已选多边形（`target_sample_ids`）执行 PostGIS `ST_Difference` + `ST_Dump` 切割分割：
+    /// - 若切割对象贯穿目标多边形，自动将断开的各连通块拆分为独立 `Polygon` 样本对象；
+    /// - `keep_cutter == false`（`Break` 不保留自己）：切割完成后一并删除 `cutter_sample_id`（并将原始切割对象放入 `replaced_samples` 供 `Ctrl+Z` 完整恢复）；
+    /// - `keep_cutter == true`（`Break All` 保留自己）：切割其余已选多边形后保留 `cutter_sample_id` 自身完整不变。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn break_dataset_samples_by_cutter_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        target_sample_ids: &[Uuid],
+        cutter_sample_id: Uuid,
+        keep_cutter: bool,
+        actor: &str,
+    ) -> Result<(Vec<DatasetSampleFeature>, Vec<DatasetSampleFeature>), CatalogError> {
+        let clean_targets: Vec<Uuid> = target_sample_ids
+            .iter()
+            .copied()
+            .filter(|id| *id != cutter_sample_id)
+            .collect();
+        if clean_targets.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "请先按住 Shift 点选至少 2 个多边形对象（最后点选的对象将作为切割刀）".into(),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启样本 Break 分割事务失败: {e}")))?;
+
+        let cutter_row = sqlx::query(
+            "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                    sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                    area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                    created_by, created_at, updated_at,
+                    GeometryType(geom) IN ('POLYGON', 'MULTIPOLYGON') AS is_poly
+             FROM cc_dataset_samples
+             WHERE dataset_id = $1
+               AND sample_id = $2
+               AND ($3::uuid IS NULL OR project_id = $3)
+               AND ($4::uuid IS NULL OR source_id = $4)
+             FOR UPDATE",
+        )
+        .bind(dataset_id)
+        .bind(cutter_sample_id)
+        .bind(project_id)
+        .bind(source_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询最后选中的切割多边形失败: {e}")))?
+        .ok_or_else(|| CatalogError::NotFound("未找到最后选中的切割对象".into()))?;
+
+        let cutter_is_poly: bool = cutter_row.try_get("is_poly").unwrap_or(false);
+        if !cutter_is_poly {
+            return Err(CatalogError::InvalidInput(
+                "最后选中的切割对象须为闭合多边形 (Polygon / MultiPolygon)".into(),
+            ));
+        }
+        let cutter_sample = map_dataset_sample_row(cutter_row)?;
+
+        let overlapping_targets = sqlx::query(
+            "SELECT s.sample_id, s.dataset_id, s.project_id, s.source_id, s.feature_kind, s.class_id, s.class_name, s.class_color,
+                    s.sample_split, ST_AsGeoJSON(s.geom)::jsonb AS geometry, s.bbox,
+                    s.area_m2::float8 AS area_m2, s.source_item_id, s.notes, s.properties,
+                    s.created_by, s.created_at, s.updated_at
+             FROM cc_dataset_samples s
+             JOIN cc_dataset_samples c
+               ON c.dataset_id = $1 AND c.sample_id = $2
+             WHERE s.dataset_id = $1
+               AND ($3::uuid IS NULL OR s.project_id = $3)
+               AND ($4::uuid IS NULL OR s.source_id = $4)
+               AND s.sample_id = ANY($5)
+               AND s.sample_id <> $2
+               AND s.feature_kind = 'ANNOTATION'
+               AND GeometryType(s.geom) IN ('POLYGON', 'MULTIPOLYGON')
+               AND ST_Intersects(s.geom, c.geom)
+               AND ST_Relate(ST_MakeValid(s.geom), ST_MakeValid(c.geom), '2********')
+             ORDER BY s.created_at ASC, s.sample_id ASC
+             FOR UPDATE OF s",
+        )
+        .bind(dataset_id)
+        .bind(cutter_sample_id)
+        .bind(project_id)
+        .bind(source_id)
+        .bind(&clean_targets)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询待分割目标多边形失败: {e}")))?;
+
+        if overlapping_targets.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "最后选中的对象与其他已选对象之间无重叠区域，无法执行 Break 分割".into(),
+            ));
+        }
+
+        let mut replaced_samples = Vec::with_capacity(overlapping_targets.len() + 1);
+        let mut created_samples = Vec::new();
+
+        for cand_row in overlapping_targets {
+            let orig = map_dataset_sample_row(cand_row)?;
+
+            // 计算 target \ cutter 并通过 ST_Dump 拆散为各个连通的单 Polygon 分块（滤除 < 0.12 m² 极微碎屑）
+            let pieces_rows = sqlx::query(
+                "WITH target AS (
+                    SELECT geom FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2
+                 ),
+                 cutter AS (
+                    SELECT geom FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $3
+                 ),
+                 dumped AS (
+                    SELECT (ST_Dump(
+                        ST_CollectionExtract(
+                            ST_MakeValid(
+                                ST_Difference(ST_MakeValid(t.geom), ST_MakeValid(c.geom))
+                            ),
+                            3
+                        )
+                    )).geom AS pg
+                    FROM target t
+                    CROSS JOIN cutter c
+                 )
+                 SELECT ST_AsGeoJSON(ST_MakeValid(pg), 15)::text AS piece_geojson
+                 FROM dumped
+                 WHERE pg IS NOT NULL
+                   AND NOT ST_IsEmpty(pg)
+                   AND COALESCE(ST_Area(pg::geography), 0.0) >= 0.12",
+            )
+            .bind(dataset_id)
+            .bind(orig.sample_id)
+            .bind(cutter_sample_id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("执行 Break 多边形差集拆分失败: {e}")))?;
+
+            sqlx::query(
+                "DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2",
+            )
+            .bind(dataset_id)
+            .bind(orig.sample_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("移除被分割原始多边形失败: {e}")))?;
+
+            for pr in pieces_rows {
+                let piece_str: String = pr.try_get("piece_geojson").unwrap_or_default();
+                if piece_str.is_empty() {
+                    continue;
+                }
+                let ins_row = sqlx::query(
+                    "WITH raw_parsed AS (
+                        SELECT ST_CollectionExtract(
+                            ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($7), 4326)),
+                            3
+                        ) AS ug
+                     ),
+                     parsed AS (
+                        SELECT CASE
+                            WHEN GeometryType(ug) = 'MULTIPOLYGON' AND ST_NumGeometries(ug) = 1
+                            THEN ST_GeometryN(ug, 1)
+                            ELSE ug
+                        END AS g
+                        FROM raw_parsed
+                     )
+                     INSERT INTO cc_dataset_samples (
+                        dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                        sample_split, geom, bbox, area_m2, source_item_id, notes, properties, created_by
+                     )
+                     SELECT
+                        $1, $2, $3, $4, $5, $6, $8,
+                        $9, p.g,
+                        ARRAY[ST_XMin(p.g)::float8, ST_YMin(p.g)::float8, ST_XMax(p.g)::float8, ST_YMax(p.g)::float8],
+                        COALESCE(ST_Area(p.g::geography)::float8, 0.0),
+                        $10, $11, $12, $13
+                     FROM parsed p
+                     RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                               sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                               area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                               created_by, created_at, updated_at",
+                )
+                .bind(dataset_id)
+                .bind(orig.project_id)
+                .bind(orig.source_id)
+                .bind(&orig.feature_kind)
+                .bind(orig.class_id)
+                .bind(&orig.class_name)
+                .bind(&piece_str)
+                .bind(&orig.class_color)
+                .bind(&orig.sample_split)
+                .bind(orig.source_item_id)
+                .bind(&orig.notes)
+                .bind(&orig.properties)
+                .bind(actor)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("写入分割子多边形失败: {e}")))?;
+
+                created_samples.push(map_dataset_sample_row(ins_row)?);
+            }
+
+            replaced_samples.push(orig);
+        }
+
+        if !keep_cutter {
+            sqlx::query(
+                "DELETE FROM cc_dataset_samples WHERE dataset_id = $1 AND sample_id = $2",
+            )
+            .bind(dataset_id)
+            .bind(cutter_sample_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("移除末选切割多边形失败: {e}")))?;
+            replaced_samples.push(cutter_sample);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交样本 Break 分割事务失败: {e}")))?;
+
+        Ok((replaced_samples, created_samples))
+    }
+
+    /// 将多选的多个多边形样本（`sample_ids`，`>= 2` 个）执行 PostGIS `ST_UnaryUnion` 拓扑合并为一个整体多边形样本：
+    /// - 相邻共边或相交的多边形会自动消融内部公共边线，融合为单个外轮廓无重缝的 `Polygon`；
+    /// - 若多选的多个多边形在空间上互不相连，则合并为一个合法的 `MultiPolygon`；
+    /// - 默认继承最后一个点选对象（`sample_ids.last()`）的类别、数据集划分与属性（或使用显式传入的 `explicit_class_id`）；
+    /// - 返回 `(被合并移除的原多边形快照列表, 合并生成的新样本对象)` 供前端 `Ctrl+Z` 一键撤销。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn merge_dataset_samples_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        sample_ids: &[Uuid],
+        explicit_class_id: Option<i32>,
+        classes: &[DatasetLabelClass],
+        actor: &str,
+    ) -> Result<(Vec<DatasetSampleFeature>, DatasetSampleFeature), CatalogError> {
+        let mut ordered_ids: Vec<Uuid> = Vec::with_capacity(sample_ids.len());
+        for &id in sample_ids {
+            if !ordered_ids.contains(&id) {
+                ordered_ids.push(id);
+            }
+        }
+        if ordered_ids.len() < 2 {
+            return Err(CatalogError::InvalidInput(
+                "请先按住 Shift 点选至少 2 个多边形对象后再执行合并".into(),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启多边形合并事务失败: {e}")))?;
+
+        let rows = sqlx::query(
+            "SELECT sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                    sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                    area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                    created_by, created_at, updated_at
+             FROM cc_dataset_samples
+             WHERE dataset_id = $1
+               AND ($2::uuid IS NULL OR project_id = $2)
+               AND ($3::uuid IS NULL OR source_id = $3)
+               AND sample_id = ANY($4)
+               AND feature_kind = 'ANNOTATION'
+               AND GeometryType(geom) IN ('POLYGON', 'MULTIPOLYGON')
+             FOR UPDATE",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .bind(source_id)
+        .bind(&ordered_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询待合并多边形样本失败: {e}")))?;
+
+        let mut replaced_samples = Vec::with_capacity(rows.len());
+        for r in rows {
+            replaced_samples.push(map_dataset_sample_row(r)?);
+        }
+        if replaced_samples.len() < 2 {
+            return Err(CatalogError::InvalidInput(
+                "选中的有效闭合多边形不足 2 个，无法合并".into(),
+            ));
+        }
+
+        let tpl = ordered_ids
+            .iter()
+            .rev()
+            .find_map(|id| replaced_samples.iter().find(|s| s.sample_id == *id))
+            .unwrap_or(&replaced_samples[replaced_samples.len() - 1])
+            .clone();
+
+        let (cid, cname, ccolor) = if let Some(raw_cid) = explicit_class_id {
+            let clean_cid = raw_cid.clamp(0, 254);
+            let matched = classes.iter().find(|c| c.id == clean_cid);
+            (
+                clean_cid,
+                matched
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| format!("类别 {clean_cid}")),
+                matched
+                    .map(|c| c.color.clone())
+                    .unwrap_or_else(|| "#2ecc71".to_string()),
+            )
+        } else {
+            (tpl.class_id, tpl.class_name.clone(), tpl.class_color.clone())
+        };
+
+        let found_ids: Vec<Uuid> = replaced_samples.iter().map(|s| s.sample_id).collect();
+        let ins_row = sqlx::query(
+            "WITH deleted_old AS (
+                DELETE FROM cc_dataset_samples
+                WHERE dataset_id = $1
+                  AND sample_id = ANY($7)
+                RETURNING geom
+             ),
+             unioned AS (
+                SELECT ST_CollectionExtract(
+                    ST_MakeValid(
+                        ST_Buffer(
+                            ST_CollectionExtract(
+                                ST_MakeValid(
+                                    ST_UnaryUnion(ST_Collect(ST_MakeValid(geom)))
+                                ),
+                                3
+                            ),
+                            0.0
+                        )
+                    ),
+                    3
+                ) AS ug
+                FROM deleted_old
+             ),
+             norm AS (
+                SELECT CASE
+                    WHEN GeometryType(ug) = 'MULTIPOLYGON' AND ST_NumGeometries(ug) = 1
+                    THEN ST_GeometryN(ug, 1)
+                    ELSE ug
+                END AS g
+                FROM unioned
+                WHERE ug IS NOT NULL
+                  AND NOT ST_IsEmpty(ug)
+                  AND COALESCE(ST_Area(ug::geography), 0.0) >= 0.12
+             )
+             INSERT INTO cc_dataset_samples (
+                dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                sample_split, geom, bbox, area_m2, source_item_id, notes, properties, created_by
+             )
+             SELECT
+                $1, $2, $3, 'ANNOTATION', $4, $5, $6,
+                $8, n.g,
+                ARRAY[ST_XMin(n.g)::float8, ST_YMin(n.g)::float8, ST_XMax(n.g)::float8, ST_YMax(n.g)::float8],
+                COALESCE(ST_Area(n.g::geography)::float8, 0.0),
+                $9, $10, $11, $12
+             FROM norm n
+             RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                       sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                       area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                       created_by, created_at, updated_at",
+        )
+        .bind(dataset_id)
+        .bind(tpl.project_id.or(project_id))
+        .bind(tpl.source_id.or(source_id))
+        .bind(cid)
+        .bind(&cname)
+        .bind(&ccolor)
+        .bind(&found_ids)
+        .bind(&tpl.sample_split)
+        .bind(tpl.source_item_id)
+        .bind(&tpl.notes)
+        .bind(&tpl.properties)
+        .bind(actor)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("执行多边形 ST_UnaryUnion 合并写入失败: {e}")))?
+        .ok_or_else(|| CatalogError::InvalidInput("合并后的多边形几何为空或退化".into()))?;
+
+        let merged_sample = map_dataset_sample_row(ins_row)?;
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交多边形合并事务失败: {e}")))?;
+
+        Ok((replaced_samples, merged_sample))
+    }
+
+    /// 批量统一修改多个已选样本对象的样本类型（`class_id` / `class_name` / `class_color`），
+    /// 返回 `(变更前各样本的原 (sample_id, class_id) 列表, 更新后的完整样本对象列表)` 供前端 `Ctrl+Z` 精确撤销。
+    pub async fn batch_update_dataset_samples_class_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        sample_ids: &[Uuid],
+        class_id: i32,
+        classes: &[DatasetLabelClass],
+    ) -> Result<(Vec<(Uuid, i32)>, Vec<DatasetSampleFeature>), CatalogError> {
+        let mut clean_ids: Vec<Uuid> = Vec::with_capacity(sample_ids.len());
+        for &id in sample_ids {
+            if !clean_ids.contains(&id) {
+                clean_ids.push(id);
+            }
+        }
+        if clean_ids.is_empty() {
+            return Err(CatalogError::InvalidInput("请先选择至少 1 个样本对象".into()));
+        }
+
+        let cid = class_id.clamp(0, 254);
+        let matched = classes.iter().find(|c| c.id == cid);
+        let cname = matched
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("类别 {cid}"));
+        let ccolor = matched
+            .map(|c| c.color.clone())
+            .unwrap_or_else(|| "#2ecc71".to_string());
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启批量修改样本类型事务失败: {e}")))?;
+
+        let prev_rows = sqlx::query(
+            "SELECT sample_id, class_id
+             FROM cc_dataset_samples
+             WHERE dataset_id = $1
+               AND ($2::uuid IS NULL OR project_id = $2)
+               AND ($3::uuid IS NULL OR source_id = $3)
+               AND sample_id = ANY($4)
+               AND feature_kind = 'ANNOTATION'
+             FOR UPDATE",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .bind(source_id)
+        .bind(&clean_ids)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("锁定待修改类型的样本对象失败: {e}")))?;
+
+        if prev_rows.is_empty() {
+            return Err(CatalogError::NotFound("未找到待修改类型的选中样本对象".into()));
+        }
+
+        let previous: Vec<(Uuid, i32)> = prev_rows
+            .into_iter()
+            .map(|r| (r.get("sample_id"), r.get("class_id")))
+            .collect();
+
+        let updated_rows = sqlx::query(
+            "UPDATE cc_dataset_samples
+             SET class_id = $5,
+                 class_name = $6,
+                 class_color = $7,
+                 updated_at = NOW()
+             WHERE dataset_id = $1
+               AND ($2::uuid IS NULL OR project_id = $2)
+               AND ($3::uuid IS NULL OR source_id = $3)
+               AND sample_id = ANY($4)
+               AND feature_kind = 'ANNOTATION'
+             RETURNING sample_id, dataset_id, project_id, source_id, feature_kind, class_id, class_name, class_color,
+                       sample_split, ST_AsGeoJSON(geom)::jsonb AS geometry, bbox,
+                       area_m2::float8 AS area_m2, source_item_id, notes, properties,
+                       created_by, created_at, updated_at",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .bind(source_id)
+        .bind(&clean_ids)
+        .bind(cid)
+        .bind(&cname)
+        .bind(&ccolor)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("批量更新样本类型失败: {e}")))?;
+
+        let mut updated_samples = Vec::with_capacity(updated_rows.len());
+        for r in updated_rows {
+            updated_samples.push(map_dataset_sample_row(r)?);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交批量修改样本类型事务失败: {e}")))?;
+
+        Ok((previous, updated_samples))
+    }
+
+    /// 列出数据集下的解译成果及样本归档资产。
+    pub async fn list_dataset_assets(
+        &self,
+        dataset_id: Uuid,
+        category_filter: Option<&str>,
+    ) -> Result<Vec<DatasetAsset>, CatalogError> {
+        let cat = category_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_uppercase);
+        let rows = sqlx::query(
+            "SELECT asset_id, dataset_id, asset_category, asset_key, title, data_format,
+                    model_name, source_item_id,
+                    CASE WHEN footprint IS NOT NULL THEN ST_AsGeoJSON(footprint)::jsonb ELSE NULL END AS footprint_geojson,
+                    bbox, area_km2::float8 AS area_km2, feature_count,
+                    storage_backend, href, mime_type, file_size_bytes, checksum_sha256,
+                    raster_meta, extra_metadata, created_by, created_at, updated_at
+             FROM cc_dataset_assets
+             WHERE dataset_id = $1
+               AND ($2::text IS NULL OR asset_category = $2)
+             ORDER BY created_at DESC, asset_id ASC",
+        )
+        .bind(dataset_id)
+        .bind(cat)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集业务资产列表失败: {e}")))?;
+
+        rows.into_iter().map(map_dataset_asset_row).collect()
+    }
+
+    pub async fn get_dataset_asset(
+        &self,
+        dataset_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<Option<DatasetAsset>, CatalogError> {
+        let row = sqlx::query(
+            "SELECT asset_id, dataset_id, asset_category, asset_key, title, data_format,
+                    model_name, source_item_id,
+                    CASE WHEN footprint IS NOT NULL THEN ST_AsGeoJSON(footprint)::jsonb ELSE NULL END AS footprint_geojson,
+                    bbox, area_km2::float8 AS area_km2, feature_count,
+                    storage_backend, href, mime_type, file_size_bytes, checksum_sha256,
+                    raster_meta, extra_metadata, created_by, created_at, updated_at
+             FROM cc_dataset_assets
+             WHERE dataset_id = $1 AND asset_id = $2",
+        )
+        .bind(dataset_id)
+        .bind(asset_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集业务资产详情失败: {e}")))?;
+
+        row.map(map_dataset_asset_row).transpose()
+    }
+
+    /// 幂等写入或按 `(dataset_id, asset_key)` 更新数据集解译成果资产；若覆盖旧记录，返回被替换的旧 `href` 供调用方回收物理文件。
+    pub async fn upsert_dataset_asset(
+        &self,
+        input: &UpsertDatasetAssetInput,
+    ) -> Result<(DatasetAsset, Option<String>), CatalogError> {
+        let category = match input.asset_category.trim().to_ascii_uppercase().as_str() {
+            "" | "INFERENCE" => "INFERENCE",
+            "SAMPLE_ARCHIVE" => "SAMPLE_ARCHIVE",
+            other => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "不支持的数据集资产大类: {other}"
+                )));
+            }
+        };
+        let data_format = match input.data_format.trim().to_ascii_uppercase().as_str() {
+            "VECTOR" => "VECTOR",
+            "RASTER_MASK" => "RASTER_MASK",
+            "ARCHIVE" => "ARCHIVE",
+            other => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "不支持的数据集资产格式: {other}"
+                )));
+            }
+        };
+        let asset_key = input.asset_key.trim();
+        if asset_key.is_empty()
+            || !asset_key
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return Err(CatalogError::InvalidInput(
+                "资产标识 asset_key 仅允许字母、数字、连字符、下划线与点号".into(),
+            ));
+        }
+        let title = input.title.trim();
+        if title.is_empty() {
+            return Err(CatalogError::InvalidInput("资产标题 title 不能为空".into()));
+        }
+
+        let norm_fp = if let Some(ref raw_fp) = input.footprint_geojson {
+            let cleaned = strip_geojson_z_coords(raw_fp);
+            Some(NormalizedFootprint::from_geojson(&cleaned)?)
+        } else if let Some([w, s, e, n]) = input.bbox {
+            Some(NormalizedFootprint::from_exterior_ring(vec![
+                [w, s],
+                [e, s],
+                [e, n],
+                [w, n],
+                [w, s],
+            ])?)
+        } else {
+            None
+        };
+
+        let fp_geojson_str = norm_fp.as_ref().map(|fp| fp.to_geojson().to_string());
+        let bbox_slice = input
+            .bbox
+            .or_else(|| norm_fp.as_ref().map(|fp| fp.bbox))
+            .map(|b| b.to_vec());
+        let raster_meta_json = input
+            .raster_meta
+            .as_ref()
+            .and_then(|rm| serde_json::to_value(rm).ok())
+            .unwrap_or_else(|| json!({}));
+        let extra_json = if input.extra_metadata.is_object() {
+            input.extra_metadata.clone()
+        } else {
+            json!({})
+        };
+
+        let old_href: Option<String> = sqlx::query_scalar(
+            "SELECT href FROM cc_dataset_assets WHERE dataset_id = $1 AND asset_key = $2",
+        )
+        .bind(input.dataset_id)
+        .bind(asset_key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询旧版同名数据集资产失败: {e}")))?;
+
+        let row = sqlx::query(
+            "WITH fp AS (
+                SELECT CASE
+                    WHEN $9::text IS NOT NULL THEN ST_Multi(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($9), 4326)))
+                    ELSE NULL
+                END AS g
+             )
+             INSERT INTO cc_dataset_assets (
+                asset_id, dataset_id, asset_category, asset_key, title, data_format,
+                model_name, source_item_id, footprint, bbox, area_km2, feature_count,
+                storage_backend, href, mime_type, file_size_bytes, checksum_sha256,
+                raster_meta, extra_metadata, created_by
+             )
+             SELECT
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, fp.g, $10,
+                CASE WHEN fp.g IS NOT NULL THEN (ST_Area(fp.g::geography) / 1000000.0)::float8 ELSE NULL END,
+                $11,
+                $12, $13, $14, $15, $16,
+                $17, $18, $19
+             FROM fp
+             ON CONFLICT (dataset_id, asset_key) DO UPDATE SET
+                title = EXCLUDED.title,
+                asset_category = EXCLUDED.asset_category,
+                data_format = EXCLUDED.data_format,
+                model_name = EXCLUDED.model_name,
+                source_item_id = EXCLUDED.source_item_id,
+                footprint = EXCLUDED.footprint,
+                bbox = EXCLUDED.bbox,
+                area_km2 = EXCLUDED.area_km2,
+                feature_count = EXCLUDED.feature_count,
+                storage_backend = EXCLUDED.storage_backend,
+                href = EXCLUDED.href,
+                mime_type = EXCLUDED.mime_type,
+                file_size_bytes = EXCLUDED.file_size_bytes,
+                checksum_sha256 = EXCLUDED.checksum_sha256,
+                raster_meta = EXCLUDED.raster_meta,
+                extra_metadata = EXCLUDED.extra_metadata,
+                created_by = EXCLUDED.created_by,
+                updated_at = NOW()
+             RETURNING asset_id, dataset_id, asset_category, asset_key, title, data_format,
+                       model_name, source_item_id,
+                       CASE WHEN footprint IS NOT NULL THEN ST_AsGeoJSON(footprint)::jsonb ELSE NULL END AS footprint_geojson,
+                       bbox, area_km2::float8 AS area_km2, feature_count,
+                       storage_backend, href, mime_type, file_size_bytes, checksum_sha256,
+                       raster_meta, extra_metadata, created_by, created_at, updated_at",
+        )
+        .bind(input.asset_id)
+        .bind(input.dataset_id)
+        .bind(category)
+        .bind(asset_key)
+        .bind(&title.chars().take(128).collect::<String>())
+        .bind(data_format)
+        .bind(input.model_name.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(input.source_item_id)
+        .bind(fp_geojson_str)
+        .bind(bbox_slice)
+        .bind(input.feature_count)
+        .bind(input.storage_backend.as_db_str())
+        .bind(&input.href)
+        .bind(&input.mime_type)
+        .bind(input.file_size_bytes)
+        .bind(&input.checksum_sha256)
+        .bind(raster_meta_json)
+        .bind(extra_json)
+        .bind(input.created_by.as_deref())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入数据集业务资产失败: {e}")))?;
+
+        let saved = map_dataset_asset_row(row)?;
+        let stale_href = old_href.filter(|h| h != &saved.href);
+        Ok((saved, stale_href))
+    }
+
+    pub async fn delete_dataset_asset(
+        &self,
+        dataset_id: Uuid,
+        asset_id: Uuid,
+    ) -> Result<DatasetAsset, CatalogError> {
+        let row = sqlx::query(
+            "DELETE FROM cc_dataset_assets
+             WHERE dataset_id = $1 AND asset_id = $2
+             RETURNING asset_id, dataset_id, asset_category, asset_key, title, data_format,
+                       model_name, source_item_id,
+                       CASE WHEN footprint IS NOT NULL THEN ST_AsGeoJSON(footprint)::jsonb ELSE NULL END AS footprint_geojson,
+                       bbox, area_km2::float8 AS area_km2, feature_count,
+                       storage_backend, href, mime_type, file_size_bytes, checksum_sha256,
+                       raster_meta, extra_metadata, created_by, created_at, updated_at",
+        )
+        .bind(dataset_id)
+        .bind(asset_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("删除数据集业务资产失败: {e}")))?
+        .ok_or_else(|| CatalogError::NotFound("数据集资产不存在或已被删除".into()))?;
+
+        map_dataset_asset_row(row)
+    }
+
+    /// 读取或更新数据集的作业责任格划分策略（`cc_model_datasets.grid_config`）。
+    pub async fn get_dataset_work_grid_config(
+        &self,
+        dataset_id: Uuid,
+    ) -> Result<DatasetWorkGridConfig, CatalogError> {
+        let raw: Option<Value> = sqlx::query_scalar(
+            "SELECT grid_config FROM cc_model_datasets WHERE dataset_id = $1",
+        )
+        .bind(dataset_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("读取数据集网格配置失败: {e}")))?;
+
+        let cfg = raw
+            .and_then(|v| {
+                if v.as_object().is_some_and(|m| !m.is_empty()) {
+                    serde_json::from_value::<DatasetWorkGridConfig>(v).ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default()
+            .sanitized();
+        Ok(cfg)
+    }
+
+    pub async fn update_dataset_work_grid_config(
+        &self,
+        dataset_id: Uuid,
+        cfg: &DatasetWorkGridConfig,
+    ) -> Result<DatasetWorkGridConfig, CatalogError> {
+        let clean = cfg.sanitized();
+        let val = serde_json::to_value(&clean)
+            .map_err(|e| CatalogError::Internal(format!("序列化网格配置失败: {e}")))?;
+        sqlx::query("UPDATE cc_model_datasets SET grid_config = $2 WHERE dataset_id = $1")
+            .bind(dataset_id)
+            .bind(val)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("保存数据集网格配置失败: {e}")))?;
+        Ok(clean)
+    }
+
+    /// 推导数据集作业责任网格规格（与模型导出切片尺寸解耦）：
+    /// - 固定模式下根节点采用 `grid_config.block_px`（默认 `4096 px`，如 `0.65m` 下约 `2.66 km`）；
+    /// - 四叉树自适应模式下根节点采用 `grid_config.max_block_px`（默认 `8192 px`），在密集区向下递归细分至 `min_block_px`（默认 `1024 px`）。
+    pub async fn compute_dataset_grid_spec(
+        &self,
+        code_or_id: &str,
+    ) -> Result<(ModelDataset, Option<DatasetGridSpec>), CatalogError> {
+        self.compute_dataset_grid_spec_with_override(code_or_id, None)
+            .await
+    }
+
+    pub async fn compute_dataset_grid_spec_with_override(
+        &self,
+        code_or_id: &str,
+        cfg_override: Option<&DatasetWorkGridConfig>,
+    ) -> Result<(ModelDataset, Option<DatasetGridSpec>), CatalogError> {
+        self.compute_dataset_grid_spec_full(code_or_id, cfg_override, None, None, None)
+            .await
+    }
+
+    pub async fn compute_dataset_grid_spec_full(
+        &self,
+        code_or_id: &str,
+        cfg_override: Option<&DatasetWorkGridConfig>,
+        target_gsd_override: Option<f64>,
+        tile_size_override: Option<u32>,
+        overlap_override: Option<u32>,
+    ) -> Result<(ModelDataset, Option<DatasetGridSpec>), CatalogError> {
+        let (ds, local_cog_bbox, full_bbox, scenes) =
+            self.list_dataset_mosaic_scenes(code_or_id).await?;
+        let grid_config = match cfg_override {
+            Some(c) => c.sanitized(),
+            None => self.get_dataset_work_grid_config(ds.dataset_id).await?,
+        };
+
+        let aoi_bbox: Option<[f64; 4]> = sqlx::query(
+            "SELECT ST_XMin(aoi_geom)::float8 AS w, ST_YMin(aoi_geom)::float8 AS s,
+                    ST_XMax(aoi_geom)::float8 AS e, ST_YMax(aoi_geom)::float8 AS n
+             FROM cc_model_datasets
+             WHERE dataset_id = $1 AND aoi_geom IS NOT NULL",
+        )
+        .bind(ds.dataset_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集区划范围失败: {e}")))?
+        .and_then(|r| {
+            let w: Option<f64> = r.try_get("w").ok().flatten();
+            let s: Option<f64> = r.try_get("s").ok().flatten();
+            let e: Option<f64> = r.try_get("e").ok().flatten();
+            let n: Option<f64> = r.try_get("n").ok().flatten();
+            match (w, s, e, n) {
+                (Some(w), Some(s), Some(e), Some(n)) if w < e && s < n && (e - w) <= 180.0 => {
+                    Some([w, s, e, n])
+                }
+                _ => None,
+            }
+        });
+
+        let merged_aoi_and_cog = match (aoi_bbox, local_cog_bbox) {
+            (Some([aw, as_, ae, an]), Some([lw, ls, le, ln]))
+                if (ae.max(le) - aw.min(lw)) <= 180.0 =>
+            {
+                Some([aw.min(lw), as_.min(ls), ae.max(le), an.max(ln)])
+            }
+            (Some(a), _) => Some(a),
+            (None, Some(l)) => Some(l),
+            (None, None) => None,
+        };
+        let Some(extent) = merged_aoi_and_cog.or(full_bbox) else {
+            return Ok((ds, None));
+        };
+        let [west, south, east, north] = extent;
+        if (east - west) <= 1e-7 || (north - south) <= 1e-7 || (east - west) > 180.0 {
+            return Ok((ds, None));
+        }
+
+        let tile_size = tile_size_override
+            .map(u64::from)
+            .or_else(|| ds.patch_spec.get("tile_size").and_then(Value::as_u64))
+            .unwrap_or(512)
+            .clamp(128, 2048) as u32;
+        let max_overlap = tile_size / 2;
+        let overlap_raw = overlap_override
+            .map(u64::from)
+            .or_else(|| ds.patch_spec.get("overlap").and_then(Value::as_u64))
+            .unwrap_or(64)
+            .min(u64::from(max_overlap)) as u32;
+        let pad_px = overlap_raw / 2;
+        let overlap = pad_px * 2;
+
+        let root_block_px = if grid_config.grid_mode == "quadtree" {
+            grid_config.max_block_px
+        } else {
+            grid_config.block_px
+        };
+
+        let min_local_gsd = scenes
+            .iter()
+            .filter(|s| s.has_local_cog && s.gsd.is_finite() && s.gsd > 0.0)
+            .map(|s| s.gsd)
+            .fold(f64::INFINITY, f64::min);
+        let min_any_gsd = scenes
+            .iter()
+            .filter(|s| s.gsd.is_finite() && s.gsd > 0.0)
+            .map(|s| s.gsd)
+            .fold(f64::INFINITY, f64::min);
+        let mut gsd_m = if let Some(forced_gsd) = target_gsd_override.filter(|g| g.is_finite() && *g > 0.0) {
+            forced_gsd
+        } else if min_local_gsd.is_finite() {
+            min_local_gsd
+        } else if min_any_gsd.is_finite() {
+            min_any_gsd
+        } else {
+            1.0
+        }
+        .clamp(0.05, 500.0);
+
+        let mid_lat = 0.5 * (south + north);
+        let meters_per_deg_lat = 111_132.0_f64;
+        let meters_per_deg_lon = (111_320.0 * mid_lat.to_radians().cos()).max(1_000.0);
+
+        let span_ew_m = (east - west) * meters_per_deg_lon;
+        let span_ns_m = (north - south) * meters_per_deg_lat;
+        let max_side_m = span_ew_m.max(span_ns_m);
+        if max_side_m / ((root_block_px as f64) * gsd_m) > 2_000.0 {
+            gsd_m = (max_side_m / (2_000.0 * (root_block_px as f64))).max(gsd_m);
+        }
+
+        let core_span_m = (root_block_px as f64) * gsd_m;
+        let patch_span_m = ((root_block_px + 2 * pad_px) as f64) * gsd_m;
+        let core_lon_step = core_span_m / meters_per_deg_lon;
+        let core_lat_step = core_span_m / meters_per_deg_lat;
+        let pad_lon = ((pad_px as f64) * gsd_m) / meters_per_deg_lon;
+        let pad_lat = ((pad_px as f64) * gsd_m) / meters_per_deg_lat;
+
+        let total_cols = ((east - west) / core_lon_step).ceil().clamp(1.0, 2_500.0) as i32;
+        let total_rows = ((north - south) / core_lat_step).ceil().clamp(1.0, 2_500.0) as i32;
+        let total_virtual_cells = i64::from(total_rows) * i64::from(total_cols);
+
+        Ok((
+            ds,
+            Some(DatasetGridSpec {
+                grid_config,
+                tile_size,
+                overlap,
+                pad_px,
+                core_px: root_block_px,
+                gsd_m: (gsd_m * 1000.0).round() / 1000.0,
+                core_span_m: (core_span_m * 100.0).round() / 100.0,
+                patch_span_m: (patch_span_m * 100.0).round() / 100.0,
+                extent_bbox: extent,
+                origin_west: west,
+                origin_north: north,
+                core_lon_step,
+                core_lat_step,
+                pad_lon,
+                pad_lat,
+                total_rows,
+                total_cols,
+                total_virtual_cells,
+            }),
+        ))
+    }
+
+    /// 列出数据集已激活的全部网格标注任务格（支持按样本工程 `project_id` 隔离，含 `class_ids` 场景分类标签）。
+    pub async fn list_dataset_grid_cells(
+        &self,
+        dataset_id: Uuid,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        self.list_dataset_grid_cells_scoped(dataset_id, None).await
+    }
+
+    pub async fn list_dataset_grid_cells_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id, gc.class_ids,
+                    gc.quad_level, gc.grid_row, gc.grid_col, gc.cell_code,
+                    gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
+                    gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
+                    gc.reviewed_by, gc.reviewed_at, gc.notes, gc.estimated_targets,
+                    gc.created_at, gc.updated_at,
+                    GREATEST(
+                        COALESCE(cardinality(gc.class_ids), 0)::bigint,
+                        (
+                            SELECT COUNT(*)::bigint
+                            FROM cc_dataset_samples s
+                            WHERE s.dataset_id = gc.dataset_id
+                              AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
+                              AND s.feature_kind = 'ANNOTATION'
+                              AND ST_Intersects(s.geom, gc.core_geom)
+                        )
+                    ) AS annotation_count
+             FROM cc_dataset_grid_cells gc
+             WHERE gc.dataset_id = $1
+               AND ($2::uuid IS NULL OR gc.project_id = $2)
+             ORDER BY gc.quad_level ASC, gc.grid_row ASC, gc.grid_col ASC",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询数据集规则网格任务列表失败: {e}")))?;
+
+        rows.into_iter().map(map_dataset_grid_cell_row).collect()
+    }
+
+    /// 在数据集有效影像与行政区划交集范围内筛选尚未与同工程已激活格重叠的根节点行列号 `(grid_row, grid_col)`。
+    pub async fn filter_valid_coverage_grid_coords(
+        &self,
+        dataset_id: Uuid,
+        spec: &DatasetGridSpec,
+    ) -> Result<Vec<(i32, i32)>, CatalogError> {
+        self.filter_valid_coverage_grid_coords_scoped(dataset_id, None, spec)
+            .await
+    }
+
+    pub async fn filter_valid_coverage_grid_coords_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        spec: &DatasetGridSpec,
+    ) -> Result<Vec<(i32, i32)>, CatalogError> {
+        let rows = sqlx::query(
+            "WITH ds AS (
+                SELECT aoi_geom FROM cc_model_datasets WHERE dataset_id = $1
+             ),
+             cov AS (
+                SELECT ST_Union(i.footprint) AS img_geom
+                FROM cc_model_dataset_items di
+                JOIN cc_imagery_items i ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+                WHERE di.dataset_id = $1
+                  AND EXISTS (
+                      SELECT 1 FROM cc_imagery_assets ia
+                      WHERE ia.item_id = i.id
+                        AND ia.storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')
+                        AND ia.asset_key IN ('visual_cog', 'analytic_cog', 'raw_archive')
+                  )
+             )
+             SELECT r.r_idx::int4 AS grid_row, c.c_idx::int4 AS grid_col
+             FROM generate_series(0, $2 - 1) AS r(r_idx)
+             CROSS JOIN generate_series(0, $3 - 1) AS c(c_idx)
+             CROSS JOIN ds
+             CROSS JOIN cov
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM cc_dataset_grid_cells ex
+                 WHERE ex.dataset_id = $1
+                   AND COALESCE(ex.project_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                       = COALESCE($8::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+                   AND ST_Intersects(
+                       ex.core_geom,
+                       ST_MakeEnvelope(
+                           $4 + c.c_idx * $6 + 1e-7,
+                           $5 - (r.r_idx + 1) * $7 + 1e-7,
+                           $4 + (c.c_idx + 1) * $6 - 1e-7,
+                           $5 - r.r_idx * $7 - 1e-7,
+                           4326
+                       )
+                   )
+             )
+               AND (
+                   ds.aoi_geom IS NULL
+                   OR ST_Intersects(
+                       ds.aoi_geom,
+                       ST_MakeEnvelope(
+                           $4 + c.c_idx * $6,
+                           $5 - (r.r_idx + 1) * $7,
+                           $4 + (c.c_idx + 1) * $6,
+                           $5 - r.r_idx * $7,
+                           4326
+                       )
+                   )
+               )
+               AND (
+                   cov.img_geom IS NULL
+                   OR ST_Intersects(
+                       cov.img_geom,
+                       ST_MakeEnvelope(
+                           $4 + c.c_idx * $6,
+                           $5 - (r.r_idx + 1) * $7,
+                           $4 + (c.c_idx + 1) * $6,
+                           $5 - r.r_idx * $7,
+                           4326
+                       )
+                   )
+               )
+             ORDER BY r.r_idx ASC, c.c_idx ASC
+             LIMIT 25000",
+        )
+        .bind(dataset_id)
+        .bind(spec.total_rows)
+        .bind(spec.total_cols)
+        .bind(spec.origin_west)
+        .bind(spec.origin_north)
+        .bind(spec.core_lon_step)
+        .bind(spec.core_lat_step)
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("空间筛选有效覆盖网格失败: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| (r.get("grid_row"), r.get("grid_col")))
+            .collect())
+    }
+
+    /// 幂等写入一批大尺度固定格或四叉树自适应格（按样本工程 `project_id` 隔离，自动跳过与同工程已有激活格空间重叠的单元）。
+    pub async fn upsert_dataset_work_grid_cells(
+        &self,
+        dataset_id: Uuid,
+        candidates: &[CandidateWorkGridCell],
+        assigned_by: &str,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        self.upsert_dataset_work_grid_cells_scoped(dataset_id, None, None, candidates, assigned_by)
+            .await
+    }
+
+    pub async fn upsert_dataset_work_grid_cells_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        candidates: &[CandidateWorkGridCell],
+        assigned_by: &str,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        if candidates.len() > 500 {
+            return Err(CatalogError::InvalidInput(
+                "单次最多激活 500 个责任格任务单元".into(),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启网格派单事务失败: {e}")))?;
+
+        let mut out = Vec::with_capacity(candidates.len());
+        for cand in candidates {
+            let [cw, cs, ce, cn] = cand.core_bbox;
+            if ce - cw <= 1e-8 || cn - cs <= 1e-8 {
+                continue;
+            }
+            let overlaps: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1 FROM cc_dataset_grid_cells ex
+                    WHERE ex.dataset_id = $1
+                      AND COALESCE(ex.project_id, '00000000-0000-0000-0000-000000000000'::uuid)
+                          = COALESCE($7::uuid, '00000000-0000-0000-0000-000000000000'::uuid)
+                      AND ex.cell_code <> $2
+                      AND ST_Intersects(
+                          ex.core_geom,
+                          ST_MakeEnvelope($3, $4, $5, $6, 4326)
+                      )
+                )",
+            )
+            .bind(dataset_id)
+            .bind(&cand.cell_code)
+            .bind(cw + 1e-7)
+            .bind(cs + 1e-7)
+            .bind(ce - 1e-7)
+            .bind(cn - 1e-7)
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("检测责任格空间重叠失败: {e}")))?;
+            if overlaps {
+                continue;
+            }
+
+            let split = match cand.sample_split.trim().to_ascii_lowercase().as_str() {
+                "val" | "valid" | "validation" => "val",
+                "test" => "test",
+                _ => "train",
+            };
+            let assignee_clean = cand
+                .assignee
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let db_row = sqlx::query(
+                "INSERT INTO cc_dataset_grid_cells (
+                    dataset_id, project_id, source_id, quad_level, grid_row, grid_col, cell_code, block_px,
+                    core_bbox, patch_bbox, core_geom,
+                    status, sample_split, assignee, assigned_by, estimated_targets
+                 ) VALUES (
+                    $1, $17, $18, $2, $3, $4, $5, $6,
+                    $7, $8, ST_MakeEnvelope($9, $10, $11, $12, 4326),
+                    'PENDING', $13, $14, $15, $16
+                 )
+                 ON CONFLICT (COALESCE(project_id, '00000000-0000-0000-0000-000000000000'::uuid), dataset_id, cell_code) DO UPDATE SET
+                    source_id = COALESCE(EXCLUDED.source_id, cc_dataset_grid_cells.source_id),
+                    block_px = EXCLUDED.block_px,
+                    core_bbox = EXCLUDED.core_bbox,
+                    patch_bbox = EXCLUDED.patch_bbox,
+                    core_geom = EXCLUDED.core_geom,
+                    estimated_targets = COALESCE(EXCLUDED.estimated_targets, cc_dataset_grid_cells.estimated_targets),
+                    assignee = COALESCE(EXCLUDED.assignee, cc_dataset_grid_cells.assignee),
+                    assigned_by = EXCLUDED.assigned_by,
+                    updated_at = NOW()
+                 RETURNING cell_id, dataset_id, project_id, source_id, class_ids, quad_level, grid_row, grid_col, cell_code, block_px,
+                           core_bbox, patch_bbox, status, sample_split,
+                           assignee, assigned_by, completed_by, completed_at,
+                           reviewed_by, reviewed_at, notes, estimated_targets, created_at, updated_at,
+                           COALESCE(cardinality(class_ids), 0)::bigint AS annotation_count",
+            )
+            .bind(dataset_id)
+            .bind(cand.quad_level)
+            .bind(cand.grid_row)
+            .bind(cand.grid_col)
+            .bind(&cand.cell_code)
+            .bind(cand.block_px as i32)
+            .bind(cand.core_bbox.to_vec())
+            .bind(cand.patch_bbox.to_vec())
+            .bind(cw)
+            .bind(cs)
+            .bind(ce)
+            .bind(cn)
+            .bind(split)
+            .bind(assignee_clean)
+            .bind(assigned_by)
+            .bind(cand.estimated_targets)
+            .bind(project_id)
+            .bind(source_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("写入网格任务单元失败: {e}")))?;
+
+            out.push(map_dataset_grid_cell_row(db_row)?);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交网格派单事务失败: {e}")))?;
+
+        Ok(out)
+    }
+
+    /// 批量更新网格任务单元（支持指派责任人、认领、状态流转、样本集划分及 `classification` 场景分类格级标签 `class_ids`）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_dataset_grid_cells(
+        &self,
+        dataset_id: Uuid,
+        cell_ids: &[Uuid],
+        next_status: Option<&str>,
+        next_assignee: Option<Option<&str>>,
+        next_split: Option<&str>,
+        actor: &str,
+        can_manage_all: bool,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        self.update_dataset_grid_cells_scoped(
+            dataset_id,
+            None,
+            cell_ids,
+            next_status,
+            next_assignee,
+            next_split,
+            None,
+            actor,
+            can_manage_all,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_dataset_grid_cells_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        cell_ids: &[Uuid],
+        next_status: Option<&str>,
+        next_assignee: Option<Option<&str>>,
+        next_split: Option<&str>,
+        next_class_ids: Option<&[i32]>,
+        actor: &str,
+        can_manage_all: bool,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        if cell_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let status_norm = match next_status {
+            Some(raw) => {
+                let up = raw.trim().to_ascii_uppercase();
+                if !matches!(
+                    up.as_str(),
+                    "PENDING" | "IN_PROGRESS" | "COMPLETED" | "APPROVED"
+                ) {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "不支持的网格任务状态: {raw}"
+                    )));
+                }
+                if up == "APPROVED" && !can_manage_all {
+                    return Err(CatalogError::Forbidden(
+                        "仅数据集创建人、管理员或具备「样本审核」权限的成员可执行质检通过 (APPROVED)".into(),
+                    ));
+                }
+                Some(up)
+            }
+            None => None,
+        };
+        let split_norm = match next_split {
+            Some(raw) => {
+                let low = raw.trim().to_ascii_lowercase();
+                if !matches!(low.as_str(), "train" | "val" | "test") {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "不支持的网格样本集划分: {raw}"
+                    )));
+                }
+                Some(low)
+            }
+            None => None,
+        };
+        let clean_class_ids: Option<Vec<i32>> = next_class_ids.map(|arr| {
+            let mut v = Vec::new();
+            for &id in arr {
+                let cid = id.clamp(0, 254);
+                if !v.contains(&cid) {
+                    v.push(cid);
+                }
+            }
+            v
+        });
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启更新网格任务事务失败: {e}")))?;
+
+        let mut updated = Vec::with_capacity(cell_ids.len());
+        for cid in cell_ids {
+            let cur = sqlx::query(
+                "SELECT assignee, status, sample_split, class_ids FROM cc_dataset_grid_cells
+                 WHERE dataset_id = $1
+                   AND cell_id = $2
+                   AND ($3::uuid IS NULL OR project_id = $3)
+                 FOR UPDATE",
+            )
+            .bind(dataset_id)
+            .bind(cid)
+            .bind(project_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("锁定查询网格任务失败: {e}")))?;
+
+            let Some(cur_row) = cur else { continue };
+            let cur_assignee: Option<String> = cur_row.get("assignee");
+            let cur_status: String = cur_row.get("status");
+            let cur_split: String = cur_row.get("sample_split");
+            let cur_class_ids: Vec<i32> = cur_row.try_get("class_ids").unwrap_or_default();
+
+            if !can_manage_all {
+                if let Some(ref owner) = cur_assignee
+                    && owner != actor
+                {
+                    return Err(CatalogError::Forbidden(format!(
+                        "该网格任务已指派给 {owner}，仅本人、数据集创建人或管理员可操作"
+                    )));
+                }
+                if let Some(Some(target_user)) = next_assignee
+                    && target_user != actor
+                {
+                    return Err(CatalogError::Forbidden(
+                        "协作者仅可认领未指派的网格给自己，转派他人需创建人或管理员操作".into(),
+                    ));
+                }
+            }
+
+            let final_class_ids = clean_class_ids.clone().unwrap_or(cur_class_ids);
+            let final_status = match status_norm.clone() {
+                Some(st) => st,
+                None => {
+                    if clean_class_ids.is_some() {
+                        if !final_class_ids.is_empty() {
+                            if cur_status == "APPROVED" {
+                                "APPROVED".to_string()
+                            } else {
+                                "COMPLETED".to_string()
+                            }
+                        } else {
+                            "PENDING".to_string()
+                        }
+                    } else {
+                        cur_status
+                    }
+                }
+            };
+
+            let final_assignee: Option<String> = match next_assignee {
+                Some(Some(u)) if !u.trim().is_empty() => Some(u.trim().to_string()),
+                Some(_) => None,
+                None => cur_assignee.or_else(|| {
+                    if final_status == "IN_PROGRESS" || final_status == "COMPLETED" {
+                        Some(actor.to_string())
+                    } else {
+                        None
+                    }
+                }),
+            };
+            let final_split = split_norm.clone().unwrap_or(cur_split);
+
+            let row = sqlx::query(
+                "UPDATE cc_dataset_grid_cells gc
+                 SET assignee = $3,
+                     status = $4,
+                     sample_split = $5,
+                     class_ids = $7,
+                     completed_by = CASE
+                         WHEN $4 IN ('COMPLETED', 'APPROVED') THEN COALESCE(gc.completed_by, $6)
+                         WHEN $4 IN ('PENDING', 'IN_PROGRESS') THEN NULL
+                         ELSE gc.completed_by
+                     END,
+                     completed_at = CASE
+                         WHEN $4 IN ('COMPLETED', 'APPROVED') THEN COALESCE(gc.completed_at, NOW())
+                         WHEN $4 IN ('PENDING', 'IN_PROGRESS') THEN NULL
+                         ELSE gc.completed_at
+                     END,
+                     reviewed_by = CASE
+                         WHEN $4 = 'APPROVED' THEN $6
+                         ELSE NULL
+                     END,
+                     reviewed_at = CASE
+                         WHEN $4 = 'APPROVED' THEN NOW()
+                         ELSE NULL
+                     END,
+                     updated_at = NOW()
+                 WHERE gc.dataset_id = $1 AND gc.cell_id = $2
+                 RETURNING gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id, gc.class_ids,
+                           gc.quad_level, gc.grid_row, gc.grid_col, gc.cell_code,
+                           gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
+                           gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
+                           gc.reviewed_by, gc.reviewed_at, gc.notes, gc.estimated_targets, gc.created_at, gc.updated_at,
+                           GREATEST(
+                               COALESCE(cardinality(gc.class_ids), 0)::bigint,
+                               (
+                                   SELECT COUNT(*)::bigint
+                                   FROM cc_dataset_samples s
+                                   WHERE s.dataset_id = gc.dataset_id
+                                     AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
+                                     AND s.feature_kind = 'ANNOTATION'
+                                     AND ST_Intersects(s.geom, gc.core_geom)
+                               )
+                           ) AS annotation_count",
+            )
+            .bind(dataset_id)
+            .bind(cid)
+            .bind(final_assignee)
+            .bind(&final_status)
+            .bind(&final_split)
+            .bind(actor)
+            .bind(&final_class_ids)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("更新网格任务状态失败: {e}")))?;
+
+            updated.push(map_dataset_grid_cell_row(row)?);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交更新网格任务事务失败: {e}")))?;
+
+        Ok(updated)
+    }
+
+    pub async fn assign_unassigned_grid_cells_evenly_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        source_id: Option<Uuid>,
+        assignees: &[String],
+        actor: &str,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        let clean_users: Vec<String> = {
+            let mut out = Vec::new();
+            for raw in assignees {
+                let u = raw.trim();
+                if !u.is_empty() && !out.iter().any(|x: &String| x == u) {
+                    out.push(u.to_string());
+                }
+            }
+            out
+        };
+        if clean_users.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "请至少选择一位参与分配的作业人员".into(),
+            ));
+        }
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启责任格平均分配事务失败: {e}")))?;
+
+        let unassigned_rows = sqlx::query(
+            "SELECT cell_id
+             FROM cc_dataset_grid_cells
+             WHERE dataset_id = $1
+               AND ($2::uuid IS NULL OR project_id = $2)
+               AND ($3::uuid IS NULL OR source_id = $3 OR source_id IS NULL)
+               AND (assignee IS NULL OR BTRIM(assignee) = '')
+             ORDER BY quad_level ASC, grid_row ASC, grid_col ASC, cell_code ASC
+             FOR UPDATE",
+        )
+        .bind(dataset_id)
+        .bind(project_id)
+        .bind(source_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询待分配未指派责任格失败: {e}")))?;
+
+        if unassigned_rows.is_empty() {
+            tx.commit().await.ok();
+            return Ok(Vec::new());
+        }
+
+        let n = unassigned_rows.len();
+        let k = clean_users.len();
+        let mut updated = Vec::with_capacity(n);
+
+        for (idx, r) in unassigned_rows.into_iter().enumerate() {
+            let cid: Uuid = r.get("cell_id");
+            let target_user = &clean_users[(idx * k) / n];
+            let row = sqlx::query(
+                "UPDATE cc_dataset_grid_cells gc
+                 SET assignee = $3,
+                     assigned_by = $4,
+                     updated_at = NOW()
+                 WHERE gc.dataset_id = $1 AND gc.cell_id = $2
+                 RETURNING gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id, gc.class_ids,
+                           gc.quad_level, gc.grid_row, gc.grid_col, gc.cell_code,
+                           gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
+                           gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
+                           gc.reviewed_by, gc.reviewed_at, gc.notes, gc.estimated_targets, gc.created_at, gc.updated_at,
+                           GREATEST(
+                               COALESCE(cardinality(gc.class_ids), 0)::bigint,
+                               (
+                                   SELECT COUNT(*)::bigint
+                                   FROM cc_dataset_samples s
+                                   WHERE s.dataset_id = gc.dataset_id
+                                     AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
+                                     AND s.feature_kind = 'ANNOTATION'
+                                     AND ST_Intersects(s.geom, gc.core_geom)
+                               )
+                           ) AS annotation_count",
+            )
+            .bind(dataset_id)
+            .bind(cid)
+            .bind(target_user)
+            .bind(actor)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("分配责任格作业人失败: {e}")))?;
+
+            updated.push(map_dataset_grid_cell_row(row)?);
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交责任格平均分配事务失败: {e}")))?;
+
+        Ok(updated)
+    }
+
+    pub async fn delete_dataset_grid_cells(
+        &self,
+        dataset_id: Uuid,
+        cell_ids: Option<&[Uuid]>,
+    ) -> Result<u64, CatalogError> {
+        self.delete_dataset_grid_cells_scoped(dataset_id, None, cell_ids)
+            .await
+    }
+
+    pub async fn delete_dataset_grid_cells_scoped(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        cell_ids: Option<&[Uuid]>,
+    ) -> Result<u64, CatalogError> {
+        let res = if let Some(ids) = cell_ids {
+            sqlx::query(
+                "DELETE FROM cc_dataset_grid_cells
+                 WHERE dataset_id = $1
+                   AND ($3::uuid IS NULL OR project_id = $3)
+                   AND cell_id = ANY($2)",
+            )
+            .bind(dataset_id)
+            .bind(ids)
+            .bind(project_id)
+            .execute(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "DELETE FROM cc_dataset_grid_cells
+                 WHERE dataset_id = $1
+                   AND ($2::uuid IS NULL OR project_id = $2)",
+            )
+            .bind(dataset_id)
+            .bind(project_id)
+            .execute(&self.pool)
+            .await
+        }
+        .map_err(|e| CatalogError::Internal(format!("移除数据集网格任务失败: {e}")))?;
+
+        Ok(res.rows_affected())
+    }
+
+    // ---------------- 独立样本工程（cc_sample_projects + cc_sample_project_sources）M:N 仓储方法 ----------------
+
+    async fn load_sample_project_sources_batch(
+        &self,
+        project_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<SampleProjectSourceView>>, CatalogError> {
+        if project_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT src.source_id, src.project_id, src.source_name,
+                    src.dataset_id, d1.code AS dataset_code, d1.name AS dataset_name,
+                    src.compare_dataset_id, d2.code AS compare_dataset_code, d2.name AS compare_dataset_name,
+                    src.sort_order, src.created_at,
+                    (
+                        SELECT COUNT(*)::bigint FROM cc_dataset_grid_cells g
+                        WHERE g.project_id = src.project_id AND g.dataset_id = src.dataset_id
+                    ) AS active_cell_count,
+                    (
+                        SELECT COUNT(*)::bigint FROM cc_dataset_grid_cells g
+                        WHERE g.project_id = src.project_id AND g.dataset_id = src.dataset_id
+                          AND g.status IN ('COMPLETED', 'APPROVED')
+                    ) AS completed_cell_count,
+                    (
+                        SELECT COUNT(*)::bigint FROM cc_dataset_samples s
+                        WHERE s.project_id = src.project_id AND s.dataset_id = src.dataset_id
+                          AND s.feature_kind = 'ANNOTATION'
+                    ) AS sample_count
+             FROM cc_sample_project_sources src
+             JOIN cc_model_datasets d1 ON d1.dataset_id = src.dataset_id
+             LEFT JOIN cc_model_datasets d2 ON d2.dataset_id = src.compare_dataset_id
+             WHERE src.project_id = ANY($1)
+             ORDER BY src.sort_order ASC, src.created_at ASC",
+        )
+        .bind(project_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询样本工程挂载采区列表失败: {e}")))?;
+
+        let mut map: HashMap<Uuid, Vec<SampleProjectSourceView>> = HashMap::new();
+        for r in rows {
+            let pid: Uuid = r.get("project_id");
+            let view = SampleProjectSourceView {
+                source_id: r.get("source_id"),
+                project_id: pid,
+                source_name: r.get("source_name"),
+                dataset_id: r.get("dataset_id"),
+                dataset_code: r.get("dataset_code"),
+                dataset_name: r.get("dataset_name"),
+                compare_dataset_id: r.get("compare_dataset_id"),
+                compare_dataset_code: r.get("compare_dataset_code"),
+                compare_dataset_name: r.get("compare_dataset_name"),
+                sort_order: r.get("sort_order"),
+                active_cell_count: r.try_get("active_cell_count").unwrap_or(0),
+                completed_cell_count: r.try_get("completed_cell_count").unwrap_or(0),
+                sample_count: r.try_get("sample_count").unwrap_or(0),
+                created_at: r.get("created_at"),
+            };
+            map.entry(pid).or_default().push(view);
+        }
+        Ok(map)
+    }
+
+    pub async fn list_sample_projects(
+        &self,
+        dataset_filter: Option<Uuid>,
+        task_type_filter: Option<&str>,
+        viewer_username: Option<&str>,
+        is_admin: bool,
+    ) -> Result<Vec<SampleProject>, CatalogError> {
+        let task_norm = task_type_filter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_sample_task_type);
+        let viewer = viewer_username.map(str::trim).filter(|s| !s.is_empty());
+
+        let rows = sqlx::query(
+            "SELECT p.project_id, p.code, p.name, p.description, p.task_type,
+                    p.label_classes, p.target_gsd_m, p.default_patch_size, p.default_overlap,
+                    p.grid_config, p.is_public, p.is_frozen, p.created_by,
+                    p.created_at, p.updated_at,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_samples s WHERE s.project_id = p.project_id AND s.feature_kind = 'ANNOTATION') AS total_sample_count,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_grid_cells g WHERE g.project_id = p.project_id) AS total_cell_count,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_grid_cells g WHERE g.project_id = p.project_id AND g.status IN ('COMPLETED', 'APPROVED')) AS completed_cell_count
+             FROM cc_sample_projects p
+             WHERE ($1::uuid IS NULL OR EXISTS (
+                 SELECT 1 FROM cc_sample_project_sources s
+                 WHERE s.project_id = p.project_id
+                   AND (s.dataset_id = $1 OR s.compare_dataset_id = $1)
+             ))
+               AND ($2::text IS NULL OR p.task_type = $2)
+               AND (
+                   $3::bool = TRUE
+                   OR p.is_public = TRUE
+                   OR ($4::text IS NOT NULL AND p.created_by = $4)
+                   OR ($4::text IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM cc_sample_project_members pm
+                       WHERE pm.project_id = p.project_id AND pm.username = $4
+                   ))
+                   OR EXISTS (
+                       SELECT 1 FROM cc_sample_project_sources s
+                       JOIN cc_model_datasets d ON d.dataset_id = s.dataset_id
+                       WHERE s.project_id = p.project_id
+                         AND (
+                             d.is_public = TRUE
+                             OR ($4::text IS NOT NULL AND d.created_by = $4)
+                             OR ($4::text IS NOT NULL AND EXISTS (
+                                 SELECT 1 FROM cc_dataset_collaborators col
+                                 WHERE col.dataset_id = d.dataset_id AND col.username = $4
+                             ))
+                         )
+                   )
+               )
+             ORDER BY p.updated_at DESC, p.created_at DESC",
+        )
+        .bind(dataset_filter)
+        .bind(task_norm)
+        .bind(is_admin)
+        .bind(viewer)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询样本工程列表失败: {e}")))?;
+
+        let pids: Vec<Uuid> = rows.iter().map(|r| r.get("project_id")).collect();
+        let mut src_map = self.load_sample_project_sources_batch(&pids).await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let mut proj = map_sample_project_row(r)?;
+            proj.sources = src_map.remove(&proj.project_id).unwrap_or_default();
+            out.push(proj);
+        }
+        Ok(out)
+    }
+
+    pub async fn get_sample_project(
+        &self,
+        code_or_id: &str,
+    ) -> Result<Option<SampleProject>, CatalogError> {
+        let trimmed = code_or_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let parsed_uuid = Uuid::parse_str(trimmed).ok();
+        let row = sqlx::query(
+            "SELECT p.project_id, p.code, p.name, p.description, p.task_type,
+                    p.label_classes, p.target_gsd_m, p.default_patch_size, p.default_overlap,
+                    p.grid_config, p.is_public, p.is_frozen, p.created_by,
+                    p.created_at, p.updated_at,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_samples s WHERE s.project_id = p.project_id AND s.feature_kind = 'ANNOTATION') AS total_sample_count,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_grid_cells g WHERE g.project_id = p.project_id) AS total_cell_count,
+                    (SELECT COUNT(*)::bigint FROM cc_dataset_grid_cells g WHERE g.project_id = p.project_id AND g.status IN ('COMPLETED', 'APPROVED')) AS completed_cell_count
+             FROM cc_sample_projects p
+             WHERE ($1::uuid IS NOT NULL AND p.project_id = $1) OR p.code = $2
+             LIMIT 1",
+        )
+        .bind(parsed_uuid)
+        .bind(trimmed)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询样本工程详情失败: {e}")))?;
+
+        let Some(r) = row else {
+            return Ok(None);
+        };
+        let mut proj = map_sample_project_row(r)?;
+        let mut src_map = self
+            .load_sample_project_sources_batch(&[proj.project_id])
+            .await?;
+        proj.sources = src_map.remove(&proj.project_id).unwrap_or_default();
+        Ok(Some(proj))
+    }
+
+    pub async fn get_sample_project_member_permission(
+        &self,
+        project_id: Uuid,
+        username: &str,
+    ) -> Result<Option<String>, CatalogError> {
+        sqlx::query_scalar(
+            "SELECT permission FROM cc_sample_project_members
+             WHERE project_id = $1 AND username = $2",
+        )
+        .bind(project_id)
+        .bind(username.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询样本工程作业人员权限失败: {e}")))
+    }
+
+    pub async fn user_has_readonly_via_sample_project(
+        &self,
+        dataset_id: Uuid,
+        username: &str,
+    ) -> Result<bool, CatalogError> {
+        let hit: Option<bool> = sqlx::query_scalar(
+            "SELECT TRUE
+             FROM cc_sample_project_sources s
+             JOIN cc_sample_projects p ON p.project_id = s.project_id
+             WHERE (s.dataset_id = $1 OR s.compare_dataset_id = $1)
+               AND (
+                   p.created_by = $2
+                   OR EXISTS (
+                       SELECT 1 FROM cc_sample_project_members pm
+                       WHERE pm.project_id = p.project_id AND pm.username = $2
+                   )
+               )
+             LIMIT 1",
+        )
+        .bind(dataset_id)
+        .bind(username.trim())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("检查样本工程关联底图读取权限失败: {e}")))?;
+        Ok(hit.unwrap_or(false))
+    }
+
+    pub async fn list_sample_project_members(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<SampleProjectMember>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT pm.username, u.display_name, u.auth_source, u.email,
+                    pm.permission, pm.added_by, pm.created_at, pm.updated_at
+             FROM cc_sample_project_members pm
+             JOIN cc_admin_users u ON u.username = pm.username
+             WHERE pm.project_id = $1
+             ORDER BY pm.created_at ASC, pm.username ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询样本工程作业人员列表失败: {e}")))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| SampleProjectMember {
+                username: r.get("username"),
+                display_name: r.get("display_name"),
+                auth_source: r.get("auth_source"),
+                email: r.get("email"),
+                permission: r.get("permission"),
+                added_by: r.get("added_by"),
+                created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
+            })
+            .collect())
+    }
+
+    pub async fn upsert_sample_project_members(
+        &self,
+        project_id: Uuid,
+        owner_username: Option<&str>,
+        usernames: &[String],
+        permission: &str,
+        added_by: &str,
+    ) -> Result<Vec<SampleProjectMember>, CatalogError> {
+        let canonical_perm =
+            SampleProjectPermissionSet::parse_for_storage(permission)?.to_canonical_string();
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启样本工程人员更新事务失败: {e}")))?;
+
+        for raw in usernames {
+            let uname = raw.trim();
+            if uname.is_empty() {
+                continue;
+            }
+            if owner_username == Some(uname) {
+                continue;
+            }
+            let exists: Option<bool> = sqlx::query_scalar(
+                "SELECT TRUE FROM cc_admin_users WHERE username = $1 AND is_disabled = FALSE",
+            )
+            .bind(uname)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("校验作业人员账号存在性失败: {e}")))?;
+            if exists.is_none() {
+                return Err(CatalogError::NotFound(format!(
+                    "用户 '{uname}' 不存在或已被停用"
+                )));
+            }
+            sqlx::query(
+                "INSERT INTO cc_sample_project_members (project_id, username, permission, added_by, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, NOW(), NOW())
+                 ON CONFLICT (project_id, username) DO UPDATE
+                   SET permission = EXCLUDED.permission,
+                       updated_at = NOW()",
+            )
+            .bind(project_id)
+            .bind(uname)
+            .bind(&canonical_perm)
+            .bind(added_by)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("保存样本工程作业人员失败: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交样本工程人员更新事务失败: {e}")))?;
+        self.list_sample_project_members(project_id).await
+    }
+
+    pub async fn remove_sample_project_member(
+        &self,
+        project_id: Uuid,
+        username: &str,
+    ) -> Result<(), CatalogError> {
+        let res = sqlx::query(
+            "DELETE FROM cc_sample_project_members WHERE project_id = $1 AND username = $2",
+        )
+        .bind(project_id)
+        .bind(username.trim())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("移除样本工程作业人员失败: {e}")))?;
+        if res.rows_affected() == 0 {
+            return Err(CatalogError::NotFound("该作业人员不在当前样本工程中".into()));
+        }
+        Ok(())
+    }
+
+    async fn resolve_source_inputs(
+        &self,
+        task_type: &str,
+        sources: &[SampleProjectSourceInput],
+    ) -> Result<Vec<(Option<String>, ModelDataset, Option<ModelDataset>)>, CatalogError> {
+        if sources.is_empty() {
+            return Err(CatalogError::InvalidInput(
+                "样本工程至少需关联 1 个底图数据集采区".into(),
+            ));
+        }
+        let mut resolved = Vec::with_capacity(sources.len());
+        for (idx, s) in sources.iter().enumerate() {
+            let ds1 = self
+                .get_model_dataset(s.dataset_code_or_id.trim())
+                .await?
+                .ok_or_else(|| {
+                    CatalogError::NotFound(format!(
+                        "第 {} 个采区未找到底图数据集: {}",
+                        idx + 1,
+                        s.dataset_code_or_id
+                    ))
+                })?;
+            let ds2 = if let Some(ref cmp_raw) = s
+                .compare_dataset_code_or_id
+                .as_ref()
+                .map(|x| x.trim())
+                .filter(|x| !x.is_empty())
+            {
+                let found = self.get_model_dataset(cmp_raw).await?.ok_or_else(|| {
+                    CatalogError::NotFound(format!(
+                        "第 {} 个采区未找到后期对比数据集 (T2): {cmp_raw}",
+                        idx + 1
+                    ))
+                })?;
+                if found.dataset_id == ds1.dataset_id {
+                    return Err(CatalogError::InvalidInput(
+                        "变化检测采区的前期基准数据集 (T1) 与后期监测数据集 (T2) 不能为同一个数据集"
+                            .into(),
+                    ));
+                }
+                Some(found)
+            } else {
+                if task_type == "change_detection" {
+                    return Err(CatalogError::InvalidInput(
+                        "变化检测任务 (change_detection) 每个采区均需绑定「前期基准数据集 (T1)」与「后期监测数据集 (T2)」"
+                            .into(),
+                    ));
+                }
+                None
+            };
+            let sname = s
+                .source_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(|x| x.chars().take(150).collect::<String>())
+                .or_else(|| {
+                    if let Some(ref d2) = ds2 {
+                        Some(format!("{} → {}", ds1.name, d2.name))
+                    } else {
+                        Some(ds1.name.clone())
+                    }
+                });
+            resolved.push((sname, ds1, ds2));
+        }
+        Ok(resolved)
+    }
+
+    pub async fn create_sample_project(
+        &self,
+        input: &CreateSampleProjectInput,
+        actor: &str,
+    ) -> Result<SampleProject, CatalogError> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(CatalogError::InvalidInput("样本工程名称不能为空".into()));
+        }
+        let task_type = normalize_sample_task_type(&input.task_type);
+        let code = if let Some(raw_code) = input
+            .code
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let clean: String = raw_code
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .take(88)
+                .collect();
+            if clean.trim_matches('-').is_empty() {
+                format!("sp-{}-{}", task_type, &Uuid::new_v4().simple().to_string()[..8])
+            } else {
+                clean.trim_matches('-').to_string()
+            }
+        } else {
+            format!("sp-{}-{}", task_type, &Uuid::new_v4().simple().to_string()[..8])
+        };
+
+        let classes = match &input.label_classes {
+            Some(c) if !c.is_empty() => validate_and_normalize_label_classes(c)?,
+            _ => default_label_classes_for_task_type(task_type),
+        };
+        let classes_json = serde_json::to_value(&classes)
+            .map_err(|e| CatalogError::Internal(format!("序列化类别体系失败: {e}")))?;
+
+        let patch_size = input.default_patch_size.unwrap_or(512).clamp(128, 2048);
+        let overlap = if task_type == "classification" {
+            input.default_overlap.unwrap_or(0).min(patch_size / 2)
+        } else {
+            input.default_overlap.unwrap_or(64).min(patch_size / 2)
+        };
+        let default_grid_cfg = if task_type == "classification" {
+            DatasetWorkGridConfig {
+                grid_mode: "fixed".into(),
+                block_px: patch_size,
+                min_block_px: patch_size,
+                max_block_px: (patch_size * 4).min(8192),
+                target_objects_per_cell: 16,
+            }
+        } else {
+            DatasetWorkGridConfig::default()
+        };
+        let grid_cfg = input
+            .grid_config
+            .as_ref()
+            .unwrap_or(&default_grid_cfg)
+            .sanitized();
+        let grid_json = serde_json::to_value(&grid_cfg)
+            .map_err(|e| CatalogError::Internal(format!("序列化工程网格配置失败: {e}")))?;
+        let target_gsd_m = input
+            .target_gsd_m
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(0.05, 500.0));
+        let desc = input
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(1000).collect::<String>());
+
+        let resolved_sources = self.resolve_source_inputs(task_type, &input.sources).await?;
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启创建样本工程事务失败: {e}")))?;
+
+        let proj_id: Uuid = sqlx::query_scalar(
+            "INSERT INTO cc_sample_projects (
+                code, name, description, task_type, label_classes,
+                target_gsd_m, default_patch_size, default_overlap, grid_config,
+                is_public, is_frozen, created_by
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, FALSE, $11)
+             RETURNING project_id",
+        )
+        .bind(&code)
+        .bind(&name.chars().take(180).collect::<String>())
+        .bind(desc)
+        .bind(task_type)
+        .bind(&classes_json)
+        .bind(target_gsd_m)
+        .bind(patch_size as i32)
+        .bind(overlap as i32)
+        .bind(&grid_json)
+        .bind(input.is_public)
+        .bind(actor)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            if e.to_string().contains("cc_sample_projects_code_unique") {
+                CatalogError::Conflict(format!("样本工程编码 '{code}' 已存在，请更换其他编码"))
+            } else {
+                CatalogError::Internal(format!("创建样本工程记录失败: {e}"))
+            }
+        })?;
+
+        for (idx, (sname, ds1, ds2)) in resolved_sources.into_iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO cc_sample_project_sources (
+                    project_id, source_name, dataset_id, compare_dataset_id, sort_order
+                 ) VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (project_id, dataset_id, COALESCE(compare_dataset_id, '00000000-0000-0000-0000-000000000000'::uuid))
+                 DO UPDATE SET source_name = EXCLUDED.source_name, sort_order = EXCLUDED.sort_order",
+            )
+            .bind(proj_id)
+            .bind(sname)
+            .bind(ds1.dataset_id)
+            .bind(ds2.map(|d| d.dataset_id))
+            .bind(idx as i32)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("挂载样本工程采区失败: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交创建样本工程事务失败: {e}")))?;
+
+        self.get_sample_project(&proj_id.to_string())
+            .await?
+            .ok_or_else(|| CatalogError::Internal("创建后未能读取样本工程详情".into()))
+    }
+
+    pub async fn update_sample_project(
+        &self,
+        code_or_id: &str,
+        input: &UpdateSampleProjectInput,
+    ) -> Result<SampleProject, CatalogError> {
+        let existing = self
+            .get_sample_project(code_or_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {code_or_id}")))?;
+
+        let next_name = match &input.name {
+            Some(n) => {
+                let t = n.trim();
+                if t.is_empty() {
+                    return Err(CatalogError::InvalidInput("样本工程名称不能为空".into()));
+                }
+                t.chars().take(180).collect::<String>()
+            }
+            None => existing.name.clone(),
+        };
+        let next_desc = match &input.description {
+            Some(d) if d.trim().is_empty() => None,
+            Some(d) => Some(d.trim().chars().take(1000).collect::<String>()),
+            None => existing.description.clone(),
+        };
+        let next_task = input
+            .task_type
+            .as_deref()
+            .map(normalize_sample_task_type)
+            .unwrap_or(existing.task_type.as_str())
+            .to_string();
+        let next_classes = match &input.label_classes {
+            Some(c) => validate_and_normalize_label_classes(c)?,
+            None => existing.label_classes.clone(),
+        };
+        let classes_json = serde_json::to_value(&next_classes)
+            .map_err(|e| CatalogError::Internal(format!("序列化类别字典失败: {e}")))?;
+        let next_gsd = match input.target_gsd_m {
+            Some(v) if v.is_finite() && v > 0.0 => Some(v.clamp(0.05, 500.0)),
+            Some(_) => None,
+            None => existing.target_gsd_m,
+        };
+        let next_patch_size = input
+            .default_patch_size
+            .unwrap_or(existing.default_patch_size)
+            .clamp(128, 2048);
+        let next_overlap = input
+            .default_overlap
+            .unwrap_or(existing.default_overlap)
+            .min(next_patch_size / 2);
+        let next_grid = input
+            .grid_config
+            .as_ref()
+            .unwrap_or(&existing.grid_config)
+            .sanitized();
+        let grid_json = serde_json::to_value(&next_grid)
+            .map_err(|e| CatalogError::Internal(format!("序列化工程网格配置失败: {e}")))?;
+        let next_public = input.is_public.unwrap_or(existing.is_public);
+        let next_frozen = input.is_frozen.unwrap_or(existing.is_frozen);
+
+        let resolved_sources = if let Some(ref srcs) = input.sources {
+            Some(self.resolve_source_inputs(&next_task, srcs).await?)
+        } else {
+            None
+        };
+
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("开启更新样本工程事务失败: {e}")))?;
+
+        sqlx::query(
+            "UPDATE cc_sample_projects
+             SET name = $2,
+                 description = $3,
+                 task_type = $4,
+                 label_classes = $5,
+                 target_gsd_m = $6,
+                 default_patch_size = $7,
+                 default_overlap = $8,
+                 grid_config = $9,
+                 is_public = $10,
+                 is_frozen = $11,
+                 updated_at = NOW()
+             WHERE project_id = $1",
+        )
+        .bind(existing.project_id)
+        .bind(&next_name)
+        .bind(next_desc)
+        .bind(&next_task)
+        .bind(&classes_json)
+        .bind(next_gsd)
+        .bind(next_patch_size as i32)
+        .bind(next_overlap as i32)
+        .bind(&grid_json)
+        .bind(next_public)
+        .bind(next_frozen)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("更新样本工程失败: {e}")))?;
+
+        if input.label_classes.is_some() {
+            for cls in &next_classes {
+                sqlx::query(
+                    "UPDATE cc_dataset_samples
+                     SET class_name = $3, class_color = $4
+                     WHERE project_id = $1 AND class_id = $2 AND feature_kind = 'ANNOTATION'",
+                )
+                .bind(existing.project_id)
+                .bind(cls.id)
+                .bind(&cls.name)
+                .bind(&cls.color)
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("同步工程样本类别名称与颜色失败: {e}")))?;
+            }
+        }
+
+        if let Some(srcs) = resolved_sources {
+            let mut kept_source_ids = Vec::with_capacity(srcs.len());
+            for (idx, (sname, ds1, ds2)) in srcs.into_iter().enumerate() {
+                let sid: Uuid = sqlx::query_scalar(
+                    "INSERT INTO cc_sample_project_sources (
+                        project_id, source_name, dataset_id, compare_dataset_id, sort_order
+                     ) VALUES ($1, $2, $3, $4, $5)
+                     ON CONFLICT (project_id, dataset_id, COALESCE(compare_dataset_id, '00000000-0000-0000-0000-000000000000'::uuid))
+                     DO UPDATE SET source_name = EXCLUDED.source_name, sort_order = EXCLUDED.sort_order
+                     RETURNING source_id",
+                )
+                .bind(existing.project_id)
+                .bind(sname)
+                .bind(ds1.dataset_id)
+                .bind(ds2.map(|d| d.dataset_id))
+                .bind(idx as i32)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("更新样本工程采区失败: {e}")))?;
+                kept_source_ids.push(sid);
+            }
+            sqlx::query(
+                "DELETE FROM cc_sample_project_sources
+                 WHERE project_id = $1 AND NOT (source_id = ANY($2))",
+            )
+            .bind(existing.project_id)
+            .bind(&kept_source_ids)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("清理已移除的样本工程采区失败: {e}")))?;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("提交更新样本工程事务失败: {e}")))?;
+
+        self.get_sample_project(&existing.project_id.to_string())
+            .await?
+            .ok_or_else(|| CatalogError::Internal("更新后未能读取样本工程详情".into()))
+    }
+
+    pub async fn delete_sample_project(
+        &self,
+        code_or_id: &str,
+    ) -> Result<SampleProject, CatalogError> {
+        let existing = self
+            .get_sample_project(code_or_id)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {code_or_id}")))?;
+        sqlx::query("DELETE FROM cc_sample_projects WHERE project_id = $1")
+            .bind(existing.project_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("删除样本工程失败: {e}")))?;
+        Ok(existing)
+    }
+}
+
+fn map_sample_project_row(row: sqlx::postgres::PgRow) -> Result<SampleProject, CatalogError> {
+    let classes_val: Value = row.get("label_classes");
+    let task_type: String = row.get("task_type");
+    let label_classes: Vec<DatasetLabelClass> = serde_json::from_value(classes_val)
+        .ok()
+        .filter(|v: &Vec<DatasetLabelClass>| !v.is_empty())
+        .unwrap_or_else(|| default_label_classes_for_task_type(&task_type));
+    let grid_val: Value = row.get("grid_config");
+    let grid_config = if grid_val.as_object().is_some_and(|m| !m.is_empty()) {
+        serde_json::from_value::<DatasetWorkGridConfig>(grid_val)
+            .unwrap_or_default()
+            .sanitized()
+    } else {
+        DatasetWorkGridConfig::default()
+    };
+    Ok(SampleProject {
+        project_id: row.get("project_id"),
+        code: row.get("code"),
+        name: row.get("name"),
+        description: row.get("description"),
+        task_type,
+        label_classes,
+        target_gsd_m: row.try_get("target_gsd_m").ok().flatten(),
+        default_patch_size: row.try_get::<i32, _>("default_patch_size").unwrap_or(512).max(128)
+            as u32,
+        default_overlap: row.try_get::<i32, _>("default_overlap").unwrap_or(64).max(0) as u32,
+        grid_config,
+        is_public: row.get("is_public"),
+        is_frozen: row.get("is_frozen"),
+        created_by: row.get("created_by"),
+        sources: Vec::new(),
+        total_sample_count: row.try_get("total_sample_count").unwrap_or(0),
+        total_cell_count: row.try_get("total_cell_count").unwrap_or(0),
+        completed_cell_count: row.try_get("completed_cell_count").unwrap_or(0),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
+}
+
+fn map_dataset_grid_cell_row(
+    row: sqlx::postgres::PgRow,
+) -> Result<DatasetGridCell, CatalogError> {
+    let cb: Vec<f64> = row.get("core_bbox");
+    let pb: Vec<f64> = row.get("patch_bbox");
+    let core_bbox = if cb.len() >= 4 {
+        [cb[0], cb[1], cb[2], cb[3]]
+    } else {
+        [0.0, 0.0, 0.0, 0.0]
+    };
+    let patch_bbox = if pb.len() >= 4 {
+        [pb[0], pb[1], pb[2], pb[3]]
+    } else {
+        core_bbox
+    };
+    Ok(DatasetGridCell {
+        cell_id: row.get("cell_id"),
+        dataset_id: row.get("dataset_id"),
+        project_id: row.try_get("project_id").ok().flatten(),
+        source_id: row.try_get("source_id").ok().flatten(),
+        class_ids: row.try_get::<Vec<i32>, _>("class_ids").unwrap_or_default(),
+        quad_level: row.try_get("quad_level").unwrap_or(0),
+        grid_row: row.get("grid_row"),
+        grid_col: row.get("grid_col"),
+        cell_code: row.get("cell_code"),
+        block_px: row.try_get::<i32, _>("block_px").unwrap_or(4096).max(256) as u32,
+        core_bbox,
+        patch_bbox,
+        status: row.get("status"),
+        sample_split: row.get("sample_split"),
+        assignee: row.get("assignee"),
+        assigned_by: row.get("assigned_by"),
+        completed_by: row.get("completed_by"),
+        completed_at: row.get("completed_at"),
+        reviewed_by: row.get("reviewed_by"),
+        reviewed_at: row.get("reviewed_at"),
+        notes: row.get("notes"),
+        estimated_targets: row.try_get("estimated_targets").ok().flatten(),
+        annotation_count: row.try_get("annotation_count").ok().unwrap_or(0),
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
 }

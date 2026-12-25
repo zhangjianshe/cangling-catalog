@@ -17,14 +17,19 @@ use axum::{
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post, put},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use catalog_core::{
-    AvailabilityStatus, CatalogError, CatalogSearchFilter, CreateModelDatasetRequest,
-    DirectoryScanReport, ImageryAsset, IngestJob, IngestJobQueueSummary, IngestJobStatus,
-    IngestStatsResponse, LeaseSigner, ModelDataset, SensorType, StacSyncRequest,
-    UpdateModelDatasetRequest, hex_encode,
+    AvailabilityStatus, CandidateWorkGridCell, CatalogError, CatalogSearchFilter,
+    CreateModelDatasetRequest, CreateSampleProjectInput, DatasetAsset, DatasetGridCell,
+    DatasetGridSpec, DatasetLabelClass, DatasetPermissionSet, DatasetSampleFeature,
+    DatasetWorkGridConfig, DirectoryScanReport, ImageryAsset, IngestJob, IngestJobQueueSummary,
+    IngestJobStatus, IngestStatsResponse, LeaseSigner, ModelDataset, NewDatasetSampleInput,
+    SampleProject, SampleProjectPermissionSet, SensorType, StacSyncRequest,
+    UpdateDatasetSampleInput,
+    UpdateModelDatasetRequest, UpdateSampleProjectInput, UpsertDatasetAssetInput,
+    UpsertGlobalSampleLabelInput, hex_encode,
 };
 use catalog_geo::NormalizedFootprint;
 use catalog_ingest::{
@@ -46,7 +51,9 @@ use catalog_model::{ModelPatchQuery, export_daemon_raster_source, extract_model_
 use catalog_storage::{AdminRegionService, CatalogRepository, PosixStorage, S3Config, S3Storage};
 use catalog_tile::{
     CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, RasterStyleSpec, XyzTileCoord,
-    render_mosaic_window_in_process,
+    estimate_mosaic_texture_density_points, probe_raster_mask_metadata,
+    rasterize_grid_patch_boundary_mask_png, rasterize_grid_patch_mask_png,
+    rasterize_samples_mask_png, render_mosaic_window_in_process, render_raster_mask_xyz_tile,
 };
 use chrono::{TimeZone as _, Utc};
 use clap::{Parser, Subcommand};
@@ -805,12 +812,39 @@ impl Default for TileCacheParamsStored {
     }
 }
 
+fn default_remote_pull_concurrency() -> usize {
+    catalog_ingest::DEFAULT_REMOTE_PULL_CONCURRENCY
+}
+
+fn default_remote_pull_max_resumes() -> i64 {
+    catalog_ingest::DEFAULT_REMOTE_PULL_MAX_RESUMES
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemotePullParamsStored {
+    #[serde(default = "default_remote_pull_concurrency")]
+    pub max_concurrency: usize,
+    #[serde(default = "default_remote_pull_max_resumes")]
+    pub max_auto_resumes: i64,
+}
+
+impl Default for RemotePullParamsStored {
+    fn default() -> Self {
+        Self {
+            max_concurrency: default_remote_pull_concurrency(),
+            max_auto_resumes: default_remote_pull_max_resumes(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemParamsStored {
     #[serde(default)]
     pub base_data: BaseDataParamsStored,
     #[serde(default)]
     pub tile_cache: TileCacheParamsStored,
+    #[serde(default)]
+    pub remote_pull: RemotePullParamsStored,
     #[serde(default)]
     pub oidc: OidcParamsStored,
 }
@@ -855,6 +889,10 @@ fn apply_system_params_runtime(params: &SystemParamsStored, tiles: &CatalogTileS
         };
     tiles.set_remote_cache(next_remote);
     tiles.set_earth_disk_cache_enabled(params.tile_cache.earth_disk_cache_enabled);
+    catalog_ingest::set_remote_pull_runtime_limits(
+        params.remote_pull.max_concurrency,
+        params.remote_pull.max_auto_resumes,
+    );
 }
 
 #[derive(Clone)]
@@ -1228,6 +1266,16 @@ async fn async_main(cli: Cli) -> Result<()> {
         .map(str::trim)
         .unwrap_or("")
         .to_string();
+    let env_remote_pull_concurrency = std::env::var("CATALOG_REMOTE_PULL_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| {
+            n.clamp(
+                catalog_ingest::MIN_REMOTE_PULL_CONCURRENCY,
+                catalog_ingest::MAX_REMOTE_PULL_CONCURRENCY,
+            )
+        })
+        .unwrap_or(catalog_ingest::DEFAULT_REMOTE_PULL_CONCURRENCY);
     let env_oidc = OidcParamsStored::from_env();
     let mut initial_sys_params = SystemParamsStored {
         base_data: BaseDataParamsStored {
@@ -1256,6 +1304,10 @@ async fn async_main(cli: Cli) -> Result<()> {
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned),
             earth_disk_cache_enabled: true,
+        },
+        remote_pull: RemotePullParamsStored {
+            max_concurrency: env_remote_pull_concurrency,
+            max_auto_resumes: catalog_ingest::DEFAULT_REMOTE_PULL_MAX_RESUMES,
         },
         oidc: env_oidc.clone(),
     };
@@ -1531,7 +1583,27 @@ pub fn build_router(state: AppState) -> Router {
             post(api_scan_shared_directory),
         )
         .route("/api/v1/ingest/sync-stac", post(api_sync_external_stac))
-        // 高分系列原始影像 (cangling-data) 多机分布式 GPU 预处理队列与 Worker 协调接口
+        // 统一空间数据预处理引擎 (cangling-data) 多机分布式队列与 Worker 协调接口（同时兼容历史 /gf-preproc/* 与统一 /data-preproc/*）
+        .route(
+            "/api/v1/ingest/data-preproc/enqueue",
+            post(api_enqueue_gf_preproc),
+        )
+        .route(
+            "/api/v1/ingest/data-preproc/claim",
+            post(api_claim_gf_preproc_job),
+        )
+        .route(
+            "/api/v1/ingest/data-preproc/{job_id}/progress",
+            post(api_progress_gf_preproc_job),
+        )
+        .route(
+            "/api/v1/ingest/data-preproc/{job_id}/complete",
+            post(api_complete_gf_preproc_job),
+        )
+        .route(
+            "/api/v1/ingest/data-preproc/workers",
+            get(api_list_gf_preproc_workers),
+        )
         .route(
             "/api/v1/ingest/gf-preproc/enqueue",
             post(api_enqueue_gf_preproc),
@@ -1560,6 +1632,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/tiles/dataset/{code_or_id}/{z}/{x}/{y_ext}",
             get(tile_dataset_mosaic_xyz),
+        )
+        .route(
+            "/tiles/dataset-asset/{code_or_id}/{asset_id}/{z}/{x}/{y_ext}",
+            get(tile_dataset_asset_xyz),
         )
         .route(
             "/tiles/footprints/{z}/{x}/{y_pbf}",
@@ -1626,7 +1702,127 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/tokens/{token_id}",
-            delete(api_revoke_dataset_token),
+            patch(api_update_dataset_token).delete(api_revoke_dataset_token),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/classes",
+            put(api_update_dataset_classes),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples",
+            get(api_list_dataset_samples)
+                .post(api_create_dataset_samples)
+                .delete(api_clear_dataset_samples),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/road-buffer",
+            post(api_create_road_buffer_dataset_sample),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/split",
+            post(api_split_dataset_samples),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/erase",
+            post(api_erase_dataset_samples),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/resolve-overlaps",
+            post(api_resolve_dataset_sample_overlaps),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/break",
+            post(api_break_dataset_samples_by_cutter),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/merge",
+            post(api_merge_dataset_samples),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/batch-class",
+            post(api_batch_update_dataset_samples_class),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/mask.png",
+            get(api_get_dataset_samples_mask_png),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/export-patches.zip",
+            get(api_export_dataset_grid_patches_zip),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/grid",
+            get(api_get_dataset_grid),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/grid/config",
+            put(api_update_dataset_grid_config),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/grid/activate",
+            post(api_activate_dataset_grid),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/grid/assign",
+            post(api_assign_unassigned_dataset_grid),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/grid/cells",
+            patch(api_update_dataset_grid_cells).delete(api_delete_dataset_grid_cells),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/samples/{sample_id}",
+            patch(api_update_dataset_sample).delete(api_delete_dataset_sample),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets",
+            get(api_list_dataset_assets).post(api_create_dataset_asset),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets/{asset_id}",
+            delete(api_delete_dataset_asset),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets/{asset_id}/download",
+            get(api_download_dataset_asset),
+        )
+        .route(
+            "/api/v1/model/label-catalog",
+            get(api_list_global_label_catalog).post(api_upsert_global_label_catalog),
+        )
+        .route(
+            "/api/v1/model/label-catalog/{class_id}",
+            delete(api_delete_global_label_catalog),
+        )
+        .route(
+            "/api/v1/model/sample-projects",
+            get(api_list_sample_projects).post(api_create_sample_project),
+        )
+        .route(
+            "/api/v1/model/sample-projects/{project_code_or_id}",
+            get(api_get_sample_project)
+                .patch(api_update_sample_project)
+                .delete(api_delete_sample_project),
+        )
+        .route(
+            "/api/v1/model/sample-projects/{project_code_or_id}/members",
+            get(api_list_sample_project_members).post(api_upsert_sample_project_members),
+        )
+        .route(
+            "/api/v1/model/sample-projects/{project_code_or_id}/members/{username}",
+            delete(api_remove_sample_project_member),
+        )
+        .route(
+            "/api/v1/model/sample-projects/{project_code_or_id}/export.zip",
+            get(api_export_sample_project_zip),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets/{asset_id}/presign",
+            get(api_presign_dataset_asset),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets/{asset_id}/promote-to-samples",
+            post(api_promote_dataset_asset_to_samples),
         )
         .route("/api/v1/earth-cache", get(api_earth_resource_cache))
         .merge(mcp_routes)
@@ -2283,6 +2479,7 @@ fn build_system_params_public_json(state: &AppState, cfg: &SystemParamsStored) -
         "{}/api/v1/auth/oidc/callback",
         state.public_base_url.trim_end_matches('/')
     );
+    let rp_stats = catalog_ingest::remote_pull_runtime_stats();
     json!({
         "base_data": {
             "base_data_dir": cfg.base_data.base_data_dir,
@@ -2300,6 +2497,15 @@ fn build_system_params_public_json(state: &AppState, cfg: &SystemParamsStored) -
             "earth_cache_files": earth_files,
             "earth_cache_bytes": earth_bytes,
             "earth_cache_dir": state.storage.root().join("earth_cache").to_string_lossy(),
+        },
+        "remote_pull": {
+            "max_concurrency": rp_stats.max_concurrency,
+            "max_auto_resumes": rp_stats.max_auto_resumes,
+            "active_running": rp_stats.active_running,
+            "waiting_queued": rp_stats.waiting_queued,
+            "min_concurrency": catalog_ingest::MIN_REMOTE_PULL_CONCURRENCY,
+            "max_concurrency_limit": catalog_ingest::MAX_REMOTE_PULL_CONCURRENCY,
+            "max_auto_resumes_limit": catalog_ingest::MAX_REMOTE_PULL_MAX_RESUMES,
         },
         "oidc": {
             "enabled": cfg.oidc.enabled,
@@ -2368,9 +2574,19 @@ struct UpdateOidcParamsInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct UpdateRemotePullParamsInput {
+    #[serde(default = "default_remote_pull_concurrency")]
+    max_concurrency: usize,
+    #[serde(default = "default_remote_pull_max_resumes")]
+    max_auto_resumes: i64,
+}
+
+#[derive(Debug, Deserialize)]
 struct UpdateSystemParamsRequest {
     base_data: UpdateBaseDataParamsInput,
     tile_cache: UpdateTileCacheParamsInput,
+    #[serde(default)]
+    remote_pull: Option<UpdateRemotePullParamsInput>,
     #[serde(default)]
     oidc: Option<UpdateOidcParamsInput>,
 }
@@ -2488,6 +2704,33 @@ async fn api_set_system_params(
         existing.oidc
     };
 
+    let next_remote_pull = if let Some(rp_in) = req.remote_pull {
+        if !(catalog_ingest::MIN_REMOTE_PULL_CONCURRENCY
+            ..=catalog_ingest::MAX_REMOTE_PULL_CONCURRENCY)
+            .contains(&rp_in.max_concurrency)
+        {
+            return Err(CatalogError::InvalidInput(format!(
+                "外部远程拉取最大并发任务数须在 {} ~ {} 之间",
+                catalog_ingest::MIN_REMOTE_PULL_CONCURRENCY,
+                catalog_ingest::MAX_REMOTE_PULL_CONCURRENCY
+            ))
+            .into());
+        }
+        if !(0..=catalog_ingest::MAX_REMOTE_PULL_MAX_RESUMES).contains(&rp_in.max_auto_resumes) {
+            return Err(CatalogError::InvalidInput(format!(
+                "单任务中断自动恢复重试次数须在 0 ~ {} 之间",
+                catalog_ingest::MAX_REMOTE_PULL_MAX_RESUMES
+            ))
+            .into());
+        }
+        RemotePullParamsStored {
+            max_concurrency: rp_in.max_concurrency,
+            max_auto_resumes: rp_in.max_auto_resumes,
+        }
+    } else {
+        existing.remote_pull
+    };
+
     let next_cfg = SystemParamsStored {
         base_data: BaseDataParamsStored {
             base_data_dir: req.base_data.base_data_dir.trim().to_string(),
@@ -2501,6 +2744,7 @@ async fn api_set_system_params(
             auth_token: next_token,
             earth_disk_cache_enabled: req.tile_cache.earth_disk_cache_enabled,
         },
+        remote_pull: next_remote_pull,
         oidc: next_oidc,
     };
 
@@ -3959,22 +4203,80 @@ async fn api_item_quicklook_webp(
         .iter()
         .find(|a| a.asset_key == "quicklook" && a.storage_backend.is_managed())
     {
-        if let Some(ref sha) = ql_asset.checksum_sha256 {
-            let etag = format!("\"{sha}\"");
-            if let Some(inm) = headers
-                .get(header::IF_NONE_MATCH)
-                .and_then(|v| v.to_str().ok())
-                && inm.trim() == etag
+        let needs_cloudy_stretch_upgrade = item.availability_status == AvailabilityStatus::LocalArchive
+            && ql_asset
+                .extra_metadata
+                .get("stretch_version")
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                < 2
+            && (item
+                .properties
+                .get("cangling:cloud_mask_source")
+                .and_then(Value::as_str)
+                == Some("SCL")
+                || item.cloud_cover.unwrap_or(0.0) >= 8.0);
+
+        if needs_cloudy_stretch_upgrade
+            && (item.bbox[2] - item.bbox[0]).abs() <= 180.0
+            && let Ok(raster_asset) = select_primary_raster_asset(&assets)
+            && let Ok(raster_path) = state.storage.resolve_gdal_dataset_path(&raster_asset.href)
+            && let Ok(fresh_webp) =
+                catalog_ingest::generate_webp_quicklook(raster_path, item.bbox, 512).await
+        {
+            let date_prefix = item.acquisition_time.format("%Y/%m").to_string();
+            let ql_rel = format!("quicklooks/{date_prefix}/{}.webp", item.id);
+            if let Ok((ql_href, ql_size, ql_sha256)) =
+                state.storage.write_managed_bytes(&ql_rel, &fresh_webp).await
             {
-                return Ok(StatusCode::NOT_MODIFIED.into_response());
+                let mut next_extra = if ql_asset.extra_metadata.is_object() {
+                    ql_asset.extra_metadata.clone()
+                } else {
+                    json!({ "bbox": item.bbox })
+                };
+                if let Some(obj) = next_extra.as_object_mut() {
+                    obj.insert("stretch_version".into(), json!(2));
+                }
+                let upgraded_ql = catalog_core::ImageryAsset {
+                    asset_id: ql_asset.asset_id,
+                    item_id: item.id,
+                    item_acq_time: item.acquisition_time,
+                    asset_key: "quicklook".into(),
+                    asset_role: "overview".into(),
+                    storage_backend: state.storage.active_backend_kind(),
+                    href: ql_href,
+                    mime_type: "image/webp".into(),
+                    file_size_bytes: Some(ql_size as i64),
+                    checksum_sha256: Some(ql_sha256.clone()),
+                    raster_meta: None,
+                    extra_metadata: next_extra,
+                };
+                let _ = repo
+                    .save_cached_quicklook_asset(item.id, item.acquisition_time, &upgraded_ql)
+                    .await;
+                (fresh_webp, ql_sha256)
+            } else {
+                let sha = hex_encode(&Sha256::digest(&fresh_webp));
+                (fresh_webp, sha)
             }
+        } else {
+            if let Some(ref sha) = ql_asset.checksum_sha256 {
+                let etag = format!("\"{sha}\"");
+                if let Some(inm) = headers
+                    .get(header::IF_NONE_MATCH)
+                    .and_then(|v| v.to_str().ok())
+                    && inm.trim() == etag
+                {
+                    return Ok(StatusCode::NOT_MODIFIED.into_response());
+                }
+            }
+            let data = state.storage.read_all(&ql_asset.href).await?;
+            let sha = ql_asset
+                .checksum_sha256
+                .clone()
+                .unwrap_or_else(|| hex_encode(&Sha256::digest(&data)));
+            (data, sha)
         }
-        let data = state.storage.read_all(&ql_asset.href).await?;
-        let sha = ql_asset
-            .checksum_sha256
-            .clone()
-            .unwrap_or_else(|| hex_encode(&Sha256::digest(&data)));
-        (data, sha)
     } else {
         let allow_loopback = std::env::var("CATALOG_ALLOW_LOOPBACK_REMOTE_PULL")
             .ok()
@@ -4315,8 +4617,48 @@ async fn complete_upload_session(
             }
         };
 
-        if is_gf_pkg {
-            let gf_settings = GfPreprocSettings::from_env();
+        if !is_gf_pkg {
+            match staging_probe_res {
+                Ok(Some(review_req)) => {
+                    let review_ctx = json!({
+                        "raw_href": raw_href,
+                        "raw_size_bytes": raw_size,
+                        "raw_sha256": raw_sha256,
+                        "missing_fields": review_req.missing_fields,
+                        "detected_width": review_req.detected_width,
+                        "detected_height": review_req.detected_height,
+                        "detected_bands": review_req.detected_bands,
+                        "detected_crs": review_req.detected_crs,
+                        "detected_geotransform": review_req.detected_geotransform,
+                        "suggested_satellite_id": opts.satellite_id,
+                        "suggested_constellation": opts.constellation,
+                    });
+                    repo.mark_ingest_job_needs_review(job_id, &review_req.reason, &review_ctx)
+                        .await?;
+                    return Ok((
+                        StatusCode::ACCEPTED,
+                        Json(json!({
+                            "jobId": job_id,
+                            "status": "NEEDS_REVIEW",
+                            "reason": review_req.reason,
+                            "reviewContext": review_ctx,
+                        })),
+                    )
+                        .into_response());
+                }
+                Ok(None) => {}
+                Err(corrupt_err) => {
+                    let msg = corrupt_err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    return Err(corrupt_err.into());
+                }
+            }
+        }
+
+        let gf_settings = GfPreprocSettings::from_env();
+        if is_gf_pkg || gf_settings.bin_path.is_file() {
             let local_raw_path = match state.storage.resolve_gdal_dataset_path(&raw_href) {
                 Ok(p) if p.exists() => p,
                 _ => {
@@ -4328,7 +4670,7 @@ async fn complete_upload_session(
                         .join(format!("gf_in_{job_id}_{}", job.file_name));
                     let bytes = state.storage.read_all(&raw_href).await?;
                     tokio::fs::write(&tmp_in, &bytes).await.map_err(|e| {
-                        CatalogError::Internal(format!("写入高分预处理临时原包失败: {e}"))
+                        CatalogError::Internal(format!("写入 cangling-data 预处理临时原包失败: {e}"))
                     })?;
                     tmp_in
                 }
@@ -4337,14 +4679,20 @@ async fn complete_upload_session(
             if gf_settings.mode == GfDispatchMode::Worker
                 || state.gf_workers.external_online_count() > 0
             {
+                let queue_msg = if is_gf_pkg {
+                    "已加入 cangling-data 预处理队列 (L1 RPC 正射精校正)"
+                } else {
+                    "已加入 cangling-data 统一预处理队列"
+                };
                 let queue_ctx = json!({
+                    "data_queue": true,
                     "gf_queue": true,
                     "gf_input_path": local_raw_path.to_string_lossy(),
                     "raw_href": raw_href,
                     "raw_size_bytes": raw_size,
                     "raw_sha256": raw_sha256,
                     "progress_pct": 1,
-                    "progress_stage": "已加入高分 GPU 预处理队列",
+                    "progress_stage": queue_msg,
                     "ingest_opts": opts,
                 });
                 repo.update_ingest_job_progress(
@@ -4363,7 +4711,7 @@ async fn complete_upload_session(
                         "jobId": job_id,
                         "status": "PENDING",
                         "mode": if state.gf_workers.external_online_count() > 0 { "worker" } else { "local-fallback" },
-                        "message": "已加入高分 GPU 预处理队列",
+                        "message": queue_msg,
                     })),
                 )
                     .into_response());
@@ -4441,44 +4789,6 @@ async fn complete_upload_session(
                 })),
             )
                 .into_response());
-        }
-
-        match staging_probe_res {
-            Ok(Some(review_req)) => {
-                let review_ctx = json!({
-                    "raw_href": raw_href,
-                    "raw_size_bytes": raw_size,
-                    "raw_sha256": raw_sha256,
-                    "missing_fields": review_req.missing_fields,
-                    "detected_width": review_req.detected_width,
-                    "detected_height": review_req.detected_height,
-                    "detected_bands": review_req.detected_bands,
-                    "detected_crs": review_req.detected_crs,
-                    "detected_geotransform": review_req.detected_geotransform,
-                    "suggested_satellite_id": opts.satellite_id,
-                    "suggested_constellation": opts.constellation,
-                });
-                repo.mark_ingest_job_needs_review(job_id, &review_req.reason, &review_ctx)
-                    .await?;
-                return Ok((
-                    StatusCode::ACCEPTED,
-                    Json(json!({
-                        "jobId": job_id,
-                        "status": "NEEDS_REVIEW",
-                        "reason": review_req.reason,
-                        "reviewContext": review_ctx,
-                    })),
-                )
-                    .into_response());
-            }
-            Ok(None) => {}
-            Err(corrupt_err) => {
-                let msg = corrupt_err.to_string();
-                let _ = repo
-                    .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
-                    .await;
-                return Err(corrupt_err.into());
-            }
         }
 
         repo.update_ingest_job_status(job_id, IngestJobStatus::Normalizing, None, None)
@@ -4577,6 +4887,9 @@ async fn complete_upload_session(
 struct RasterTileStyleQuery {
     bands: Option<String>,
     stretch: Option<String>,
+    decloud: Option<String>,
+    /// 可选：逗号分隔的隐藏景 UUID 列表（用于在数据集「影像」面板按景勾选控制显隐）
+    exclude_items: Option<String>,
     access_token: Option<String>,
     token: Option<String>,
 }
@@ -4629,6 +4942,7 @@ async fn tile_raster_xyz(
         .into_response())
 }
 
+
 async fn tile_dataset_mosaic_xyz(
     State(state): State<AppState>,
     Path((code_or_id, z, x, y_ext)): Path<(String, u32, u32, String)>,
@@ -4642,7 +4956,11 @@ async fn tile_dataset_mosaic_xyz(
         .parse()
         .map_err(|_| CatalogError::InvalidInput(format!("非法瓦片 Y 坐标: {y_str}")))?;
     let fmt = OutputTileFormat::parse_ext(ext)?;
-    let spec = RasterStyleSpec::parse(style.bands.as_deref(), style.stretch.as_deref())?;
+    let spec = RasterStyleSpec::parse_with_decloud(
+        style.bands.as_deref(),
+        style.stretch.as_deref(),
+        style.decloud.as_deref(),
+    )?;
 
     let repo = require_repo(&state)?;
     let ds = repo
@@ -4652,8 +4970,18 @@ async fn tile_dataset_mosaic_xyz(
     let q_tok = style.access_token.as_deref().or(style.token.as_deref());
     authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
 
+    let exclude_ids: Vec<Uuid> = style
+        .exclude_items
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
     let (cache_prefix, hrefs) = repo
-        .resolve_dataset_mosaic_tile_sources(&code_or_id, z, x, y)
+        .resolve_dataset_mosaic_tile_sources(&code_or_id, z, x, y, &exclude_ids)
         .await?;
 
     let mut paths = Vec::with_capacity(hrefs.len());
@@ -4675,6 +5003,7 @@ async fn tile_dataset_mosaic_xyz(
     )
         .into_response())
 }
+
 
 async fn tile_footprints_mvt(
     State(state): State<AppState>,
@@ -4732,6 +5061,7 @@ async fn model_extract_patch(
     )
         .into_response())
 }
+
 
 #[derive(Debug, Deserialize, Default)]
 struct JobsListQuery {
@@ -5079,6 +5409,8 @@ async fn api_get_ingest_stats(
         "gf_workers": gf_workers,
         "clients": clients,
         "pipeline_live": pipeline_live,
+        "storage_backend": state.storage.active_backend_kind().as_db_str(),
+        "s3_bucket": state.storage.s3().map(|s| s.bucket()),
     })))
 }
 
@@ -5587,8 +5919,9 @@ async fn recover_orphaned_ingest_jobs(state: &AppState) {
         .ok()
         .as_deref()
         == Some("1");
+    let resume_batch = (catalog_ingest::remote_pull_runtime_stats().max_concurrency * 4).max(8) as i64;
     match repo
-        .claim_stale_remote_pull_jobs(REMOTE_PULL_STALE_SECS, 8)
+        .claim_stale_remote_pull_jobs(REMOTE_PULL_STALE_SECS, resume_batch)
         .await
     {
         Ok(jobs) => {
@@ -5820,6 +6153,7 @@ async fn api_enqueue_gf_preproc(
         target_item_id: None,
         error_message: None,
         review_context: json!({
+            "data_queue": true,
             "gf_queue": true,
             "gf_input_path": worker_input.to_string_lossy(),
             "gf_dem_path": canon_dem.map(|p| p.to_string_lossy().into_owned()),
@@ -5891,15 +6225,16 @@ async fn api_claim_gf_preproc_job(
     if (input_path.starts_with("/vsis3/") || !std::path::Path::new(&input_path).exists())
         && let Some(raw_href) = ctx.get("raw_href").and_then(Value::as_str)
     {
+        let mat_name = materialized_worker_input_name(raw_href, &job.file_name);
         let staged_in = state
             .storage
             .root()
             .join("staging")
-            .join(format!("gf_worker_in_{}_{}", job.job_id, job.file_name));
+            .join(format!("gf_worker_in_{}_{}", job.job_id, mat_name));
         if !staged_in.exists() {
             let bytes = state.storage.read_all(raw_href).await?;
             tokio::fs::write(&staged_in, &bytes).await.map_err(|e| {
-                CatalogError::Internal(format!("从 S3 物化高分原始包供 Worker 读取失败: {e}"))
+                CatalogError::Internal(format!("从 S3 物化待处理原始包供 Worker 读取失败: {e}"))
             })?;
         }
         input_path = staged_in.to_string_lossy().into_owned();
@@ -6016,21 +6351,39 @@ async fn api_complete_gf_preproc_job(
                 .join(format!("gf_worker_out_{job_id}"))
         });
 
+    let raw_href_for_cleanup = ctx
+        .get("raw_href")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mat_name = materialized_worker_input_name(raw_href_for_cleanup, &job.file_name);
     let staged_in = state
         .storage
         .root()
         .join("staging")
-        .join(format!("gf_worker_in_{job_id}_{}", job.file_name));
+        .join(format!("gf_worker_in_{job_id}_{mat_name}"));
+    let upload_tmp_in = state
+        .storage
+        .root()
+        .join("staging")
+        .join(format!("gf_in_{job_id}_{}", job.file_name));
+    let staged_cleanup_dir = ctx
+        .get("staged_cleanup_dir")
+        .and_then(Value::as_str)
+        .map(PathBuf::from);
 
     if !req.success {
         state.gf_workers.record_complete(&req.worker_id, false);
         let msg = req
             .error
-            .unwrap_or_else(|| format!("Worker {} 报告高分预处理失败", req.worker_id));
+            .unwrap_or_else(|| format!("Worker {} 报告数据预处理失败", req.worker_id));
         repo.update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
             .await?;
         let _ = tokio::fs::remove_dir_all(&out_dir).await;
         let _ = tokio::fs::remove_file(&staged_in).await;
+        let _ = tokio::fs::remove_file(&upload_tmp_in).await;
+        if let Some(ref cdir) = staged_cleanup_dir {
+            let _ = tokio::fs::remove_dir_all(cdir).await;
+        }
         return Ok(Json(json!({
             "jobId": job_id,
             "status": "FAILED",
@@ -6060,7 +6413,14 @@ async fn api_complete_gf_preproc_job(
         .and_then(|v| serde_json::from_value(v).ok())
         .unwrap_or_default();
 
-    let _ = req.report;
+    if let Some(ref rep_val) = req.report {
+        let rep_path = out_dir.join("preprocess_report.json");
+        if !rep_path.is_file()
+            && let Ok(rep_bytes) = serde_json::to_vec_pretty(rep_val)
+        {
+            let _ = tokio::fs::write(&rep_path, rep_bytes).await;
+        }
+    }
     let bundle_res = finalize_gf_output_dir_to_bundle(
         &state.storage,
         &out_dir,
@@ -6073,6 +6433,10 @@ async fn api_complete_gf_preproc_job(
     .await;
     let _ = tokio::fs::remove_dir_all(&out_dir).await;
     let _ = tokio::fs::remove_file(&staged_in).await;
+    let _ = tokio::fs::remove_file(&upload_tmp_in).await;
+    if let Some(ref cdir) = staged_cleanup_dir {
+        let _ = tokio::fs::remove_dir_all(cdir).await;
+    }
 
     let bundle = match bundle_res {
         Ok(b) => b,
@@ -6086,9 +6450,15 @@ async fn api_complete_gf_preproc_job(
         }
     };
 
-    let final_id =
-        upsert_item_assets_and_gc_storage(repo, &state.storage, &bundle.item, &bundle.assets)
-            .await?;
+    let final_id = persist_or_upgrade_completed_bundle(
+        repo,
+        &state.storage,
+        &job,
+        ctx,
+        &bundle.item,
+        &bundle.assets,
+    )
+    .await?;
     repo.update_ingest_job_status(job_id, IngestJobStatus::Completed, Some(final_id), None)
         .await?;
     state.gf_workers.record_complete(&req.worker_id, true);
@@ -6100,6 +6470,52 @@ async fn api_complete_gf_preproc_job(
         "itemId": final_id,
         "stacId": bundle.item.stac_id,
     })))
+}
+
+fn materialized_worker_input_name(raw_href: &str, fallback_file_name: &str) -> String {
+    if let Some(tail) = raw_href.rsplit('/').next().filter(|s| !s.is_empty()) {
+        let lower = tail.to_ascii_lowercase();
+        if lower.ends_with(".zip")
+            || lower.ends_with(".tar.gz")
+            || lower.ends_with(".tgz")
+            || lower.ends_with(".tar")
+            || lower.ends_with(".tif")
+            || lower.ends_with(".tiff")
+            || lower.ends_with(".jp2")
+        {
+            return tail.to_string();
+        }
+    }
+    fallback_file_name.to_string()
+}
+
+async fn persist_or_upgrade_completed_bundle(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+    job: &IngestJob,
+    ctx: &Value,
+    item: &catalog_core::ImageryItem,
+    assets: &[ImageryAsset],
+) -> Result<uuid::Uuid, CatalogError> {
+    let upgrade_id_opt = ctx
+        .get("upgrade_existing_item_id")
+        .and_then(Value::as_str)
+        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+        .or_else(|| {
+            if job.source_kind == "REMOTE_PULL" {
+                job.target_item_id
+            } else {
+                None
+            }
+        });
+    if let Some(orig_id) = upgrade_id_opt
+        && let Some(orig_item) = repo.get_item(&orig_id.to_string()).await?
+    {
+        repo.upgrade_item_with_local_archive(orig_item.id, orig_item.acquisition_time, item, assets)
+            .await?;
+        return Ok(orig_item.id);
+    }
+    upsert_item_assets_and_gc_storage(repo, storage, item, assets).await
 }
 
 async fn maybe_move_watch_source_from_ctx(ctx: &Value) {
@@ -6217,10 +6633,11 @@ fn ensure_gf_fallback_processor(state: &AppState) {
                 || !input_path.exists())
                 && let Some(raw_href) = ctx.get("raw_href").and_then(Value::as_str)
             {
+                let mat_name = materialized_worker_input_name(raw_href, &claimed.file_name);
                 let staged_in = storage
                     .root()
                     .join("staging")
-                    .join(format!("gf_worker_in_{job_id}_{}", claimed.file_name));
+                    .join(format!("gf_worker_in_{job_id}_{mat_name}"));
                 if !staged_in.exists() {
                     match storage.read_all(raw_href).await {
                         Ok(bytes) => {
@@ -6309,11 +6726,16 @@ fn ensure_gf_fallback_processor(state: &AppState) {
             if let Some(tmp) = temp_materialized {
                 let _ = tokio::fs::remove_file(&tmp).await;
             }
+            if let Some(cdir) = ctx.get("staged_cleanup_dir").and_then(Value::as_str) {
+                let _ = tokio::fs::remove_dir_all(cdir).await;
+            }
 
             match run_res {
-                Ok(bundle) => match upsert_item_assets_and_gc_storage(
+                Ok(bundle) => match persist_or_upgrade_completed_bundle(
                     &repo,
                     &storage,
+                    &claimed,
+                    ctx,
                     &bundle.item,
                     &bundle.assets,
                 )
@@ -6620,14 +7042,39 @@ struct ListDatasetsQuery {
 struct DatasetAccessTokenQuery {
     access_token: Option<String>,
     token: Option<String>,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone)]
 struct DatasetAccessGrant {
     actor_username: String,
-    /// `"owner"` | `"write"` | `"read"` | `"public_append"`
-    effective_permission: &'static str,
+    /// `"owner"` | `"public_append"` | 规范化五维权限点字符串（如 `"read"`、`"read,sample_edit,sample_export"`）
+    effective_permission: String,
+    perms: DatasetPermissionSet,
     can_manage_security: bool,
+}
+
+impl DatasetAccessGrant {
+    fn can_edit_imagery(&self) -> bool {
+        self.can_manage_security || self.perms.can_edit_imagery()
+    }
+
+    fn can_edit_samples(&self) -> bool {
+        self.can_manage_security || self.perms.can_edit_samples()
+    }
+
+    fn can_review_samples(&self) -> bool {
+        self.can_manage_security || self.perms.can_review_samples()
+    }
+
+    fn can_export_samples(&self) -> bool {
+        self.can_manage_security || self.perms.can_export_samples()
+    }
 }
 
 fn extract_user_personal_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
@@ -6698,14 +7145,16 @@ async fn authorize_dataset_access(
                 "数据集 AccessToken 无效、不属于该数据集或已过期".into(),
             ));
         };
-        if need_write && perm != "write" {
+        let pset = DatasetPermissionSet::from_effective_str(&perm);
+        if need_write && !pset.has_any_write() {
             return Err(CatalogError::Forbidden(
-                "该数据集 AccessToken 仅为可读权限 (read)，无权执行写入或锁定修改".into(),
+                "该数据集 AccessToken 未授予「影像编辑 (01)」权限，无权执行修改操作".into(),
             ));
         }
         return Ok(DatasetAccessGrant {
             actor_username: format!("token:{token_name}"),
-            effective_permission: if perm == "write" { "write" } else { "read" },
+            effective_permission: pset.to_canonical_string(),
+            perms: pset,
             can_manage_security: false,
         });
     }
@@ -6720,9 +7169,19 @@ async fn authorize_dataset_access(
         }
         let pat_can_write = principal.allows_write();
         if principal.is_admin() || ds.created_by.as_deref() == Some(principal.username.as_str()) {
+            let perms = if pat_can_write {
+                DatasetPermissionSet::full()
+            } else {
+                DatasetPermissionSet::read_only()
+            };
             return Ok(DatasetAccessGrant {
                 actor_username: principal.username,
-                effective_permission: if pat_can_write { "owner" } else { "read" },
+                effective_permission: if pat_can_write {
+                    "owner".into()
+                } else {
+                    "10".into()
+                },
+                perms,
                 can_manage_security: pat_can_write,
             });
         }
@@ -6730,30 +7189,47 @@ async fn authorize_dataset_access(
             .get_dataset_collaborator_permission(ds.dataset_id, &principal.username)
             .await?
         {
-            if collab_perm == "write" && pat_can_write {
-                return Ok(DatasetAccessGrant {
-                    actor_username: principal.username,
-                    effective_permission: "write",
-                    can_manage_security: false,
-                });
+            let mut pset = DatasetPermissionSet::from_effective_str(&collab_perm);
+            if !pat_can_write {
+                pset.imagery_edit = false;
+                pset.sample_edit = false;
+                pset.sample_review = false;
             }
-            if !need_write {
+            if !need_write || pset.has_any_write() {
                 return Ok(DatasetAccessGrant {
                     actor_username: principal.username,
-                    effective_permission: "read",
+                    effective_permission: pset.to_canonical_string(),
+                    perms: pset,
                     can_manage_security: false,
                 });
             }
             if !ds.is_public {
                 return Err(CatalogError::Forbidden(
-                    "您在该数据集中为只读协作者（可读），无权修改数据集内容".into(),
+                    "您在该数据集中未获授对应的编辑权限点，无权修改数据集内容".into(),
                 ));
             }
         }
         if ds.is_public {
             return Ok(DatasetAccessGrant {
                 actor_username: principal.username,
-                effective_permission: if need_write { "public_append" } else { "read" },
+                effective_permission: if need_write {
+                    "public_append".into()
+                } else {
+                    "10".into()
+                },
+                perms: DatasetPermissionSet::read_only(),
+                can_manage_security: false,
+            });
+        }
+        if !need_write
+            && repo
+                .user_has_readonly_via_sample_project(ds.dataset_id, &principal.username)
+                .await?
+        {
+            return Ok(DatasetAccessGrant {
+                actor_username: principal.username,
+                effective_permission: "10".into(),
+                perms: DatasetPermissionSet::read_only(),
                 can_manage_security: false,
             });
         }
@@ -6765,7 +7241,8 @@ async fn authorize_dataset_access(
     if !need_write && ds.is_public {
         return Ok(DatasetAccessGrant {
             actor_username: "anonymous".into(),
-            effective_permission: "read",
+            effective_permission: "10".into(),
+            perms: DatasetPermissionSet::read_only(),
             can_manage_security: false,
         });
     }
@@ -6959,7 +7436,14 @@ async fn api_update_model_dataset(
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
 
-    if !grant.can_manage_security && grant.effective_permission != "write" {
+    if !grant.can_edit_imagery() {
+        if grant.effective_permission != "public_append" {
+            return Err(CatalogError::Forbidden(
+                "当前账号或令牌未授予「影像编辑 (imagery_edit)」权限，无权修改数据集信息或增删影像"
+                    .into(),
+            )
+            .into());
+        }
         let has_restricted_edit = req.name.is_some()
             || req.task_type.is_some()
             || req.description.is_some()
@@ -6974,7 +7458,7 @@ async fn api_update_model_dataset(
             || req.is_frozen == Some(true);
         if has_restricted_edit {
             return Err(CatalogError::Forbidden(
-                "开放共享数据集仅允许非协作用户追加新影像，修改参数、移除影像、切换共享状态或锁定版本需创建人或可写协作者操作"
+                "开放共享数据集仅允许非协作用户追加新影像，修改参数、移除影像、切换共享状态或锁定版本需「影像编辑」权限"
                     .into(),
             )
             .into());
@@ -7025,16 +7509,16 @@ async fn api_freeze_model_dataset(
         .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
-    if grant.effective_permission != "owner" && grant.effective_permission != "write" {
+    if !grant.can_edit_imagery() {
         return Err(CatalogError::Forbidden(
-            "仅数据集创建人、管理员、可写协作者或可写 AccessToken 可锁定该数据集".into(),
+            "仅数据集创建人、管理员或具备「影像编辑 (imagery_edit)」权限的协作者/令牌可锁定该数据集".into(),
         )
         .into());
     }
     let mut ds = repo
         .freeze_model_dataset(&code_or_id, Some(&grant.actor_username))
         .await?;
-    ds.my_permission = Some(grant.effective_permission.to_string());
+    ds.my_permission = Some(grant.effective_permission.clone());
     Ok(Json(ds))
 }
 
@@ -7051,16 +7535,16 @@ async fn api_unfreeze_model_dataset(
         .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
-    if grant.effective_permission != "owner" && grant.effective_permission != "write" {
+    if !grant.can_edit_imagery() {
         return Err(CatalogError::Forbidden(
-            "仅数据集创建人、管理员、可写协作者或可写 AccessToken 可解锁该数据集".into(),
+            "仅数据集创建人、管理员或具备「影像编辑 (imagery_edit)」权限的协作者/令牌可解锁该数据集".into(),
         )
         .into());
     }
     let mut ds = repo
         .unfreeze_model_dataset(&code_or_id, Some(&grant.actor_username))
         .await?;
-    ds.my_permission = Some(grant.effective_permission.to_string());
+    ds.my_permission = Some(grant.effective_permission.clone());
     Ok(Json(ds))
 }
 
@@ -7106,12 +7590,23 @@ async fn api_delete_model_dataset(
         }
     }
 
+    let ds_assets = repo
+        .list_dataset_assets(ds.dataset_id, None)
+        .await
+        .unwrap_or_default();
     repo.delete_model_dataset(ds.dataset_id).await?;
+    let mut removed_asset_files = 0usize;
+    for da in &ds_assets {
+        if let Ok(true) = state.storage.delete_managed_href(&da.href).await {
+            removed_asset_files += 1;
+        }
+    }
     Ok(Json(json!({
         "deleted": true,
         "datasetId": ds.dataset_id,
         "code": ds.code,
         "wasFrozen": ds.is_frozen,
+        "removedDatasetAssetFiles": removed_asset_files,
     })))
 }
 
@@ -7335,6 +7830,35 @@ async fn api_create_dataset_token(
     ))
 }
 
+#[derive(Debug, Deserialize)]
+struct UpdateDatasetTokenRequest {
+    permission: String,
+}
+
+async fn api_update_dataset_token(
+    State(state): State<AppState>,
+    Path((code_or_id, token_id)): Path<(String, Uuid)>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateDatasetTokenRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    if !principal.is_admin() && ds.created_by.as_deref() != Some(principal.username.as_str()) {
+        return Err(
+            CatalogError::Forbidden("仅数据集创建人或管理员可修改 AccessToken 权限".into()).into(),
+        );
+    }
+    let perm = req.permission.trim().to_ascii_lowercase();
+    let token = repo
+        .update_dataset_access_token_permission(ds.dataset_id, token_id, &perm)
+        .await?;
+    Ok(Json(json!({ "token": token })))
+}
+
 async fn api_revoke_dataset_token(
     State(state): State<AppState>,
     Path((code_or_id, token_id)): Path<(String, Uuid)>,
@@ -7455,6 +7979,9 @@ async fn api_get_dataset_mosaic_info(
         "coveragePct": ds.coverage_pct,
         "overlapPct": ds.overlap_pct,
         "totalSizeBytes": ds.total_size_bytes,
+        "labelClasses": ds.label_classes,
+        "sampleCount": ds.sample_count,
+        "inferenceCount": ds.inference_count,
         "myPermission": grant.effective_permission,
         "canManageSecurity": grant.can_manage_security,
         "bbox": bbox,
@@ -7493,9 +8020,9 @@ async fn api_reorder_model_dataset_items(
         .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     let grant = authorize_dataset_access(&state, repo, &existing, &headers, q_tok, true).await?;
-    if !grant.can_manage_security && grant.effective_permission != "write" {
+    if !grant.can_edit_imagery() {
         return Err(CatalogError::Forbidden(
-            "仅数据集创建人、管理员或可写协作者可调整影像镶嵌叠加顺序".into(),
+            "仅数据集创建人、管理员或具备「影像编辑 (imagery_edit)」权限的成员可调整影像镶嵌叠加顺序".into(),
         )
         .into());
     }
@@ -7551,12 +8078,5429 @@ async fn api_list_dataset_activity_logs(
     })))
 }
 
+// ---------------- 数据集交互样本 (cc_dataset_samples)、样本工程上下文解析与版本化解译成果资产 (cc_dataset_assets) 接口 ----------------
+
+struct ResolvedSampleProjectContext {
+    project: Option<SampleProject>,
+    project_id: Option<Uuid>,
+    source_id: Option<Uuid>,
+    anchor_dataset: ModelDataset,
+    classes: Vec<DatasetLabelClass>,
+    is_frozen: bool,
+}
+
+async fn resolve_sample_project_context(
+    repo: &CatalogRepository,
+    ds: &ModelDataset,
+    project_id: Option<Uuid>,
+    source_id: Option<Uuid>,
+) -> Result<ResolvedSampleProjectContext, CatalogError> {
+    let Some(pid) = project_id else {
+        return Ok(ResolvedSampleProjectContext {
+            project: None,
+            project_id: None,
+            source_id: None,
+            anchor_dataset: ds.clone(),
+            classes: ds.label_classes.clone(),
+            is_frozen: ds.is_frozen,
+        });
+    };
+    let proj = repo
+        .get_sample_project(&pid.to_string())
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {pid}")))?;
+
+    let matched_src = if let Some(sid) = source_id {
+        proj.sources.iter().find(|s| s.source_id == sid)
+    } else {
+        proj.sources.iter().find(|s| {
+            s.dataset_id == ds.dataset_id || s.compare_dataset_id == Some(ds.dataset_id)
+        })
+    };
+
+    let (resolved_source_id, anchor_dataset) = if let Some(src) = matched_src {
+        let anchor = if src.dataset_id == ds.dataset_id {
+            ds.clone()
+        } else {
+            repo.get_model_dataset(&src.dataset_code)
+                .await?
+                .unwrap_or_else(|| ds.clone())
+        };
+        (Some(src.source_id), anchor)
+    } else {
+        (source_id, ds.clone())
+    };
+
+    let classes = proj.label_classes.clone();
+    let is_frozen = proj.is_frozen;
+    Ok(ResolvedSampleProjectContext {
+        project: Some(proj),
+        project_id: Some(pid),
+        source_id: resolved_source_id,
+        anchor_dataset,
+        classes,
+        is_frozen,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateDatasetClassesRequest {
+    classes: Vec<DatasetLabelClass>,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+}
+
+async fn api_update_dataset_classes(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateDatasetClassesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程/数据集创建人、管理员或具备「样本编辑 / 样本审核」权限的成员可修改样本类别体系".into(),
+        )
+        .into());
+    }
+
+    if let Some(pid) = req.project_id.or(q.project_id) {
+        let proj = repo
+            .get_sample_project(&pid.to_string())
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {pid}")))?;
+        if proj.is_frozen {
+            return Err(CatalogError::Conflict(
+                "当前样本工程已锁定版本，需先解锁后方可修改类别体系".into(),
+            )
+            .into());
+        }
+        let updated_proj = repo
+            .update_sample_project(
+                &pid.to_string(),
+                &UpdateSampleProjectInput {
+                    label_classes: Some(req.classes),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        return Ok(Json(json!({
+            "datasetId": ds.dataset_id,
+            "projectId": updated_proj.project_id,
+            "code": ds.code,
+            "labelClasses": updated_proj.label_classes,
+        })));
+    }
+
+    if ds.is_frozen {
+        return Err(CatalogError::Conflict(
+            "数据集已锁定版本，需先解锁后方可修改样本类别字典".into(),
+        )
+        .into());
+    }
+
+    let updated_classes = repo
+        .update_dataset_label_classes(ds.dataset_id, &req.classes)
+        .await?;
+    let summary = format!("更新样本类别体系（共 {} 类）", updated_classes.len());
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "UPDATE_CLASSES",
+            &grant.actor_username,
+            0,
+            &summary,
+            &json!({ "class_count": updated_classes.len(), "classes": updated_classes }),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "datasetId": ds.dataset_id,
+        "code": ds.code,
+        "labelClasses": updated_classes,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListDatasetSamplesQuery {
+    bbox: Option<String>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    #[serde(default)]
+    export: bool,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+fn parse_csv_bbox_4326(raw: &str) -> Result<[f64; 4], CatalogError> {
+    let parts: Vec<f64> = raw
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<f64>()
+                .map_err(|_| CatalogError::InvalidInput(format!("非法 bbox 分量: {p}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if parts.len() != 4 {
+        return Err(CatalogError::InvalidInput(
+            "bbox 必须包含 4 个逗号分隔经纬度 (west,south,east,north)".into(),
+        ));
+    }
+    let [w, s, e, n] = [parts[0], parts[1], parts[2], parts[3]];
+    if !(w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite()) || w >= e || s >= n {
+        return Err(CatalogError::InvalidInput(
+            "bbox 须满足 west < east 且 south < north".into(),
+        ));
+    }
+    Ok([w, s, e, n])
+}
+
+fn sample_to_geojson_feature(s: &DatasetSampleFeature) -> Value {
+    let mut props = match &s.properties {
+        Value::Object(m) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    props.insert("sample_id".into(), json!(s.sample_id));
+    props.insert("feature_kind".into(), json!(s.feature_kind));
+    props.insert("class_id".into(), json!(s.class_id));
+    props.insert("class_name".into(), json!(s.class_name));
+    props.insert("class_color".into(), json!(s.class_color));
+    props.insert("sample_split".into(), json!(s.sample_split));
+    props.insert("area_m2".into(), json!(s.area_m2));
+    if let Some(ref notes) = s.notes {
+        props.insert("notes".into(), json!(notes));
+    }
+    if let Some(src_id) = s.source_item_id {
+        props.insert("source_item_id".into(), json!(src_id));
+    }
+    props.insert("created_by".into(), json!(s.created_by));
+    props.insert("created_at".into(), json!(s.created_at));
+    json!({
+        "type": "Feature",
+        "id": s.sample_id,
+        "bbox": s.bbox,
+        "geometry": s.geometry,
+        "properties": Value::Object(props),
+    })
+}
+
+async fn api_list_dataset_samples(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<ListDatasetSamplesQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, false)
+            .await?;
+    if q.export && !grant.can_export_samples() {
+        return Err(CatalogError::Forbidden(
+            "当前账号或 AccessToken 未授予「样本导出 (sample_export)」权限，无权导出样本矢量".into(),
+        )
+        .into());
+    }
+
+    let bbox_filter = match q.bbox.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => Some(parse_csv_bbox_4326(raw)?),
+        _ => None,
+    };
+    let ctx = resolve_sample_project_context(repo, &ds, q.project_id, q.source_id).await?;
+    let effective_cell_id = if q.export { None } else { q.cell_id };
+    let samples = repo
+        .list_dataset_samples_for_cell_or_bbox_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            effective_cell_id,
+            bbox_filter,
+        )
+        .await?;
+    let roi_count = samples.iter().filter(|s| s.feature_kind == "ROI_BOX").count();
+    let annotation_count = samples.len().saturating_sub(roi_count);
+    let features: Vec<Value> = samples.iter().map(sample_to_geojson_feature).collect();
+
+    Ok(Json(json!({
+        "datasetId": ctx.anchor_dataset.dataset_id,
+        "projectId": ctx.project_id,
+        "sourceId": ctx.source_id,
+        "code": ds.code,
+        "isFrozen": ctx.is_frozen,
+        "classes": ctx.classes,
+        "totalCount": samples.len(),
+        "annotationCount": annotation_count,
+        "roiCount": roi_count,
+        "samples": samples,
+        "featureCollection": {
+            "type": "FeatureCollection",
+            "features": features,
+        }
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDatasetSamplesPayload {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    /// 单条标绘几何（与 `samples` / `feature_collection` 三选一）
+    #[serde(default)]
+    geometry: Option<Value>,
+    #[serde(default)]
+    feature_kind: Option<String>,
+    #[serde(default)]
+    class_id: Option<i32>,
+    #[serde(default)]
+    class_name: Option<String>,
+    #[serde(default)]
+    class_color: Option<String>,
+    #[serde(default)]
+    sample_split: Option<String>,
+    #[serde(default)]
+    source_item_id: Option<Uuid>,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    properties: Option<Value>,
+    /// 批量结构化样本数组
+    #[serde(default)]
+    samples: Vec<NewDatasetSampleInput>,
+    /// 外部导入的标准 GeoJSON FeatureCollection 或 Feature
+    #[serde(default)]
+    feature_collection: Option<Value>,
+    /// 是否开启多边形拓扑避让（`true` 时新绘多边形自动通过 PostGIS `ST_Difference` 减去已有相交图斑，生成零重叠共边）
+    #[serde(default)]
+    avoid_overlap: bool,
+    /// 是否在绘制结束存在重叠时自动将各个重叠多边形相互平面分割为独立子多边形（当 `avoid_overlap == false` 时生效）
+    #[serde(default)]
+    split_overlaps: bool,
+}
+
+fn match_geojson_feature_to_sample_input(
+    feat: &Value,
+    classes: &[DatasetLabelClass],
+    fallback_class_id: i32,
+    fallback_split: &str,
+    fallback_kind: &str,
+) -> Option<NewDatasetSampleInput> {
+    let geom = feat.get("geometry").filter(|g| g.is_object())?.clone();
+    let props = feat.get("properties").and_then(Value::as_object);
+
+    let kind = props
+        .and_then(|p| p.get("feature_kind").and_then(Value::as_str))
+        .unwrap_or(fallback_kind)
+        .to_string();
+
+    let split = props
+        .and_then(|p| {
+            p.get("sample_split")
+                .or_else(|| p.get("split"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or(fallback_split)
+        .to_string();
+
+    let explicit_cid = props.and_then(|p| {
+        p.get("class_id")
+            .or_else(|| p.get("category_id"))
+            .and_then(Value::as_i64)
+            .map(|v| v as i32)
+    });
+    let raw_label_str = props.and_then(|p| {
+        p.get("class_name")
+            .or_else(|| p.get("class"))
+            .or_else(|| p.get("label"))
+            .or_else(|| p.get("category"))
+            .or_else(|| p.get("name"))
+            .and_then(Value::as_str)
+    });
+
+    let mut cid = explicit_cid.unwrap_or(fallback_class_id);
+    let mut cname: Option<String> = None;
+    let mut ccolor: Option<String> = None;
+
+    if let Some(lbl) = raw_label_str.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(found) = classes.iter().find(|c| {
+            c.name.eq_ignore_ascii_case(lbl) || c.key.eq_ignore_ascii_case(lbl)
+        }) {
+            cid = found.id;
+            cname = Some(found.name.clone());
+            ccolor = Some(found.color.clone());
+        } else if explicit_cid.is_none() {
+            cname = Some(lbl.to_string());
+        }
+    }
+    if let Some(raw_color) = props
+        .and_then(|p| p.get("class_color").or_else(|| p.get("color")))
+        .and_then(Value::as_str)
+        .filter(|s| s.trim().starts_with('#'))
+    {
+        ccolor = Some(raw_color.trim().to_string());
+    }
+
+    let notes = props
+        .and_then(|p| p.get("notes").and_then(Value::as_str))
+        .map(ToString::to_string);
+
+    let mut clean_props = serde_json::Map::new();
+    if let Some(p) = props {
+        for (k, v) in p {
+            if !matches!(
+                k.as_str(),
+                "sample_id"
+                    | "feature_kind"
+                    | "class_id"
+                    | "class_name"
+                    | "class_color"
+                    | "sample_split"
+                    | "area_m2"
+            ) {
+                clean_props.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    Some(NewDatasetSampleInput {
+        feature_kind: kind,
+        class_id: cid,
+        class_name: cname,
+        class_color: ccolor,
+        sample_split: split,
+        geometry: geom,
+        source_item_id: None,
+        notes,
+        properties: Some(Value::Object(clean_props)),
+    })
+}
+
+async fn ensure_grid_cell_editable_if_specified(
+    repo: &CatalogRepository,
+    dataset_id: Uuid,
+    project_id: Option<Uuid>,
+    cell_id: Option<Uuid>,
+    grant: &DatasetAccessGrant,
+) -> Result<Option<DatasetGridCell>, CatalogError> {
+    let Some(cid) = cell_id else {
+        return Ok(None);
+    };
+    let cell = repo
+        .get_dataset_grid_cell_scoped(dataset_id, project_id, cid)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到当前选中的责任格: {cid}")))?;
+    if cell.status == "APPROVED" {
+        return Err(CatalogError::Conflict(format!(
+            "责任格 {} 已质检审核通过锁定，请由审核员退回待审状态后再编辑样本",
+            cell.cell_code
+        )));
+    }
+    if !grant.can_review_samples() {
+        if let Some(ref assignee) = cell.assignee.as_deref().map(str::trim).filter(|s| !s.is_empty())
+        {
+            if *assignee != grant.actor_username {
+                return Err(CatalogError::Forbidden(format!(
+                    "责任格 {} 已分配给 @{}，您当前仅可只读浏览",
+                    cell.cell_code, assignee
+                )));
+            }
+        }
+    }
+    Ok(Some(cell))
+}
+
+async fn api_create_dataset_samples(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDatasetSamplesPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可新增标注样本".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可新增或导入标注样本".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+
+    let default_cid = req.class_id.unwrap_or_else(|| {
+        ctx.classes
+            .iter()
+            .find(|c| c.id > 0)
+            .map(|c| c.id)
+            .unwrap_or(1)
+    });
+    let default_split = req.sample_split.as_deref().unwrap_or("train");
+    let default_kind = req.feature_kind.as_deref().unwrap_or("ANNOTATION");
+
+    let mut batch: Vec<NewDatasetSampleInput> = Vec::new();
+    if !req.samples.is_empty() {
+        batch.extend(req.samples);
+    } else if let Some(ref fc) = req.feature_collection {
+        let ftype = fc.get("type").and_then(Value::as_str).unwrap_or("");
+        if ftype == "FeatureCollection" {
+            if let Some(arr) = fc.get("features").and_then(Value::as_array) {
+                for feat in arr {
+                    if let Some(item) = match_geojson_feature_to_sample_input(
+                        feat,
+                        &ctx.classes,
+                        default_cid,
+                        default_split,
+                        default_kind,
+                    ) {
+                        batch.push(item);
+                    }
+                }
+            }
+        } else if ftype == "Feature" {
+            if let Some(item) = match_geojson_feature_to_sample_input(
+                fc,
+                &ctx.classes,
+                default_cid,
+                default_split,
+                default_kind,
+            ) {
+                batch.push(item);
+            }
+        } else if fc.get("coordinates").is_some() {
+            batch.push(NewDatasetSampleInput {
+                feature_kind: default_kind.to_string(),
+                class_id: default_cid,
+                class_name: req.class_name.clone(),
+                class_color: req.class_color.clone(),
+                sample_split: default_split.to_string(),
+                geometry: fc.clone(),
+                source_item_id: req.source_item_id,
+                notes: req.notes.clone(),
+                properties: req.properties.clone(),
+            });
+        } else {
+            return Err(CatalogError::InvalidInput(
+                "feature_collection 须为标准 GeoJSON FeatureCollection 或 Feature".into(),
+            )
+            .into());
+        }
+    } else if let Some(geom) = req.geometry {
+        batch.push(NewDatasetSampleInput {
+            feature_kind: default_kind.to_string(),
+            class_id: default_cid,
+            class_name: req.class_name,
+            class_color: req.class_color,
+            sample_split: default_split.to_string(),
+            geometry: geom,
+            source_item_id: req.source_item_id,
+            notes: req.notes,
+            properties: req.properties,
+        });
+    } else {
+        return Err(CatalogError::InvalidInput(
+            "请提供单条 geometry、批量 samples 或 feature_collection".into(),
+        )
+        .into());
+    }
+
+    if batch.is_empty() {
+        return Err(CatalogError::InvalidInput("未解析到任何有效空间样本要素".into()).into());
+    }
+
+    let (inserted, replaced_samples, clipped_count) = repo
+        .insert_dataset_samples_batch_scoped_full(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &ctx.classes,
+            &batch,
+            &grant.actor_username,
+            req.avoid_overlap,
+            req.split_overlaps,
+        )
+        .await?;
+
+    let summary = if !replaced_samples.is_empty() {
+        format!(
+            "绘制重叠多边形自动平面分割为 {} 个独立子多边形（替换原图斑 {} 个）",
+            inserted.len(),
+            replaced_samples.len()
+        )
+    } else if inserted.len() == 1 {
+        let s = &inserted[0];
+        if s.feature_kind == "ROI_BOX" {
+            "标绘新增 1 个采集样方框 (ROI)".to_string()
+        } else if clipped_count > 0 {
+            format!("标绘新增 1 条「{}」样本（已自动拓扑裁边防重叠）", s.class_name)
+        } else {
+            format!("标绘新增 1 条「{}」样本", s.class_name)
+        }
+    } else {
+        format!("批量导入 {} 条空间标注样本", inserted.len())
+    };
+    let delta = (inserted.len() as i32) - (replaced_samples.len() as i32);
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "ADD_SAMPLES",
+            &grant.actor_username,
+            delta,
+            &summary,
+            &json!({
+                "added_count": inserted.len(),
+                "replaced_count": replaced_samples.len(),
+                "clipped_count": clipped_count,
+            }),
+        )
+        .await;
+
+    let features: Vec<Value> = inserted.iter().map(sample_to_geojson_feature).collect();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "addedCount": inserted.len(),
+            "clippedCount": clipped_count,
+            "splitTriggered": !replaced_samples.is_empty(),
+            "replacedSamples": replaced_samples,
+            "samples": inserted,
+            "features": features,
+        })),
+    ))
+}
+
+async fn api_update_dataset_sample(
+    State(state): State<AppState>,
+    Path((code_or_id, sample_id)): Path<(String, Uuid)>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateDatasetSampleInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, true)
+            .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可编辑标注样本".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(repo, &ds, q.project_id, q.source_id).await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可编辑样本几何或属性".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        q.cell_id,
+        &grant,
+    )
+    .await?;
+
+    let (created_samples, replaced_samples) = repo
+        .update_dataset_sample_with_split(
+            ctx.anchor_dataset.dataset_id,
+            sample_id,
+            &ctx.classes,
+            &req,
+            &grant.actor_username,
+        )
+        .await?;
+    let primary = created_samples.first().cloned();
+    let feature = primary.as_ref().map(sample_to_geojson_feature);
+    Ok(Json(json!({
+        "sample": primary,
+        "feature": feature,
+        "splitTriggered": !replaced_samples.is_empty(),
+        "createdSamples": created_samples,
+        "replacedSamples": replaced_samples,
+    })))
+}
+
+async fn api_delete_dataset_sample(
+    State(state): State<AppState>,
+    Path((code_or_id, sample_id)): Path<(String, Uuid)>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, true)
+            .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可删除标注样本".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(repo, &ds, q.project_id, q.source_id).await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可删除标注样本".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        q.cell_id,
+        &grant,
+    )
+    .await?;
+
+    repo.delete_dataset_sample(ctx.anchor_dataset.dataset_id, sample_id)
+        .await?;
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "DELETE_SAMPLES",
+            &grant.actor_username,
+            -1,
+            "删除 1 条标注样本",
+            &json!({ "sample_id": sample_id }),
+        )
+        .await;
+    Ok(Json(json!({ "deleted": true, "sampleId": sample_id })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ClearDatasetSamplesQuery {
+    #[serde(default)]
+    clear: bool,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_clear_dataset_samples(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<ClearDatasetSamplesQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    if !q.clear {
+        return Err(CatalogError::InvalidInput(
+            "清空全部样本需显式携带查询参数 ?clear=true".into(),
+        )
+        .into());
+    }
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, true)
+            .await?;
+    if !grant.can_review_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本审核 (sample_review)」权限的成员可清空全部标注样本".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(repo, &ds, q.project_id, None).await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可清空标注样本".into(),
+        )
+        .into());
+    }
+
+    let removed = repo
+        .clear_dataset_samples_scoped(ctx.anchor_dataset.dataset_id, ctx.project_id)
+        .await?;
+    if removed > 0 {
+        let summary = format!("清空全部交互标注样本（共 {removed} 条）");
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "DELETE_SAMPLES",
+                &grant.actor_username,
+                -(removed as i32),
+                &summary,
+                &json!({ "removed_count": removed }),
+            )
+            .await;
+    }
+    Ok(Json(json!({ "cleared": true, "removedCount": removed })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateRoadBufferSampleRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    geometry: Value,
+    width_m: f64,
+    #[serde(default)]
+    class_id: Option<i32>,
+    #[serde(default)]
+    sample_split: Option<String>,
+    #[serde(default)]
+    avoid_overlap: bool,
+    #[serde(default)]
+    split_overlaps: bool,
+}
+
+async fn api_create_road_buffer_dataset_sample(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<CreateRoadBufferSampleRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可新增道路缓冲样本".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可新增道路缓冲样本".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+
+    let cid = req.class_id.unwrap_or_else(|| {
+        ctx.classes
+            .iter()
+            .find(|c| c.id > 0)
+            .map(|c| c.id)
+            .unwrap_or(1)
+    });
+    let split = req.sample_split.as_deref().unwrap_or("train");
+    let (created_samples, replaced_samples) = repo
+        .insert_road_buffer_dataset_sample_scoped_full(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &ctx.classes,
+            &req.geometry,
+            req.width_m,
+            cid,
+            split,
+            &grant.actor_username,
+            req.avoid_overlap,
+            req.split_overlaps,
+        )
+        .await?;
+    let primary = created_samples
+        .first()
+        .cloned()
+        .ok_or_else(|| CatalogError::Internal("未生成有效的道路缓冲样本".into()))?;
+
+    let summary = if !replaced_samples.is_empty() {
+        format!(
+            "定宽 ({:.1}m) 道路缓冲并与重叠多边形自动分割为 {} 个独立子多边形",
+            req.width_m,
+            created_samples.len()
+        )
+    } else {
+        format!(
+            "按中心线定宽 ({:.1}m) 生成 1 条「{}」带状样本",
+            req.width_m, primary.class_name
+        )
+    };
+    let delta = (created_samples.len() as i32) - (replaced_samples.len() as i32);
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "ADD_SAMPLES",
+            &grant.actor_username,
+            delta,
+            &summary,
+            &json!({
+                "sample_id": primary.sample_id,
+                "width_m": req.width_m,
+                "created_count": created_samples.len(),
+                "replaced_count": replaced_samples.len(),
+            }),
+        )
+        .await;
+
+    let feat = sample_to_geojson_feature(&primary);
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "addedCount": created_samples.len(),
+            "sample": primary,
+            "feature": feat,
+            "splitTriggered": !replaced_samples.is_empty(),
+            "createdSamples": created_samples,
+            "replacedSamples": replaced_samples,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct SplitDatasetSamplesRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    blade_line: Value,
+    #[serde(default)]
+    target_sample_ids: Option<Vec<Uuid>>,
+}
+
+async fn api_split_dataset_samples(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<SplitDatasetSamplesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可切分标注样本".into(),
+        )
+        .into());
+    }
+    let ctx =
+        resolve_sample_project_context(repo, &ds, req.project_id.or(q.project_id), q.source_id)
+            .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可切分样本图斑".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+
+    let (replaced, created) = repo
+        .split_dataset_samples_by_line_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            &req.blade_line,
+            req.target_sample_ids.as_deref(),
+            &grant.actor_username,
+        )
+        .await?;
+
+    let delta = created.len() as i32 - replaced.len() as i32;
+    let summary = format!(
+        "拓扑切分 {} 个样本图斑为 {} 个共边子图斑",
+        replaced.len(),
+        created.len()
+    );
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "ADD_SAMPLES",
+            &grant.actor_username,
+            delta,
+            &summary,
+            &json!({
+                "replaced_count": replaced.len(),
+                "created_count": created.len(),
+            }),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "replacedSamples": replaced,
+        "createdSamples": created,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EraseDatasetSamplesRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    eraser_polygon: Value,
+    #[serde(default)]
+    target_sample_ids: Option<Vec<Uuid>>,
+}
+
+async fn api_erase_dataset_samples(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<EraseDatasetSamplesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可挖洞或擦除样本".into(),
+        )
+        .into());
+    }
+    let ctx =
+        resolve_sample_project_context(repo, &ds, req.project_id.or(q.project_id), q.source_id)
+            .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可挖洞或擦除样本".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+
+    let (before_samples, updated_samples, deleted_ids) = repo
+        .erase_dataset_samples_by_polygon_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            &req.eraser_polygon,
+            req.target_sample_ids.as_deref(),
+        )
+        .await?;
+
+    let summary = format!(
+        "拓扑挖洞/擦除影响 {} 个样本图斑（更新 {} 个，移除 {} 个）",
+        before_samples.len(),
+        updated_samples.len(),
+        deleted_ids.len()
+    );
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "UPDATE_META",
+            &grant.actor_username,
+            -(deleted_ids.len() as i32),
+            &summary,
+            &json!({
+                "affected_count": before_samples.len(),
+                "updated_count": updated_samples.len(),
+                "deleted_count": deleted_ids.len(),
+            }),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "beforeSamples": before_samples,
+        "updatedSamples": updated_samples,
+        "deletedIds": deleted_ids,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ResolveSampleOverlapsRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    #[serde(default)]
+    target_sample_ids: Option<Vec<Uuid>>,
+}
+
+async fn api_resolve_dataset_sample_overlaps(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<ResolveSampleOverlapsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程创建人、管理员或具备「编辑」权限的成员可执行重叠图斑拓扑裁齐".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程已锁定版本，需先解锁后方可修齐重叠多边形".into(),
+        )
+        .into());
+    }
+    let checked_cell = ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+    let cell_bbox_filter = checked_cell.map(|c| {
+        if c.patch_bbox[2] > c.patch_bbox[0] && c.patch_bbox[3] > c.patch_bbox[1] {
+            c.patch_bbox
+        } else {
+            c.core_bbox
+        }
+    });
+
+    let (before_samples, updated_samples, deleted_ids) = repo
+        .resolve_dataset_sample_overlaps_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            req.target_sample_ids.as_deref(),
+            cell_bbox_filter,
+        )
+        .await?;
+
+    if !before_samples.is_empty() {
+        let summary = format!(
+            "拓扑去重叠自动裁齐 {} 个样本图斑（更新 {} 个，移除完全重复 {} 个）",
+            before_samples.len(),
+            updated_samples.len(),
+            deleted_ids.len()
+        );
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "UPDATE_META",
+                &grant.actor_username,
+                -(deleted_ids.len() as i32),
+                &summary,
+                &json!({
+                    "affected_count": before_samples.len(),
+                    "updated_count": updated_samples.len(),
+                    "deleted_count": deleted_ids.len(),
+                }),
+            )
+            .await;
+    }
+
+    Ok(Json(json!({
+        "affectedCount": before_samples.len(),
+        "updatedCount": updated_samples.len(),
+        "deletedCount": deleted_ids.len(),
+        "beforeSamples": before_samples,
+        "updatedSamples": updated_samples,
+        "deletedIds": deleted_ids,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct BreakDatasetSamplesRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    target_sample_ids: Vec<Uuid>,
+    cutter_sample_id: Uuid,
+    #[serde(default)]
+    keep_cutter: bool,
+}
+
+async fn api_break_dataset_samples_by_cutter(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<BreakDatasetSamplesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程创建人、管理员或具备「编辑」权限的成员可执行多对象 Break 分割".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程已锁定版本，需先解锁后方可执行 Break 分割".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+
+    let (replaced_samples, created_samples) = repo
+        .break_dataset_samples_by_cutter_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &req.target_sample_ids,
+            req.cutter_sample_id,
+            req.keep_cutter,
+            &grant.actor_username,
+        )
+        .await?;
+
+    let delta = (created_samples.len() as i32) - (replaced_samples.len() as i32);
+    let mode_label = if req.keep_cutter {
+        "Break All（保留切割对象）"
+    } else {
+        "Break（不保留切割对象）"
+    };
+    let summary = format!(
+        "{mode_label}：分割生成 {} 个子图斑（替换原图斑 {} 个）",
+        created_samples.len(),
+        replaced_samples.len()
+    );
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "UPDATE_META",
+            &grant.actor_username,
+            delta,
+            &summary,
+            &json!({
+                "keep_cutter": req.keep_cutter,
+                "cutter_sample_id": req.cutter_sample_id,
+                "replaced_count": replaced_samples.len(),
+                "created_count": created_samples.len(),
+            }),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "keepCutter": req.keep_cutter,
+        "cutterSampleId": req.cutter_sample_id,
+        "replacedSamples": replaced_samples,
+        "createdSamples": created_samples,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct MergeDatasetSamplesRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    sample_ids: Vec<Uuid>,
+    #[serde(default)]
+    class_id: Option<i32>,
+}
+
+async fn api_merge_dataset_samples(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<MergeDatasetSamplesRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程创建人、管理员或具备「编辑」权限的成员可执行多边形合并".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程已锁定版本，需先解锁后方可执行多边形合并".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+
+    let (replaced_samples, merged_sample) = repo
+        .merge_dataset_samples_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &req.sample_ids,
+            req.class_id,
+            &ctx.classes,
+            &grant.actor_username,
+        )
+        .await?;
+
+    let delta = 1_i32 - (replaced_samples.len() as i32);
+    let summary = format!(
+        "将 {} 个多选多边形合并为 1 个「{}」整体样本",
+        replaced_samples.len(),
+        merged_sample.class_name
+    );
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "UPDATE_META",
+            &grant.actor_username,
+            delta,
+            &summary,
+            &json!({
+                "merged_sample_id": merged_sample.sample_id,
+                "replaced_count": replaced_samples.len(),
+            }),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "mergedSample": merged_sample,
+        "createdSamples": [merged_sample],
+        "replacedSamples": replaced_samples,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchUpdateSamplesClassRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    cell_id: Option<Uuid>,
+    sample_ids: Vec<Uuid>,
+    class_id: i32,
+}
+
+async fn api_batch_update_dataset_samples_class(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<BatchUpdateSamplesClassRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程创建人、管理员或具备「编辑」权限的成员可批量修改样本类型".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程已锁定版本，需先解锁后方可修改样本类型".into(),
+        )
+        .into());
+    }
+    ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        req.cell_id.or(q.cell_id),
+        &grant,
+    )
+    .await?;
+
+    let (previous, updated_samples) = repo
+        .batch_update_dataset_samples_class_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &req.sample_ids,
+            req.class_id,
+            &ctx.classes,
+        )
+        .await?;
+
+    if let Some(first) = updated_samples.first() {
+        let summary = format!(
+            "批量将 {} 个选中样本统一设为「{}」",
+            updated_samples.len(),
+            first.class_name
+        );
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "UPDATE_META",
+                &grant.actor_username,
+                0,
+                &summary,
+                &json!({
+                    "updated_count": updated_samples.len(),
+                    "class_id": first.class_id,
+                    "class_name": first.class_name,
+                }),
+            )
+            .await;
+    }
+
+    let prev_json: Vec<Value> = previous
+        .into_iter()
+        .map(|(sid, cid)| json!({ "sample_id": sid, "class_id": cid }))
+        .collect();
+
+    Ok(Json(json!({
+        "updatedCount": updated_samples.len(),
+        "previousClasses": prev_json,
+        "updatedSamples": updated_samples,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DatasetSampleMaskQuery {
+    bbox: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    roi_ignore: Option<bool>,
+    #[serde(default)]
+    boundary: bool,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_get_dataset_samples_mask_png(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetSampleMaskQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, false)
+            .await?;
+    if !grant.can_export_samples() {
+        return Err(CatalogError::Forbidden(
+            "当前账号或 AccessToken 未授予「样本导出 (sample_export)」权限，无权导出无损训练掩膜".into(),
+        )
+        .into());
+    }
+
+    let bbox = match q.bbox.as_deref() {
+        Some(raw) if !raw.trim().is_empty() => parse_csv_bbox_4326(raw)?,
+        _ => repo
+            .get_dataset_mosaic_extent(&code_or_id)
+            .await?
+            .1
+            .ok_or_else(|| {
+                CatalogError::InvalidInput(
+                    "数据集尚无影像范围，请通过 ?bbox=west,south,east,north 指定目标地理窗口".into(),
+                )
+            })?,
+    };
+    let width = q.width.unwrap_or(512).clamp(16, 4096);
+    let height = q.height.unwrap_or(512).clamp(16, 4096);
+    let roi_ignore = q.roi_ignore.unwrap_or(true);
+
+    let ctx = resolve_sample_project_context(repo, &ds, q.project_id, None).await?;
+    let samples = repo
+        .list_dataset_samples_scoped(ctx.anchor_dataset.dataset_id, ctx.project_id, Some(bbox))
+        .await?;
+    let completed_grid_boxes: Vec<[f64; 4]> = repo
+        .list_dataset_grid_cells_scoped(ctx.anchor_dataset.dataset_id, ctx.project_id)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.status == "COMPLETED" || c.status == "APPROVED")
+        .map(|c| c.core_bbox)
+        .collect();
+    let want_boundary = q.boundary;
+
+    let png_bytes = tokio::task::spawn_blocking(move || {
+        if want_boundary && width == height {
+            rasterize_grid_patch_boundary_mask_png(&completed_grid_boxes, &samples, bbox, width)
+        } else if roi_ignore && !completed_grid_boxes.is_empty() && width == height {
+            rasterize_grid_patch_mask_png(&completed_grid_boxes, &samples, bbox, width)
+        } else {
+            rasterize_samples_mask_png(&samples, bbox, width, height, roi_ignore)
+        }
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("样本栅格化线程异常: {e}")))??;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        png_bytes,
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListDatasetAssetsQuery {
+    category: Option<String>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+fn enrich_dataset_asset_json(
+    asset: &DatasetAsset,
+    dataset_code: &str,
+    base_url: &str,
+    tok_suffix: &str,
+) -> Value {
+    let mut obj = serde_json::to_value(asset).unwrap_or_else(|_| json!({}));
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "downloadUrl".into(),
+            json!(format!(
+                "{base_url}/api/v1/model/datasets/{dataset_code}/assets/{}/download{tok_suffix}",
+                asset.asset_id
+            )),
+        );
+        map.insert(
+            "presignUrl".into(),
+            json!(format!(
+                "{base_url}/api/v1/model/datasets/{dataset_code}/assets/{}/presign{tok_suffix}",
+                asset.asset_id
+            )),
+        );
+        if asset.data_format == "RASTER_MASK" {
+            map.insert(
+                "tileUrlTemplate".into(),
+                json!(format!(
+                    "{base_url}/tiles/dataset-asset/{dataset_code}/{}/{{z}}/{{x}}/{{y}}.png{tok_suffix}",
+                    asset.asset_id
+                )),
+            );
+        }
+    }
+    obj
+}
+
+async fn api_list_dataset_assets(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<ListDatasetAssetsQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
+    let assets = repo
+        .list_dataset_assets(ds.dataset_id, q.category.as_deref())
+        .await?;
+    let base = state.public_base_url.trim_end_matches('/');
+    let tok_suffix = q_tok
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("?access_token={t}"))
+        .unwrap_or_default();
+    let views: Vec<Value> = assets
+        .iter()
+        .map(|a| enrich_dataset_asset_json(a, &ds.code, base, &tok_suffix))
+        .collect();
+
+    Ok(Json(json!({
+        "datasetId": ds.dataset_id,
+        "code": ds.code,
+        "isFrozen": ds.is_frozen,
+        "totalCount": views.len(),
+        "assets": views,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateDatasetAssetPayload {
+    #[serde(default)]
+    asset_category: Option<String>,
+    #[serde(default)]
+    asset_key: Option<String>,
+    title: String,
+    /// `"VECTOR"` | `"RASTER_MASK"` | `"ARCHIVE"`（省略时自动按载荷推断）
+    #[serde(default)]
+    data_format: Option<String>,
+    #[serde(default)]
+    model_name: Option<String>,
+    #[serde(default)]
+    source_item_id: Option<Uuid>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    footprint_geojson: Option<Value>,
+    #[serde(default)]
+    extra_metadata: Option<Value>,
+    /// 方式 1：直接提交 GeoJSON JSON 对象（FeatureCollection 或 Feature）
+    #[serde(default)]
+    geojson: Option<Value>,
+    /// 方式 2：Base64 编码文件内容（GeoJSON / FlatGeobuf / 无损 PNG / COG / ZIP）
+    #[serde(default)]
+    data_base64: Option<String>,
+    /// 方式 3：受允许目录下的本地/共享文件路径（适用于大型解译掩膜 COG）
+    #[serde(default)]
+    source_file_path: Option<String>,
+}
+
+fn collect_geojson_coords_bbox(val: &Value, bounds: &mut [f64; 4], found: &mut bool) {
+    let Some(arr) = val.as_array() else { return };
+    if arr.len() >= 2 && arr[0].is_number() && arr[1].is_number() {
+        if let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64())
+            && lon.is_finite()
+            && lat.is_finite()
+            && (-180.0..=180.0).contains(&lon)
+            && (-90.0..=90.0).contains(&lat)
+        {
+            bounds[0] = bounds[0].min(lon);
+            bounds[1] = bounds[1].min(lat);
+            bounds[2] = bounds[2].max(lon);
+            bounds[3] = bounds[3].max(lat);
+            *found = true;
+        }
+    } else {
+        for sub in arr {
+            collect_geojson_coords_bbox(sub, bounds, found);
+        }
+    }
+}
+
+fn inspect_geojson_summary(gj: &Value) -> Result<(i32, Option<[f64; 4]>), CatalogError> {
+    let gtype = gj
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| CatalogError::InvalidInput("GeoJSON 缺少 type 字段".into()))?;
+    let mut bounds = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let mut found = false;
+    let count = match gtype {
+        "FeatureCollection" => {
+            let feats = gj
+                .get("features")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    CatalogError::InvalidInput("FeatureCollection 缺少 features 数组".into())
+                })?;
+            for f in feats {
+                if let Some(coords) = f.get("geometry").and_then(|g| g.get("coordinates")) {
+                    collect_geojson_coords_bbox(coords, &mut bounds, &mut found);
+                }
+            }
+            feats.len() as i32
+        }
+        "Feature" => {
+            if let Some(coords) = gj.get("geometry").and_then(|g| g.get("coordinates")) {
+                collect_geojson_coords_bbox(coords, &mut bounds, &mut found);
+            }
+            1
+        }
+        _ => {
+            if let Some(coords) = gj.get("coordinates") {
+                collect_geojson_coords_bbox(coords, &mut bounds, &mut found);
+                1
+            } else {
+                return Err(CatalogError::InvalidInput(format!(
+                    "不支持的 GeoJSON 顶层类型: {gtype}"
+                )));
+            }
+        }
+    };
+    let bbox = if found && bounds[0] <= bounds[2] && bounds[1] <= bounds[3] {
+        // 对单点要素适度外扩极小包络框以便生成有效 MultiPolygon footprint
+        let eps = 1e-5;
+        let w = if (bounds[2] - bounds[0]).abs() < 1e-9 {
+            (bounds[0] - eps).max(-180.0)
+        } else {
+            bounds[0]
+        };
+        let e = if (bounds[2] - bounds[0]).abs() < 1e-9 {
+            (bounds[2] + eps).min(180.0)
+        } else {
+            bounds[2]
+        };
+        let s = if (bounds[3] - bounds[1]).abs() < 1e-9 {
+            (bounds[1] - eps).max(-90.0)
+        } else {
+            bounds[1]
+        };
+        let n = if (bounds[3] - bounds[1]).abs() < 1e-9 {
+            (bounds[3] + eps).min(90.0)
+        } else {
+            bounds[3]
+        };
+        Some([w, s, e, n])
+    } else {
+        None
+    };
+    Ok((count, bbox))
+}
+
+async fn api_create_dataset_asset(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<CreateDatasetAssetPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, true).await?;
+    if !(grant.can_edit_imagery() || grant.can_edit_samples()) {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「影像编辑 (01)」权限的协作者/令牌可上传解译成果".into(),
+        )
+        .into());
+    }
+
+    let category = req
+        .asset_category
+        .as_deref()
+        .unwrap_or("INFERENCE")
+        .trim()
+        .to_ascii_uppercase();
+    if category == "SAMPLE_ARCHIVE" && ds.is_frozen {
+        return Err(CatalogError::Conflict(
+            "数据集已锁定版本，禁止覆盖样本归档资产（仍可追加 INFERENCE 模型解译结果）".into(),
+        )
+        .into());
+    }
+
+    let asset_id = Uuid::new_v4();
+    let asset_key = req
+        .asset_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("infer_{}", &asset_id.simple().to_string()[..10]));
+
+    let fname_lower = req
+        .file_name
+        .as_deref()
+        .or(req.source_file_path.as_deref())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let inferred_format = if let Some(ref fmt) = req.data_format {
+        fmt.trim().to_ascii_uppercase()
+    } else if req.geojson.is_some()
+        || fname_lower.ends_with(".geojson")
+        || fname_lower.ends_with(".json")
+        || fname_lower.ends_with(".fgb")
+    {
+        "VECTOR".to_string()
+    } else if fname_lower.ends_with(".zip") || fname_lower.ends_with(".tar.gz") {
+        "ARCHIVE".to_string()
+    } else {
+        "RASTER_MASK".to_string()
+    };
+
+    let mime_raw = req.mime_type.as_deref().unwrap_or("").to_ascii_lowercase();
+    if inferred_format == "RASTER_MASK"
+        && (mime_raw.contains("webp")
+            || mime_raw.contains("jpeg")
+            || mime_raw.contains("jpg")
+            || fname_lower.ends_with(".webp")
+            || fname_lower.ends_with(".jpg")
+            || fname_lower.ends_with(".jpeg"))
+    {
+        return Err(CatalogError::InvalidInput(
+            "栅格分类解译掩膜 (RASTER_MASK) 严禁使用 WebP 或 JPEG 等有损压缩格式，请上传无损 PNG 或 ZSTD/DEFLATE COG (.tif)"
+                .into(),
+        )
+        .into());
+    }
+
+    let (ext, mime_type) = match inferred_format.as_str() {
+        "VECTOR" => {
+            if fname_lower.ends_with(".fgb") || mime_raw.contains("flatgeobuf") {
+                ("fgb", "application/flatgeobuf".to_string())
+            } else {
+                ("geojson", "application/geo+json".to_string())
+            }
+        }
+        "ARCHIVE" => ("zip", "application/zip".to_string()),
+        _ => {
+            if fname_lower.ends_with(".tif")
+                || fname_lower.ends_with(".tiff")
+                || mime_raw.contains("tiff")
+            {
+                ("tif", "image/tiff; application=geotiff".to_string())
+            } else {
+                ("png", "image/png".to_string())
+            }
+        }
+    };
+
+    let safe_key: String = asset_key
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    let subdir = if category == "SAMPLE_ARCHIVE" {
+        "samples"
+    } else {
+        "inferences"
+    };
+    let target_rel = format!("datasets/{}/{subdir}/{asset_id}_{safe_key}.{ext}", ds.dataset_id);
+
+    let mut auto_feature_count: Option<i32> = None;
+    let mut auto_bbox: Option<[f64; 4]> = req.bbox;
+    let mut auto_raster_meta = None;
+
+    let (href, size_bytes, sha256) = if let Some(ref gj) = req.geojson {
+        let (cnt, gj_bbox) = inspect_geojson_summary(gj)?;
+        auto_feature_count = Some(cnt);
+        if auto_bbox.is_none() {
+            auto_bbox = gj_bbox;
+        }
+        let payload = serde_json::to_vec(gj)
+            .map_err(|e| CatalogError::InvalidInput(format!("序列化 GeoJSON 失败: {e}")))?;
+        state
+            .storage
+            .write_managed_bytes(&target_rel, &payload)
+            .await?
+    } else if let Some(ref b64) = req.data_base64 {
+        let raw_b64 = b64
+            .trim()
+            .split_once(";base64,")
+            .map(|(_, tail)| tail)
+            .unwrap_or_else(|| b64.trim());
+        let bytes = BASE64
+            .decode(raw_b64)
+            .map_err(|_| CatalogError::InvalidInput("data_base64 解码失败".into()))?;
+        if inferred_format == "VECTOR" && ext == "geojson" {
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                CatalogError::InvalidInput(format!("上传的文件不是合法的 UTF-8 GeoJSON: {e}"))
+            })?;
+            let (cnt, gj_bbox) = inspect_geojson_summary(&parsed)?;
+            auto_feature_count = Some(cnt);
+            if auto_bbox.is_none() {
+                auto_bbox = gj_bbox;
+            }
+        }
+        state
+            .storage
+            .write_managed_bytes(&target_rel, &bytes)
+            .await?
+    } else if let Some(ref src_path_str) = req.source_file_path {
+        let src_path = std::path::Path::new(src_path_str.trim());
+        if let Some(parent) = src_path.parent() {
+            let _ =
+                catalog_ingest::validate_scan_directory(parent, Some(&state.scan_allowed_roots))?;
+        }
+        if inferred_format == "VECTOR" && ext == "geojson" {
+            let bytes = tokio::fs::read(src_path).await.map_err(|e| {
+                CatalogError::NotFound(format!("读取源 GeoJSON 文件失败: {e}"))
+            })?;
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                CatalogError::InvalidInput(format!("源文件不是合法的 GeoJSON: {e}"))
+            })?;
+            let (cnt, gj_bbox) = inspect_geojson_summary(&parsed)?;
+            auto_feature_count = Some(cnt);
+            if auto_bbox.is_none() {
+                auto_bbox = gj_bbox;
+            }
+        }
+        state
+            .storage
+            .copy_external_file_to_managed(src_path, &target_rel)
+            .await?
+    } else {
+        return Err(CatalogError::InvalidInput(
+            "请提供 geojson、data_base64 或 source_file_path 之一".into(),
+        )
+        .into());
+    };
+
+    if inferred_format == "RASTER_MASK" {
+        if let Ok(gdal_path) = state.storage.resolve_gdal_dataset_path(&href) {
+            match tokio::task::spawn_blocking(move || probe_raster_mask_metadata(&gdal_path)).await
+            {
+                Ok(Ok((rm, probed_bbox))) => {
+                    auto_raster_meta = Some(rm);
+                    if auto_bbox.is_none() {
+                        auto_bbox = probed_bbox;
+                    }
+                }
+                Ok(Err(err)) => {
+                    let _ = state.storage.delete_managed_href(&href).await;
+                    return Err(err.into());
+                }
+                Err(join_err) => {
+                    let _ = state.storage.delete_managed_href(&href).await;
+                    return Err(
+                        CatalogError::Internal(format!("GDAL 掩膜探测异常: {join_err}")).into(),
+                    );
+                }
+            }
+        }
+        // 若上传的是无地理参考的纯 PNG 分类掩膜且未显式给 bbox，则回退绑定数据集整体镶嵌范围
+        if auto_bbox.is_none() {
+            auto_bbox = repo.get_dataset_mosaic_extent(&code_or_id).await?.1;
+        }
+    }
+
+    let upsert_input = UpsertDatasetAssetInput {
+        asset_id,
+        dataset_id: ds.dataset_id,
+        asset_category: category,
+        asset_key,
+        title: req.title.clone(),
+        data_format: inferred_format,
+        model_name: req.model_name.clone(),
+        source_item_id: req.source_item_id,
+        footprint_geojson: req.footprint_geojson,
+        bbox: auto_bbox,
+        feature_count: auto_feature_count,
+        storage_backend: state.storage.active_backend_kind(),
+        href,
+        mime_type,
+        file_size_bytes: Some(size_bytes as i64),
+        checksum_sha256: Some(sha256),
+        raster_meta: auto_raster_meta,
+        extra_metadata: req.extra_metadata.unwrap_or_else(|| json!({})),
+        created_by: Some(grant.actor_username.clone()),
+    };
+
+    let (saved, stale_href) = repo.upsert_dataset_asset(&upsert_input).await?;
+    if let Some(old) = stale_href {
+        let _ = state.storage.delete_managed_href(&old).await;
+    }
+
+    let summary = if let Some(ref m) = saved.model_name {
+        format!("写入模型解译成果「{}」（{m}）", saved.title)
+    } else {
+        format!("上传数据集解译资产「{}」", saved.title)
+    };
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "ADD_ASSET",
+            &grant.actor_username,
+            0,
+            &summary,
+            &json!({
+                "asset_id": saved.asset_id,
+                "asset_key": saved.asset_key,
+                "data_format": saved.data_format,
+                "model_name": saved.model_name,
+                "feature_count": saved.feature_count,
+            }),
+        )
+        .await;
+
+    let base = state.public_base_url.trim_end_matches('/');
+    let tok_suffix = q_tok
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("?access_token={t}"))
+        .unwrap_or_default();
+    let view = enrich_dataset_asset_json(&saved, &ds.code, base, &tok_suffix);
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn api_download_dataset_asset(
+    State(state): State<AppState>,
+    Path((code_or_id, asset_id)): Path<(String, Uuid)>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, false)
+            .await?;
+
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    if asset.asset_category.eq_ignore_ascii_case("SAMPLE_ARCHIVE") && !grant.can_export_samples() {
+        return Err(CatalogError::Forbidden(
+            "当前账号未授予样本工程「导出」权限，无权下载样本归档资产".into(),
+        )
+        .into());
+    }
+    let ct = HeaderValue::from_str(&asset.mime_type)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
+
+    if asset.href.trim().starts_with("s3://") {
+        let s3 = state.storage.s3().ok_or_else(|| {
+            CatalogError::Internal("服务未配置 S3 引擎，无法流式读取 S3 资产".into())
+        })?;
+        let range_hdr = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+        let (status_u16, content_range, content_len, stream) =
+            s3.open_byte_stream(&asset.href, range_hdr).await?;
+        let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::OK);
+        let mut builder = Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, ct)
+            .header(header::ACCEPT_RANGES, "bytes");
+        if let Some(cr) = content_range {
+            builder = builder.header(header::CONTENT_RANGE, cr);
+        }
+        if let Some(cl) = content_len {
+            builder = builder.header(header::CONTENT_LENGTH, cl.to_string());
+        }
+        return builder
+            .body(Body::from_stream(stream))
+            .map_err(|e| CatalogError::Internal(format!("构造 S3 流式下载响应失败: {e}")).into());
+    }
+
+    let bytes = state.storage.read_all(&asset.href).await?;
+    Ok((StatusCode::OK, [(header::CONTENT_TYPE, ct)], bytes).into_response())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PresignDatasetAssetQuery {
+    project_id: Option<Uuid>,
+    expires_secs: Option<u64>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_presign_dataset_asset(
+    State(state): State<AppState>,
+    Path((code_or_id, asset_id)): Path<(String, Uuid)>,
+    Query(q): Query<PresignDatasetAssetQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, false)
+            .await?;
+
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    if asset.asset_category.eq_ignore_ascii_case("SAMPLE_ARCHIVE") && !grant.can_export_samples() {
+        return Err(CatalogError::Forbidden(
+            "当前账号未授予样本工程「导出」权限，无权签发样本归档下载直链".into(),
+        )
+        .into());
+    }
+    let expires = q.expires_secs.unwrap_or(900).clamp(60, 86_400);
+
+    if asset.href.trim().starts_with("s3://") {
+        let s3 = state.storage.s3().ok_or_else(|| {
+            CatalogError::Internal("服务未配置 S3 引擎，无法签发预签名直链".into())
+        })?;
+        let url = s3.presign_get_href(&asset.href, expires)?;
+        return Ok(Json(json!({
+            "datasetId": ds.dataset_id,
+            "assetId": asset.asset_id,
+            "assetKey": asset.asset_key,
+            "storageBackend": asset.storage_backend.as_db_str(),
+            "url": url,
+            "expiresInSecs": expires,
+        })));
+    }
+
+    let base = state.public_base_url.trim_end_matches('/');
+    let tok_suffix = q_tok
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|t| format!("?access_token={t}"))
+        .unwrap_or_default();
+    Ok(Json(json!({
+        "datasetId": ds.dataset_id,
+        "assetId": asset.asset_id,
+        "assetKey": asset.asset_key,
+        "storageBackend": asset.storage_backend.as_db_str(),
+        "url": format!("{base}/api/v1/model/datasets/{}/assets/{}/download{tok_suffix}", ds.code, asset.asset_id),
+        "expiresInSecs": null,
+    })))
+}
+
+async fn api_delete_dataset_asset(
+    State(state): State<AppState>,
+    Path((code_or_id, asset_id)): Path<(String, Uuid)>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, true).await?;
+    if !(grant.can_edit_imagery() || grant.can_edit_samples()) {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「影像编辑 (01)」权限的协作者/令牌可删除解译资产".into(),
+        )
+        .into());
+    }
+    if ds.is_frozen && !grant.can_manage_security {
+        return Err(CatalogError::Conflict(
+            "数据集已锁定版本，仅创建人或管理员可清理历史解译结果".into(),
+        )
+        .into());
+    }
+
+    let deleted = repo.delete_dataset_asset(ds.dataset_id, asset_id).await?;
+    let removed_file = state
+        .storage
+        .delete_managed_href(&deleted.href)
+        .await
+        .unwrap_or(false);
+    let summary = format!("删除解译资产「{}」", deleted.title);
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "DELETE_ASSET",
+            &grant.actor_username,
+            0,
+            &summary,
+            &json!({ "asset_id": deleted.asset_id, "asset_key": deleted.asset_key }),
+        )
+        .await;
+
+    Ok(Json(json!({
+        "deleted": true,
+        "assetId": deleted.asset_id,
+        "removedFile": removed_file,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct PromoteAssetToSamplesRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    /// 可选：仅采纳指定序号（0-based）的要素；为空则按过滤条件采纳全部
+    #[serde(default)]
+    feature_indices: Option<Vec<usize>>,
+    /// 可选：最低置信度过滤（匹配要素 `properties.confidence` 或 `properties.score`）
+    #[serde(default)]
+    min_confidence: Option<f64>,
+    /// 可选：强制指定目标类别 ID（为空则按要素属性与数据集类别字典自动匹配）
+    #[serde(default)]
+    target_class_id: Option<i32>,
+    #[serde(default)]
+    sample_split: Option<String>,
+    #[serde(default)]
+    max_features: Option<usize>,
+}
+
+async fn api_promote_dataset_asset_to_samples(
+    State(state): State<AppState>,
+    Path((code_or_id, asset_id)): Path<(String, Uuid)>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let req: PromoteAssetToSamplesRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        PromoteAssetToSamplesRequest::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| CatalogError::InvalidInput(format!("解析转入样本参数失败: {e}")))?
+    };
+
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, true).await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可将解译结果转入样本库".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可回流新增样本".into(),
+        )
+        .into());
+    }
+
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    if asset.data_format != "VECTOR" || !asset.mime_type.contains("json") {
+        return Err(CatalogError::InvalidInput(
+            "仅矢量 GeoJSON 解译结果支持一键转入交互样本库".into(),
+        )
+        .into());
+    }
+
+    let raw_bytes = state.storage.read_all(&asset.href).await?;
+    let gj: Value = serde_json::from_slice(&raw_bytes)
+        .map_err(|e| CatalogError::Internal(format!("解析解译 GeoJSON 资产失败: {e}")))?;
+    let features_vec: Vec<Value> = match gj.get("type").and_then(Value::as_str) {
+        Some("FeatureCollection") => gj
+            .get("features")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+        Some("Feature") => vec![gj],
+        _ => Vec::new(),
+    };
+
+    let fallback_cid = req.target_class_id.unwrap_or_else(|| {
+        ctx.classes
+            .iter()
+            .find(|c| c.id > 0)
+            .map(|c| c.id)
+            .unwrap_or(1)
+    });
+    let split = req.sample_split.as_deref().unwrap_or("train");
+    let cap = req.max_features.unwrap_or(2_000).clamp(1, 10_000);
+    let idx_filter: Option<std::collections::HashSet<usize>> = req
+        .feature_indices
+        .as_ref()
+        .map(|v| v.iter().copied().collect());
+
+    let mut inputs = Vec::new();
+    for (idx, feat) in features_vec.iter().enumerate() {
+        if let Some(ref set) = idx_filter
+            && !set.contains(&idx)
+        {
+            continue;
+        }
+        if let Some(min_conf) = req.min_confidence {
+            let conf = feat
+                .get("properties")
+                .and_then(|p| p.get("confidence").or_else(|| p.get("score")))
+                .and_then(Value::as_f64);
+            if let Some(c) = conf
+                && c < min_conf
+            {
+                continue;
+            }
+        }
+        if let Some(mut item) = match_geojson_feature_to_sample_input(
+            feat,
+            &ctx.classes,
+            fallback_cid,
+            split,
+            "ANNOTATION",
+        ) {
+            if let Some(forced_cid) = req.target_class_id {
+                item.class_id = forced_cid;
+                item.class_name = None;
+                item.class_color = None;
+            }
+            item.source_item_id = asset.source_item_id;
+            inputs.push(item);
+            if inputs.len() >= cap {
+                break;
+            }
+        }
+    }
+
+    if inputs.is_empty() {
+        return Err(
+            CatalogError::InvalidInput("解译结果中无符合筛选条件的有效矢量图斑".into()).into(),
+        );
+    }
+
+    let promoted = repo
+        .insert_dataset_samples_batch_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &ctx.classes,
+            &inputs,
+            &grant.actor_username,
+        )
+        .await?;
+
+    let summary = format!(
+        "从解译成果「{}」采纳转入 {} 条标注样本",
+        asset.title,
+        promoted.len()
+    );
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "PROMOTE_ASSET",
+            &grant.actor_username,
+            promoted.len() as i32,
+            &summary,
+            &json!({
+                "asset_id": asset.asset_id,
+                "asset_title": asset.title,
+                "promoted_count": promoted.len(),
+            }),
+        )
+        .await;
+
+    let features: Vec<Value> = promoted.iter().map(sample_to_geojson_feature).collect();
+    Ok(Json(json!({
+        "promotedCount": promoted.len(),
+        "samples": promoted,
+        "features": features,
+    })))
+}
+
+async fn tile_dataset_asset_xyz(
+    State(state): State<AppState>,
+    Path((code_or_id, asset_id, z, x, y_ext)): Path<(String, Uuid, u32, u32, String)>,
+    headers: HeaderMap,
+    Query(q): Query<DatasetAccessTokenQuery>,
+) -> Result<Response, ApiError> {
+    let (y_str, ext) = y_ext.rsplit_once('.').ok_or_else(|| {
+        CatalogError::InvalidInput("解译掩膜瓦片路径须包含扩展名 (.png/.webp)".into())
+    })?;
+    let y: u32 = y_str
+        .parse()
+        .map_err(|_| CatalogError::InvalidInput(format!("非法瓦片 Y 坐标: {y_str}")))?;
+    let fmt = OutputTileFormat::parse_ext(ext)?;
+
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    if asset.data_format != "RASTER_MASK" {
+        return Err(CatalogError::InvalidInput("该数据集资产不是栅格分类掩膜".into()).into());
+    }
+
+    let gdal_path = state.storage.resolve_gdal_dataset_path(&asset.href)?;
+    let fallback_bbox = asset.bbox;
+    let classes = ds.label_classes;
+    let bytes = tokio::task::spawn_blocking(move || {
+        render_raster_mask_xyz_tile(
+            &gdal_path,
+            fallback_bbox,
+            &classes,
+            XyzTileCoord { z, x, y },
+            fmt,
+        )
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("解译掩膜瓦片渲染线程异常: {e}")))??;
+
+    Ok((
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, fmt.content_type())],
+        bytes,
+    )
+        .into_response())
+}
+
+// ---------------- 数据集规则网格分包标绘 (Grid Tasking) 与标准 512/1024 含缓冲切片包导出接口 ----------------
+
+fn grid_cell_to_geojson_feature(c: &DatasetGridCell) -> Value {
+    let [w, s, e, n] = c.core_bbox;
+    json!({
+        "type": "Feature",
+        "id": c.cell_id,
+        "bbox": c.core_bbox,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[w, s], [e, s], [e, n], [w, n], [w, s]]],
+        },
+        "properties": {
+            "cell_id": c.cell_id,
+            "project_id": c.project_id,
+            "source_id": c.source_id,
+            "class_ids": c.class_ids,
+            "cell_code": c.cell_code,
+            "quad_level": c.quad_level,
+            "block_px": c.block_px,
+            "grid_row": c.grid_row,
+            "grid_col": c.grid_col,
+            "status": c.status,
+            "sample_split": c.sample_split,
+            "assignee": c.assignee,
+            "estimated_targets": c.estimated_targets,
+            "annotation_count": c.annotation_count,
+            "patch_bbox": c.patch_bbox,
+        }
+    })
+}
+
+/// 计算单个已完成大责任格在目标模型导出参数 `(patch_size, overlap)` 下滑窗切分出的子窗口列表 `(sub_row, sub_col, sub_patch_bbox)`。
+fn compute_sliding_windows_for_cell(
+    cell: &DatasetGridCell,
+    gsd_m: f64,
+    patch_size: u32,
+    overlap: u32,
+) -> Vec<(usize, usize, [f64; 4])> {
+    let [cw, cs, ce, cn] = cell.core_bbox;
+    let mid_lat = 0.5 * (cs + cn);
+    let meters_per_deg_lat = 111_132.0_f64;
+    let meters_per_deg_lon = (111_320.0 * mid_lat.to_radians().cos()).max(1_000.0);
+
+    let safe_gsd = gsd_m.clamp(0.05, 500.0);
+    let patch_span_m = (patch_size as f64) * safe_gsd;
+    let patch_lon = patch_span_m / meters_per_deg_lon;
+    let patch_lat = patch_span_m / meters_per_deg_lat;
+
+    let pad_px = overlap / 2;
+    let pad_lon = ((pad_px as f64) * safe_gsd) / meters_per_deg_lon;
+    let pad_lat = ((pad_px as f64) * safe_gsd) / meters_per_deg_lat;
+
+    let dom_w = cw - pad_lon;
+    let dom_e = ce + pad_lon;
+    let dom_s = cs - pad_lat;
+    let dom_n = cn + pad_lat;
+
+    let stride_px = patch_size
+        .saturating_sub(overlap)
+        .max(patch_size / 4)
+        .max(32);
+    let stride_lon = ((stride_px as f64) * safe_gsd) / meters_per_deg_lon;
+    let stride_lat = ((stride_px as f64) * safe_gsd) / meters_per_deg_lat;
+
+    let x_starts: Vec<f64> = if (dom_e - dom_w) <= patch_lon * 1.03 {
+        vec![0.5 * (cw + ce) - 0.5 * patch_lon]
+    } else {
+        let mut xs = Vec::new();
+        let mut cur = dom_w;
+        while cur + patch_lon < dom_e - 1e-9 && xs.len() < 64 {
+            xs.push(cur);
+            cur += stride_lon;
+        }
+        let last = dom_e - patch_lon;
+        if xs.last().is_none_or(|&prev| (last - prev).abs() > patch_lon * 0.05) {
+            xs.push(last);
+        }
+        xs
+    };
+
+    let y_tops: Vec<f64> = if (dom_n - dom_s) <= patch_lat * 1.03 {
+        vec![0.5 * (cs + cn) + 0.5 * patch_lat]
+    } else {
+        let mut ys = Vec::new();
+        let mut cur = dom_n;
+        while cur - patch_lat > dom_s + 1e-9 && ys.len() < 64 {
+            ys.push(cur);
+            cur -= stride_lat;
+        }
+        let last = dom_s + patch_lat;
+        if ys.last().is_none_or(|&prev| (prev - last).abs() > patch_lat * 0.05) {
+            ys.push(last);
+        }
+        ys
+    };
+
+    let mut windows = Vec::with_capacity(x_starts.len() * y_tops.len());
+    for (r_idx, &top) in y_tops.iter().enumerate() {
+        for (c_idx, &left) in x_starts.iter().enumerate() {
+            windows.push((r_idx, c_idx, [left, top - patch_lat, left + patch_lon, top]));
+        }
+    }
+    windows
+}
+
+async fn api_get_dataset_grid(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let raw_ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &raw_ds,
+        q.project_id,
+        &headers,
+        q_tok,
+        false,
+    )
+    .await?;
+    let ctx = resolve_sample_project_context(repo, &raw_ds, q.project_id, q.source_id).await?;
+    let (ds, spec_opt) = if let Some(ref proj) = ctx.project {
+        repo.compute_dataset_grid_spec_full(
+            &ctx.anchor_dataset.code,
+            Some(&proj.grid_config),
+            proj.target_gsd_m,
+            Some(proj.default_patch_size),
+            Some(proj.default_overlap),
+        )
+        .await?
+    } else {
+        repo.compute_dataset_grid_spec(&code_or_id).await?
+    };
+
+    let cells = repo
+        .list_dataset_grid_cells_scoped(ds.dataset_id, ctx.project_id)
+        .await?;
+    let assets = repo
+        .list_dataset_assets(ds.dataset_id, Some("INFERENCE"))
+        .await
+        .unwrap_or_default();
+    let has_vector_density = assets.iter().any(|a| a.data_format == "VECTOR");
+
+    let (assignable_users, project_members) = if let Some(ref proj) = ctx.project {
+        let members = repo
+            .list_sample_project_members(proj.project_id)
+            .await
+            .unwrap_or_default();
+        let mut users = vec![proj.created_by.clone()];
+        for m in &members {
+            if SampleProjectPermissionSet::from_effective_str(&m.permission).can_work_on_cells()
+                && !users.contains(&m.username)
+            {
+                users.push(m.username.clone());
+            }
+        }
+        (users, members)
+    } else {
+        let collaborators = repo
+            .list_dataset_collaborators(ds.dataset_id)
+            .await
+            .unwrap_or_default();
+        let owner_name = ds
+            .created_by
+            .clone()
+            .unwrap_or_else(|| ADMIN_USERNAME.to_string());
+        let mut users = vec![owner_name];
+        for col in &collaborators {
+            if DatasetPermissionSet::from_effective_str(&col.permission).can_edit_imagery()
+                && !users.contains(&col.username)
+            {
+                users.push(col.username.clone());
+            }
+        }
+        (users, Vec::new())
+    };
+
+    let total_active = cells.len();
+    let completed_cells: Vec<&DatasetGridCell> = cells
+        .iter()
+        .filter(|c| c.status == "COMPLETED" || c.status == "APPROVED")
+        .collect();
+    let completed_count = completed_cells.len();
+    let approved_count = cells.iter().filter(|c| c.status == "APPROVED").count();
+    let my_assigned_count = cells
+        .iter()
+        .filter(|c| c.assignee.as_deref() == Some(grant.actor_username.as_str()))
+        .count();
+    let my_completed_count = cells
+        .iter()
+        .filter(|c| {
+            c.assignee.as_deref() == Some(grant.actor_username.as_str())
+                && (c.status == "COMPLETED" || c.status == "APPROVED")
+        })
+        .count();
+
+    let estimated_export_patches: usize = if let Some(ref sp) = spec_opt {
+        completed_cells
+            .iter()
+            .map(|c| compute_sliding_windows_for_cell(c, sp.gsd_m, sp.tile_size, sp.overlap).len())
+            .sum()
+    } else {
+        0
+    };
+
+    let total_sample_count = repo
+        .count_dataset_annotations_scoped(ds.dataset_id, ctx.project_id, ctx.source_id)
+        .await
+        .unwrap_or(0);
+    let features: Vec<Value> = cells.iter().map(grid_cell_to_geojson_feature).collect();
+
+    Ok(Json(json!({
+        "datasetId": ds.dataset_id,
+        "projectId": ctx.project_id,
+        "sourceId": ctx.source_id,
+        "code": ds.code,
+        "isFrozen": ctx.is_frozen,
+        "classes": ctx.classes,
+        "totalSampleCount": total_sample_count,
+        "myUsername": grant.actor_username,
+        "myPermission": grant.effective_permission,
+        "canManageAll": grant.can_review_samples(),
+        "canManageMembers": grant.can_manage_security,
+        "assignableUsers": assignable_users,
+        "projectMembers": project_members,
+        "hasVectorDensitySource": has_vector_density,
+        "spec": spec_opt,
+        "summary": {
+            "activeCount": total_active,
+            "completedCount": completed_count,
+            "approvedCount": approved_count,
+            "pendingCount": total_active.saturating_sub(completed_count),
+            "myAssignedCount": my_assigned_count,
+            "myCompletedCount": my_completed_count,
+            "estimatedExportPatches": estimated_export_patches,
+        },
+        "cells": cells,
+        "featureCollection": {
+            "type": "FeatureCollection",
+            "features": features,
+        }
+    })))
+}
+
+async fn api_update_dataset_grid_config(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(cfg): Json<DatasetWorkGridConfig>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, true)
+            .await?;
+    if !grant.can_review_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本审核 (sample_review)」权限的成员可配置作业责任格策略".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(repo, &ds, q.project_id, q.source_id).await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可修改责任格策略".into(),
+        )
+        .into());
+    }
+
+    let (saved_cfg, spec_opt) = if let Some(ref proj) = ctx.project {
+        let updated_proj = repo
+            .update_sample_project(
+                &proj.project_id.to_string(),
+                &UpdateSampleProjectInput {
+                    grid_config: Some(cfg),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let (_, sp) = repo
+            .compute_dataset_grid_spec_full(
+                &ctx.anchor_dataset.code,
+                Some(&updated_proj.grid_config),
+                updated_proj.target_gsd_m,
+                Some(updated_proj.default_patch_size),
+                Some(updated_proj.default_overlap),
+            )
+            .await?;
+        (updated_proj.grid_config, sp)
+    } else {
+        let saved = repo
+            .update_dataset_work_grid_config(ds.dataset_id, &cfg)
+            .await?;
+        let (_, sp) = repo
+            .compute_dataset_grid_spec_with_override(&code_or_id, Some(&saved))
+            .await?;
+        (saved, sp)
+    };
+    Ok(Json(json!({
+        "gridConfig": saved_cfg,
+        "spec": spec_opt,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivateDatasetGridRequest {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    /// `"sample"`（空间均匀分层抽样）| `"point"`（按地图点选经纬度激活单格）| `"cells"`（显式行列数组）| `"all"`（全格激活）
+    #[serde(default = "default_grid_activate_mode")]
+    mode: String,
+    /// 可选：本次激活同时更新作业网格划分模式 `"fixed"` | `"quadtree"`
+    #[serde(default)]
+    grid_mode: Option<String>,
+    /// 可选：固定大尺度责任格像素边长（如 `2048` / `4096` / `8192`）
+    #[serde(default)]
+    block_px: Option<u32>,
+    /// 可选：四叉树模式下期望每格包含的大致地物目标数量（如 `20`）
+    #[serde(default)]
+    target_objects_per_cell: Option<u32>,
+    /// `mode = "sample"` 时的抽样格数（默认 16，1..=300）
+    #[serde(default = "default_grid_sample_count")]
+    count: usize,
+    /// `mode = "point"` 时的经纬度 `[lon, lat]`
+    #[serde(default)]
+    lonlat: Option<[f64; 2]>,
+    /// `mode = "cells"` 时的行列列表 `[[row, col], ...]`
+    #[serde(default)]
+    coords: Vec<[i32; 2]>,
+    /// 参与均衡分包的标注员用户名列表
+    #[serde(default)]
+    assignees: Vec<String>,
+    /// 是否自动按 `80% train / 20% val` 分配划分（默认 `true`）
+    #[serde(default = "default_true_bool")]
+    auto_split: bool,
+    #[serde(default)]
+    sample_split: Option<String>,
+}
+
+fn default_grid_activate_mode() -> String {
+    "sample".into()
+}
+
+fn default_grid_sample_count() -> usize {
+    16
+}
+
+/// 收集数据集用于四叉树密度估算的目标中心点：
+/// 1. 优先提取已挂载的 `VECTOR` GeoJSON AI 预解译图斑重心 + 已标 `ANNOTATION` 样本重心；
+/// 2. 对尚无矢量覆盖的区域，自动补充镶嵌底图低分梯度纹理边缘能量点，使村庄/大棚密集区自动细分为小责任格、平坦大田保持大责任格。
+async fn collect_dataset_target_density_points(
+    state: &AppState,
+    repo: &CatalogRepository,
+    ds: &ModelDataset,
+    spec: &DatasetGridSpec,
+) -> Vec<[f64; 2]> {
+    let mut vector_pts: Vec<[f64; 2]> = Vec::new();
+    if let Ok(samples) = repo.list_dataset_samples(ds.dataset_id, None).await {
+        for s in samples {
+            if s.feature_kind == "ANNOTATION" {
+                let [w, s_lat, e, n] = s.bbox;
+                vector_pts.push([0.5 * (w + e), 0.5 * (s_lat + n)]);
+            }
+        }
+    }
+    if let Ok(assets) = repo.list_dataset_assets(ds.dataset_id, Some("INFERENCE")).await {
+        for a in assets {
+            if a.data_format != "VECTOR" || !a.mime_type.contains("json") {
+                continue;
+            }
+            if let Ok(bytes) = state.storage.read_all(&a.href).await
+                && let Ok(gj) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(feats) = gj.get("features").and_then(Value::as_array)
+            {
+                for f in feats.iter().take(50_000) {
+                    if let Some(coords) = f.get("geometry").and_then(|g| g.get("coordinates")) {
+                        let mut bounds = [
+                            f64::INFINITY,
+                            f64::INFINITY,
+                            f64::NEG_INFINITY,
+                            f64::NEG_INFINITY,
+                        ];
+                        let mut found = false;
+                        collect_geojson_coords_bbox(coords, &mut bounds, &mut found);
+                        if found {
+                            vector_pts
+                                .push([0.5 * (bounds[0] + bounds[2]), 0.5 * (bounds[1] + bounds[3])]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 检查是否需要为无矢量覆盖的根格补充影像纹理边缘密度点
+    let mut texture_pts: Vec<[f64; 2]> = Vec::new();
+    if let Ok((ext_bbox, hrefs)) = repo
+        .resolve_dataset_mosaic_window_sources(&ds.code, Some(spec.extent_bbox))
+        .await
+    {
+        let mut paths = Vec::new();
+        for h in &hrefs {
+            if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
+                paths.push(p);
+            }
+        }
+        if !paths.is_empty() {
+            texture_pts = tokio::task::spawn_blocking(move || {
+                estimate_mosaic_texture_density_points(&paths, ext_bbox)
+            })
+            .await
+            .unwrap_or_default();
+        }
+    }
+
+    if vector_pts.is_empty() {
+        return texture_pts;
+    }
+    if texture_pts.is_empty() {
+        return vector_pts;
+    }
+
+    // 混合策略：已有矢量预解译覆盖的根格直接使用精确矢量计数；无矢量的根格采用影像纹理估计点
+    for tp in texture_pts {
+        if let Some((rr, rc)) = spec.lonlat_to_row_col(tp[0], tp[1]) {
+            let (cb, _) = spec.cell_bboxes(rr, rc);
+            let has_vec_in_root = vector_pts
+                .iter()
+                .any(|vp| vp[0] >= cb[0] && vp[0] <= cb[2] && vp[1] >= cb[1] && vp[1] <= cb[3]);
+            if !has_vec_in_root {
+                vector_pts.push(tp);
+            }
+        }
+    }
+    vector_pts
+}
+
+#[derive(Debug, Clone)]
+struct RawQuadLeaf {
+    quad_level: i32,
+    grid_row: i32,
+    grid_col: i32,
+    block_px: u32,
+    core_bbox: [f64; 4],
+    patch_bbox: [f64; 4],
+    estimated_targets: i32,
+}
+
+fn subdivide_quadtree_cell(
+    spec: &DatasetGridSpec,
+    quad_level: i32,
+    row: i32,
+    col: i32,
+    pts: &[[f64; 2]],
+    out: &mut Vec<RawQuadLeaf>,
+) {
+    let (cur_px, core_bbox, patch_bbox) = spec.quad_cell_bboxes(quad_level, row, col);
+    let target = spec.grid_config.target_objects_per_cell.max(3);
+    let split_threshold = (target * 135 / 100).max(target + 4) as usize;
+    let can_split_further =
+        cur_px >= spec.grid_config.min_block_px.saturating_mul(2) && quad_level < 5;
+
+    if pts.len() > split_threshold && can_split_further {
+        let mid_lon = 0.5 * (core_bbox[0] + core_bbox[2]);
+        let mid_lat = 0.5 * (core_bbox[1] + core_bbox[3]);
+        let mut nw = Vec::new();
+        let mut ne = Vec::new();
+        let mut sw = Vec::new();
+        let mut se = Vec::new();
+        for &p in pts {
+            match (p[0] >= mid_lon, p[1] < mid_lat) {
+                (false, false) => nw.push(p),
+                (true, false) => ne.push(p),
+                (false, true) => sw.push(p),
+                (true, true) => se.push(p),
+            }
+        }
+        subdivide_quadtree_cell(spec, quad_level + 1, row * 2, col * 2, &nw, out);
+        subdivide_quadtree_cell(spec, quad_level + 1, row * 2, col * 2 + 1, &ne, out);
+        subdivide_quadtree_cell(spec, quad_level + 1, row * 2 + 1, col * 2, &sw, out);
+        subdivide_quadtree_cell(spec, quad_level + 1, row * 2 + 1, col * 2 + 1, &se, out);
+    } else {
+        out.push(RawQuadLeaf {
+            quad_level,
+            grid_row: row,
+            grid_col: col,
+            block_px: cur_px,
+            core_bbox,
+            patch_bbox,
+            estimated_targets: pts.len() as i32,
+        });
+    }
+}
+
+async fn api_activate_dataset_grid(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<ActivateDatasetGridRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    let mode_norm = req.mode.trim().to_ascii_lowercase();
+    if mode_norm == "point" {
+        if !grant.can_edit_samples() {
+            return Err(CatalogError::Forbidden(
+                "仅具备「样本编辑」或「样本审核」权限的成员可点选激活标注责任格".into(),
+            )
+            .into());
+        }
+    } else if !grant.can_review_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本审核 (sample_review)」权限的成员可执行批量网格抽样派单".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    let anchor_ds = ctx.anchor_dataset.clone();
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可新增网格标注任务".into(),
+        )
+        .into());
+    }
+
+    // 若本次请求由具备样本审核/所有者权限的成员附带了责任格尺度/四叉树参数更新，则持久化至样本工程或数据集的 grid_config
+    let mut cfg = if let Some(ref proj) = ctx.project {
+        proj.grid_config.clone()
+    } else {
+        repo.get_dataset_work_grid_config(anchor_ds.dataset_id)
+            .await?
+    };
+    if grant.can_review_samples() {
+        let mut cfg_changed = false;
+        if let Some(ref gm) = req.grid_mode
+            && !gm.trim().eq_ignore_ascii_case(&cfg.grid_mode)
+        {
+            cfg.grid_mode = gm.clone();
+            cfg_changed = true;
+        }
+        if let Some(bpx) = req.block_px
+            && bpx != cfg.block_px
+        {
+            cfg.block_px = bpx;
+            cfg_changed = true;
+        }
+        if let Some(tcnt) = req.target_objects_per_cell
+            && tcnt != cfg.target_objects_per_cell
+        {
+            cfg.target_objects_per_cell = tcnt;
+            cfg_changed = true;
+        }
+        if cfg_changed {
+            if let Some(ref proj) = ctx.project {
+                let updated = repo
+                    .update_sample_project(
+                        &proj.project_id.to_string(),
+                        &UpdateSampleProjectInput {
+                            grid_config: Some(cfg.clone()),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                cfg = updated.grid_config;
+            } else {
+                cfg = repo
+                    .update_dataset_work_grid_config(anchor_ds.dataset_id, &cfg)
+                    .await?;
+            }
+        }
+    }
+
+    let (_, spec_opt) = if let Some(ref proj) = ctx.project {
+        repo.compute_dataset_grid_spec_full(
+            &anchor_ds.code,
+            Some(&cfg),
+            proj.target_gsd_m,
+            Some(proj.default_patch_size),
+            Some(proj.default_overlap),
+        )
+        .await?
+    } else {
+        repo.compute_dataset_grid_spec_with_override(&anchor_ds.code, Some(&cfg))
+            .await?
+    };
+    let spec = spec_opt.ok_or_else(|| {
+        CatalogError::InvalidInput("数据集尚无有效空间范围或关联影像，无法生成规则网格".into())
+    })?;
+
+    let clean_assignees: Vec<String> = req
+        .assignees
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !grant.can_review_samples()
+        && clean_assignees
+            .iter()
+            .any(|u| u != grant.actor_username.as_str())
+    {
+        return Err(CatalogError::Forbidden(
+            "无「样本审核」权限的协作者仅可点选激活并认领给本人的责任格，批量派单他人需「样本审核」或创建人权限".into(),
+        )
+        .into());
+    }
+
+    let is_quadtree = spec.grid_config.grid_mode == "quadtree";
+    let mode = req.mode.trim().to_ascii_lowercase();
+
+    let mut chosen_leaves: Vec<RawQuadLeaf> = Vec::new();
+    if is_quadtree {
+        let density_pts =
+            collect_dataset_target_density_points(&state, repo, &anchor_ds, &spec).await;
+        if mode == "point" {
+            let [lon, lat] = req.lonlat.ok_or_else(|| {
+                CatalogError::InvalidInput("点选激活网格需提供 lonlat: [lon, lat]".into())
+            })?;
+            let (rr, rc) = spec.lonlat_to_row_col(lon, lat).ok_or_else(|| {
+                CatalogError::InvalidInput("点击位置超出当前数据集网格有效范围".into())
+            })?;
+            let (root_box, _) = spec.cell_bboxes(rr, rc);
+            let pts_in_root: Vec<[f64; 2]> = density_pts
+                .into_iter()
+                .filter(|p| {
+                    p[0] >= root_box[0]
+                        && p[0] <= root_box[2]
+                        && p[1] >= root_box[1]
+                        && p[1] <= root_box[3]
+                })
+                .collect();
+            let mut leaves = Vec::new();
+            subdivide_quadtree_cell(&spec, 0, rr, rc, &pts_in_root, &mut leaves);
+            if let Some(hit) = leaves.into_iter().find(|lf| {
+                lon >= lf.core_bbox[0]
+                    && lon <= lf.core_bbox[2]
+                    && lat >= lf.core_bbox[1]
+                    && lat <= lf.core_bbox[3]
+            }) {
+                chosen_leaves.push(hit);
+            }
+        } else {
+            let valid_roots = repo
+                .filter_valid_coverage_grid_coords_scoped(
+                    anchor_ds.dataset_id,
+                    ctx.project_id,
+                    &spec,
+                )
+                .await?;
+            if valid_roots.is_empty() {
+                return Err(CatalogError::Conflict(
+                    "当前数据集有效影像范围内已无剩余未激活的候选网格".into(),
+                )
+                .into());
+            }
+            let mut all_leaves = Vec::new();
+            for (rr, rc) in valid_roots {
+                let (root_box, _) = spec.cell_bboxes(rr, rc);
+                let pts_in_root: Vec<[f64; 2]> = density_pts
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        p[0] >= root_box[0]
+                            && p[0] <= root_box[2]
+                            && p[1] >= root_box[1]
+                            && p[1] <= root_box[3]
+                    })
+                    .collect();
+                subdivide_quadtree_cell(&spec, 0, rr, rc, &pts_in_root, &mut all_leaves);
+            }
+            // 过滤掉无地物纹理空白边角后按空间均匀分层抽样
+            let non_empty: Vec<RawQuadLeaf> = all_leaves
+                .iter()
+                .filter(|lf| lf.estimated_targets > 0)
+                .cloned()
+                .collect();
+            let pool = if non_empty.len() >= req.count.min(4) {
+                non_empty
+            } else {
+                all_leaves
+            };
+            if mode == "all" {
+                if pool.len() > 300 {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "四叉树细分后共有 {} 个候选责任格（超过单批上限 300 格），请选择抽样格数分批派单",
+                        pool.len()
+                    ))
+                    .into());
+                }
+                chosen_leaves = pool;
+            } else {
+                let want = req.count.clamp(1, 300);
+                if pool.len() <= want {
+                    chosen_leaves = pool;
+                } else {
+                    let total = pool.len();
+                    for i in 0..want {
+                        let idx = ((i * total + total / 2) / want).min(total - 1);
+                        chosen_leaves.push(pool[idx].clone());
+                    }
+                }
+            }
+        }
+    } else {
+        // 固定大尺度责任格模式 (如 2048 / 4096 / 8192 px)
+        let selected_rc: Vec<(i32, i32)> = match mode.as_str() {
+            "point" => {
+                let [lon, lat] = req.lonlat.ok_or_else(|| {
+                    CatalogError::InvalidInput("点选激活网格需提供 lonlat: [lon, lat]".into())
+                })?;
+                let rc = spec.lonlat_to_row_col(lon, lat).ok_or_else(|| {
+                    CatalogError::InvalidInput("点击位置超出当前数据集网格有效范围".into())
+                })?;
+                vec![rc]
+            }
+            "cells" => {
+                if req.coords.is_empty() {
+                    return Err(CatalogError::InvalidInput("coords 列表不能为空".into()).into());
+                }
+                req.coords.iter().map(|&[r, c]| (r, c)).collect()
+            }
+            "all" => {
+                let valid = repo
+                    .filter_valid_coverage_grid_coords_scoped(
+                        anchor_ds.dataset_id,
+                        ctx.project_id,
+                        &spec,
+                    )
+                    .await?;
+                if valid.len() > 300 {
+                    return Err(CatalogError::InvalidInput(format!(
+                        "当前尺度下有效覆盖责任格共 {} 格（超过单批上限 300 格），请调大责任格尺寸或使用均匀抽样",
+                        valid.len()
+                    ))
+                    .into());
+                }
+                valid
+            }
+            _ => {
+                let want = req.count.clamp(1, 300);
+                let valid = repo
+                    .filter_valid_coverage_grid_coords_scoped(
+                        anchor_ds.dataset_id,
+                        ctx.project_id,
+                        &spec,
+                    )
+                    .await?;
+                if valid.is_empty() {
+                    return Err(CatalogError::Conflict(
+                        "当前数据集有效影像范围内已无剩余未激活的候选责任格".into(),
+                    )
+                    .into());
+                }
+                if valid.len() <= want {
+                    valid
+                } else {
+                    let mut picked = Vec::with_capacity(want);
+                    let total = valid.len();
+                    for i in 0..want {
+                        let idx = ((i * total + total / 2) / want).min(total - 1);
+                        picked.push(valid[idx]);
+                    }
+                    picked
+                }
+            }
+        };
+        for (r, c) in selected_rc {
+            let (cb, pb) = spec.cell_bboxes(r, c);
+            chosen_leaves.push(RawQuadLeaf {
+                quad_level: 0,
+                grid_row: r,
+                grid_col: c,
+                block_px: spec.core_px,
+                core_bbox: cb,
+                patch_bbox: pb,
+                estimated_targets: 0,
+            });
+        }
+    }
+
+    if chosen_leaves.is_empty() {
+        return Err(CatalogError::InvalidInput("未匹配到任何可激活的有效责任格".into()).into());
+    }
+
+    let fixed_split = req
+        .sample_split
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("train");
+
+    // 按预估地物工作量贪心均衡分配给各协作者
+    let mut user_workloads: Vec<i64> = vec![0; clean_assignees.len()];
+    let mut candidates = Vec::with_capacity(chosen_leaves.len());
+    for (idx, lf) in chosen_leaves.into_iter().enumerate() {
+        let assignee = if !clean_assignees.is_empty() {
+            let best_u_idx = user_workloads
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &w)| w)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let weight = i64::from(lf.estimated_targets.max(5)) + 5;
+            user_workloads[best_u_idx] += weight;
+            Some(clean_assignees[best_u_idx].clone())
+        } else {
+            None
+        };
+
+        let split = if req.auto_split && req.sample_split.is_none() && idx % 5 == 4 {
+            "val".to_string()
+        } else {
+            fixed_split.to_string()
+        };
+        let cell_code = if is_quadtree {
+            format!("Q{}_R{:03}_C{:03}", lf.quad_level, lf.grid_row, lf.grid_col)
+        } else {
+            format!("B{}_R{:03}_C{:03}", lf.block_px, lf.grid_row, lf.grid_col)
+        };
+        candidates.push(CandidateWorkGridCell {
+            quad_level: lf.quad_level,
+            grid_row: lf.grid_row,
+            grid_col: lf.grid_col,
+            cell_code,
+            block_px: lf.block_px,
+            core_bbox: lf.core_bbox,
+            patch_bbox: lf.patch_bbox,
+            estimated_targets: if lf.estimated_targets > 0 {
+                Some(lf.estimated_targets)
+            } else {
+                None
+            },
+            assignee,
+            sample_split: split,
+        });
+    }
+
+    let saved = repo
+        .upsert_dataset_work_grid_cells_scoped(
+            anchor_ds.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &candidates,
+            &grant.actor_username,
+        )
+        .await?;
+
+    let mode_desc = if is_quadtree {
+        format!(
+            "四叉树自适应（目标 ~{} 地物/格）",
+            spec.grid_config.target_objects_per_cell
+        )
+    } else {
+        format!("固定 {}px 大责任格", spec.core_px)
+    };
+    let assign_note = if !clean_assignees.is_empty() {
+        format!(" · 均衡分派给 {}", clean_assignees.join(", "))
+    } else {
+        String::new()
+    };
+    let summary = format!(
+        "激活 {} 个作业责任格（{mode_desc}{assign_note}）",
+        saved.len()
+    );
+    let _ = repo
+        .append_dataset_activity_log(
+            ds.dataset_id,
+            "ACTIVATE_GRID",
+            &grant.actor_username,
+            0,
+            &summary,
+            &json!({
+                "activated_count": saved.len(),
+                "grid_mode": spec.grid_config.grid_mode,
+                "root_block_px": spec.core_px,
+                "target_objects_per_cell": spec.grid_config.target_objects_per_cell,
+                "assignees": clean_assignees,
+            }),
+        )
+        .await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "activatedCount": saved.len(),
+            "spec": spec,
+            "cells": saved,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateDatasetGridCellsPayload {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    cell_ids: Vec<Uuid>,
+    #[serde(default)]
+    status: Option<String>,
+    /// `Some("username")` 指派给某人，`Some("")` 取消指派，`None` 保持原指派不变
+    #[serde(default)]
+    assignee: Option<String>,
+    #[serde(default)]
+    sample_split: Option<String>,
+    /// 面向 `classification` 场景分类任务：批量为指定切片格赋类别标签 ID 数组
+    #[serde(default)]
+    class_ids: Option<Vec<i32>>,
+}
+
+async fn api_update_dataset_grid_cells(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateDatasetGridCellsPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本编辑 / 样本审核」权限的成员可更新网格任务状态".into(),
+        )
+        .into());
+    }
+    let ctx =
+        resolve_sample_project_context(repo, &ds, req.project_id.or(q.project_id), q.source_id)
+            .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可变更网格标注状态".into(),
+        )
+        .into());
+    }
+
+    let assignee_opt = req.assignee.as_deref().map(|s| {
+        let t = s.trim();
+        if t.is_empty() { None } else { Some(t) }
+    });
+    let updated = repo
+        .update_dataset_grid_cells_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            &req.cell_ids,
+            req.status.as_deref(),
+            assignee_opt,
+            req.sample_split.as_deref(),
+            req.class_ids.as_deref(),
+            &grant.actor_username,
+            grant.can_review_samples(),
+        )
+        .await?;
+
+    if !updated.is_empty() {
+        let summary = if let Some(ref st) = req.status {
+            let st_cn = match st.trim().to_ascii_uppercase().as_str() {
+                "COMPLETED" => "已完成",
+                "APPROVED" => "已质检通过",
+                "IN_PROGRESS" => "标注中",
+                _ => "待标注",
+            };
+            if updated.len() == 1 {
+                format!("网格 {} 标记为「{st_cn}」", updated[0].cell_code)
+            } else {
+                format!("批量将 {} 个网格标记为「{st_cn}」", updated.len())
+            }
+        } else {
+            format!("更新 {} 个网格任务指派/属性", updated.len())
+        };
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "UPDATE_GRID",
+                &grant.actor_username,
+                0,
+                &summary,
+                &json!({ "updated_count": updated.len(), "status": req.status, "assignee": req.assignee }),
+            )
+            .await;
+    }
+
+    Ok(Json(json!({
+        "updatedCount": updated.len(),
+        "cells": updated,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AssignUnassignedGridCellsPayload {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    assignees: Vec<String>,
+}
+
+async fn api_assign_unassigned_dataset_grid(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<AssignUnassignedGridCellsPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_review_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程创建人、管理员或具备「审核」权限的人员可分配责任格".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程已锁定版本，需先解锁后方可分配责任格".into(),
+        )
+        .into());
+    }
+
+    let updated = repo
+        .assign_unassigned_grid_cells_evenly_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            ctx.source_id,
+            &req.assignees,
+            &grant.actor_username,
+        )
+        .await?;
+
+    if !updated.is_empty() {
+        let summary = format!(
+            "将 {} 个未分配责任格平均分配给 {}",
+            updated.len(),
+            req.assignees.join(", ")
+        );
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "ASSIGN_GRID",
+                &grant.actor_username,
+                0,
+                &summary,
+                &json!({
+                    "assigned_count": updated.len(),
+                    "assignees": req.assignees,
+                }),
+            )
+            .await;
+    }
+
+    Ok(Json(json!({
+        "assignedCount": updated.len(),
+        "cells": updated,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeleteDatasetGridCellsQuery {
+    #[serde(default)]
+    clear_all: bool,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct DeleteDatasetGridCellsBody {
+    #[serde(default)]
+    cell_ids: Vec<Uuid>,
+}
+
+async fn api_delete_dataset_grid_cells(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DeleteDatasetGridCellsQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, true)
+            .await?;
+    if !grant.can_review_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅数据集创建人、管理员或具备「样本审核 (sample_review)」权限的成员可移除或重置网格任务计划".into(),
+        )
+        .into());
+    }
+    let ctx = resolve_sample_project_context(repo, &ds, q.project_id, None).await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可移除网格任务".into(),
+        )
+        .into());
+    }
+
+    let parsed_body: DeleteDatasetGridCellsBody = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        DeleteDatasetGridCellsBody::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| CatalogError::InvalidInput(format!("解析删除网格参数失败: {e}")))?
+    };
+
+    let removed = if q.clear_all {
+        repo.delete_dataset_grid_cells_scoped(ctx.anchor_dataset.dataset_id, ctx.project_id, None)
+            .await?
+    } else if !parsed_body.cell_ids.is_empty() {
+        repo.delete_dataset_grid_cells_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            Some(&parsed_body.cell_ids),
+        )
+        .await?
+    } else {
+        return Err(CatalogError::InvalidInput(
+            "请传入 cell_ids 列表或设置 ?clear_all=true".into(),
+        )
+        .into());
+    };
+
+    if removed > 0 {
+        let summary = format!("移除 {removed} 个网格标注任务单元");
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "CLEAR_GRID",
+                &grant.actor_username,
+                0,
+                &summary,
+                &json!({ "removed_count": removed }),
+            )
+            .await;
+    }
+
+    Ok(Json(json!({ "removedCount": removed })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ExportGridPatchesZipQuery {
+    project_id: Option<Uuid>,
+    /// 本次目标模型需要的输出样本边长（如 `256` / `512` / `1024`，缺省读取数据集 `patch_spec.tile_size`）
+    patch_size: Option<u32>,
+    /// 本次导出相邻滑窗样本间的重叠像素（如 `0` / `64` / `128` / `256`，缺省读取数据集 `patch_spec.overlap`）
+    overlap: Option<u32>,
+    /// 可选：仅导出指定划分（`train` / `val` / `test`），缺省导出全部已完成责任格
+    split: Option<String>,
+    /// 是否跳过无任何前景目标的纯负样本背景小片（默认 `false`，保留完备负样本）
+    skip_empty: Option<bool>,
+    /// 单次打包最大切片张数上限（默认 `400`，上限 `2000`）
+    max_patches: Option<usize>,
+    /// 是否启用镶嵌去云合成（默认 `true`）
+    decloud: Option<bool>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+/// 将数据集内所有已完成（`COMPLETED` / `APPROVED`）的大尺度/自适应责任格，
+/// 按请求指定的目标模型规格 `(patch_size, overlap)` 执行二维重叠滑窗切块并打包导出为标准 ZIP 训练集。
+async fn api_export_dataset_grid_patches_zip(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<ExportGridPatchesZipQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let (ds, spec_opt) = repo.compute_dataset_grid_spec(&code_or_id).await?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, false)
+            .await?;
+    if !grant.can_export_samples() {
+        return Err(CatalogError::Forbidden(
+            "当前账号或 AccessToken 未授予「样本导出 (sample_export)」权限，无权导出训练切片包".into(),
+        )
+        .into());
+    }
+
+    let spec = spec_opt.ok_or_else(|| {
+        CatalogError::InvalidInput("数据集尚无有效空间范围，无法导出网格训练切片".into())
+    })?;
+
+    let patch_size = q.patch_size.unwrap_or(spec.tile_size).clamp(128, 2048);
+    let max_ovl = (patch_size * 3 / 4).max(1);
+    let overlap_raw = q.overlap.unwrap_or(spec.overlap).min(max_ovl);
+    let pad_px = overlap_raw / 2;
+    let overlap = pad_px * 2;
+    let stride_px = patch_size
+        .saturating_sub(overlap)
+        .max(patch_size / 4)
+        .max(32);
+    let skip_empty = q.skip_empty.unwrap_or(false);
+    let max_patches = q.max_patches.unwrap_or(400).clamp(1, 2000);
+
+    let all_cells = repo.list_dataset_grid_cells(ds.dataset_id).await?;
+    let all_completed: Vec<DatasetGridCell> = all_cells
+        .into_iter()
+        .filter(|c| c.status == "COMPLETED" || c.status == "APPROVED")
+        .collect();
+    if all_completed.is_empty() {
+        return Err(CatalogError::Conflict(
+            "当前数据集尚无标记为「已完成」的责任格，请先完成至少 1 个责任格后再导出训练包".into(),
+        )
+        .into());
+    }
+
+    let split_filter = q
+        .split
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let target_cells: Vec<DatasetGridCell> = all_completed
+        .iter()
+        .filter(|c| {
+            split_filter
+                .as_ref()
+                .is_none_or(|sp| c.sample_split.eq_ignore_ascii_case(sp))
+        })
+        .cloned()
+        .collect();
+    if target_cells.is_empty() {
+        return Err(CatalogError::NotFound("筛选的样本划分下暂无已完成的责任格".into()).into());
+    }
+
+    let all_completed_core_boxes: Vec<[f64; 4]> =
+        all_completed.iter().map(|c| c.core_bbox).collect();
+    let all_samples = repo.list_dataset_samples(ds.dataset_id, None).await?;
+
+    // 为每个已完成责任格生成其内部的重叠滑窗子切片列表，并解析该大格覆盖的本地归档 COG 路径
+    let mut cell_jobs = Vec::with_capacity(target_cells.len());
+    let mut total_planned_windows = 0usize;
+    for cell in target_cells {
+        if total_planned_windows >= max_patches {
+            break;
+        }
+        let mut windows =
+            compute_sliding_windows_for_cell(&cell, spec.gsd_m, patch_size, overlap);
+        if total_planned_windows + windows.len() > max_patches {
+            windows.truncate(max_patches - total_planned_windows);
+        }
+        if windows.is_empty() {
+            continue;
+        }
+        let mut union_win = windows[0].2;
+        for &(_, _, b) in &windows[1..] {
+            union_win[0] = union_win[0].min(b[0]);
+            union_win[1] = union_win[1].min(b[1]);
+            union_win[2] = union_win[2].max(b[2]);
+            union_win[3] = union_win[3].max(b[3]);
+        }
+        let (_, hrefs) = repo
+            .resolve_dataset_mosaic_window_sources(&ds.code, Some(union_win))
+            .await?;
+        let mut paths = Vec::with_capacity(hrefs.len());
+        for href in &hrefs {
+            if let Ok(p) = state.storage.resolve_gdal_dataset_path(href) {
+                paths.push(p);
+            }
+        }
+        total_planned_windows += windows.len();
+        cell_jobs.push((cell, windows, paths));
+    }
+
+    let decloud_on = q.decloud.unwrap_or(true);
+    let style = RasterStyleSpec::parse_with_decloud(
+        None,
+        None,
+        Some(if decloud_on { "1" } else { "0" }),
+    )?;
+    let ds_code = ds.code.clone();
+    let ds_name = ds.name.clone();
+    let ds_classes = ds.label_classes.clone();
+    let gsd_m = spec.gsd_m;
+
+    let zip_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CatalogError> {
+        use std::io::Cursor;
+        use zip::write::SimpleFileOptions;
+
+        let cursor = Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(cursor);
+        let png_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let json_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        let mut exported_manifest = Vec::new();
+
+        for (cell, windows, paths) in &cell_jobs {
+            if paths.is_empty() {
+                continue;
+            }
+            let multi_win = windows.len() > 1;
+            for &(sub_r, sub_c, win_bbox) in windows {
+                let [pw, ps, pe, pn] = win_bbox;
+                let window_samples: Vec<DatasetSampleFeature> = all_samples
+                    .iter()
+                    .filter(|s| {
+                        s.feature_kind == "ANNOTATION" && {
+                            let [sw, ss, se, sn] = s.bbox;
+                            !(se < pw || sw > pe || sn < ps || ss > pn)
+                        }
+                    })
+                    .cloned()
+                    .collect();
+                if skip_empty && window_samples.is_empty() {
+                    continue;
+                }
+
+                let neighbor_completed: Vec<[f64; 4]> = all_completed_core_boxes
+                    .iter()
+                    .copied()
+                    .filter(|&[cw, cs, ce, cn]| !(ce <= pw || cw >= pe || cn <= ps || cs >= pn))
+                    .collect();
+
+                let img_png = render_mosaic_window_in_process(
+                    paths,
+                    "EPSG:4326",
+                    win_bbox,
+                    patch_size,
+                    patch_size,
+                    OutputTileFormat::Png,
+                    &style,
+                )?;
+                let mask_png = rasterize_grid_patch_mask_png(
+                    &neighbor_completed,
+                    &window_samples,
+                    win_bbox,
+                    patch_size,
+                )?;
+
+                let stem = if multi_win {
+                    format!("{}_r{sub_r:02}_c{sub_c:02}", cell.cell_code)
+                } else {
+                    cell.cell_code.clone()
+                };
+                let img_rel = format!("images/{}/{stem}.png", cell.sample_split);
+                let mask_rel = format!("masks/{}/{stem}.png", cell.sample_split);
+
+                zw.start_file(&img_rel, png_opts)
+                    .map_err(|e| CatalogError::Internal(format!("写入 ZIP 影像条目失败: {e}")))?;
+                zw.write_all(&img_png)
+                    .map_err(|e| CatalogError::Internal(format!("写入 ZIP 影像字节失败: {e}")))?;
+
+                zw.start_file(&mask_rel, png_opts)
+                    .map_err(|e| CatalogError::Internal(format!("写入 ZIP 掩膜条目失败: {e}")))?;
+                zw.write_all(&mask_png)
+                    .map_err(|e| CatalogError::Internal(format!("写入 ZIP 掩膜字节失败: {e}")))?;
+
+                exported_manifest.push(json!({
+                    "patch_id": stem,
+                    "parent_cell_code": cell.cell_code,
+                    "parent_block_px": cell.block_px,
+                    "sub_row": sub_r,
+                    "sub_col": sub_c,
+                    "split": cell.sample_split,
+                    "status": cell.status,
+                    "assignee": cell.assignee,
+                    "completed_by": cell.completed_by,
+                    "image": img_rel,
+                    "mask": mask_rel,
+                    "width": patch_size,
+                    "height": patch_size,
+                    "bbox_epsg4326": win_bbox,
+                    "parent_core_bbox_epsg4326": cell.core_bbox,
+                    "foreground_features_in_window": window_samples.len(),
+                }));
+            }
+        }
+
+        let meta_doc = json!({
+            "dataset_code": ds_code,
+            "dataset_name": ds_name,
+            "ignore_index": 255,
+            "background_index": 0,
+            "patch_size": patch_size,
+            "overlap_px": overlap,
+            "stride_px": stride_px,
+            "single_side_buffer_px": pad_px,
+            "gsd_m": gsd_m,
+            "classes": ds_classes,
+            "patch_count": exported_manifest.len(),
+            "patches": exported_manifest,
+        });
+        let meta_bytes = serde_json::to_vec_pretty(&meta_doc)
+            .map_err(|e| CatalogError::Internal(format!("序列化训练集元数据失败: {e}")))?;
+        zw.start_file("dataset_meta.json", json_opts)
+            .map_err(|e| CatalogError::Internal(format!("写入 dataset_meta.json 失败: {e}")))?;
+        zw.write_all(&meta_bytes)
+            .map_err(|e| CatalogError::Internal(format!("写入元数据字节失败: {e}")))?;
+
+        let finished = zw
+            .finish()
+            .map_err(|e| CatalogError::Internal(format!("封装训练集 ZIP 归档失败: {e}")))?;
+        Ok(finished.into_inner())
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("导出训练集线程异常: {e}")))??;
+
+    let cd = format!(
+        "attachment; filename=\"{}_patches_{}x{}_ovl{}.zip\"",
+        ds.code, patch_size, patch_size, overlap
+    );
+    let cd_val = HeaderValue::from_str(&cd)
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"patches.zip\""));
+
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zip"),
+            ),
+            (header::CONTENT_DISPOSITION, cd_val),
+        ],
+        zip_bytes,
+    )
+        .into_response())
+}
+
+// ---------------- 独立样本工程（Sample Projects：M:N 解耦多数据集汇聚与四大标注任务原生导出） ----------------
+
+#[derive(Debug, Deserialize, Default)]
+struct ListSampleProjectsQuery {
+    dataset: Option<String>,
+    task_type: Option<String>,
+}
+
+async fn api_list_sample_projects(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListSampleProjectsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let principal_opt = try_resolve_request_principal(&headers, &state).await?;
+    let viewer = principal_opt.as_ref().map(|p| p.username.as_str());
+    let is_admin = principal_opt.as_ref().is_some_and(Principal::is_admin);
+
+    let ds_filter = if let Some(ref ds_key) = q
+        .dataset
+        .as_ref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        repo.get_model_dataset(ds_key)
+            .await?
+            .map(|d| d.dataset_id)
+    } else {
+        None
+    };
+
+    let projects = repo
+        .list_sample_projects(ds_filter, q.task_type.as_deref(), viewer, is_admin)
+        .await?;
+    Ok(Json(json!({
+        "totalCount": projects.len(),
+        "projects": projects,
+    })))
+}
+
+async fn authorize_sample_or_dataset_access(
+    state: &AppState,
+    repo: &CatalogRepository,
+    ds: &ModelDataset,
+    project_id: Option<Uuid>,
+    headers: &HeaderMap,
+    q_tok: Option<&str>,
+    need_write: bool,
+) -> Result<DatasetAccessGrant, CatalogError> {
+    if let Some(pid) = project_id {
+        let proj = repo
+            .get_sample_project(&pid.to_string())
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {pid}")))?;
+        return authorize_sample_project_access(state, repo, &proj, headers, q_tok, need_write)
+            .await;
+    }
+    authorize_dataset_access(state, repo, ds, headers, q_tok, need_write).await
+}
+
+async fn authorize_sample_project_access(
+    state: &AppState,
+    repo: &CatalogRepository,
+    proj: &SampleProject,
+    headers: &HeaderMap,
+    q_tok: Option<&str>,
+    need_write: bool,
+) -> Result<DatasetAccessGrant, CatalogError> {
+    if let Some(principal) =
+        try_resolve_request_principal_with_query(headers, q_tok, state).await?
+    {
+        if need_write && !principal.allows_write() {
+            return Err(CatalogError::Forbidden(
+                "当前个人访问令牌仅为只读权限，无权修改样本工程".into(),
+            ));
+        }
+        let pat_can_write = principal.allows_write();
+        if principal.is_admin() || principal.username == proj.created_by {
+            let perms = if pat_can_write {
+                DatasetPermissionSet::full()
+            } else {
+                DatasetPermissionSet::read_only()
+            };
+            return Ok(DatasetAccessGrant {
+                actor_username: principal.username,
+                effective_permission: if pat_can_write {
+                    "owner".into()
+                } else {
+                    "000".into()
+                },
+                perms,
+                can_manage_security: pat_can_write,
+            });
+        }
+        if let Some(member_perm) = repo
+            .get_sample_project_member_permission(proj.project_id, &principal.username)
+            .await?
+        {
+            let mut sp_perm = SampleProjectPermissionSet::from_effective_str(&member_perm);
+            if !pat_can_write {
+                sp_perm.edit = false;
+                sp_perm.review = false;
+            }
+            let pset = sp_perm.to_dataset_permission_set();
+            if need_write && !pset.has_any_write() {
+                return Err(CatalogError::Forbidden(
+                    "您在该样本工程中未获授「编辑」或「审核」权限，无权执行修改操作".into(),
+                ));
+            }
+            return Ok(DatasetAccessGrant {
+                actor_username: principal.username,
+                effective_permission: sp_perm.to_canonical_string(),
+                perms: pset,
+                can_manage_security: false,
+            });
+        }
+    }
+    // 否则按工程首个可访问源数据集校验协作者或令牌权限
+    for src in &proj.sources {
+        if let Ok(Some(ds)) = repo.get_model_dataset(&src.dataset_code).await
+            && let Ok(grant) =
+                authorize_dataset_access(state, repo, &ds, headers, q_tok, need_write).await
+        {
+            return Ok(grant);
+        }
+    }
+    if !need_write && proj.is_public {
+        return Ok(DatasetAccessGrant {
+            actor_username: "anonymous".into(),
+            effective_permission: "000".into(),
+            perms: DatasetPermissionSet::read_only(),
+            can_manage_security: false,
+        });
+    }
+    Err(CatalogError::Forbidden(
+        "当前账号无权访问或编辑该样本工程".into(),
+    ))
+}
+
+async fn api_list_sample_project_members(
+    State(state): State<AppState>,
+    Path(project_code_or_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_sample_project(&project_code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
+    let grant =
+        authorize_sample_project_access(&state, repo, &proj, &headers, None, false).await?;
+    let members = repo.list_sample_project_members(proj.project_id).await?;
+    Ok(Json(json!({
+        "owner": proj.created_by,
+        "canManage": grant.can_manage_security,
+        "members": members,
+    })))
+}
+
+async fn api_upsert_sample_project_members(
+    State(state): State<AppState>,
+    Path(project_code_or_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertDatasetCollaboratorsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_sample_project(&project_code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
+    if !principal.is_admin() && proj.created_by != principal.username {
+        return Err(
+            CatalogError::Forbidden("仅样本工程创建人或管理员可管理作业人员与权限".into()).into(),
+        );
+    }
+    let mut targets = req.usernames;
+    if let Some(single) = req.username {
+        targets.push(single);
+    }
+    if targets.iter().all(|u| u.trim().is_empty()) {
+        return Err(CatalogError::InvalidInput("请至少选择一位作业人员".into()).into());
+    }
+    let members = repo
+        .upsert_sample_project_members(
+            proj.project_id,
+            Some(proj.created_by.as_str()),
+            &targets,
+            req.permission.trim(),
+            &principal.username,
+        )
+        .await?;
+    Ok(Json(json!({
+        "owner": proj.created_by,
+        "canManage": true,
+        "members": members,
+    })))
+}
+
+async fn api_remove_sample_project_member(
+    State(state): State<AppState>,
+    Path((project_code_or_id, username)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_sample_project(&project_code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
+    if !principal.is_admin() && proj.created_by != principal.username {
+        return Err(
+            CatalogError::Forbidden("仅样本工程创建人或管理员可移除作业人员".into()).into(),
+        );
+    }
+    repo.remove_sample_project_member(proj.project_id, &username)
+        .await?;
+    Ok(Json(json!({ "removed": true, "username": username })))
+}
+
+async fn enrich_sample_project_json(
+    repo: &CatalogRepository,
+    proj: &SampleProject,
+    grant: &DatasetAccessGrant,
+) -> Value {
+    let mut val = serde_json::to_value(proj).unwrap_or_else(|_| json!({}));
+    let mut enriched_sources = Vec::with_capacity(proj.sources.len());
+    for src in &proj.sources {
+        let mut sv = serde_json::to_value(src).unwrap_or_else(|_| json!({}));
+        if let Some(map) = sv.as_object_mut() {
+            if let Ok((_, bbox_opt)) = repo.get_dataset_mosaic_extent(&src.dataset_code).await {
+                map.insert("datasetBbox".into(), json!(bbox_opt));
+            }
+            if let Some(ref cmp_code) = src.compare_dataset_code
+                && let Ok((_, cmp_bbox)) = repo.get_dataset_mosaic_extent(cmp_code).await
+            {
+                map.insert("compareDatasetBbox".into(), json!(cmp_bbox));
+            }
+        }
+        enriched_sources.push(sv);
+    }
+    if let Some(top) = val.as_object_mut() {
+        top.insert("sources".into(), Value::Array(enriched_sources));
+        top.insert("myPermission".into(), json!(grant.effective_permission));
+        top.insert("canManageProject".into(), json!(grant.can_manage_security));
+    }
+    val
+}
+
+async fn api_create_sample_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateSampleProjectInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    for src in &req.sources {
+        let ds1 = repo
+            .get_model_dataset(src.dataset_code_or_id.trim())
+            .await?
+            .ok_or_else(|| {
+                CatalogError::NotFound(format!("未找到源数据集: {}", src.dataset_code_or_id))
+            })?;
+        authorize_dataset_access(&state, repo, &ds1, &headers, None, false).await?;
+        if let Some(ref cmp) = src
+            .compare_dataset_code_or_id
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let ds2 = repo
+                .get_model_dataset(cmp)
+                .await?
+                .ok_or_else(|| CatalogError::NotFound(format!("未找到对比数据集 (T2): {cmp}")))?;
+            authorize_dataset_access(&state, repo, &ds2, &headers, None, false).await?;
+        }
+    }
+    let created = repo
+        .create_sample_project(&req, &principal.username)
+        .await?;
+    let grant = DatasetAccessGrant {
+        actor_username: principal.username,
+        effective_permission: "owner".into(),
+        perms: DatasetPermissionSet::full(),
+        can_manage_security: true,
+    };
+    let view = enrich_sample_project_json(repo, &created, &grant).await;
+    Ok((StatusCode::CREATED, Json(view)))
+}
+
+async fn api_get_sample_project(
+    State(state): State<AppState>,
+    Path(project_code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_sample_project(&project_code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_project_access(&state, repo, &proj, &headers, q_tok, false).await?;
+    let view = enrich_sample_project_json(repo, &proj, &grant).await;
+    Ok(Json(view))
+}
+
+async fn api_update_sample_project(
+    State(state): State<AppState>,
+    Path(project_code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateSampleProjectInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_sample_project(&project_code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_project_access(&state, repo, &proj, &headers, q_tok, true).await?;
+    if !grant.can_manage_security && !grant.can_review_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程创建人、管理员或具备「样本审核」权限的成员可修改工程配置".into(),
+        )
+        .into());
+    }
+    let updated = repo
+        .update_sample_project(&project_code_or_id, &req)
+        .await?;
+    let view = enrich_sample_project_json(repo, &updated, &grant).await;
+    Ok(Json(view))
+}
+
+async fn api_list_global_label_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let items = repo.list_global_sample_label_catalog().await?;
+    let principal = try_resolve_request_principal_with_query(&headers, None, &state)
+        .await
+        .ok()
+        .flatten();
+    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin() && p.allows_write());
+    let can_add_custom = principal.as_ref().is_some_and(|p| p.allows_write());
+    Ok(Json(json!({
+        "items": items,
+        "customRange": [200, 254],
+        "validRange": [1, 254],
+        "reserved": {
+            "0": "background",
+            "255": "ignore_index"
+        },
+        "canEditAll": is_admin,
+        "canEditCustom": can_add_custom,
+    })))
+}
+
+async fn api_upsert_global_label_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertGlobalSampleLabelInput>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    if !(1..=254).contains(&req.class_id) {
+        return Err(CatalogError::InvalidInput(
+            "类别编号必须位于 1~254 之间（0 为背景，255 为 ignore_index）".into(),
+        )
+        .into());
+    }
+    if !principal.is_admin() {
+        if req.class_id < 200 {
+            return Err(CatalogError::Forbidden(
+                "1~199 为全局标准预定义号段，仅系统管理员可修改；普通用户可在 200~254 自定义扩展号段注册全局类别（或在具体样本工程内自由自定义）".into(),
+            )
+            .into());
+        }
+        if let Some(existing) = repo.get_global_sample_label_catalog_item(req.class_id).await?
+            && existing.is_builtin
+        {
+            return Err(CatalogError::Forbidden(
+                "系统内置标准类别仅管理员可修改".into(),
+            )
+            .into());
+        }
+    }
+    let saved = repo.upsert_global_sample_label_catalog_item(&req).await?;
+    Ok(Json(saved))
+}
+
+async fn api_delete_global_label_catalog(
+    State(state): State<AppState>,
+    Path(class_id): Path<i32>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let existing = repo
+        .get_global_sample_label_catalog_item(class_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到全局类别 ID={class_id}")))?;
+    if !principal.is_admin() && (existing.is_builtin || class_id < 200) {
+        return Err(CatalogError::Forbidden(
+            "仅系统管理员可删除 1~199 标准号段或内置预定义类别".into(),
+        )
+        .into());
+    }
+    let deleted = repo.delete_global_sample_label_catalog_item(class_id).await?;
+    Ok(Json(json!({
+        "deleted": deleted,
+        "classId": class_id,
+    })))
+}
+
+async fn api_delete_sample_project(
+    State(state): State<AppState>,
+    Path(project_code_or_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_sample_project(&project_code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
+    if !principal.is_admin() && principal.username != proj.created_by {
+        return Err(
+            CatalogError::Forbidden("仅样本工程创建人或管理员可删除该样本工程".into()).into(),
+        );
+    }
+    let deleted = repo.delete_sample_project(&project_code_or_id).await?;
+    Ok(Json(json!({
+        "deleted": true,
+        "projectId": deleted.project_id,
+        "code": deleted.code,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ExportSampleProjectZipQuery {
+    patch_size: Option<u32>,
+    overlap: Option<u32>,
+    split: Option<String>,
+    skip_empty: Option<bool>,
+    /// 分割任务是否同时输出地块边界三值掩膜 `boundaries/`（默认 `true`）
+    include_boundary: Option<bool>,
+    /// 是否将掩膜中的非连续全局 `class_id (1..254)` 自动紧凑重映射为连续 `1..=K`（默认 `false` 保留全局编号）
+    remap_contiguous: Option<bool>,
+    max_patches: Option<usize>,
+    decloud: Option<bool>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+fn extract_obb_four_corners_wgs84(s: &DatasetSampleFeature) -> [[f64; 2]; 4] {
+    if let Some(arr) = s
+        .properties
+        .get("cangling:obb_corners")
+        .and_then(Value::as_array)
+        && arr.len() >= 4
+    {
+        let mut pts = [[0.0_f64; 2]; 4];
+        let mut ok = true;
+        for (i, item) in arr.iter().take(4).enumerate() {
+            if let Some(pair) = item.as_array()
+                && pair.len() >= 2
+                && let (Some(lon), Some(lat)) = (pair[0].as_f64(), pair[1].as_f64())
+            {
+                pts[i] = [lon, lat];
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return pts;
+        }
+    }
+    let ring_opt = match s.geometry.get("type").and_then(Value::as_str) {
+        Some("Polygon") => s
+            .geometry
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .and_then(|rings| rings.first())
+            .and_then(Value::as_array),
+        Some("MultiPolygon") => s
+            .geometry
+            .get("coordinates")
+            .and_then(Value::as_array)
+            .and_then(|polys| polys.first())
+            .and_then(Value::as_array)
+            .and_then(|rings| rings.first())
+            .and_then(Value::as_array),
+        _ => None,
+    };
+    if let Some(ring) = ring_opt
+        && ring.len() >= 5
+    {
+        let mut pts = [[0.0_f64; 2]; 4];
+        let mut ok = true;
+        for (i, item) in ring.iter().take(4).enumerate() {
+            if let Some(pair) = item.as_array()
+                && pair.len() >= 2
+                && let (Some(lon), Some(lat)) = (pair[0].as_f64(), pair[1].as_f64())
+            {
+                pts[i] = [lon, lat];
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return pts;
+        }
+    }
+    let [w, s_lat, e, n] = s.bbox;
+    [[w, n], [e, n], [e, s_lat], [w, s_lat]]
+}
+
+struct PreparedSourceExportJob {
+    source_prefix: String,
+    dataset_code: String,
+    compare_dataset_code: Option<String>,
+    gsd_m: f64,
+    completed_core_boxes: Vec<[f64; 4]>,
+    samples: Vec<DatasetSampleFeature>,
+    cells: Vec<(
+        DatasetGridCell,
+        Vec<(usize, usize, [f64; 4])>,
+        Vec<PathBuf>,
+        Vec<PathBuf>,
+    )>,
+}
+
+/// 跨多采区、多传感器（支持统一 `target_gsd_m` 重采样）按四大任务原生模型格式打包导出样本工程训练集。
+async fn api_export_sample_project_zip(
+    State(state): State<AppState>,
+    Path(project_code_or_id): Path<String>,
+    Query(q): Query<ExportSampleProjectZipQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_sample_project(&project_code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant =
+        authorize_sample_project_access(&state, repo, &proj, &headers, q_tok, false).await?;
+    if !grant.can_export_samples() {
+        return Err(CatalogError::Forbidden(
+            "当前账号或令牌未授予「样本导出 (sample_export)」权限，无权导出样本工程训练包".into(),
+        )
+        .into());
+    }
+
+    let patch_size = q
+        .patch_size
+        .unwrap_or(proj.default_patch_size)
+        .clamp(128, 2048);
+    let max_ovl = (patch_size * 3 / 4).max(1);
+    let overlap_raw = if proj.task_type == "classification" {
+        q.overlap.unwrap_or(0).min(max_ovl)
+    } else {
+        q.overlap.unwrap_or(proj.default_overlap).min(max_ovl)
+    };
+    let pad_px = overlap_raw / 2;
+    let overlap = pad_px * 2;
+    let stride_px = patch_size
+        .saturating_sub(overlap)
+        .max(patch_size / 4)
+        .max(32);
+    let skip_empty = q.skip_empty.unwrap_or(false);
+    let include_boundary = q.include_boundary.unwrap_or(true);
+    let remap_contiguous = q.remap_contiguous.unwrap_or(false);
+    let max_patches = q.max_patches.unwrap_or(600).clamp(1, 2500);
+    let split_filter = q
+        .split
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let multi_source = proj.sources.len() > 1;
+    let mut source_jobs: Vec<PreparedSourceExportJob> = Vec::new();
+    let mut total_planned_windows = 0usize;
+
+    for (src_idx, src) in proj.sources.iter().enumerate() {
+        if total_planned_windows >= max_patches {
+            break;
+        }
+        let (_, spec_opt) = repo
+            .compute_dataset_grid_spec_full(
+                &src.dataset_code,
+                Some(&proj.grid_config),
+                proj.target_gsd_m,
+                Some(patch_size),
+                Some(overlap),
+            )
+            .await?;
+        let Some(spec) = spec_opt else {
+            continue;
+        };
+        let all_cells = repo
+            .list_dataset_grid_cells_scoped(src.dataset_id, Some(proj.project_id))
+            .await?;
+        let completed_cells: Vec<DatasetGridCell> = all_cells
+            .into_iter()
+            .filter(|c| {
+                let done = c.status == "COMPLETED" || c.status == "APPROVED";
+                if proj.task_type == "classification" {
+                    done && !c.class_ids.is_empty()
+                } else {
+                    done
+                }
+            })
+            .collect();
+        if completed_cells.is_empty() {
+            continue;
+        }
+
+        let target_cells: Vec<DatasetGridCell> = completed_cells
+            .iter()
+            .filter(|c| {
+                split_filter
+                    .as_ref()
+                    .is_none_or(|sp| c.sample_split.eq_ignore_ascii_case(sp))
+            })
+            .cloned()
+            .collect();
+        if target_cells.is_empty() {
+            continue;
+        }
+
+        let completed_core_boxes: Vec<[f64; 4]> =
+            completed_cells.iter().map(|c| c.core_bbox).collect();
+        let samples = repo
+            .list_dataset_samples_scoped(src.dataset_id, Some(proj.project_id), None)
+            .await?;
+
+        let mut prepared_cells = Vec::new();
+        for cell in target_cells {
+            if total_planned_windows >= max_patches {
+                break;
+            }
+            let mut windows = if proj.task_type == "classification" {
+                vec![(0usize, 0usize, cell.core_bbox)]
+            } else {
+                compute_sliding_windows_for_cell(&cell, spec.gsd_m, patch_size, overlap)
+            };
+            if total_planned_windows + windows.len() > max_patches {
+                windows.truncate(max_patches - total_planned_windows);
+            }
+            if windows.is_empty() {
+                continue;
+            }
+            let mut union_win = windows[0].2;
+            for &(_, _, b) in &windows[1..] {
+                union_win[0] = union_win[0].min(b[0]);
+                union_win[1] = union_win[1].min(b[1]);
+                union_win[2] = union_win[2].max(b[2]);
+                union_win[3] = union_win[3].max(b[3]);
+            }
+            let (_, hrefs_t1) = repo
+                .resolve_dataset_mosaic_window_sources(&src.dataset_code, Some(union_win))
+                .await?;
+            let mut paths_t1 = Vec::with_capacity(hrefs_t1.len());
+            for h in &hrefs_t1 {
+                if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
+                    paths_t1.push(p);
+                }
+            }
+
+            let mut paths_t2 = Vec::new();
+            if proj.task_type == "change_detection"
+                && let Some(ref cmp_code) = src.compare_dataset_code
+            {
+                let (_, hrefs_t2) = repo
+                    .resolve_dataset_mosaic_window_sources(cmp_code, Some(union_win))
+                    .await?;
+                for h in &hrefs_t2 {
+                    if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
+                        paths_t2.push(p);
+                    }
+                }
+            }
+
+            total_planned_windows += windows.len();
+            prepared_cells.push((cell, windows, paths_t1, paths_t2));
+        }
+
+        if !prepared_cells.is_empty() {
+            let safe_ds: String = src
+                .dataset_code
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(28)
+                .collect();
+            let prefix = if multi_source {
+                format!("s{:02}_{safe_ds}_", src_idx + 1)
+            } else {
+                String::new()
+            };
+            source_jobs.push(PreparedSourceExportJob {
+                source_prefix: prefix,
+                dataset_code: src.dataset_code.clone(),
+                compare_dataset_code: src.compare_dataset_code.clone(),
+                gsd_m: spec.gsd_m,
+                completed_core_boxes,
+                samples,
+                cells: prepared_cells,
+            });
+        }
+    }
+
+    if source_jobs.is_empty() {
+        return Err(CatalogError::Conflict(
+            if proj.task_type == "classification" {
+                "当前场景分类工程尚无已赋类别标签的网格单元，请先在地图上为切片格赋予分类标签后再导出".into()
+            } else {
+                "当前样本工程各采区尚无标记为「已完成」的责任格，请先完成至少 1 个责任格后再导出训练包".into()
+            },
+        )
+        .into());
+    }
+
+    let decloud_on = q.decloud.unwrap_or(true);
+    let style = RasterStyleSpec::parse_with_decloud(
+        None,
+        None,
+        Some(if decloud_on { "1" } else { "0" }),
+    )?;
+    let proj_clone = proj.clone();
+
+    let zip_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CatalogError> {
+        use std::io::Cursor;
+        use zip::write::SimpleFileOptions;
+
+        let cursor = Cursor::new(Vec::new());
+        let mut zw = zip::ZipWriter::new(cursor);
+        let png_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let text_opts =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+
+        let task = proj_clone.task_type.as_str();
+        let classes = &proj_clone.label_classes;
+        let fg_classes: Vec<&DatasetLabelClass> = if classes.iter().any(|c| c.id > 0) {
+            classes.iter().filter(|c| c.id > 0).collect()
+        } else {
+            classes.iter().collect()
+        };
+        let mut class_id_to_yolo_idx: HashMap<i32, usize> = HashMap::new();
+        let mut class_id_to_train_idx: HashMap<i32, i32> = HashMap::new();
+        let mut train_index_to_class_id: Vec<i32> = vec![0];
+        let mut class_id_to_key: HashMap<i32, String> = HashMap::new();
+        class_id_to_train_idx.insert(0, 0);
+        for (idx, c) in fg_classes.iter().enumerate() {
+            class_id_to_yolo_idx.insert(c.id, idx);
+            let train_idx = (idx + 1).min(254) as i32;
+            class_id_to_train_idx.insert(c.id, train_idx);
+            train_index_to_class_id.push(c.id);
+        }
+        for c in classes {
+            let safe_k: String = c
+                .key
+                .chars()
+                .map(|ch| {
+                    if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                        ch
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            class_id_to_key.insert(
+                c.id,
+                if safe_k.is_empty() {
+                    format!("class_{}", c.id)
+                } else {
+                    safe_k
+                },
+            );
+        }
+
+        let mut exported_manifest = Vec::new();
+        let mut coco_images = Vec::new();
+        let mut coco_annotations = Vec::new();
+        let mut next_coco_img_id = 1_u64;
+        let mut next_coco_ann_id = 1_u64;
+        let mut cd_split_lists: HashMap<String, Vec<String>> = HashMap::new();
+        let mut cls_csv_lines = vec![
+            "filepath,split,source_dataset,cell_code,primary_class_id,primary_class_key,all_class_ids,all_class_keys,west,south,east,north".to_string(),
+        ];
+
+        for sjob in &source_jobs {
+            for (cell, windows, paths_t1, paths_t2) in &sjob.cells {
+                if paths_t1.is_empty() {
+                    continue;
+                }
+                if task == "change_detection" && paths_t2.is_empty() {
+                    continue;
+                }
+                let multi_win = windows.len() > 1;
+
+                for &(sub_r, sub_c, win_bbox) in windows {
+                    let [pw, ps, pe, pn] = win_bbox;
+                    let base_stem = if multi_win {
+                        format!("{}{}_r{sub_r:02}_c{sub_c:02}", sjob.source_prefix, cell.cell_code)
+                    } else {
+                        format!("{}{}", sjob.source_prefix, cell.cell_code)
+                    };
+
+                    if task == "classification" {
+                        if cell.class_ids.is_empty() {
+                            continue;
+                        }
+                        let primary_cid = cell.class_ids[0];
+                        let primary_key = class_id_to_key
+                            .get(&primary_cid)
+                            .cloned()
+                            .unwrap_or_else(|| format!("class_{primary_cid}"));
+                        let img_png = render_mosaic_window_in_process(
+                            paths_t1,
+                            "EPSG:4326",
+                            win_bbox,
+                            patch_size,
+                            patch_size,
+                            OutputTileFormat::Png,
+                            &style,
+                        )?;
+                        let img_rel = format!("{}/{primary_key}/{base_stem}.png", cell.sample_split);
+                        zw.start_file(&img_rel, png_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入分类图像条目失败: {e}"))
+                        })?;
+                        zw.write_all(&img_png).map_err(|e| {
+                            CatalogError::Internal(format!("写入分类图像字节失败: {e}"))
+                        })?;
+
+                        let all_ids_str = cell
+                            .class_ids
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(";");
+                        let all_keys_str = cell
+                            .class_ids
+                            .iter()
+                            .map(|cid| {
+                                class_id_to_key
+                                    .get(cid)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("class_{cid}"))
+                            })
+                            .collect::<Vec<_>>()
+                            .join(";");
+                        cls_csv_lines.push(format!(
+                            "{img_rel},{},{},{},{primary_cid},{primary_key},{all_ids_str},{all_keys_str},{pw:.7},{ps:.7},{pe:.7},{pn:.7}",
+                            cell.sample_split, sjob.dataset_code, cell.cell_code
+                        ));
+                        exported_manifest.push(json!({
+                            "patch_id": base_stem,
+                            "source_dataset": sjob.dataset_code,
+                            "gsd_m": sjob.gsd_m,
+                            "split": cell.sample_split,
+                            "image": img_rel,
+                            "class_ids": cell.class_ids,
+                            "bbox_epsg4326": win_bbox,
+                        }));
+                        continue;
+                    }
+
+                    let window_samples: Vec<DatasetSampleFeature> = sjob
+                        .samples
+                        .iter()
+                        .filter(|s| {
+                            s.feature_kind == "ANNOTATION" && {
+                                let [sw, ss, se, sn] = s.bbox;
+                                !(se < pw || sw > pe || sn < ps || ss > pn)
+                            }
+                        })
+                        .cloned()
+                        .collect();
+                    if skip_empty && window_samples.is_empty() {
+                        continue;
+                    }
+
+                    let neighbor_completed: Vec<[f64; 4]> = sjob
+                        .completed_core_boxes
+                        .iter()
+                        .copied()
+                        .filter(|&[cw, cs, ce, cn]| !(ce <= pw || cw >= pe || cn <= ps || cs >= pn))
+                        .collect();
+
+                    if task == "detection" {
+                        let lon_span = (pe - pw).max(1e-12);
+                        let lat_span = (pn - ps).max(1e-12);
+                        let psize_f = patch_size as f64;
+                        let mut yolo_lines = Vec::new();
+                        let mut dota_lines = Vec::new();
+                        let mut patch_coco_anns = Vec::new();
+
+                        for s in &window_samples {
+                            let [sw, ss, se, sn] = s.bbox;
+                            let iw = (se.min(pe) - sw.max(pw)).max(0.0);
+                            let ih = (sn.min(pn) - ss.max(ps)).max(0.0);
+                            let orig_a = ((se - sw).max(1e-12)) * ((sn - ss).max(1e-12));
+                            if (iw * ih) / orig_a < 0.25 {
+                                continue;
+                            }
+                            let corners_ll = extract_obb_four_corners_wgs84(s);
+                            let mut norm_pts = [[0.0_f64; 2]; 4];
+                            let mut px_pts = [[0.0_f64; 2]; 4];
+                            let mut min_x = psize_f;
+                            let mut min_y = psize_f;
+                            let mut max_x = 0.0_f64;
+                            let mut max_y = 0.0_f64;
+                            for (k, &[lon, lat]) in corners_ll.iter().enumerate() {
+                                let nx = ((lon - pw) / lon_span).clamp(0.0, 1.0);
+                                let ny = ((pn - lat) / lat_span).clamp(0.0, 1.0);
+                                let px = nx * psize_f;
+                                let py = ny * psize_f;
+                                norm_pts[k] = [nx, ny];
+                                px_pts[k] = [px, py];
+                                min_x = min_x.min(px);
+                                min_y = min_y.min(py);
+                                max_x = max_x.max(px);
+                                max_y = max_y.max(py);
+                            }
+                            if (max_x - min_x) < 1.5 || (max_y - min_y) < 1.5 {
+                                continue;
+                            }
+                            let yolo_idx = class_id_to_yolo_idx
+                                .get(&s.class_id)
+                                .copied()
+                                .unwrap_or(0);
+                            let cls_key = class_id_to_key
+                                .get(&s.class_id)
+                                .cloned()
+                                .unwrap_or_else(|| format!("class_{}", s.class_id));
+                            let difficult = s
+                                .properties
+                                .get("cangling:difficult")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let angle_deg = s
+                                .properties
+                                .get("cangling:angle_deg")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0);
+
+                            yolo_lines.push(format!(
+                                "{yolo_idx} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6} {:.6}",
+                                norm_pts[0][0],
+                                norm_pts[0][1],
+                                norm_pts[1][0],
+                                norm_pts[1][1],
+                                norm_pts[2][0],
+                                norm_pts[2][1],
+                                norm_pts[3][0],
+                                norm_pts[3][1],
+                            ));
+                            dota_lines.push(format!(
+                                "{:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {:.2} {} {}",
+                                px_pts[0][0],
+                                px_pts[0][1],
+                                px_pts[1][0],
+                                px_pts[1][1],
+                                px_pts[2][0],
+                                px_pts[2][1],
+                                px_pts[3][0],
+                                px_pts[3][1],
+                                cls_key,
+                                if difficult { 1 } else { 0 }
+                            ));
+                            patch_coco_anns.push(json!({
+                                "id": next_coco_ann_id,
+                                "image_id": next_coco_img_id,
+                                "category_id": s.class_id,
+                                "bbox": [min_x, min_y, (max_x - min_x), (max_y - min_y)],
+                                "area": (max_x - min_x) * (max_y - min_y),
+                                "segmentation": [[
+                                    px_pts[0][0], px_pts[0][1],
+                                    px_pts[1][0], px_pts[1][1],
+                                    px_pts[2][0], px_pts[2][1],
+                                    px_pts[3][0], px_pts[3][1]
+                                ]],
+                                "iscrowd": if difficult { 1 } else { 0 },
+                                "attributes": {
+                                    "obb_angle_deg": angle_deg,
+                                    "difficult": difficult,
+                                }
+                            }));
+                            next_coco_ann_id += 1;
+                        }
+
+                        if skip_empty && yolo_lines.is_empty() {
+                            continue;
+                        }
+
+                        let img_png = render_mosaic_window_in_process(
+                            paths_t1,
+                            "EPSG:4326",
+                            win_bbox,
+                            patch_size,
+                            patch_size,
+                            OutputTileFormat::Png,
+                            &style,
+                        )?;
+                        let img_rel = format!("images/{}/{base_stem}.png", cell.sample_split);
+                        let yolo_rel = format!("labels/{}/{base_stem}.txt", cell.sample_split);
+                        let dota_rel = format!("labelTxt/{}/{base_stem}.txt", cell.sample_split);
+
+                        zw.start_file(&img_rel, png_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入检测图像失败: {e}"))
+                        })?;
+                        zw.write_all(&img_png).map_err(|e| {
+                            CatalogError::Internal(format!("写入检测图像字节失败: {e}"))
+                        })?;
+
+                        zw.start_file(&yolo_rel, text_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入 YOLO-OBB 标签失败: {e}"))
+                        })?;
+                        zw.write_all(yolo_lines.join("\n").as_bytes())
+                            .map_err(|e| {
+                                CatalogError::Internal(format!("写入 YOLO-OBB 字节失败: {e}"))
+                            })?;
+
+                        zw.start_file(&dota_rel, text_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入 DOTA 标签失败: {e}"))
+                        })?;
+                        zw.write_all(dota_lines.join("\n").as_bytes())
+                            .map_err(|e| {
+                                CatalogError::Internal(format!("写入 DOTA 字节失败: {e}"))
+                            })?;
+
+                        coco_images.push(json!({
+                            "id": next_coco_img_id,
+                            "file_name": img_rel,
+                            "width": patch_size,
+                            "height": patch_size,
+                            "split": cell.sample_split,
+                            "bbox_epsg4326": win_bbox,
+                        }));
+                        next_coco_img_id += 1;
+                        let box_cnt = patch_coco_anns.len();
+                        coco_annotations.extend(patch_coco_anns);
+
+                        exported_manifest.push(json!({
+                            "patch_id": base_stem,
+                            "source_dataset": sjob.dataset_code,
+                            "gsd_m": sjob.gsd_m,
+                            "split": cell.sample_split,
+                            "image": img_rel,
+                            "yolo_obb_label": yolo_rel,
+                            "dota_label": dota_rel,
+                            "object_count": box_cnt,
+                            "bbox_epsg4326": win_bbox,
+                        }));
+                        continue;
+                    }
+
+                    if task == "change_detection" {
+                        let img_a = render_mosaic_window_in_process(
+                            paths_t1,
+                            "EPSG:4326",
+                            win_bbox,
+                            patch_size,
+                            patch_size,
+                            OutputTileFormat::Png,
+                            &style,
+                        )?;
+                        let img_b = render_mosaic_window_in_process(
+                            paths_t2,
+                            "EPSG:4326",
+                            win_bbox,
+                            patch_size,
+                            patch_size,
+                            OutputTileFormat::Png,
+                            &style,
+                        )?;
+                        let mask_samples: Vec<DatasetSampleFeature>;
+                        let mask_samples_ref: &[DatasetSampleFeature] = if remap_contiguous {
+                            mask_samples = window_samples
+                                .iter()
+                                .map(|s| {
+                                    let mut cloned = s.clone();
+                                    if let Some(&t_idx) = class_id_to_train_idx.get(&s.class_id) {
+                                        cloned.class_id = t_idx;
+                                    }
+                                    cloned
+                                })
+                                .collect();
+                            &mask_samples
+                        } else {
+                            &window_samples
+                        };
+                        let mask_png = rasterize_grid_patch_mask_png(
+                            &neighbor_completed,
+                            mask_samples_ref,
+                            win_bbox,
+                            patch_size,
+                        )?;
+
+                        let a_rel = format!("A/{}/{base_stem}.png", cell.sample_split);
+                        let b_rel = format!("B/{}/{base_stem}.png", cell.sample_split);
+                        let lbl_rel = format!("label/{}/{base_stem}.png", cell.sample_split);
+
+                        zw.start_file(&a_rel, png_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入变化检测 T1 (A/) 失败: {e}"))
+                        })?;
+                        zw.write_all(&img_a).map_err(|e| {
+                            CatalogError::Internal(format!("写入变化检测 T1 字节失败: {e}"))
+                        })?;
+
+                        zw.start_file(&b_rel, png_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入变化检测 T2 (B/) 失败: {e}"))
+                        })?;
+                        zw.write_all(&img_b).map_err(|e| {
+                            CatalogError::Internal(format!("写入变化检测 T2 字节失败: {e}"))
+                        })?;
+
+                        zw.start_file(&lbl_rel, png_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入变化检测掩膜 (label/) 失败: {e}"))
+                        })?;
+                        zw.write_all(&mask_png).map_err(|e| {
+                            CatalogError::Internal(format!("写入变化检测掩膜字节失败: {e}"))
+                        })?;
+
+                        cd_split_lists
+                            .entry(cell.sample_split.clone())
+                            .or_default()
+                            .push(format!("{base_stem}.png"));
+
+                        exported_manifest.push(json!({
+                            "patch_id": base_stem,
+                            "t1_dataset": sjob.dataset_code,
+                            "t2_dataset": sjob.compare_dataset_code,
+                            "split": cell.sample_split,
+                            "image_t1": a_rel,
+                            "image_t2": b_rel,
+                            "change_mask": lbl_rel,
+                            "change_polygons_in_window": window_samples.len(),
+                            "bbox_epsg4326": win_bbox,
+                        }));
+                        continue;
+                    }
+
+                    // 默认：segmentation（地物/地块分割，输出语义 masks/ + 防粘连地块边界 boundaries/）
+                    let img_png = render_mosaic_window_in_process(
+                        paths_t1,
+                        "EPSG:4326",
+                        win_bbox,
+                        patch_size,
+                        patch_size,
+                        OutputTileFormat::Png,
+                        &style,
+                    )?;
+                    let mask_samples: Vec<DatasetSampleFeature>;
+                    let mask_samples_ref: &[DatasetSampleFeature] = if remap_contiguous {
+                        mask_samples = window_samples
+                            .iter()
+                            .map(|s| {
+                                let mut cloned = s.clone();
+                                if let Some(&t_idx) = class_id_to_train_idx.get(&s.class_id) {
+                                    cloned.class_id = t_idx;
+                                }
+                                cloned
+                            })
+                            .collect();
+                        &mask_samples
+                    } else {
+                        &window_samples
+                    };
+                    let mask_png = rasterize_grid_patch_mask_png(
+                        &neighbor_completed,
+                        mask_samples_ref,
+                        win_bbox,
+                        patch_size,
+                    )?;
+
+                    let img_rel = format!("images/{}/{base_stem}.png", cell.sample_split);
+                    let mask_rel = format!("masks/{}/{base_stem}.png", cell.sample_split);
+
+                    zw.start_file(&img_rel, png_opts).map_err(|e| {
+                        CatalogError::Internal(format!("写入分割影像失败: {e}"))
+                    })?;
+                    zw.write_all(&img_png).map_err(|e| {
+                        CatalogError::Internal(format!("写入分割影像字节失败: {e}"))
+                    })?;
+
+                    zw.start_file(&mask_rel, png_opts).map_err(|e| {
+                        CatalogError::Internal(format!("写入分割掩膜失败: {e}"))
+                    })?;
+                    zw.write_all(&mask_png).map_err(|e| {
+                        CatalogError::Internal(format!("写入分割掩膜字节失败: {e}"))
+                    })?;
+
+                    let mut boundary_rel_opt = None;
+                    if include_boundary {
+                        let bnd_png = rasterize_grid_patch_boundary_mask_png(
+                            &neighbor_completed,
+                            &window_samples,
+                            win_bbox,
+                            patch_size,
+                        )?;
+                        let bnd_rel = format!("boundaries/{}/{base_stem}.png", cell.sample_split);
+                        zw.start_file(&bnd_rel, png_opts).map_err(|e| {
+                            CatalogError::Internal(format!("写入地块边界掩膜失败: {e}"))
+                        })?;
+                        zw.write_all(&bnd_png).map_err(|e| {
+                            CatalogError::Internal(format!("写入地块边界掩膜字节失败: {e}"))
+                        })?;
+                        boundary_rel_opt = Some(bnd_rel);
+                    }
+
+                    exported_manifest.push(json!({
+                        "patch_id": base_stem,
+                        "source_dataset": sjob.dataset_code,
+                        "split": cell.sample_split,
+                        "image": img_rel,
+                        "mask": mask_rel,
+                        "boundary_mask": boundary_rel_opt,
+                        "foreground_features_in_window": window_samples.len(),
+                        "bbox_epsg4326": win_bbox,
+                    }));
+                }
+            }
+        }
+
+        if task == "detection" {
+            let mut yaml_lines = vec![
+                "# Ultralytics YOLO-OBB / Detection Dataset Config (Generated by Cangling Catalog)".to_string(),
+                "path: .".to_string(),
+                "train: images/train".to_string(),
+                "val: images/val".to_string(),
+                "names:".to_string(),
+            ];
+            for (idx, c) in fg_classes.iter().enumerate() {
+                yaml_lines.push(format!("  {idx}: {}", c.key));
+            }
+            zw.start_file("dataset.yaml", text_opts)
+                .map_err(|e| CatalogError::Internal(format!("写入 dataset.yaml 失败: {e}")))?;
+            zw.write_all(yaml_lines.join("\n").as_bytes())
+                .map_err(|e| CatalogError::Internal(format!("写入 dataset.yaml 字节失败: {e}")))?;
+
+            let coco_cats: Vec<Value> = fg_classes
+                .iter()
+                .map(|c| json!({ "id": c.id, "name": c.key, "title_zh": c.name }))
+                .collect();
+            let coco_doc = json!({
+                "info": {
+                    "description": proj_clone.name,
+                    "project_code": proj_clone.code,
+                    "task_type": "detection_obb",
+                },
+                "categories": coco_cats,
+                "images": coco_images,
+                "annotations": coco_annotations,
+            });
+            let coco_bytes = serde_json::to_vec_pretty(&coco_doc)
+                .map_err(|e| CatalogError::Internal(format!("序列化 COCO JSON 失败: {e}")))?;
+            zw.start_file("annotations/instances.json", text_opts)
+                .map_err(|e| CatalogError::Internal(format!("写入 COCO JSON 失败: {e}")))?;
+            zw.write_all(&coco_bytes)
+                .map_err(|e| CatalogError::Internal(format!("写入 COCO JSON 字节失败: {e}")))?;
+        } else if task == "change_detection" {
+            for (sp, names) in &cd_split_lists {
+                let list_rel = format!("list/{sp}.txt");
+                zw.start_file(&list_rel, text_opts)
+                    .map_err(|e| CatalogError::Internal(format!("写入 {list_rel} 失败: {e}")))?;
+                zw.write_all(names.join("\n").as_bytes())
+                    .map_err(|e| CatalogError::Internal(format!("写入 {list_rel} 字节失败: {e}")))?;
+            }
+        } else if task == "classification" {
+            zw.start_file("labels.csv", text_opts)
+                .map_err(|e| CatalogError::Internal(format!("写入 labels.csv 失败: {e}")))?;
+            zw.write_all(cls_csv_lines.join("\n").as_bytes())
+                .map_err(|e| CatalogError::Internal(format!("写入 labels.csv 字节失败: {e}")))?;
+        }
+
+        let lut_map: serde_json::Map<String, Value> = class_id_to_train_idx
+            .iter()
+            .map(|(cid, tidx)| (cid.to_string(), json!(tidx)))
+            .collect();
+        let meta_doc = json!({
+            "project_id": proj_clone.project_id,
+            "project_code": proj_clone.code,
+            "project_name": proj_clone.name,
+            "task_type": proj_clone.task_type,
+            "target_gsd_m": proj_clone.target_gsd_m,
+            "patch_size": patch_size,
+            "overlap_px": overlap,
+            "stride_px": stride_px,
+            "ignore_index": 255,
+            "background_index": 0,
+            "mask_encoding_mode": if remap_contiguous { "contiguous_1_to_k" } else { "global_class_id" },
+            "num_train_classes_with_background": train_index_to_class_id.len(),
+            "class_id_to_train_index": lut_map,
+            "train_index_to_class_id": train_index_to_class_id,
+            "boundary_encoding": if task == "segmentation" && include_boundary {
+                json!({ "0": "background", "1": "interior", "2": "instance_boundary_2px", "255": "ignore" })
+            } else {
+                Value::Null
+            },
+            "sources": proj_clone.sources,
+            "classes": proj_clone.label_classes,
+            "patch_count": exported_manifest.len(),
+            "patches": exported_manifest,
+        });
+        let meta_bytes = serde_json::to_vec_pretty(&meta_doc)
+            .map_err(|e| CatalogError::Internal(format!("序列化 dataset_meta.json 失败: {e}")))?;
+        zw.start_file("dataset_meta.json", text_opts)
+            .map_err(|e| CatalogError::Internal(format!("写入 dataset_meta.json 失败: {e}")))?;
+        zw.write_all(&meta_bytes)
+            .map_err(|e| CatalogError::Internal(format!("写入元数据字节失败: {e}")))?;
+
+        let finished = zw
+            .finish()
+            .map_err(|e| CatalogError::Internal(format!("封装样本工程 ZIP 失败: {e}")))?;
+        Ok(finished.into_inner())
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("导出样本工程线程异常: {e}")))??;
+
+    let cd = format!(
+        "attachment; filename=\"{}_{}_{}x{}.zip\"",
+        proj.code, proj.task_type, patch_size, patch_size
+    );
+    let cd_val = HeaderValue::from_str(&cd)
+        .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"sample_project.zip\""));
+
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zip"),
+            ),
+            (header::CONTENT_DISPOSITION, cd_val),
+        ],
+        zip_bytes,
+    )
+        .into_response())
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct DatasetEarthOverlayQuery {
     bbox: Option<String>,
     max_side: Option<u32>,
     bands: Option<String>,
     stretch: Option<String>,
+    decloud: Option<String>,
     format: Option<String>,
     access_token: Option<String>,
     token: Option<String>,
@@ -7633,7 +13577,11 @@ async fn api_get_dataset_earth_overlay_png(
         .format
         .as_deref()
         .is_some_and(|f| f.trim().eq_ignore_ascii_case("webp"));
-    let style = RasterStyleSpec::parse(q.bands.as_deref(), q.stretch.as_deref())?;
+    let style = RasterStyleSpec::parse_with_decloud(
+        q.bands.as_deref(),
+        q.stretch.as_deref(),
+        q.decloud.as_deref(),
+    )?;
     let (img_bytes, content_type) =
         tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, HeaderValue), CatalogError> {
             let primary_fmt = if want_webp {

@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css" />
+  <link rel="stylesheet" href="/ui/styles.css?v=180" />
 </head>
 <body>
   <div class="app">
@@ -61,6 +61,15 @@
             </svg>
             数据集
           </button>
+          <button type="button" class="btn tab" data-tab="sample-projects" title="跨数据集多任务样本工程管理、协同标绘与标准训练集导出">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="7.5" height="7.5" rx="1.3" />
+              <rect x="13.5" y="3" width="7.5" height="7.5" rx="1.3" />
+              <rect x="3" y="13.5" width="7.5" height="7.5" rx="1.3" />
+              <path d="m13.8 17.4 2.3 2.3 4.6-4.7" />
+            </svg>
+            样本工程
+          </button>
           <button type="button" class="btn tab" data-tab="dict" title="查看支持的卫星名录与外部程序对接地址">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M13 7 9 3 5 7l4 4" />
@@ -93,6 +102,13 @@
                 <path d="M12 16v-4M12 8h.01" />
               </svg>
               <span>系统信息</span>
+            </button>
+            <button type="button" class="btn" id="btn-menu-label-catalog" title="查看与管理全局 1~254 遥感样本预定义分类库与 Nerd Fonts 图标">
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+                <circle cx="7" cy="7" r="1.5" />
+              </svg>
+              <span>全局样本分类库</span>
             </button>
             <button type="button" class="btn" id="btn-system-params" hidden>
               <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -175,7 +191,7 @@
               <div class="kpi-body">
                 <div class="kpi-title">待处理</div>
                 <div class="kpi-val" id="kpi-pending-count">0</div>
-                <div class="kpi-sub">排队与传输校验</div>
+                <div class="kpi-sub" id="kpi-pending-sub">排队与接收传输</div>
               </div>
             </button>
 
@@ -311,11 +327,12 @@
           <div id="ingest-subpane-queue" class="ingest-subpane active">
             <div class="ingest-queue-toolbar">
               <div class="job-filter-pills" role="tablist" aria-label="任务状态筛选">
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="">全部</button>
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="NEEDS_REVIEW">待审核</button>
-                <button type="button" class="job-filter-pill active" role="tab" aria-selected="true" data-job-filter="ACTIVE">进行中</button>
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="COMPLETED">已入库</button>
-                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="FAILED">失败</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="RECEIVING" title="正在从外部目录下载或正在接收客户端上传与校验的文件">接收中</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="QUEUED" title="已接收完或扫描完、等待调度到工作终端 (Worker) 的任务">排队中</button>
+                <button type="button" class="job-filter-pill active" role="tab" aria-selected="true" data-job-filter="NORMALIZING" title="已调度到工作终端正在执行流水线处理的任务">进行中</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="NEEDS_REVIEW" title="缺少空间坐标或范围信息、待管理员人工补全的任务">待审核</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="COMPLETED" title="已完成标准化处理并入库归档的任务">已入库</button>
+                <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="FAILED" title="处理失败或人工驳回的任务">失败</button>
               </div>
               <span id="jobs-queue-count-label" class="job-queue-count"></span>
             </div>
@@ -538,6 +555,9 @@
         <!-- Tab 3: 数据集（全幅地球模式，数据集卡片浮动于地球左侧） -->
         <section id="tab-datasets" class="tab-pane" aria-hidden="true"></section>
 
+        <!-- Tab 3b: 样本工程（全幅地球模式，打开工程直接进入交互样本工作台） -->
+        <section id="tab-sample-projects" class="tab-pane" aria-hidden="true"></section>
+
         <!-- Tab 4: 卫星与接口（左侧三子标签：支持的卫星 | 公开数据源 | 对外服务；右侧三维地球显示卫星实时轨道） -->
         <section id="tab-dict" class="tab-pane">
           <div class="dict-subtabs" role="tablist" aria-label="卫星与接口分类切换">
@@ -639,6 +659,23 @@
               <span>创建数据集</span>
             </button>
           </div>
+          <div id="hud-sample-projects-actions" class="hud-datasets-actions hidden" role="group" aria-label="样本工程操作">
+            <button id="btn-open-sample-project-picker" type="button" class="btn btn-xs hud-ds-action-btn" title="打开多任务样本工程检索与选择列表">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="1.9" y="2" width="5" height="5" rx="0.9" />
+                <rect x="9.1" y="2" width="5" height="5" rx="0.9" />
+                <rect x="1.9" y="9" width="5" height="5" rx="0.9" />
+                <path d="m9.2 11.6 1.6 1.6 3.3-3.4" />
+              </svg>
+              <span>打开样本工程</span>
+            </button>
+            <button id="btn-sp-create-new" type="button" class="btn btn-xs primary hud-ds-action-btn" title="创建新的多任务样本工程（地物分割 / 目标检测 / 变化检测 / 场景分类）">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M8 3v10M3 8h10" />
+              </svg>
+              <span>创建样本工程</span>
+            </button>
+          </div>
           <span id="hud-datasets-div" class="hud-divider hidden" aria-hidden="true"></span>
           <label class="hud-toggle" title="在三维地球上显示卫星影像的拍摄边界线框">
             <input id="chk-layer-mvt" type="checkbox" checked />
@@ -651,6 +688,10 @@
           <label class="hud-toggle" title="在三维地球地形上叠加本地高清原图多光谱渲染与样本集多景拼接画面">
             <input id="chk-layer-cog" type="checkbox" checked />
             <span>高清原图</span>
+          </label>
+          <label class="hud-toggle" title="数据集多景镶嵌时自动识别并穿透顶层云团与云阴影，利用下层无云历史影像软羽化无缝补洞">
+            <input id="chk-layer-decloud" type="checkbox" checked />
+            <span>去云融合</span>
           </label>
           <span class="hud-divider" aria-hidden="true"></span>
           <label class="hud-select" title="切换多光谱波段组合，突出植被或水体特征">
@@ -745,9 +786,12 @@
         <!-- 三维地球画布与悬浮浮层容器 -->
         <div class="map-canvas-area">
           <div id="map" class="ol-map-canvas earth-stage-wrap">
-            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=8" title="苍灵三维地球"></iframe>
+            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=9" title="苍灵三维地球"></iframe>
             <div id="aoi-drag-glass" class="aoi-drag-glass hidden" aria-hidden="true">
               <div id="aoi-drag-rect" class="aoi-drag-rect hidden"></div>
+            </div>
+            <div id="sample-draw-glass" class="sample-draw-glass hidden" aria-hidden="true">
+              <div id="sample-drag-rect" class="aoi-drag-rect sample-drag-rect hidden"></div>
             </div>
           </div>
 
@@ -827,6 +871,235 @@
             </div>
           </div>
 
+          <!-- 地图点选解译图斑快捷属性与一键回流样本悬浮条 -->
+          <div id="infer-pick-banner" class="infer-pick-banner hidden" role="status" aria-live="polite">
+            <span id="infer-pick-dot" class="infer-pick-dot" aria-hidden="true"></span>
+            <span id="infer-pick-summary" class="infer-pick-summary"></span>
+            <button type="button" id="btn-infer-pick-promote" class="btn btn-xs primary">采纳为样本</button>
+            <button type="button" id="btn-infer-pick-close" class="close-btn infer-pick-close" aria-label="关闭选中解译图斑提示" title="关闭">×</button>
+          </div>
+
+          <!-- 样本工程标注悬浮层（仅当样本工程卡片显示且处于“标注作业”TAB 时展示：样本工具靠样本工程卡片右侧，样本类型竖排靠地图右侧） -->
+          <div id="ds-sample-floating-dock" class="ds-sample-floating-dock hidden" aria-label="地图样本标注浮动工具区">
+            <div class="ds-sample-left-stack">
+              <!-- 1. 样本工具栏（紧靠左侧样本工程卡片右边缘，采用紧凑几何矢量图标 + 即时悬停 Tip，按四类任务范式自适应切换） -->
+              <div class="ds-float-bar ds-float-toolbar is-icon-toolbar" role="toolbar" aria-label="样本工具栏">
+                <span id="ds-float-task-tag" class="ds-float-bar-label">分割</span>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn active" data-sample-tool="none" aria-label="浏览与点选 (1 / Esc)" data-tip="浏览与点选 · Shift+点击可多选对象 (1 / Esc)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.6 2.2 12.6 8.2 8.4 9.2 6.6 13.5 3.6 2.2Z" />
+                  </svg>
+                </button>
+
+                <!-- 变化检测专属双时相比对控件 -->
+                <button type="button" id="btn-ds-cd-swipe-toggle" class="ds-sort-pill ds-float-icon-btn" data-task-modes="change_detection" aria-label="T1↔T2 双时相卷帘对比" data-tip="T1↔T2 双时相卷帘拉动对比">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="2.4" width="12" height="11.2" rx="1.2" />
+                    <line x1="8" y1="1.6" x2="8" y2="14.4" stroke-width="1.5" />
+                    <path d="M5.4 6.5 3.9 8l1.5 1.5M10.6 6.5 12.1 8l-1.5 1.5" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-cd-blink-toggle" class="ds-sort-pill ds-float-icon-btn" data-task-modes="change_detection" aria-label="闪现切换 T1/T2 (Space)" data-tip="同位置闪现切换前期 T1 / 后期 T2 (Space)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.2" y="4.4" width="7.8" height="7.8" rx="1" />
+                    <path d="M6 4.4V2.6h7.8v7.8H12" stroke-dasharray="1.8 1.4" />
+                    <path d="M6.5 6.4 5.1 8.3h2.1L5.8 10.2" />
+                  </svg>
+                </button>
+                <span class="ds-float-sep" data-task-modes="change_detection" aria-hidden="true"></span>
+
+                <!-- 地物分割 & 变化检测图斑勾绘工具 -->
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="polygon" data-task-modes="segmentation,change_detection" aria-label="多边形勾绘 (2)" data-tip="多边形：连续点击勾绘图斑，双击或按 Enter / 空格 闭合 (2)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="3.3 4.3 9.9 2.7 13.1 7.3 10.5 12.9 3.7 11.6" />
+                    <circle cx="3.3" cy="4.3" r="1.15" fill="currentColor" stroke="none" />
+                    <circle cx="9.9" cy="2.7" r="1.15" fill="currentColor" stroke="none" />
+                    <circle cx="13.1" cy="7.3" r="1.15" fill="currentColor" stroke="none" />
+                    <circle cx="10.5" cy="12.9" r="1.15" fill="currentColor" stroke="none" />
+                    <circle cx="3.7" cy="11.6" r="1.15" fill="currentColor" stroke="none" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="rot-rect" data-task-modes="segmentation,change_detection" aria-label="三点斜矩形 (3)" data-tip="斜矩形：点 1、2 定底边朝向，点 3 推出直角斜框；或直接拖拽拉框 (3)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.6" y="4.6" width="10.8" height="6.8" rx="0.7" transform="rotate(-22 8 8)" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="road-line" data-task-modes="segmentation" aria-label="道路中心线定宽缓冲 (4)" data-tip="道路线：沿中心画折线，Alt+滚轮调宽，双击生成等宽路面 (4)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 11.4 11.4 2.2M4.6 13.8 13.8 4.6" />
+                    <path d="M3.4 12.6 12.6 3.4" stroke-dasharray="1.8 1.7" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="lasso" data-task-modes="segmentation,change_detection" aria-label="流式套索 (5)" data-tip="套索：按住左键沿边界顺滑拖拽一圈，松手自动抽稀闭合 (5)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8.3 2.7c3.1 0 5.3 1.9 5.3 4.4 0 2.7-2.4 4.7-5.7 4.7-3.1 0-5.4-1.7-5.4-4.3 0-2.5 2.5-4.8 5.8-4.8Z" />
+                    <path d="M5.4 11.4c-.4 1.3-1.4 2.1-2.7 2.4" />
+                  </svg>
+                </button>
+
+                <!-- 目标检测专属有向旋转框 OBB / 水平正框 HBB 工具 -->
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="obb-rect" data-task-modes="detection" aria-label="有向旋转框 OBB (2)" data-tip="旋转框 (OBB)：点 1→2 定目标主轴朝向与长度，点 3 推出宽度 (2)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="5.1" width="9.4" height="5.8" rx="0.6" transform="rotate(-24 7.2 8)" />
+                    <path d="M9.6 7.1 13.8 5.2M12 4.5l1.8.7-.7 1.8" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="rect" data-task-modes="detection" aria-label="水平正框 HBB (3)" data-tip="正框 (HBB)：按住左键拖拽拉出水平外接框 (3)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.7" y="3.5" width="10.6" height="9" rx="0.7" />
+                    <rect x="1.8" y="2.6" width="2.1" height="2.1" fill="currentColor" stroke="none" />
+                    <rect x="12.1" y="11.3" width="2.1" height="2.1" fill="currentColor" stroke="none" />
+                  </svg>
+                </button>
+
+                <!-- 场景分类专属网格点选/框选刷类工具 -->
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="cls-paint" data-task-modes="classification" aria-label="点选赋类 (2)" data-tip="点选赋类：点击影像或责任格直接赋予当前场景类别 (2)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.5" y="2.5" width="11" height="11" rx="1.2" />
+                    <path d="M5.2 8.2 7.1 10.1 10.9 6.1" stroke-width="1.6" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="cls-box" data-task-modes="classification" aria-label="框选刷类 (3)" data-tip="框选刷类：拖拽拉框批量为框内责任格赋予场景类别 (3)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="2" width="12" height="12" rx="1" stroke-dasharray="2 1.6" />
+                    <rect x="4.4" y="4.4" width="3" height="3" />
+                    <rect x="8.6" y="4.4" width="3" height="3" />
+                    <rect x="4.4" y="8.6" width="3" height="3" />
+                    <rect x="8.6" y="8.6" width="3" height="3" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="cls-erase" data-task-modes="classification" aria-label="擦除标签 (4)" data-tip="擦除标签：点击或拉框清空责任格场景类别 (4)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9.5 2.7 13.3 6.5 6.7 13.1H3.5L2.5 12.1 9.5 2.7Z" />
+                    <path d="M6.6 5.6l3.8 3.8M2.4 13.2h11.2" />
+                  </svg>
+                </button>
+                <span class="ds-float-sep" data-task-modes="classification" aria-hidden="true"></span>
+                <button type="button" id="btn-ds-cls-multilabel-toggle" class="ds-sort-pill ds-float-icon-btn" data-task-modes="classification" aria-label="多标签叠加模式 (M)" data-tip="多标签叠加模式：允许同一网格叠加多个场景类别 (M)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.4 6.2 8 3.2l5.6 3-5.6 3-5.6-3Z" />
+                    <path d="M2.4 9.8 8 12.8l5.6-3" />
+                  </svg>
+                </button>
+
+                <!-- 几何编辑与拓扑规整组 -->
+                <span class="ds-float-sep" data-task-modes="segmentation,detection,change_detection" aria-hidden="true"></span>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="modify" data-task-modes="segmentation,detection,change_detection" aria-label="编辑顶点 (6)" data-tip="编辑顶点：拖拽节点修边、拖边插点、右键节点删点 (6)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.3 12.2 6.8 4.4l6.7 3.3" />
+                    <rect x="5.1" y="2.7" width="3.4" height="3.4" rx="0.5" fill="var(--bg-2)" />
+                    <circle cx="2.3" cy="12.2" r="1.2" fill="currentColor" stroke="none" />
+                    <circle cx="13.5" cy="7.7" r="1.2" fill="currentColor" stroke="none" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="split" data-task-modes="segmentation,change_detection" aria-label="一刀切分 (7 / S)" data-tip="一刀切分：画折线贯穿图斑，双击零缝隙切为共边多边形 (7 / S)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.8" y="4" width="10.2" height="8" rx="0.8" />
+                    <line x1="1.8" y1="13.6" x2="14.2" y2="2.4" stroke-width="1.55" stroke-dasharray="2.1 1.6" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="erase" data-task-modes="segmentation,change_detection" aria-label="挖洞擦除 (8 / E)" data-tip="挖洞擦除：拉框或画多边形镂空挖洞、裁除局部边角 (8 / E)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.2" y="2.4" width="11.6" height="11.2" rx="1" />
+                    <rect x="5.4" y="5.5" width="5.2" height="5" rx="0.5" stroke-dasharray="1.7 1.4" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-merge-selected" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,change_detection" disabled aria-label="合并多选多边形 (G)" data-tip="合并多选对象：将 Shift+点击 选中的多个多边形合并为一个整体 (G)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 4.6h4.6V2.4h7v6.6h-2.4v4.6H2.2V4.6Z" fill="currentColor" fill-opacity="0.24" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-break-discard" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,change_detection" disabled aria-label="Break 分割 · 不保留自己 (B)" data-tip="Break 分割（不保留自己）：Shift+点击多选后用末选橙色对象切割其他对象并移除自己 (B)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 4.8h4.4v4h4.6v4.8H2.2V4.8Z" />
+                    <rect x="6.6" y="2.4" width="7.2" height="6.4" rx="0.6" stroke-dasharray="1.7 1.4" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-break-keep" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,change_detection" disabled aria-label="Break All · 保留自己 (Shift+B)" data-tip="Break All（保留自己）：Shift+点击多选后用末选橙色对象切割其他对象并保留自己 (Shift+B)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 4.8h4.4v4h4.6v4.8H2.2V4.8Z" />
+                    <rect x="6.6" y="2.4" width="7.2" height="6.4" rx="0.6" fill="currentColor" fill-opacity="0.26" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="clone" data-task-modes="segmentation,detection,change_detection" aria-label="复制平移阵列 (C)" data-tip="复制阵列：选中模板对象后连续左键点击快速阵列摆放 (C)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1" />
+                    <path d="M10.6 5.4V3.4a1 1 0 0 0-1-1H3.4a1 1 0 0 0-1 1v6.2a1 1 0 0 0 1 1h2" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-sample-ortho" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,change_detection" aria-label="一键直角化 (Q)" data-tip="直角化：将当前选中多边形近似直角规整为标准 90° 直角 (Q)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.2 2.6v10.2h10.2" />
+                    <path d="M3.2 8.6h4.2v4.2" stroke-width="1.2" />
+                    <circle cx="5.4" cy="10.7" r="0.8" fill="currentColor" stroke="none" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-obb-difficult-toggle" class="ds-sort-pill ds-float-icon-btn" data-task-modes="detection" aria-label="困难样本标记 (D)" data-tip="困难样本：标记遮挡/模糊目标 difficult=1 (D)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 2.2 13.9 13.2H2.1L8 2.2Z" />
+                    <line x1="8" y1="6.4" x2="8" y2="9.4" />
+                    <circle cx="8" cy="11.3" r="0.75" fill="currentColor" stroke="none" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-sample-delete-selected" class="ds-tool-btn ds-float-icon-btn is-action-btn is-danger-hover" data-task-modes="segmentation,detection,change_detection" disabled aria-label="删除选中对象 (Delete)" data-tip="删除选中对象（支持 Shift 多选批量删除，Delete / Backspace）">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.8 4.2h10.4M6.2 4.2V2.9a.7.7 0 0 1 .7-.7h2.2a.7.7 0 0 1 .7.7v1.3M4.3 4.2l.6 8.6a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.6-8.6" />
+                  </svg>
+                </button>
+
+                <!-- 磁吸、防重叠拓扑避让与撤销组 -->
+                <span class="ds-float-sep" data-task-modes="segmentation,detection,change_detection" aria-hidden="true"></span>
+                <button type="button" id="btn-ds-snap-toggle" class="ds-sort-pill ds-float-icon-btn active" data-task-modes="segmentation,detection,change_detection" aria-label="自动磁吸 (M)" data-tip="自动磁吸：已开启 · 吸附顶点/边线与责任格（按住 Alt 临时跳过，快捷键 M）">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3.6 3v4.6a4.4 4.4 0 0 0 8.8 0V3" />
+                    <path d="M2.5 3h2.3M11.2 3h2.3M3.6 5.5h2M10.4 5.5h2" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-avoid-overlap-toggle" class="ds-sort-pill ds-float-icon-btn" data-task-modes="segmentation,change_detection" aria-label="防重叠自动避让 (V)" data-tip="防重叠：已关闭 · 开启后新绘多边形越界自动裁齐共边 (V)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2" y="3.2" width="5.8" height="9.6" rx="0.8" />
+                    <rect x="8.2" y="3.2" width="5.8" height="9.6" rx="0.8" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-resolve-overlaps" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,change_detection" aria-label="一键去重叠修齐" data-tip="一键去重叠：按绘制先后自动裁齐当前采区所有已重叠的多边形（可 Ctrl+Z 撤销）">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="2.1" y="4.8" width="7" height="7.6" rx="0.8" />
+                    <path d="M6.3 4.8V2.8h7.2v7.6H9.1" />
+                    <path d="M10.8 12.5 12.1 13.8 14.5 11.2" stroke-width="1.5" />
+                  </svg>
+                </button>
+                <button type="button" id="btn-ds-sample-undo-action" class="ds-sort-pill ds-float-icon-btn" data-task-modes="segmentation,detection,change_detection" disabled aria-label="撤销上一步 (Ctrl+Z)" data-tip="撤销上一步样本新增、分割、挖洞、修改或删除 (Ctrl+Z)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M5.5 3.6 2.3 6.7 5.5 9.8" />
+                    <path d="M2.6 6.7h6.7a3.6 3.6 0 0 1 0 7.2H6.6" transform="translate(0 -1)" />
+                  </svg>
+                </button>
+              </div>
+
+              <!-- 当前绘制工具动态操作提示条（激活标绘工具时紧贴在样本工具栏下方） -->
+              <div id="sample-draw-hud" class="sample-draw-hud hidden">
+                <span id="sample-draw-hud-text">点击地图添加顶点 · 双击闭合保存</span>
+                <label id="wrap-sample-road-width" class="sample-hud-width-field hidden" title="道路/沟渠真实缓冲全宽（米），按住 Alt + 滚轮可实时微调">
+                  <span>路宽</span>
+                  <input id="inp-sample-road-width" type="number" min="0.5" max="200" step="0.5" value="6" />
+                  <span>m</span>
+                </label>
+                <button type="button" id="btn-sample-draw-undo" class="btn btn-xs hidden" title="撤销上一个草稿顶点 (Backspace)">撤销点</button>
+                <button type="button" id="btn-sample-draw-finish" class="btn btn-xs primary hidden" title="确认完成当前几何 (Enter / 空格 / 双击)">完成</button>
+                <button type="button" id="btn-sample-draw-cancel" class="btn btn-xs" title="退出当前标绘模式 (Esc)">退出</button>
+              </div>
+            </div>
+
+            <!-- 2. 样本类型栏（竖排停靠于地图右侧） -->
+            <div class="ds-float-bar ds-float-classbar" role="region" aria-label="样本类型栏">
+              <div class="ds-float-classbar-head">
+                <span id="ds-float-classbar-title" class="ds-float-bar-label">样本类型</span>
+                <button type="button" id="btn-ds-class-add-toggle" class="ds-sort-pill" title="从全局 1~254 分类库选择或自定义非连续类别与 Nerd Font 图标">+ 类别</button>
+              </div>
+              <div id="ds-sample-class-palette" class="ds-sample-class-palette" role="radiogroup" aria-label="样本类别选择"></div>
+            </div>
+          </div>
+
           <!-- 选中数据集详情浮动卡片（固定浮动在地图左侧，不触发地球画布重排闪烁） -->
           <aside id="dataset-inspector-card" class="inspector-card dataset-float-card hidden" aria-label="数据集详情卡片">
             <div class="inspector-header ds-inspector-header">
@@ -844,7 +1117,8 @@
               <div class="ds-insp-tabs" role="tablist" aria-label="数据集详情标签页">
                 <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="info">基本信息</button>
                 <button type="button" class="ds-insp-tab active" role="tab" aria-selected="true" data-ds-insp-tab="scenes">影像<span id="ds-insp-tab-scenes-count" class="ds-insp-tab-count"></span></button>
-                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="history">历史记录<span id="ds-insp-tab-history-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="inferences">解译<span id="ds-insp-tab-inferences-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="history">历史<span id="ds-insp-tab-history-count" class="ds-insp-tab-count"></span></button>
               </div>
               <div id="ds-insp-links" class="ds-insp-icon-actions" role="toolbar" aria-label="数据集操作"></div>
             </div>
@@ -896,6 +1170,42 @@
                   <div id="ds-insp-page-controls" class="ds-page-controls"></div>
                 </div>
               </div>
+
+              <!-- 多版本模型解译成果资产标签页 -->
+              <div id="ds-insp-pane-inferences" class="ds-insp-pane" role="tabpanel" hidden>
+                <div class="ds-insp-pane-head">
+                  <span id="ds-insp-inferences-summary" class="insp-section-meta">暂无解译成果</span>
+                  <div class="ds-local-add-actions">
+                    <button type="button" id="btn-ds-asset-upload-toggle" class="ds-sort-pill" title="上传模型推理解译 GeoJSON 矢量或无损分类掩膜 PNG/COG">+ 上传成果</button>
+                  </div>
+                </div>
+                <div id="ds-asset-upload-panel" class="ds-asset-upload-panel hidden">
+                  <div class="ds-asset-form-row">
+                    <input id="inp-ds-asset-title" type="text" maxlength="100" placeholder="成果名称（如：耕地图斑解译 v1）" />
+                  </div>
+                  <div class="ds-asset-form-row ds-asset-form-split">
+                    <input id="inp-ds-asset-model" type="text" maxlength="64" placeholder="模型标识（如 FTW / SAM2.1）" />
+                    <select id="sel-ds-asset-format" aria-label="成果数据格式">
+                      <option value="">自动识别格式</option>
+                      <option value="VECTOR">矢量图斑 (GeoJSON/FGB)</option>
+                      <option value="RASTER_MASK">无损分类掩膜 (PNG/COG)</option>
+                      <option value="ARCHIVE">归档压缩包 (ZIP)</option>
+                    </select>
+                  </div>
+                  <div class="ds-asset-form-row">
+                    <input id="inp-ds-asset-file" type="file" accept=".geojson,.json,.fgb,.png,.tif,.tiff,.zip" />
+                  </div>
+                  <div class="ds-asset-form-foot">
+                    <span class="ds-asset-hint">栅格掩膜仅限无损 PNG / COG，叠加图层支持卷帘对比</span>
+                    <div class="ds-asset-btns">
+                      <button type="button" id="btn-ds-asset-upload-cancel" class="btn btn-xs">取消</button>
+                      <button type="button" id="btn-ds-asset-upload-submit" class="btn btn-xs primary">上传挂载</button>
+                    </div>
+                  </div>
+                </div>
+                <div id="ds-insp-inferences-list" class="ds-inferences-list"></div>
+              </div>
+
               <div id="ds-insp-pane-history" class="ds-insp-pane" role="tabpanel" hidden>
                 <div class="ds-insp-pane-head">
                   <span id="ds-insp-history-summary" class="insp-section-meta"></span>
@@ -905,6 +1215,114 @@
                   <span id="ds-insp-history-page-info" class="ds-page-info"></span>
                   <div id="ds-insp-history-page-controls" class="ds-page-controls"></div>
                 </div>
+              </div>
+            </div>
+          </aside>
+
+          <!-- 独立样本工程工作台卡片（仅在“样本工程”模式下浮动于地图左侧，与数据集卡片完全解耦独立） -->
+          <aside id="sample-project-inspector-card" class="inspector-card dataset-float-card sample-project-float-card hidden" aria-label="样本工程工作台卡片">
+            <div class="inspector-header ds-inspector-header sp-inspector-header">
+              <div class="inspector-heading">
+                <div class="insp-title-row">
+                  <span id="sp-insp-lock-icon" class="insp-lead-icon" aria-hidden="true"></span>
+                  <span id="sp-insp-task-badge" class="ds-proj-task-badge is-segmentation">地物分割</span>
+                  <h3 id="sp-insp-title">样本工程</h3>
+                </div>
+              </div>
+              <button id="btn-close-sample-project-card" type="button" class="close-btn" aria-label="关闭当前样本工程卡片" title="关闭当前样本工程">
+                <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+              </button>
+            </div>
+            <div class="ds-insp-tabbar">
+              <div class="ds-insp-tabs" role="tablist" aria-label="样本工程工作台标签页">
+                <button type="button" class="ds-insp-tab active" role="tab" aria-selected="true" data-sp-insp-tab="work">标注作业<span id="sp-insp-tab-work-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-sp-insp-tab="sources">底图采区<span id="sp-insp-tab-sources-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-sp-insp-tab="members">作业人员<span id="sp-insp-tab-members-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-sp-insp-tab="info">工程信息</button>
+              </div>
+              <div id="sp-insp-links" class="ds-insp-icon-actions" role="toolbar" aria-label="样本工程操作"></div>
+            </div>
+
+            <div class="inspector-scroll ds-inspector-scroll">
+              <!-- 标签页 1：标注作业（原生训练集导出 + 责任格列表/网格双视图协同分包） -->
+              <div id="sp-insp-pane-work" class="ds-insp-pane" role="tabpanel">
+                <div class="ds-insp-pane-head">
+                  <span id="ds-insp-samples-summary" class="insp-section-meta">暂无标注样本</span>
+                  <div class="ds-local-add-actions">
+                    <input id="inp-ds-sample-import" type="file" accept=".geojson,.json,application/geo+json,application/json" hidden />
+                    <button type="button" id="btn-ds-sample-import" class="ds-sort-pill" title="从本地导入标准 WGS84 GeoJSON 样本文件">导入</button>
+                    <button type="button" id="btn-ds-sample-export" class="ds-sort-pill" title="导出当前工程样本矢量为标准 GeoJSON 文件">导出矢量</button>
+                    <button type="button" id="btn-ds-export-patches" class="ds-sort-pill is-accent-pill" title="打开导出对话框，按当前样本工程的任务范式导出原生标准深度学习训练集 ZIP">导出训练包</button>
+                  </div>
+                </div>
+
+                <!-- 规则/四叉树网格分包协同工作区 -->
+                <div id="ds-grid-panel" class="ds-grid-panel">
+                  <div class="ds-grid-head">
+                    <span id="ds-grid-spec-label" class="ds-grid-spec-label">责任网格计算中…</span>
+                    <div class="ds-local-add-actions">
+                      <button type="button" class="ds-sort-pill" data-sample-tool="pick-grid" title="在三维地球影像上连续点击任意位置，激活该处的责任格">点选加格</button>
+                      <button type="button" id="btn-sp-grid-batch-add" class="ds-sort-pill" title="弹出对话框按规格批量添加未分配责任格">+ 批量添加</button>
+                      <button type="button" id="btn-sp-grid-assign" class="ds-sort-pill is-accent-pill" title="弹出对话框选择作业人，对未分配责任格执行平均分配">分配责任格</button>
+                    </div>
+                  </div>
+
+                  <div class="ds-grid-filter-bar" role="tablist" aria-label="网格任务筛选与视图切换">
+                    <button type="button" class="ds-grid-filter-btn active" data-grid-filter="all">全部</button>
+                    <button type="button" class="ds-grid-filter-btn" data-grid-filter="mine">指派给我</button>
+                    <button type="button" class="ds-grid-filter-btn" data-grid-filter="pending">待完成</button>
+                    <button type="button" class="ds-grid-filter-btn" data-grid-filter="done">已完成</button>
+                    <div class="ds-grid-view-toggle" role="group" aria-label="责任格列表视图与网格视图切换">
+                      <button type="button" class="ds-grid-view-btn active" data-grid-view="list" aria-pressed="true" title="列表视图" aria-label="列表视图">
+                        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+                          <path d="M2.5 4h11M2.5 8h11M2.5 12h11" />
+                        </svg>
+                      </button>
+                      <button type="button" class="ds-grid-view-btn" data-grid-view="grid" aria-pressed="false" title="Grid 网格视图" aria-label="Grid 网格视图">
+                        <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" aria-hidden="true">
+                          <rect x="2.2" y="2.2" width="4.6" height="4.6" rx="0.8" />
+                          <rect x="9.2" y="2.2" width="4.6" height="4.6" rx="0.8" />
+                          <rect x="2.2" y="9.2" width="4.6" height="4.6" rx="0.8" />
+                          <rect x="9.2" y="9.2" width="4.6" height="4.6" rx="0.8" />
+                        </svg>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div id="ds-grid-cells-list" class="ds-grid-cells-list"></div>
+                </div>
+              </div>
+
+              <!-- 标签页 2：底图采区（管理多源挂载数据集 / T1↔T2 双时相对，以及当前采区底图单景显隐） -->
+              <div id="sp-insp-pane-sources" class="ds-insp-pane" role="tabpanel" hidden>
+                <div class="ds-insp-pane-head">
+                  <span id="sp-insp-sources-summary" class="insp-section-meta">已挂载底图采区</span>
+                  <div class="ds-local-add-actions">
+                    <button type="button" id="btn-sp-manage-sources" class="ds-sort-pill is-accent-pill" title="新增、移除或调整当前样本工程挂载的影像底图采区与双时相配对">+ 管理采区</button>
+                  </div>
+                </div>
+                <div id="sp-insp-sources-list" class="sp-insp-sources-list"></div>
+
+                <div class="ds-member-subhead sp-source-scenes-head">
+                  <span id="sp-active-source-scenes-title">当前采区底图影像图层</span>
+                </div>
+                <div id="sp-active-source-scenes-list" class="insp-flat-list"></div>
+              </div>
+
+              <!-- 标签页 3：作业人员（管理样本工程参与人员及三点权限：编辑、审核、导出） -->
+              <div id="sp-insp-pane-members" class="ds-insp-pane" role="tabpanel" hidden>
+                <div class="ds-insp-pane-head">
+                  <span id="sp-insp-members-summary" class="insp-section-meta">作业人员与权限（编辑 / 审核 / 导出）</span>
+                  <div class="ds-local-add-actions">
+                    <button type="button" id="btn-sp-add-member" class="ds-sort-pill is-accent-pill" title="添加样本工程作业人员并设置（编辑、审核、导出）权限">+ 添加人员</button>
+                  </div>
+                </div>
+                <div id="sp-insp-members-list" class="sp-insp-members-list"></div>
+              </div>
+
+              <!-- 标签页 4：工程信息（任务范式、类别字典、重采样 GSD、总体进度与版本锁定） -->
+              <div id="sp-insp-pane-info" class="ds-insp-pane" role="tabpanel" hidden>
+                <dl id="sp-insp-meta-grid" class="insp-props ds-insp-props"></dl>
               </div>
             </div>
           </aside>
@@ -1027,6 +1445,48 @@
       <div id="datasets-pagination" class="ds-pagination hidden" aria-label="数据集分页导航">
         <span id="ds-page-info" class="ds-page-info"></span>
         <div id="ds-page-controls" class="ds-page-controls"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框 0b：选择并打开样本工程 -->
+  <div id="modal-sample-project-picker" class="overlay hidden" style="z-index: 48" role="dialog" aria-modal="true" aria-labelledby="modal-sample-project-picker-title">
+    <div class="modal modal-md ds-picker-modal sp-picker-modal">
+      <div class="modal-head">
+        <h3 id="modal-sample-project-picker-title">打开样本工程</h3>
+        <div class="sp-picker-head-actions">
+          <button type="button" id="btn-sp-global-label-catalog" class="btn btn-xs" title="查看与维护全局 1~254 遥感预定义类别编码与 Nerd Fonts 图标">全局分类库</button>
+          <button type="button" id="btn-sp-picker-new" class="btn btn-xs primary">+ 新建工程</button>
+          <button type="button" class="close-btn" data-close-modal="modal-sample-project-picker" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="ds-index-bar">
+        <div class="ds-search-wrap">
+          <svg class="ds-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" />
+            <path d="m10.6 10.6 3.2 3.2" />
+          </svg>
+          <input id="sp-index-query" type="text" placeholder="检索工程名称、编码、关联底图采区或用户…" autocomplete="off" spellcheck="false" aria-label="检索样本工程" />
+          <button type="button" id="btn-sp-query-clear" class="ds-query-clear hidden" title="清空检索" aria-label="清空检索">
+            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+        <div id="sp-picker-task-tabs" class="days-range-tabs" role="tablist" aria-label="按标注任务类型筛选">
+          <button type="button" class="day-range-btn sp-task-filter-btn active" data-sp-filter="all">全部</button>
+          <button type="button" class="day-range-btn sp-task-filter-btn" data-sp-filter="segmentation">分割</button>
+          <button type="button" class="day-range-btn sp-task-filter-btn" data-sp-filter="detection">检测</button>
+          <button type="button" class="day-range-btn sp-task-filter-btn" data-sp-filter="change_detection">变化</button>
+          <button type="button" class="day-range-btn sp-task-filter-btn" data-sp-filter="classification">分类</button>
+        </div>
+      </div>
+      <div id="sample-projects-list" class="datasets-list ds-picker-list">
+        <div class="empty-hint">加载中...</div>
+      </div>
+      <div id="sample-projects-pagination" class="ds-pagination hidden" aria-label="样本工程分页导航">
+        <span id="sp-page-info" class="ds-page-info"></span>
+        <div id="sp-page-controls" class="ds-page-controls"></div>
       </div>
     </div>
   </div>
@@ -1540,7 +2000,7 @@
       <div id="edit-ds-pane-collaborators" class="edit-ds-tab-pane" hidden>
         <div class="modal-body-pad ds-collab-pane">
           <div class="ds-pane-toolbar">
-            <span class="muted-text" style="font-size:12px">授权指定用户协作访问此数据集（可读：查看拼接与下载清单；可写：编辑参数与增删影像）</span>
+            <span class="muted-text" style="font-size:12px">授权用户协作访问此数据集（可选权限：只读、影像编辑）</span>
             <button type="button" id="btn-ds-add-collab" class="btn btn-xs primary">+ 添加协作者</button>
           </div>
           <div id="edit-ds-collab-readonly-note" class="flash hidden">当前为协作者身份，仅数据集创建人或系统管理员可增删协作者。</div>
@@ -1557,29 +2017,29 @@
           <div id="edit-ds-tokens-readonly-note" class="flash hidden">仅数据集创建人或系统管理员可查看与签发 AccessToken。</div>
           <div id="edit-ds-tokens-owner-area" class="ds-tokens-owner-area">
             <div class="muted-text" style="font-size:12px">签发数据集专属访问令牌（支持 <code>Authorization: Bearer clds_...</code>、<code>X-Dataset-Token</code> 请求头或 <code>?access_token=</code> 查询参数）。</div>
-            <form id="form-create-ds-token" class="ds-token-create-grid">
-              <label class="field">
-                <span>令牌名称 / 用途</span>
-                <input id="ds-tok-name" type="text" maxlength="64" placeholder="如：PyTorch 训练读取 / 标注回写" autocomplete="off" required />
-              </label>
-              <label class="field">
-                <span>访问权限</span>
-                <select id="ds-tok-perm">
-                  <option value="read" selected>可读 (Read)</option>
-                  <option value="write">可写 (Write)</option>
-                </select>
-              </label>
-              <label class="field">
-                <span>有效期</span>
-                <select id="ds-tok-expiry">
-                  <option value="0" selected>永不过期</option>
-                  <option value="30">30 天</option>
-                  <option value="90">90 天</option>
-                  <option value="365">1 年</option>
-                </select>
-              </label>
-              <div class="ds-tok-submit">
-                <button type="submit" id="btn-create-ds-token" class="btn primary">生成令牌</button>
+            <form id="form-create-ds-token" class="ds-token-create-card">
+              <div class="ds-token-create-top">
+                <label class="field">
+                  <span>令牌名称 / 用途</span>
+                  <input id="ds-tok-name" type="text" maxlength="64" placeholder="如：外部瓦片服务调用 / 模型解译成果回写" autocomplete="off" required />
+                </label>
+                <label class="field">
+                  <span>有效期</span>
+                  <select id="ds-tok-expiry">
+                    <option value="0" selected>永不过期</option>
+                    <option value="30">30 天</option>
+                    <option value="90">90 天</option>
+                    <option value="365">1 年</option>
+                  </select>
+                </label>
+                <div class="ds-tok-submit">
+                  <button type="submit" id="btn-create-ds-token" class="btn primary">生成令牌</button>
+                </div>
+              </div>
+              <div class="ds-token-perm-bar">
+                <span class="ds-perm-bar-label">权限点：</span>
+                <input type="hidden" id="ds-tok-perm" value="10" />
+                <div id="ds-tok-perm-pills" class="ds-perm-pills" role="group" aria-label="令牌权限点选择"></div>
               </div>
             </form>
 
@@ -1619,15 +2079,13 @@
       <div class="modal-body-pad user-picker-body">
         <input id="user-picker-search" type="search" placeholder="搜索用户名、显示姓名或邮箱…" autocomplete="off" spellcheck="false" />
         <div id="user-picker-list" class="user-picker-list" role="listbox" aria-label="可选用户列表">加载中...</div>
+        <div id="user-picker-perm-wrap" class="user-picker-perm-box">
+          <span class="ds-perm-bar-label">授予权限点：</span>
+          <input type="hidden" id="user-picker-perm" value="10" />
+          <div id="user-picker-perm-pills" class="ds-perm-pills" role="group" aria-label="协作者权限点选择"></div>
+        </div>
       </div>
       <div class="modal-foot user-picker-foot">
-        <label id="user-picker-perm-wrap" class="user-picker-perm">
-          <span>权限</span>
-          <select id="user-picker-perm">
-            <option value="read" selected>可读</option>
-            <option value="write">可写</option>
-          </select>
-        </label>
         <div class="btn-row" style="margin-left:auto">
           <button type="button" id="btn-user-picker-confirm" class="btn primary" disabled>确认添加</button>
           <button type="button" id="btn-user-picker-cancel" class="btn">取消</button>
@@ -2122,6 +2580,14 @@
               class="sysparams-nav-item"
               role="tab"
               aria-selected="false"
+              data-sysparam-tab="remote-pull"
+            >远程拉取配置</button>
+
+            <button
+              type="button"
+              class="sysparams-nav-item"
+              role="tab"
+              aria-selected="false"
               data-sysparam-tab="oidc"
             >统一身份认证</button>
           </nav>
@@ -2293,7 +2759,71 @@
               </div>
             </section>
 
-            <!-- 面板 3：统一身份认证 (cangling-auth OIDC / OAuth 2.1) -->
+            <!-- 面板 3：远程拉取配置 -->
+            <section
+              id="sysparam-pane-remote-pull"
+              class="sysparams-pane"
+              role="tabpanel"
+              data-sysparam-pane="remote-pull"
+              hidden
+            >
+              <div class="sysparams-pane-head">
+                <div>
+                  <h4>外部目录远程拉取配置</h4>
+                  <p class="muted-text">控制从外部公开 STAC 数据源与云端卫星目录按需拉取原图（整景或区域裁切）并转码标准 COG 入库时的并发槽位上限与中断恢复策略。</p>
+                </div>
+              </div>
+
+              <div class="field-grid-2">
+                <label class="field">
+                  <span>最大并发拉取任务数（1 ~ 32）</span>
+                  <input
+                    id="sysparam-remote-pull-concurrency"
+                    type="number"
+                    min="1"
+                    max="32"
+                    step="1"
+                    value="2"
+                  />
+                </label>
+                <label class="field">
+                  <span>中断自动恢复重试上限（0 ~ 10 次）</span>
+                  <input
+                    id="sysparam-remote-pull-resumes"
+                    type="number"
+                    min="0"
+                    max="10"
+                    step="1"
+                    value="3"
+                  />
+                </label>
+              </div>
+
+              <div class="sysparams-inv-box" aria-live="polite">
+                <div class="sysparams-inv-head">
+                  <span>远程拉取实时槽位状态</span>
+                  <span id="sysparam-remotepull-badge" class="sysparams-status-tag is-ok">空闲待命</span>
+                </div>
+                <div class="sysparams-inv-grid">
+                  <div class="sysparams-inv-row">
+                    <span class="sysparams-inv-k">当前生效并发上限</span>
+                    <span class="sysparams-inv-v" id="sysparam-rp-limit">2 个任务</span>
+                  </div>
+                  <div class="sysparams-inv-row">
+                    <span class="sysparams-inv-k">正在下载与 COG 转码</span>
+                    <span class="sysparams-inv-v" id="sysparam-rp-active">0 个任务</span>
+                  </div>
+                  <div class="sysparams-inv-row">
+                    <span class="sysparams-inv-k">队列等待槽位任务</span>
+                    <span class="sysparams-inv-v" id="sysparam-rp-waiting">0 个任务</span>
+                  </div>
+                </div>
+              </div>
+
+              <small class="field-hint">提示：超出并发上限的远程拉取任务（如批量将多景在线影像加入数据集）不会丢弃，将自动排队并按序接替执行；保存后实时热生效，无需重启服务。</small>
+            </section>
+
+            <!-- 面板 4：统一身份认证 (cangling-auth OIDC / OAuth 2.1) -->
             <section
               id="sysparam-pane-oidc"
               class="sysparams-pane"
@@ -2436,6 +2966,410 @@
     </div>
   </div>
 
+  <!-- 模态框：新建 / 配置多任务样本工程（M:N 解耦底图数据集与多源采区 / 双时相配对） -->
+  <div id="modal-sample-project" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-sample-project-title">
+    <div class="modal modal-md sp-modal">
+      <div class="modal-head">
+        <h3 id="modal-sample-project-title">新建样本工程</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-sample-project" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <form id="form-sample-project" class="modal-form">
+        <div class="modal-body-pad sp-modal-body">
+          <div class="field">
+            <span>标注任务范式（决定专属标绘工具与导出训练集结构）</span>
+            <div id="sp-task-cards" class="sp-task-cards" role="radiogroup" aria-label="选择标注任务类型">
+              <button type="button" class="sp-task-card active" data-sp-task="segmentation" role="radio" aria-checked="true">
+                <strong>地物分割</strong>
+                <span>多边形/斜框/路宽/一刀切 · 输出掩膜 + 防粘连边界</span>
+              </button>
+              <button type="button" class="sp-task-card" data-sp-task="detection" role="radio" aria-checked="false">
+                <strong>目标检测</strong>
+                <span>有向旋转框 OBB / 正框 HBB · 输出 YOLO-OBB + DOTA</span>
+              </button>
+              <button type="button" class="sp-task-card" data-sp-task="change_detection" role="radio" aria-checked="false">
+                <strong>变化检测</strong>
+                <span>绑定 T1↔T2 双时相卷帘/闪现 · 输出 A/ + B/ + label/</span>
+              </button>
+              <button type="button" class="sp-task-card" data-sp-task="classification" role="radio" aria-checked="false">
+                <strong>场景分类</strong>
+                <span>网格点选/框选刷类（支持多标签） · 输出 ImageFolder</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="field-grid-2">
+            <label class="field">
+              <span>工程名称</span>
+              <input id="inp-sp-name" type="text" maxlength="100" placeholder="如：商河县冬小麦地块分割 v1" required />
+            </label>
+            <label class="field">
+              <span>工程编码</span>
+              <input id="inp-sp-code" type="text" maxlength="80" spellcheck="false" translate="no" placeholder="如：proj-wheat-seg-v1" required />
+            </label>
+          </div>
+
+          <div class="field-grid-3">
+            <label class="field">
+              <span>默认切片尺寸</span>
+              <select id="sel-sp-patch-size">
+                <option value="256">256 × 256</option>
+                <option value="512" selected>512 × 512</option>
+                <option value="1024">1024 × 1024</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>默认滑窗重叠</span>
+              <select id="sel-sp-overlap">
+                <option value="0">0 px (无重叠)</option>
+                <option value="64" selected>64 px</option>
+                <option value="128">128 px</option>
+                <option value="256">256 px</option>
+              </select>
+            </label>
+            <label class="field" title="跨分辨率多数据集联合采样时，填写统一地面分辨率（米）即可按等物理尺度导出；留空按各采区原生分辨率">
+              <span>统一 GSD (米, 可选)</span>
+              <input id="inp-sp-target-gsd" type="number" step="0.05" min="0.05" max="1000" placeholder="留空按原生分辨率" />
+            </label>
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <span>样本类别体系（支持从全局 1~254 预定义分类库按需多选，或自定义非连续编码与 Nerd Font 图标）</span>
+              <button type="button" id="btn-sp-pick-classes" class="btn btn-xs">从全局库选择 / 自定义…</button>
+            </div>
+            <div id="sp-modal-classes-preview" class="sp-modal-classes-preview"></div>
+          </div>
+
+          <div class="field">
+            <div class="field-label-row">
+              <span id="sp-sources-heading">挂载影像底图采区（可组合多个数据集联合采样与统一导出）</span>
+              <button type="button" id="btn-sp-add-source" class="btn btn-xs">+ 添加采区</button>
+            </div>
+            <div id="sp-sources-list" class="sp-sources-list"></div>
+          </div>
+
+          <label class="field">
+            <span>工程说明（可选）</span>
+            <input id="inp-sp-desc" type="text" maxlength="240" placeholder="标注口径、目标尺度或模型用途说明…" />
+          </label>
+
+          <div class="sp-modal-checks">
+            <label class="checkbox-inline">
+              <input id="chk-sp-public" type="checkbox" checked />
+              <span>开放共享此样本工程</span>
+            </label>
+            <label class="checkbox-inline">
+              <input id="chk-sp-frozen" type="checkbox" />
+              <span>锁定固化工程版本（禁止继续改样本）</span>
+            </label>
+          </div>
+
+          <div id="sp-modal-error" class="flash err hidden"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" id="btn-sp-delete" class="btn danger-outline hidden" style="margin-right: auto">删除工程</button>
+          <button type="button" class="btn" data-close-modal="modal-sample-project">取消</button>
+          <button type="submit" id="btn-sp-save" class="btn primary">保存工程</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 模态框：导出样本工程深度学习标准训练包（自动适配分割 / OBB检测 / 双时相变化检测 / 场景分类目录规范） -->
+  <div id="modal-export-sample-patches" class="overlay hidden" style="z-index: 66" role="dialog" aria-modal="true" aria-labelledby="modal-export-sample-patches-title">
+    <div class="modal modal-md sp-export-modal">
+      <div class="modal-head">
+        <h3 id="modal-export-sample-patches-title">导出训练包</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-export-sample-patches" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad sp-export-modal-body">
+        <div id="sp-export-project-summary" class="pull-summary-box"></div>
+        <div id="ds-export-format-banner" class="ds-export-format-banner" style="margin-bottom: 0">导出规格：images/ + masks/ + boundaries/（地块防粘连边界掩膜）</div>
+
+        <div class="field-grid-2">
+          <label class="field">
+            <span>模型输入切片尺寸</span>
+            <select id="sel-ds-export-patch-size">
+              <option value="256">256 × 256 px</option>
+              <option value="512" selected>512 × 512 px</option>
+              <option value="1024">1024 × 1024 px</option>
+            </select>
+          </label>
+          <label id="wrap-ds-export-overlap" class="field">
+            <span>滑窗重叠像素</span>
+            <select id="sel-ds-export-overlap">
+              <option value="0">0 px（无重叠）</option>
+              <option value="64" selected>64 px</option>
+              <option value="128">128 px</option>
+              <option value="256">256 px</option>
+            </select>
+          </label>
+        </div>
+
+        <div id="wrap-ds-export-mask-mode" class="field">
+          <span>掩膜类别像素值编码（针对 1~254 非连续全局类别号）</span>
+          <select id="sel-ds-export-remap-mode">
+            <option value="global" selected>保留全局类别 ID（1~254 非连续，跨工程统一合并，dataset_meta.json 附带 LUT 映射表）</option>
+            <option value="contiguous">自动紧凑重排为连续 1..K（0=背景, 1..K=前景, 255=忽略，单工程直通 CrossEntropyLoss）</option>
+          </select>
+        </div>
+
+        <div class="sp-export-checks">
+          <div id="wrap-ds-export-boundary">
+            <label class="checkbox-inline" title="同时输出 0=背景 / 1=图斑内部 / 2=2px防粘连实例边界 的三分类掩膜，供双头分割模型拆分紧邻耕地与建筑">
+              <input type="checkbox" id="chk-ds-export-boundary" checked />
+              <span>同时输出地块/道路防粘连实例边界掩膜（<code>boundaries/</code>）</span>
+            </label>
+          </div>
+          <div id="wrap-ds-export-skip-empty">
+            <label class="checkbox-inline">
+              <input type="checkbox" id="chk-ds-export-skip-empty" />
+              <span>跳过无目标的纯背景切片</span>
+            </label>
+          </div>
+          <div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="chk-ds-export-decloud" checked />
+              <span>多景底图镶嵌时启用自动去云软羽化融合</span>
+            </label>
+          </div>
+        </div>
+
+        <div id="ds-export-estimate-hint" class="sp-export-estimate-box">将对已完成责任格按指定步长重叠滑窗切分（防跨集泄漏）</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-export-sample-patches">取消</button>
+        <button type="button" id="btn-ds-export-confirm" class="btn primary">下载训练包 ZIP</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：批量添加责任格（初始生成为未分配责任格，供后续按人员平均分配） -->
+  <div id="modal-sp-batch-add-grid" class="overlay hidden" style="z-index: 66" role="dialog" aria-modal="true" aria-labelledby="modal-sp-batch-add-grid-title">
+    <div class="modal modal-md sp-batch-grid-modal">
+      <div class="modal-head">
+        <h3 id="modal-sp-batch-add-grid-title">批量添加责任格</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-sp-batch-add-grid" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad sp-export-modal-body">
+        <div id="sp-batch-grid-summary" class="pull-summary-box"></div>
+
+        <div class="field-grid-2">
+          <label class="field">
+            <span>责任格空间规格</span>
+            <select id="sel-ds-grid-strategy">
+              <option value="quadtree">四叉树自适应（等目标数）</option>
+              <option value="fixed:512">场景切片格 512 × 512 px</option>
+              <option value="fixed:1024">场景切片格 1024 × 1024 px</option>
+              <option value="fixed:2048">固定大格 2048 × 2048 px</option>
+              <option value="fixed:4096" selected>固定大格 4096 × 4096 px（推荐）</option>
+              <option value="fixed:8192">固定超大格 8192 × 8192 px</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>批量添加数量</span>
+            <select id="sel-ds-grid-count">
+              <option value="8">8 格</option>
+              <option value="16" selected>16 格</option>
+              <option value="32">32 格</option>
+              <option value="64">64 格</option>
+              <option value="all">全部有效覆盖格</option>
+            </select>
+          </label>
+        </div>
+
+        <label id="wrap-ds-grid-target-objs" class="field hidden" title="四叉树递归细分的目标每格地物数">
+          <span>四叉树自适应每格目标地物数</span>
+          <input id="inp-ds-grid-target-objs" type="number" min="5" max="200" value="20" />
+        </label>
+
+        <div id="sp-batch-grid-hint" class="sp-export-estimate-box">新添加的责任格初始均为<strong>未分配</strong>状态（自动按空间分块标记 train/val/test）；添加后可点击「分配责任格」选择作业人执行平均分配。</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-ds-grid-clear" class="btn danger-outline" style="margin-right: auto" title="清空当前采区尚未完成锁定的责任格">清空全部网格</button>
+        <button type="button" class="btn" data-close-modal="modal-sp-batch-add-grid">取消</button>
+        <button type="button" id="btn-ds-grid-dispatch-submit" class="btn primary">确认批量添加</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：分配责任格（勾选作业人员，对当前未分配责任格执行平均分配） -->
+  <div id="modal-sp-assign-grid" class="overlay hidden" style="z-index: 66" role="dialog" aria-modal="true" aria-labelledby="modal-sp-assign-grid-title">
+    <div class="modal modal-md sp-assign-grid-modal">
+      <div class="modal-head">
+        <h3 id="modal-sp-assign-grid-title">分配责任格</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-sp-assign-grid" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad sp-export-modal-body">
+        <div id="sp-assign-grid-summary" class="pull-summary-box"></div>
+
+        <div class="field">
+          <div class="field-label-row">
+            <span>选择参与平均分配的作业人</span>
+            <div class="sp-assign-quick-links">
+              <button type="button" id="btn-sp-assign-select-all" class="insp-row-toggle-btn">全选</button>
+              <button type="button" id="btn-sp-assign-select-none" class="insp-row-toggle-btn">全不选</button>
+              <button type="button" id="btn-sp-assign-goto-members" class="insp-row-toggle-btn" title="切换到样本工程「作业人员」标签页添加或管理权限">管理作业人员</button>
+            </div>
+          </div>
+          <div id="sp-assign-users-list" class="sp-assign-users-list" role="group" aria-label="可选作业人员列表"></div>
+        </div>
+
+        <div id="sp-assign-preview-hint" class="sp-export-estimate-box">将对当前未分配的责任格按空间连续区块与数量均等原则自动分配给所选作业人。</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-sp-assign-grid">取消</button>
+        <button type="button" id="btn-sp-assign-confirm" class="btn primary">确认平均分配</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：全局 1~254 样本分类库选配与自定义类别 / Nerd Fonts 图标配置 -->
+  <div id="modal-sample-label-classes" class="overlay overlay-top hidden" style="z-index: 72" role="dialog" aria-modal="true" aria-labelledby="modal-sample-label-classes-title">
+    <div class="modal sp-label-catalog-modal">
+      <div class="modal-head">
+        <h3 id="modal-sample-label-classes-title">配置样本类别（全局 1~254 分类库 &amp; 自定义）</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-sample-label-classes" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad sp-lc-body">
+        <div id="sp-lc-selected-box" class="sp-lc-selected-box">
+          <div class="sp-lc-selected-head">
+            <span id="sp-lc-selected-summary">当前工程已选类别（编号可不连续，0 固定为背景，255 固定为忽略区）</span>
+            <div class="btn-row">
+              <button type="button" id="btn-sp-lc-recommend" class="btn btn-xs" title="载入当前任务类型的推荐全局标准类别">载入任务推荐</button>
+              <button type="button" id="btn-sp-lc-clear-sel" class="btn btn-xs" title="清空已选列表以重新勾选">清空已选</button>
+            </div>
+          </div>
+          <div id="sp-lc-selected-list" class="sp-lc-selected-list"></div>
+        </div>
+
+        <div class="sp-lc-toolbar">
+          <div id="sp-lc-group-tabs" class="sp-lc-group-tabs" role="tablist" aria-label="全局分类专题号段筛选">
+            <button type="button" class="sp-lc-group-tab active" data-lc-group="all">全部 (1~254)</button>
+            <button type="button" class="sp-lc-group-tab" data-lc-group="agri_forest">耕地农林 10~29</button>
+            <button type="button" class="sp-lc-group-tab" data-lc-group="water_wetland">水体湿地 30~49</button>
+            <button type="button" class="sp-lc-group-tab" data-lc-group="building_facility">建筑城镇 50~69</button>
+            <button type="button" class="sp-lc-group-tab" data-lc-group="energy_industry">能源工矿 70~89</button>
+            <button type="button" class="sp-lc-group-tab" data-lc-group="transport_target">交通目标 90~129</button>
+            <button type="button" class="sp-lc-group-tab" data-lc-group="terrain_change">裸地变化 130~179</button>
+            <button type="button" class="sp-lc-group-tab" data-lc-group="custom">自定义 200~254</button>
+          </div>
+        </div>
+
+        <div class="sp-lc-search-row">
+          <input id="inp-sp-lc-search" type="search" placeholder="按类别编号（如 11、51、101）、中文名称或英文 Key 检索全局预定义分类…" autocomplete="off" spellcheck="false" />
+          <button type="button" id="btn-sp-lc-open-custom" class="btn btn-xs primary">+ 自定义新类别</button>
+        </div>
+
+        <div id="sp-lc-catalog-grid" class="sp-lc-grid" role="listbox" aria-label="全局预定义样本类别列表"></div>
+
+        <div id="sp-lc-error" class="flash err hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted-text" style="margin-right:auto;font-size:11.5px">保留编码：<code>0</code> = 可靠背景（Background），<code>255</code> = 未标注忽略区（ignore_index）</span>
+        <button type="button" class="btn" data-close-modal="modal-sample-label-classes">关闭</button>
+        <button type="button" id="btn-sp-lc-apply" class="btn primary">应用到当前工程</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：独立的自定义 / 编辑样本类别对话框（支持 1~254 非连续编号与全量 10,390 个 Nerd Fonts 图标检索） -->
+  <div id="modal-sample-custom-class" class="overlay overlay-top hidden" style="z-index: 80" role="dialog" aria-modal="true" aria-labelledby="modal-sample-custom-class-title">
+    <div class="modal sp-custom-class-modal">
+      <div class="modal-head">
+        <h3 id="modal-sample-custom-class-title">自定义样本类别</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-sample-custom-class" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad sp-custom-class-body">
+        <div id="sp-lc-custom-form-title" class="muted-text" style="font-size:12px">支持 1~254 任意非连续编号，推荐自定义类别使用 200~254 扩展号段（0 保留为背景，255 保留为忽略区）</div>
+
+        <div class="sp-lc-custom-grid">
+          <label class="field">
+            <span>类别 ID (1~254)</span>
+            <input id="inp-sp-lc-id" type="number" min="1" max="254" step="1" value="200" />
+          </label>
+          <label class="field">
+            <span>类别中文名称</span>
+            <input id="inp-sp-lc-name" type="text" maxlength="40" placeholder="如：光伏板 / 冬小麦 / 违建大棚" />
+          </label>
+          <label class="field">
+            <span>英文 Key（可选）</span>
+            <input id="inp-sp-lc-key" type="text" maxlength="48" spellcheck="false" translate="no" placeholder="留空自动生成 class_ID" />
+          </label>
+          <label class="field">
+            <span>所属分组</span>
+            <select id="sel-sp-lc-group">
+              <option value="custom" selected>自定义扩展 (200~254)</option>
+              <option value="agri_forest">耕地农林 (10~29)</option>
+              <option value="water_wetland">水体湿地 (30~49)</option>
+              <option value="building_facility">建筑城镇 (50~69)</option>
+              <option value="energy_industry">能源工矿 (70~89)</option>
+              <option value="transport_target">交通目标 (90~129)</option>
+              <option value="terrain_change">裸地变化 (130~179)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>颜色</span>
+            <input id="inp-sp-lc-color" type="color" value="#ec4899" />
+          </label>
+        </div>
+
+        <div class="sp-nf-picker-row">
+          <div class="sp-nf-input-bar">
+            <span class="muted-text" style="font-size:12px">Nerd Font 图标：</span>
+            <span id="sp-lc-nf-preview" class="sp-nf-preview-box nf-icon" aria-hidden="true"></span>
+            <input id="inp-sp-lc-icon" type="text" maxlength="20" style="width:124px;height:32px;font-size:14px" placeholder="字形或 F0E66" title="可直接粘贴 Nerd Font 字形，或输入 Unicode 十六进制码（如 F0E66、U+F015）" />
+            <code id="sp-lc-nf-meta" class="sp-nf-code-meta" translate="no">U+F02B</code>
+            <button type="button" id="btn-sp-nf-toggle-all" class="btn btn-xs" style="margin-left:auto" title="展开检索并浏览内嵌的全部 10,390 个 Nerd Fonts 图标">更多图标 (10,390) ▾</button>
+          </div>
+          <div id="sp-lc-nf-browser-bar" class="sp-nf-browser-bar hidden">
+            <div class="sp-nf-browser-top">
+              <input id="inp-sp-nf-search" type="search" placeholder="搜索全部 10,390 个图标（支持中文如 卫星/雷达/树/船/光伏/桥、英文如 satellite/solar/tree 或十六进制 F0D9B）…" autocomplete="off" spellcheck="false" />
+              <div class="sp-nf-pager">
+                <button type="button" id="btn-sp-nf-prev" class="btn btn-xs">‹</button>
+                <span id="sp-nf-page-info" translate="no">1 / 1</span>
+                <button type="button" id="btn-sp-nf-next" class="btn btn-xs">›</button>
+              </div>
+            </div>
+            <div id="sp-nf-set-tabs" class="sp-nf-set-tabs" role="tablist" aria-label="Nerd Fonts 图标集筛选">
+              <button type="button" class="sp-nf-set-tab" data-nf-set="preset">常用遥感 (57)</button>
+              <button type="button" class="sp-nf-set-tab active" data-nf-set="all">全部 (10,390)</button>
+              <button type="button" class="sp-nf-set-tab" data-nf-set="md">Material (6,880)</button>
+              <button type="button" class="sp-nf-set-tab" data-nf-set="fa">FontAwesome (1,645)</button>
+              <button type="button" class="sp-nf-set-tab" data-nf-set="weather">Weather (228)</button>
+              <button type="button" class="sp-nf-set-tab" data-nf-set="cod">Codicons (438)</button>
+              <button type="button" class="sp-nf-set-tab" data-nf-set="oct">Octicons (308)</button>
+              <button type="button" class="sp-nf-set-tab" data-nf-set="dev">Dev/Seti (891)</button>
+            </div>
+          </div>
+          <div id="sp-lc-nf-grid" class="sp-nf-grid" aria-label="Nerd Fonts 图标选择器"></div>
+        </div>
+
+        <div id="sp-lc-custom-error" class="flash err hidden"></div>
+      </div>
+      <div class="modal-foot">
+        <label id="wrap-sp-lc-save-global" class="checkbox-inline" style="margin-right:auto;font-size:12px">
+          <input id="chk-sp-lc-save-global" type="checkbox" checked />
+          <span id="lbl-sp-lc-save-global">同时写入全局预定义分类库</span>
+        </label>
+        <button type="button" class="btn" data-close-modal="modal-sample-custom-class">取消</button>
+        <button type="button" id="btn-sp-lc-upsert-item" class="btn primary">加入当前工程已选</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 通用二次确认对话框（替代浏览器原生 window.confirm，适配 Primer 深浅双主题） -->
   <div id="modal-confirm-dialog" class="overlay overlay-top hidden" style="z-index: 95" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
     <div class="modal modal-md" style="width: min(460px, 100%)">
@@ -2458,6 +3392,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js"></script>
+  <script type="module" src="/ui/app.js?v=180"></script>
 </body>
 </html>

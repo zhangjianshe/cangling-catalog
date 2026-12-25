@@ -31,6 +31,8 @@ venv/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+scripts/ai_model_demo/weights/
+scripts/ai_model_demo/outputs/
 
 # Go / Rust / Node / Java common build artifacts
 bin/

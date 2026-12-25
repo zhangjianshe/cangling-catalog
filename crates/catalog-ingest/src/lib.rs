@@ -19,8 +19,11 @@ pub use multiband_scene::{
 };
 pub use orbit_tle::{FetchedTle, fetch_tle_online};
 pub use remote_pull::{
-    RemotePullPlan, RemotePullRequest, ResumeOutcome, build_remote_pull_plan,
-    fetch_and_cache_remote_quicklook_webp, resume_remote_pull_job, start_remote_pull_job,
+    DEFAULT_REMOTE_PULL_CONCURRENCY, DEFAULT_REMOTE_PULL_MAX_RESUMES, MAX_REMOTE_PULL_CONCURRENCY,
+    MAX_REMOTE_PULL_MAX_RESUMES, MIN_REMOTE_PULL_CONCURRENCY, RemotePullPlan, RemotePullRequest,
+    RemotePullRuntimeStats, ResumeOutcome, build_remote_pull_plan,
+    fetch_and_cache_remote_quicklook_webp, remote_pull_runtime_stats, resume_remote_pull_job,
+    set_remote_pull_runtime_limits, start_remote_pull_job,
 };
 pub use stac_sync::{
     normalize_external_stac_feature, sync_external_stac_search, sync_external_stac_search_quiet,
@@ -1206,7 +1209,7 @@ pub async fn prepare_local_raster_archive_with_source(
             file_size_bytes: Some(ql_size as i64),
             checksum_sha256: Some(ql_sha256),
             raster_meta: None,
-            extra_metadata: json!({"bbox": norm_out.footprint.bbox}),
+            extra_metadata: json!({"bbox": norm_out.footprint.bbox, "stretch_version": 2}),
         },
     ];
 
@@ -1846,8 +1849,149 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
             }
         }
 
+        let gf_settings = gf_preproc::GfPreprocSettings::from_env();
+        let has_data_engine = gf_settings.bin_path.is_file();
+
         // Sentinel-2 / Landsat 分波段整景目录（STAC 归档包 / .SAFE / 平铺分波段目录）自动合成为 1 条 4 波段多光谱整景 COG
         if let Some(mb_scene) = multiband_scene {
+            if has_data_engine {
+                if gf_settings.mode == gf_preproc::GfDispatchMode::Worker {
+                    let watch_move_meta = resolved_move_dir.as_ref().map(|proc_dir| {
+                        json!({
+                            "source_path": source_file_str,
+                            "watch_root": canonical_target.to_string_lossy(),
+                            "processed_dir": proc_dir.to_string_lossy(),
+                        })
+                    });
+                    let queued_job = IngestJob {
+                        job_id,
+                        source_kind: source_kind.to_string(),
+                        source_ref: Some(source_file_str.clone()),
+                        file_name,
+                        expected_bytes: Some(file_size as i64),
+                        received_bytes: file_size as i64,
+                        expected_sha256: Some(file_sha256),
+                        staging_path: None,
+                        status: IngestJobStatus::Pending,
+                        target_item_id: None,
+                        error_message: None,
+                        review_context: json!({
+                            "data_queue": true,
+                            "gf_queue": true,
+                            "gf_input_path": mb_scene.scene_dir.to_string_lossy(),
+                            "raw_href": source_file_str,
+                            "raw_size_bytes": file_size,
+                            "progress_pct": 1,
+                            "progress_stage": "已加入 cangling-data 统一流水线队列 (L2 多波段合成与去云)",
+                            "ingest_opts": default_opts,
+                            "watch_move_on_complete": watch_move_meta,
+                        }),
+                        lease_expires_at: None,
+                        created_at: now,
+                        updated_at: now,
+                    };
+                    repo.create_ingest_job(&queued_job).await?;
+                    continue;
+                }
+
+                let job = IngestJob {
+                    job_id,
+                    source_kind: source_kind.to_string(),
+                    source_ref: Some(source_file_str.clone()),
+                    file_name: file_name.clone(),
+                    expected_bytes: Some(file_size as i64),
+                    received_bytes: file_size as i64,
+                    expected_sha256: Some(file_sha256.clone()),
+                    staging_path: None,
+                    status: IngestJobStatus::Normalizing,
+                    target_item_id: None,
+                    error_message: None,
+                    review_context: json!({
+                        "progress_pct": 3,
+                        "progress_stage": "正在启动 cangling-data L2 多波段合成与去云流水线",
+                    }),
+                    lease_expires_at: None,
+                    created_at: now,
+                    updated_at: now,
+                };
+                repo.create_ingest_job(&job).await?;
+
+                let mb_engine_res: Result<(Uuid, String), CatalogError> = async {
+                    let mut bundle = gf_preproc::run_local_gf_preproc_and_archive(
+                        Some(repo),
+                        storage,
+                        Some(job_id),
+                        &mb_scene.scene_dir,
+                        &source_file_str,
+                        file_size,
+                        &file_sha256,
+                        &file_name,
+                        default_opts.clone(),
+                    )
+                    .await?;
+                    if let Some(ref proc_dir) = resolved_move_dir
+                        && let Ok(moved_dst) =
+                            move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                                .await
+                    {
+                        report.moved_processed_count += 1;
+                        let moved_str = moved_dst.to_string_lossy().into_owned();
+                        for a in &mut bundle.assets {
+                            if a.asset_key == "raw_archive" && a.href == source_file_str {
+                                a.href = moved_str.clone();
+                            }
+                        }
+                    }
+                    let stac_id = bundle.item.stac_id.clone();
+                    let final_id = upsert_item_assets_and_gc_storage(
+                        repo,
+                        storage,
+                        &bundle.item,
+                        &bundle.assets,
+                    )
+                    .await?;
+                    Ok((final_id, stac_id))
+                }
+                .await;
+
+                match mb_engine_res {
+                    Ok((final_id, stac_id)) => {
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Completed,
+                                Some(final_id),
+                                None,
+                            )
+                            .await;
+                        report.ingested_count += 1;
+                        report.items.push(ScannedSceneEntry {
+                            source_file: source_file_str,
+                            item_id: final_id,
+                            stac_id: Some(stac_id),
+                            deduplicated: false,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Failed,
+                                None,
+                                Some(&msg),
+                            )
+                            .await;
+                        report.failed_count += 1;
+                        report.errors.push(ScanFileFailure {
+                            source_file: source_file_str,
+                            error: msg,
+                        });
+                    }
+                }
+                continue;
+            }
+
             let job = IngestJob {
                 job_id,
                 source_kind: source_kind.to_string(),
@@ -1948,12 +2092,11 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
 
         // 高分原始包（.tar.gz / 含 .rpb 的解包目录 / 含 RPC 的 L1A 单文件）专用 GPU 预处理分支
         if is_gf_pkg {
-            let gf_settings = gf_preproc::GfPreprocSettings::from_env();
             if gf_settings.mode == gf_preproc::GfDispatchMode::Worker {
                 if file_path.is_file() {
                     let staging_job = IngestJob {
                         job_id,
-                        source_kind: "GF_PREPROC".to_string(),
+                        source_kind: source_kind.to_string(),
                         source_ref: Some(source_file_str.clone()),
                         file_name: file_name.clone(),
                         expected_bytes: Some(file_size as i64),
@@ -2000,7 +2143,7 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
                 });
                 let queued_job = IngestJob {
                     job_id,
-                    source_kind: "GF_PREPROC".to_string(),
+                    source_kind: source_kind.to_string(),
                     source_ref: Some(source_file_str),
                     file_name,
                     expected_bytes: Some(file_size as i64),
@@ -2011,12 +2154,13 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
                     target_item_id: None,
                     error_message: None,
                     review_context: json!({
+                        "data_queue": true,
                         "gf_queue": true,
                         "gf_input_path": worker_input_path.to_string_lossy(),
                         "raw_href": raw_href,
                         "raw_size_bytes": file_size,
                         "progress_pct": 1,
-                        "progress_stage": "已加入高分 GPU 分布式预处理队列，等待 Worker 节点认领",
+                        "progress_stage": "已加入 cangling-data 分布式预处理队列 (L1 RPC 正射精校正)，等待 Worker 节点认领",
                         "ingest_opts": default_opts,
                         "watch_move_on_complete": watch_move_meta,
                     }),
@@ -2030,7 +2174,7 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
 
             let job = IngestJob {
                 job_id,
-                source_kind: "GF_PREPROC".to_string(),
+                source_kind: source_kind.to_string(),
                 source_ref: Some(source_file_str.clone()),
                 file_name: file_name.clone(),
                 expected_bytes: Some(file_size as i64),
@@ -2184,8 +2328,136 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
                 }
             };
 
-            // 1) Sentinel-2 .SAFE.zip / Landsat / STAC 分波段整景包 -> 合成 4 波段 ZSTD COG
+            // 1) Sentinel-2 .SAFE.zip / Landsat / STAC 分波段整景包 -> 优先移交 cangling-data L2Multiband 流水线
             if let Some(mb_scene) = multiband_scene::detect_multiband_scene_dir(&unpacked_root) {
+                if has_data_engine {
+                    drop(_temp_guard);
+                    if gf_settings.mode == gf_preproc::GfDispatchMode::Worker {
+                        let (raw_href, worker_input_path) = match storage
+                            .copy_external_file_to_managed(&file_path, &target_rel)
+                            .await
+                        {
+                            Ok((href, _, _)) => {
+                                let local_p = storage
+                                    .resolve_gdal_dataset_path(&href)
+                                    .ok()
+                                    .filter(|p| p.exists())
+                                    .unwrap_or_else(|| file_path.clone());
+                                (href, local_p)
+                            }
+                            Err(_) => (source_file_str.clone(), file_path.clone()),
+                        };
+                        let watch_move_meta = resolved_move_dir.as_ref().map(|proc_dir| {
+                            json!({
+                                "source_path": source_file_str,
+                                "watch_root": canonical_target.to_string_lossy(),
+                                "processed_dir": proc_dir.to_string_lossy(),
+                            })
+                        });
+                        let queue_ctx = json!({
+                            "data_queue": true,
+                            "gf_queue": true,
+                            "gf_input_path": worker_input_path.to_string_lossy(),
+                            "raw_href": raw_href,
+                            "raw_size_bytes": file_size,
+                            "raw_sha256": file_sha256,
+                            "progress_pct": 5,
+                            "progress_stage": "已加入 cangling-data 统一流水线队列 (ZIP L2 多波段合成与去云)",
+                            "ingest_opts": default_opts,
+                            "watch_move_on_complete": watch_move_meta,
+                        });
+                        let _ = repo
+                            .update_ingest_job_progress(
+                                job_id,
+                                file_size as i64,
+                                Some(file_size as i64),
+                                &queue_ctx,
+                            )
+                            .await;
+                        repo.update_ingest_job_status(job_id, IngestJobStatus::Pending, None, None)
+                            .await?;
+                        continue;
+                    }
+
+                    let zip_mb_res: Result<(Uuid, String), CatalogError> = async {
+                        let (raw_href, raw_bytes, raw_sha) = storage
+                            .copy_external_file_to_managed(&file_path, &target_rel)
+                            .await?;
+                        let mut bundle = gf_preproc::run_local_gf_preproc_and_archive(
+                            Some(repo),
+                            storage,
+                            Some(job_id),
+                            &file_path,
+                            &raw_href,
+                            raw_bytes,
+                            &raw_sha,
+                            &file_name,
+                            default_opts.clone(),
+                        )
+                        .await?;
+                        if let Some(ref proc_dir) = resolved_move_dir
+                            && let Ok(moved_dst) =
+                                move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                                    .await
+                        {
+                            report.moved_processed_count += 1;
+                            let moved_str = moved_dst.to_string_lossy().into_owned();
+                            for a in &mut bundle.assets {
+                                if a.asset_key == "raw_archive" && a.href == source_file_str {
+                                    a.href = moved_str.clone();
+                                }
+                            }
+                        }
+                        let stac_id = bundle.item.stac_id.clone();
+                        let final_id = upsert_item_assets_and_gc_storage(
+                            repo,
+                            storage,
+                            &bundle.item,
+                            &bundle.assets,
+                        )
+                        .await?;
+                        Ok((final_id, stac_id))
+                    }
+                    .await;
+
+                    match zip_mb_res {
+                        Ok((final_id, stac_id)) => {
+                            let _ = repo
+                                .update_ingest_job_status(
+                                    job_id,
+                                    IngestJobStatus::Completed,
+                                    Some(final_id),
+                                    None,
+                                )
+                                .await;
+                            report.ingested_count += 1;
+                            report.items.push(ScannedSceneEntry {
+                                source_file: source_file_str,
+                                item_id: final_id,
+                                stac_id: Some(stac_id),
+                                deduplicated: false,
+                            });
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = repo
+                                .update_ingest_job_status(
+                                    job_id,
+                                    IngestJobStatus::Failed,
+                                    None,
+                                    Some(&msg),
+                                )
+                                .await;
+                            report.failed_count += 1;
+                            report.errors.push(ScanFileFailure {
+                                source_file: source_file_str,
+                                error: msg,
+                            });
+                        }
+                    }
+                    continue;
+                }
+
                 let mb_res = multiband_scene::ingest_multiband_scene_dir(
                     Some(repo),
                     storage,
@@ -2431,6 +2703,128 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
                 }
             }
 
+            if has_data_engine {
+                drop(_temp_guard);
+                if gf_settings.mode == gf_preproc::GfDispatchMode::Worker {
+                    let (raw_href, worker_input_path) = match storage
+                        .copy_external_file_to_managed(&file_path, &target_rel)
+                        .await
+                    {
+                        Ok((href, _, _)) => {
+                            let local_p = storage
+                                .resolve_gdal_dataset_path(&href)
+                                .ok()
+                                .filter(|p| p.exists())
+                                .unwrap_or_else(|| file_path.clone());
+                            (href, local_p)
+                        }
+                        Err(_) => (source_file_str.clone(), file_path.clone()),
+                    };
+                    let watch_move_meta = resolved_move_dir.as_ref().map(|proc_dir| {
+                        json!({
+                            "source_path": source_file_str,
+                            "watch_root": canonical_target.to_string_lossy(),
+                            "processed_dir": proc_dir.to_string_lossy(),
+                        })
+                    });
+                    let queue_ctx = json!({
+                        "data_queue": true,
+                        "gf_queue": true,
+                        "gf_input_path": worker_input_path.to_string_lossy(),
+                        "raw_href": raw_href,
+                        "raw_size_bytes": file_size,
+                        "raw_sha256": file_sha256,
+                        "progress_pct": 5,
+                        "progress_stage": "已加入 cangling-data 统一流水线队列 (ZIP 正射栅格标准化)",
+                        "ingest_opts": default_opts,
+                        "watch_move_on_complete": watch_move_meta,
+                    });
+                    let _ = repo
+                        .update_ingest_job_progress(
+                            job_id,
+                            file_size as i64,
+                            Some(file_size as i64),
+                            &queue_ctx,
+                        )
+                        .await;
+                    repo.update_ingest_job_status(job_id, IngestJobStatus::Pending, None, None)
+                        .await?;
+                    continue;
+                }
+
+                let zip_engine_res: Result<(Uuid, String), CatalogError> = async {
+                    let (raw_href, raw_bytes, raw_sha) = storage
+                        .copy_external_file_to_managed(&file_path, &target_rel)
+                        .await?;
+                    let bundle = gf_preproc::run_local_gf_preproc_and_archive(
+                        Some(repo),
+                        storage,
+                        Some(job_id),
+                        &file_path,
+                        &raw_href,
+                        raw_bytes,
+                        &raw_sha,
+                        &file_name,
+                        default_opts.clone(),
+                    )
+                    .await?;
+                    let stac_id = bundle.item.stac_id.clone();
+                    let final_id = upsert_item_assets_and_gc_storage(
+                        repo,
+                        storage,
+                        &bundle.item,
+                        &bundle.assets,
+                    )
+                    .await?;
+                    Ok((final_id, stac_id))
+                }
+                .await;
+
+                match zip_engine_res {
+                    Ok((final_id, stac_id)) => {
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Completed,
+                                Some(final_id),
+                                None,
+                            )
+                            .await;
+                        if let Some(ref proc_dir) = resolved_move_dir
+                            && move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                                .await
+                                .is_ok()
+                        {
+                            report.moved_processed_count += 1;
+                        }
+                        report.ingested_count += 1;
+                        report.items.push(ScannedSceneEntry {
+                            source_file: source_file_str,
+                            item_id: final_id,
+                            stac_id: Some(stac_id),
+                            deduplicated: false,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = repo
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Failed,
+                                None,
+                                Some(&msg),
+                            )
+                            .await;
+                        report.failed_count += 1;
+                        report.errors.push(ScanFileFailure {
+                            source_file: source_file_str,
+                            error: msg,
+                        });
+                    }
+                }
+                continue;
+            }
+
             let zip_single_res: Result<(Uuid, String), CatalogError> = async {
                 let (raw_href, _, _) = storage
                     .copy_external_file_to_managed(&primary_raster, &raster_rel)
@@ -2556,6 +2950,118 @@ pub async fn scan_shared_directory_and_ingest_with_reimport(
                 });
                 continue;
             }
+        }
+
+        if has_data_engine {
+            if gf_settings.mode == gf_preproc::GfDispatchMode::Worker {
+                let (raw_href, worker_input_path) = match storage
+                    .copy_external_file_to_managed(&file_path, &target_rel)
+                    .await
+                {
+                    Ok((href, _, _)) => {
+                        let local_p = storage
+                            .resolve_gdal_dataset_path(&href)
+                            .ok()
+                            .filter(|p| p.exists())
+                            .unwrap_or_else(|| file_path.clone());
+                        (href, local_p)
+                    }
+                    Err(_) => (source_file_str.clone(), file_path.clone()),
+                };
+                let watch_move_meta = resolved_move_dir.as_ref().map(|proc_dir| {
+                    json!({
+                        "source_path": source_file_str,
+                        "watch_root": canonical_target.to_string_lossy(),
+                        "processed_dir": proc_dir.to_string_lossy(),
+                    })
+                });
+                let queue_ctx = json!({
+                    "data_queue": true,
+                    "gf_queue": true,
+                    "gf_input_path": worker_input_path.to_string_lossy(),
+                    "raw_href": raw_href,
+                    "raw_size_bytes": file_size,
+                    "raw_sha256": file_sha256,
+                    "progress_pct": 2,
+                    "progress_stage": "已加入 cangling-data 统一流水线队列 (正射栅格标准化与云掩膜)",
+                    "ingest_opts": default_opts,
+                    "watch_move_on_complete": watch_move_meta,
+                });
+                let _ = repo
+                    .update_ingest_job_progress(
+                        job_id,
+                        file_size as i64,
+                        Some(file_size as i64),
+                        &queue_ctx,
+                    )
+                    .await;
+                repo.update_ingest_job_status(job_id, IngestJobStatus::Pending, None, None)
+                    .await?;
+                continue;
+            }
+
+            let ortho_engine_res: Result<(Uuid, String), CatalogError> = async {
+                let (raw_href, raw_bytes, raw_sha) = storage
+                    .copy_external_file_to_managed(&file_path, &target_rel)
+                    .await?;
+                let bundle = gf_preproc::run_local_gf_preproc_and_archive(
+                    Some(repo),
+                    storage,
+                    Some(job_id),
+                    &file_path,
+                    &raw_href,
+                    raw_bytes,
+                    &raw_sha,
+                    &file_name,
+                    default_opts.clone(),
+                )
+                .await?;
+                let stac_id = bundle.item.stac_id.clone();
+                let final_id =
+                    upsert_item_assets_and_gc_storage(repo, storage, &bundle.item, &bundle.assets)
+                        .await?;
+                Ok((final_id, stac_id))
+            }
+            .await;
+
+            match ortho_engine_res {
+                Ok((final_id, stac_id)) => {
+                    let _ = repo
+                        .update_ingest_job_status(
+                            job_id,
+                            IngestJobStatus::Completed,
+                            Some(final_id),
+                            None,
+                        )
+                        .await;
+                    if let Some(ref proc_dir) = resolved_move_dir
+                        && move_completed_watch_entry(&file_path, &canonical_target, proc_dir)
+                            .await
+                            .is_ok()
+                    {
+                        report.moved_processed_count += 1;
+                    }
+                    report.ingested_count += 1;
+                    report.items.push(ScannedSceneEntry {
+                        source_file: source_file_str,
+                        item_id: final_id,
+                        stac_id: Some(stac_id),
+                        deduplicated: false,
+                    });
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    let _ = repo
+                        .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
+                        .await;
+                    report.failed_count += 1;
+                    report.errors.push(ScanFileFailure {
+                        source_file: source_file_str,
+                        error: msg,
+                    });
+                }
+            }
+            continue;
         }
 
         let single_result: Result<(Uuid, String), CatalogError> = async {

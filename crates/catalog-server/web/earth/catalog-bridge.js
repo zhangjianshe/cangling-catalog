@@ -674,16 +674,22 @@ window.addEventListener("click", (e) => {
   try {
     const nx = e.clientX / window.innerWidth;
     const ny = e.clientY / window.innerHeight;
+    const mods = {
+      shiftKey: Boolean(e.shiftKey),
+      ctrlKey: Boolean(e.ctrlKey || e.metaKey),
+      altKey: Boolean(e.altKey),
+    };
     const picked = callNative("vector_pick", { x: nx, y: ny });
     if (picked && (picked.properties?.itemId || picked.properties?.id)) {
-      emit("vectorPick", picked);
+      const ground = catalogEarth.pickNormalized(nx, ny);
+      emit("vectorPick", { ...picked, ...mods, ground });
       return;
     }
     const ground = catalogEarth.pickNormalized(nx, ny);
     if (ground) {
-      emit("groundClick", ground);
+      emit("groundClick", { ...ground, ...mods });
     } else {
-      emit("emptyClick", null);
+      emit("emptyClick", mods);
     }
   } catch {
     // ignore

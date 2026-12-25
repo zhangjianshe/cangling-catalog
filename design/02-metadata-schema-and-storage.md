@@ -602,3 +602,251 @@ ALTER TABLE cc_dataset_activity_logs
 - **镶嵌层级语义（`sort_order`）**：`0, 1, 2, ...` 从上至下依次对应镶嵌叠加的第 `1` 层（最顶层优先显示）至底层；动态镶嵌 XYZ 瓦片（`resolve_dataset_mosaic_tile_sources`）、整幅镶嵌窗口（`resolve_dataset_mosaic_window_sources`）、数据集清单（`get_model_dataset_manifest`）及详情面板列表统一按 `di.sort_order ASC` 渲染，调整顺序后瓦片修订摘要自动变更并刷新缓存。
 - **人工调序与一键自动排序**：
   - `POST /api/v1/model/datasets/{code_or_id}/items/reorder` 支持传入显式 `item_ids` 序列进行拖拽/上下移动持久化，或传入 `auto_sort: true` 按 **`COALESCE(ROUND(cloud_cover, 0), 0) ASC, acquisition_time DESC`**（云量越少越靠上、云多置底；同云量档位下越新拍摄的影像越靠上）自动重排并记录 `REORDER_ITEMS` 生命周期日志。
+
+
+### 3.18 数据集交互样本空间表与多版本解译结果资产表（迁移 `0022`）
+
+详细业务语义与接口契约见 [06-dataset-samples-and-inference-assets.md](06-dataset-samples-and-inference-assets.md)。
+
+```sql
+ALTER TABLE cc_model_datasets
+    ADD COLUMN IF NOT EXISTS label_classes JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE TABLE IF NOT EXISTS cc_dataset_samples (
+    sample_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    dataset_id          UUID NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
+    feature_kind        VARCHAR(16) NOT NULL DEFAULT 'ANNOTATION'
+                        CONSTRAINT cc_dataset_samples_kind_check
+                        CHECK (feature_kind IN ('ANNOTATION', 'ROI_BOX')),
+    class_id            INTEGER NOT NULL DEFAULT 1,
+    class_name          VARCHAR(64) NOT NULL DEFAULT '默认类别',
+    class_color         VARCHAR(16) NOT NULL DEFAULT '#2ecc71',
+    sample_split        VARCHAR(16) NOT NULL DEFAULT 'train'
+                        CONSTRAINT cc_dataset_samples_split_check
+                        CHECK (sample_split IN ('train', 'val', 'test')),
+    geom                GEOMETRY(Geometry, 4326) NOT NULL,
+    bbox                DOUBLE PRECISION[4] NOT NULL,
+    area_m2             DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    source_item_id      UUID,
+    notes               TEXT,
+    properties          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by          VARCHAR(64),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_dataset_samples_ds_created
+    ON cc_dataset_samples (dataset_id, feature_kind, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cc_dataset_samples_geom_gist
+    ON cc_dataset_samples USING GIST (geom);
+
+CREATE TABLE IF NOT EXISTS cc_dataset_assets (
+    asset_id            UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    dataset_id          UUID NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
+    asset_category      VARCHAR(24) NOT NULL DEFAULT 'INFERENCE'
+                        CONSTRAINT cc_dataset_assets_category_check
+                        CHECK (asset_category IN ('INFERENCE', 'SAMPLE_ARCHIVE')),
+    asset_key           VARCHAR(64) NOT NULL,
+    title               VARCHAR(128) NOT NULL,
+    data_format         VARCHAR(24) NOT NULL
+                        CONSTRAINT cc_dataset_assets_format_check
+                        CHECK (data_format IN ('VECTOR', 'RASTER_MASK', 'ARCHIVE')),
+    model_name          VARCHAR(96),
+    source_item_id      UUID,
+    footprint           GEOMETRY(MultiPolygon, 4326),
+    bbox                DOUBLE PRECISION[4],
+    area_km2            DOUBLE PRECISION,
+    feature_count       INTEGER,
+    storage_backend     VARCHAR(32) NOT NULL
+                        CONSTRAINT cc_dataset_assets_backend_check
+                        CHECK (storage_backend IN ('POSIX_SHARED', 'S3_INTERNAL')),
+    href                TEXT NOT NULL,
+    mime_type           VARCHAR(96) NOT NULL,
+    file_size_bytes     BIGINT,
+    checksum_sha256     VARCHAR(64),
+    raster_meta         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    extra_metadata      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_by          VARCHAR(64),
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT cc_dataset_assets_unique_key UNIQUE (dataset_id, asset_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_dataset_assets_ds_cat
+    ON cc_dataset_assets (dataset_id, asset_category, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_cc_dataset_assets_footprint_gist
+    ON cc_dataset_assets USING GIST (footprint)
+    WHERE footprint IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS cc_dataset_grid_cells (
+    cell_id             UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    dataset_id          UUID NOT NULL REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
+    grid_row            INTEGER NOT NULL,
+    grid_col            INTEGER NOT NULL,
+    cell_code           VARCHAR(32) NOT NULL,
+    core_bbox           DOUBLE PRECISION[4] NOT NULL,
+    patch_bbox          DOUBLE PRECISION[4] NOT NULL,
+    core_geom           GEOMETRY(Polygon, 4326) NOT NULL,
+    status              VARCHAR(16) NOT NULL DEFAULT 'PENDING'
+                        CONSTRAINT cc_dataset_grid_cells_status_check
+                        CHECK (status IN ('PENDING', 'IN_PROGRESS', 'COMPLETED', 'APPROVED')),
+    sample_split        VARCHAR(16) NOT NULL DEFAULT 'train'
+                        CONSTRAINT cc_dataset_grid_cells_split_check
+                        CHECK (sample_split IN ('train', 'val', 'test')),
+    assignee            VARCHAR(64),
+    assigned_by         VARCHAR(64),
+    completed_by        VARCHAR(64),
+    completed_at        TIMESTAMPTZ,
+    reviewed_by         VARCHAR(64),
+    reviewed_at         TIMESTAMPTZ,
+    notes               TEXT,
+    quad_level          INTEGER NOT NULL DEFAULT 0,
+    block_px            INTEGER NOT NULL DEFAULT 4096,
+    estimated_targets   INTEGER,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT cc_dataset_grid_cells_unique_code UNIQUE (dataset_id, cell_code)
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_dataset_grid_cells_ds_status
+    ON cc_dataset_grid_cells (dataset_id, status, assignee, grid_row, grid_col);
+CREATE INDEX IF NOT EXISTS idx_cc_dataset_grid_cells_geom_gist
+    ON cc_dataset_grid_cells USING GIST (core_geom);
+```
+
+- **大尺度/自适应责任网格与滑窗导出解耦（迁移 `0023` + `0024`）**：`cc_model_datasets.grid_config` 与 `cc_dataset_grid_cells` 支持大尺度固定责任格（`2048 / 4096 / 8192 px`）及按目标密度四叉树自适应切格（目标每格约 `20` 个地物）均衡派单给协作者；导出训练集时与责任格大小解耦，按目标模型任意 `patch_size`（如 `512` / `1024`）与 `overlap`（如 `64` / `128`）在已完成责任格上执行重叠滑窗切块并防跨划分空间泄漏；`cc_dataset_samples` 承载 PostGIS 矢量标注图斑；`cc_dataset_assets` 承载受管多版本解译成果并反哺四叉树密度估算与样本回流。
+
+### 3.20 数据集协作者与 AccessToken 两位定长权限掩码字符串（迁移 `0025` → `0029`）
+
+```sql
+ALTER TABLE cc_dataset_collaborators
+    ALTER COLUMN permission TYPE VARCHAR(16);
+ALTER TABLE cc_dataset_access_tokens
+    ALTER COLUMN permission TYPE VARCHAR(16);
+
+ALTER TABLE cc_dataset_collaborators
+    ADD CONSTRAINT cc_dataset_collaborators_permission_chk
+    CHECK (permission ~ '^[01]{2}$' AND permission <> '00');
+
+ALTER TABLE cc_dataset_access_tokens
+    ADD CONSTRAINT cc_dataset_access_tokens_permission_chk
+    CHECK (permission ~ '^[01]{2}$' AND permission <> '00');
+```
+
+- **2 位 `0/1` 权限位字符串（2-Bit Permission Bitstring：`"10"` 只读 / `"01"` 影像编辑，迁移 `0029`）**：
+  - 随着样本工程（`cc_sample_projects`）与影像数据集（`cc_model_datasets`）彻底解耦并由 `cc_sample_project_members` 独立承载样本三点权限（编辑 / 审核 / 导出），数据集协作者（`cc_dataset_collaborators.permission`）与数据集专属令牌（`cc_dataset_access_tokens.permission`）移除全部样本相关权限位，精简为长度为 2 的 `'0'` / `'1'` 字符串编码：
+    1. **第 1 位（`bit[0]`）— 只读（`"10"`）**：允许查看数据集详情、三维镶嵌瓦片、参与影像清单、Manifest、活动日志及在线浏览/下载模型解译成果图层；
+    2. **第 2 位（`bit[1]`）— 影像编辑（`"01"`）**：在包含全部只读能力的基础上，允许编辑数据集基础信息与关联区划、增删参与影像、调整镶嵌叠加顺序、锁定/解锁版本，以及上传或删除数据集模型解译成果（`INFERENCE` 资产）。
+  - **编码示例与向后兼容**：`"10"`（只读）、`"01"`（影像编辑）；存量 5 位权限串（如 `"10000"`、`"01001"`、`"01111"`）及历史 `"read"` / `"write"` 自动按第 2 位折叠迁移为 `"10"` 或 `"01"`；数据集创建人与系统管理员运行时恒为 `"owner"`。
+
+### 3.21 样本工程与影像数据集 M:N 解耦及四类标注任务模型（迁移 `0026`）
+
+```sql
+CREATE TABLE IF NOT EXISTS cc_sample_projects (
+    project_id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    code                VARCHAR(96) NOT NULL
+                        CONSTRAINT cc_sample_projects_code_unique UNIQUE,
+    name                VARCHAR(200) NOT NULL,
+    description         TEXT,
+    task_type           VARCHAR(32) NOT NULL DEFAULT 'segmentation'
+                        CONSTRAINT cc_sample_projects_task_chk
+                        CHECK (task_type IN ('segmentation', 'detection', 'change_detection', 'classification')),
+    label_classes       JSONB NOT NULL DEFAULT '[]'::jsonb,
+    target_gsd_m        DOUBLE PRECISION,
+    default_patch_size  INTEGER NOT NULL DEFAULT 512,
+    default_overlap     INTEGER NOT NULL DEFAULT 64,
+    grid_config         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    is_public           BOOLEAN NOT NULL DEFAULT FALSE,
+    is_frozen           BOOLEAN NOT NULL DEFAULT FALSE,
+    created_by          VARCHAR(100) NOT NULL DEFAULT 'admin',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS cc_sample_project_sources (
+    source_id           UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    project_id          UUID NOT NULL
+                        CONSTRAINT cc_sample_proj_src_proj_fk
+                        REFERENCES cc_sample_projects(project_id) ON DELETE CASCADE,
+    source_name         VARCHAR(160),
+    dataset_id          UUID NOT NULL
+                        CONSTRAINT cc_sample_proj_src_ds_fk
+                        REFERENCES cc_model_datasets(dataset_id) ON DELETE CASCADE,
+    compare_dataset_id  UUID
+                        CONSTRAINT cc_sample_proj_src_cmp_fk
+                        REFERENCES cc_model_datasets(dataset_id) ON DELETE SET NULL,
+    sort_order          INTEGER NOT NULL DEFAULT 0,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+```
+
+- **M:N 解耦设计（迁移 `0026`）**：
+  1. `cc_model_datasets` 专注于纯粹的**单期正射镶嵌底图底座**；`cc_sample_projects` 作为独立一等公民承载**标注任务范式（`segmentation` 地物分割 / `detection` 目标检测 / `change_detection` 变化检测 / `classification` 场景分类）**、全局统一类别字典 `label_classes` 与跨数据集重采样目标地面分辨率 `target_gsd_m`。
+  2. `cc_sample_project_sources` 支持同一底图数据集挂载任意多个不同标注工程（1 底图 → N 任务），也支持同一样本工程汇聚多个地区/传感器的底图数据集（N 底图 → 1 训练集）；在 `change_detection` 任务中，`dataset_id` 表示 **T1 前期基准底图**，`compare_dataset_id` 表示 **T2 后期监测底图**。
+  3. `cc_dataset_grid_cells` 与 `cc_dataset_samples` 扩展 `project_id`、`source_id` 外键，且 `cc_dataset_grid_cells` 扩展 `class_ids INTEGER[]` 直接承载 `classification` 场景分类任务的格级单标签/多标签真值，唯一索引升级为 `(COALESCE(project_id, nil_uuid), dataset_id, cell_code)` 实现同底图多样本工程完全隔离。
+
+
+### 3.8 样本工程独立作业人员与三点权限表（`cc_sample_project_members`，迁移 `0027`）
+
+```sql
+CREATE TABLE IF NOT EXISTS cc_sample_project_members (
+    project_id          UUID NOT NULL
+                        CONSTRAINT cc_sample_proj_members_proj_fk
+                        REFERENCES cc_sample_projects(project_id) ON DELETE CASCADE,
+    username            VARCHAR(64) NOT NULL
+                        CONSTRAINT cc_sample_proj_members_user_fk
+                        REFERENCES cc_admin_users(username) ON DELETE CASCADE,
+    permission          VARCHAR(16) NOT NULL DEFAULT '100'
+                        CONSTRAINT cc_sample_proj_members_perm_chk
+                        CHECK (permission ~ '^[01]{3}$'),
+    added_by            VARCHAR(64) NOT NULL DEFAULT 'admin',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    CONSTRAINT cc_sample_project_members_pkey PRIMARY KEY (project_id, username)
+);
+```
+
+- **三点权限编码（`permission` 3 位 `'0'/'1'` 字符串）**：
+  - `bit[0]`：**编辑**（绘制/修改/删除样本图斑、点选激活责任格、打卡完成责任格）；
+  - `bit[1]`：**审核**（批量添加责任格、对未分配责任格平均分配给作业人员、质检审核通过/退回责任格、维护类别字典）；
+  - `bit[2]`：**导出**（导出样本矢量 GeoJSON、导出四类深度学习标准训练包 ZIP）。
+
+### 3.9 样本几何类型纯净性约束（`cc_dataset_samples_geom_no_collection_check`，迁移 `0028`）
+
+- 迁移 `0028_repair_sample_geometry_collections.sql` 自动将历史因 `ST_MakeValid` 剥离退化线而形成的 `GEOMETRYCOLLECTION` 修复为规范 `Polygon` / `MultiPolygon`，并在 `cc_dataset_samples` 表新增检查约束 `cc_dataset_samples_geom_no_collection_check CHECK (GeometryType(geom) <> 'GEOMETRYCOLLECTION' AND NOT ST_IsEmpty(geom))`，确保空间样本表始终存储原子类型几何，与三维地球 WebAssembly 矢量引擎严格对齐。
+
+### 3.10 全局预定义遥感样本分类字典（`cc_sample_label_catalog`，`1..=254` 非连续编码 + Nerd Fonts 图标，迁移 `0030`）
+
+```sql
+CREATE TABLE IF NOT EXISTS cc_sample_label_catalog (
+    class_id            INTEGER NOT NULL
+                        CONSTRAINT cc_sample_label_catalog_pkey PRIMARY KEY
+                        CONSTRAINT cc_sample_label_catalog_id_chk CHECK (class_id BETWEEN 1 AND 254),
+    class_key           VARCHAR(64) NOT NULL
+                        CONSTRAINT cc_sample_label_catalog_key_unique UNIQUE,
+    name                VARCHAR(64) NOT NULL,
+    category_group      VARCHAR(32) NOT NULL DEFAULT 'custom'
+                        CONSTRAINT cc_sample_label_catalog_group_chk
+                        CHECK (category_group IN (
+                            'agri_forest', 'water_wetland', 'building_facility',
+                            'energy_industry', 'transport_target', 'terrain_change', 'custom'
+                        )),
+    color               VARCHAR(16) NOT NULL DEFAULT '#2ecc71',
+    icon                VARCHAR(32) NOT NULL DEFAULT '',
+    recommended_tasks   TEXT[] NOT NULL DEFAULT ARRAY['segmentation']::TEXT[],
+    description         VARCHAR(200),
+    is_builtin          BOOLEAN NOT NULL DEFAULT FALSE,
+    sort_order          INTEGER NOT NULL DEFAULT 0,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_sample_label_catalog_group
+    ON cc_sample_label_catalog (category_group, sort_order ASC, class_id ASC);
+```
+
+- **非连续全局编码与保留值语义**：
+  - `0` 固定保留为已标注责任格内的**可靠背景（Background）**，`255` 固定保留为未标注区域（`ignore_index`）；
+  - `1..=199` 按遥感专题分段预置 42 类标准地物与目标（耕地农林 `10~29`、水体湿地 `30~49`、建筑城镇 `50~69`、能源工矿 `70~89`、交通路网与移动目标 `90~129`、自然裸地与变化监测 `130~179`），中间预留空号供机构标准扩展；
+  - `200..=254` 作为**用户自定义扩展号段**（新建自定义类别默认自动分配 `200..=254` 内首个空闲编号，亦允许指定 `1..=254` 任意未占用编号），彻底消除跨工程样本合并时的类别 ID 冲突；
+  - 每个类别绑定自托管 `NerdSymbols.woff` 图标字形（`icon` 字段），在样本类型浮动栏、新建/配置工程弹窗及全局字典管理界面统一渲染；导出深度学习训练包时支持**保留全局非连续 ID（附带 `class_id_to_train_index` 查找表）**或**一键紧凑重排为连续 `1..K` 像素值**。

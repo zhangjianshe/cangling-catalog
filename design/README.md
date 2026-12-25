@@ -20,7 +20,16 @@
    - Streamable HTTP `POST /mcp` 规范（对齐 `2025-06-18` 与 `cangling-keeper` 上下文防爆策略）
    - `cangling-keeper` 桌面端分片断点续传导入/批量导出协议与三维地球联动
    - 面向 AI 训练的在线 ROI/Patch 窗口直出与 `cangling-daemon` `RasterSource` 对接
-4. [talks.md](./talks.md) — **讨论与决策记录**
+4. [04-s3-object-storage-and-review-flow.md](./04-s3-object-storage-and-review-flow.md) — **S3 对象存储与人工审核工作流规范**
+   - `PosixStorage` 本地共享目录与内部 S3 对象存储双后端融合及 `/vsis3/` 流式按块读取
+   - 缺空间参考影像人工补全审核状态机（`NEEDS_REVIEW`）与伴随 `.stac.json` 灾备快照
+5. [05-unified-data-pipeline-architecture.md](./05-unified-data-pipeline-architecture.md) — **编目中心与多流水线处理引擎统一协同架构**
+   - `cangling-catalog` 与 `cangling-data` 职责解耦及三大接入通道统一委派机制
+   - `l1_rpc_ortho`、`l2_multiband`、`ortho_raster` 三类影像自适应流水线路由与去云退霾
+6. [06-dataset-samples-and-inference-assets.md](./06-dataset-samples-and-inference-assets.md) — **数据集交互样本标绘与多版本解译结果资产架构规范**
+   - `cc_dataset_samples` PostGIS 交互样本要素表（含类别字典与 `ROI_BOX` 完备负样本采样区）
+   - `cc_dataset_assets` 受管多版本解译结果（矢量 GeoJSON/FGB 与无损分类掩膜 COG/PNG）、卷帘对比与一键回流样本数据飞轮
+7. [talks.md](./talks.md) — **讨论与决策记录**
    - 按顺序编号精简记录每次架构、需求与工程讨论的核心结论
 
 ## 演进路线规划（Roadmap）

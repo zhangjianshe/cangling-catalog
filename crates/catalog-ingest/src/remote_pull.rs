@@ -13,7 +13,7 @@ use std::{
     path::Path,
     sync::{
         Arc, LazyLock,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicI64, AtomicU8, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -37,7 +37,7 @@ use tokio::{
     fs,
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::{Mutex, Semaphore, oneshot},
+    sync::{Mutex, Notify, oneshot},
 };
 use uuid::Uuid;
 
@@ -47,8 +47,148 @@ const RANGE_SLICE_BYTES: u64 = 131_072; // 128 KiB 单次 Range 请求上限
 const MAX_CROP_SIDE_PX: usize = 4096;
 const MAX_FULL_SCENE_SIDE_PX: usize = 3072;
 
-/// 全局并发整景/区域远程拉取限流器（最多同时执行 2 个大体积栅格拉取与 COG 转码，超出任务自动排队等待，防止批量加入数据集时打满带宽与内存）
-static REMOTE_PULL_SLOTS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(2));
+pub const DEFAULT_REMOTE_PULL_CONCURRENCY: usize = 2;
+pub const MIN_REMOTE_PULL_CONCURRENCY: usize = 1;
+pub const MAX_REMOTE_PULL_CONCURRENCY: usize = 32;
+pub const DEFAULT_REMOTE_PULL_MAX_RESUMES: i64 = 3;
+pub const MAX_REMOTE_PULL_MAX_RESUMES: i64 = 10;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemotePullRuntimeStats {
+    pub max_concurrency: usize,
+    pub active_running: usize,
+    pub waiting_queued: usize,
+    pub max_auto_resumes: i64,
+}
+
+#[derive(Debug)]
+struct DynamicLimiterState {
+    active: usize,
+    limit: usize,
+    waiting: usize,
+}
+
+struct DynamicConcurrencyLimiter {
+    state: std::sync::Mutex<DynamicLimiterState>,
+    notify: Notify,
+}
+
+struct WaiterDropGuard<'a>(&'a DynamicConcurrencyLimiter, bool);
+
+impl Drop for WaiterDropGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            let wake_next = if let Ok(mut guard) = self.0.state.lock() {
+                guard.waiting = guard.waiting.saturating_sub(1);
+                guard.active < guard.limit && guard.waiting > 0
+            } else {
+                false
+            };
+            if wake_next {
+                self.0.notify.notify_one();
+            }
+        }
+    }
+}
+
+struct DynamicConcurrencyPermit<'a>(&'a DynamicConcurrencyLimiter);
+
+impl Drop for DynamicConcurrencyPermit<'_> {
+    fn drop(&mut self) {
+        let should_wake = if let Ok(mut guard) = self.0.state.lock() {
+            guard.active = guard.active.saturating_sub(1);
+            guard.active < guard.limit && guard.waiting > 0
+        } else {
+            true
+        };
+        if should_wake {
+            self.0.notify.notify_one();
+        }
+    }
+}
+
+impl DynamicConcurrencyLimiter {
+    fn new(initial_limit: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new(DynamicLimiterState {
+                active: 0,
+                limit: initial_limit.clamp(MIN_REMOTE_PULL_CONCURRENCY, MAX_REMOTE_PULL_CONCURRENCY),
+                waiting: 0,
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    async fn acquire(&self) -> DynamicConcurrencyPermit<'_> {
+        let mut wait_guard = WaiterDropGuard(self, false);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.active < guard.limit {
+                    if wait_guard.1 {
+                        guard.waiting = guard.waiting.saturating_sub(1);
+                        wait_guard.1 = false;
+                    }
+                    guard.active += 1;
+                    return DynamicConcurrencyPermit(self);
+                }
+                if !wait_guard.1 {
+                    guard.waiting += 1;
+                    wait_guard.1 = true;
+                }
+            }
+
+            notified.await;
+        }
+    }
+
+    fn set_limit(&self, next_limit: usize) -> usize {
+        let clamped = next_limit.clamp(MIN_REMOTE_PULL_CONCURRENCY, MAX_REMOTE_PULL_CONCURRENCY);
+        let wake_waiters = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.limit = clamped;
+            guard.active < guard.limit && guard.waiting > 0
+        };
+        if wake_waiters {
+            self.notify.notify_waiters();
+        }
+        clamped
+    }
+
+    fn snapshot(&self) -> (usize, usize, usize) {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (guard.limit, guard.active, guard.waiting)
+    }
+}
+
+/// 全局可热调并发整景/区域远程拉取限流器（默认同时执行 2 个大体积栅格拉取与 COG 转码，超出任务自动排队等待，支持通过系统参数实时调整）
+static REMOTE_PULL_SLOTS: LazyLock<DynamicConcurrencyLimiter> =
+    LazyLock::new(|| DynamicConcurrencyLimiter::new(DEFAULT_REMOTE_PULL_CONCURRENCY));
+static REMOTE_PULL_MAX_RESUMES_CFG: AtomicI64 = AtomicI64::new(DEFAULT_REMOTE_PULL_MAX_RESUMES);
+
+/// 动态热更新外部远程拉取并发槽位上限（`1..=32`）与单任务自动恢复上限（`0..=10`）。
+pub fn set_remote_pull_runtime_limits(max_concurrency: usize, max_auto_resumes: i64) {
+    REMOTE_PULL_SLOTS.set_limit(max_concurrency);
+    REMOTE_PULL_MAX_RESUMES_CFG.store(
+        max_auto_resumes.clamp(0, MAX_REMOTE_PULL_MAX_RESUMES),
+        Ordering::Relaxed,
+    );
+}
+
+/// 查询当前外部远程拉取运行时并发槽位与排队统计。
+pub fn remote_pull_runtime_stats() -> RemotePullRuntimeStats {
+    let (max_concurrency, active_running, waiting_queued) = REMOTE_PULL_SLOTS.snapshot();
+    RemotePullRuntimeStats {
+        max_concurrency,
+        active_running,
+        waiting_queued,
+        max_auto_resumes: REMOTE_PULL_MAX_RESUMES_CFG.load(Ordering::Relaxed),
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RemotePullRequest {
@@ -406,9 +546,12 @@ pub async fn resume_remote_pull_job(
         .and_then(|v| v.as_i64())
         .unwrap_or(0)
         + 1;
-    if resume_count > REMOTE_PULL_MAX_RESUMES {
+    let max_resumes = REMOTE_PULL_MAX_RESUMES_CFG
+        .load(Ordering::Relaxed)
+        .clamp(0, MAX_REMOTE_PULL_MAX_RESUMES);
+    if resume_count > max_resumes {
         return fail(format!(
-            "服务多次重启导致拉取中断（已自动恢复 {REMOTE_PULL_MAX_RESUMES} 次），请重新发起拉取"
+            "服务多次重启导致拉取中断（已达自动恢复上限 {max_resumes} 次），请重新发起拉取"
         ))
         .await;
     }
@@ -635,7 +778,6 @@ async fn run_remote_pull_pipeline(
     fs::create_dir_all(&staging_dir)
         .await
         .map_err(|e| CatalogError::Internal(format!("创建 staging 目录失败: {e}")))?;
-    let assembled_path = staging_dir.join(format!("remote_pull_{job_id}.tif"));
 
     let vsi_entries: Vec<(String, String)> = sources
         .iter()
@@ -648,10 +790,196 @@ async fn run_remote_pull_pipeline(
         })
         .collect();
 
-    let assembled_for_worker = assembled_path.clone();
     let scl_vsi = scl_source
         .as_ref()
         .map(|_| format!("/vsicurl/http://127.0.0.1:{}/scl.tif", proxy.port));
+
+    let date_prefix = original_item.acquisition_time.format("%Y/%m").to_string();
+    let safe_stem: String = original_item
+        .stac_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+
+    let gf_settings = crate::gf_preproc::GfPreprocSettings::from_env();
+    if gf_settings.bin_path.is_file() {
+        let staged_scene_dir = staging_dir.join(format!("remote_pull_scene_{job_id}"));
+        fs::create_dir_all(&staged_scene_dir)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("创建远程拉取分波段暂存目录失败: {e}")))?;
+
+        let scene_dir_for_worker = staged_scene_dir.clone();
+        let vsi_for_worker = vsi_entries.clone();
+        let scl_for_worker = scl_vsi.clone();
+        let tracker_worker = tracker.clone();
+        let item_for_manifest = original_item.clone();
+        let pull_stage_res = tokio::task::spawn_blocking(move || {
+            pull_remote_bands_to_scene_dir(
+                &vsi_for_worker,
+                scl_for_worker.as_deref(),
+                crop_bbox,
+                &item_for_manifest,
+                &scene_dir_for_worker,
+                &tracker_worker,
+            )
+        })
+        .await
+        .map_err(|e| CatalogError::Internal(format!("GDAL 远程分波段拉取工作线程异常退出: {e}")))?;
+
+        progress_handle.abort();
+        proxy.shutdown();
+
+        if let Err(e) = pull_stage_res {
+            let _ = fs::remove_dir_all(&staged_scene_dir).await;
+            return Err(e);
+        }
+
+        let final_pulled = downloaded_bytes.load(Ordering::Relaxed) as i64;
+        let total_bands_done = tracker.bands_total.load(Ordering::Relaxed);
+
+        // 将暂存目录打包为无重压缩 .zip 归档至受管存储（同时满足本地 POSIX、S3 归档与跨主机 GPU Worker 物化）
+        let staged_zip_path = staging_dir.join(format!("remote_pull_raw_{job_id}.zip"));
+        let dir_for_zip = staged_scene_dir.clone();
+        let zip_out = staged_zip_path.clone();
+        tokio::task::spawn_blocking(move || pack_scene_dir_to_stored_zip(&dir_for_zip, &zip_out))
+            .await
+            .map_err(|e| CatalogError::Internal(format!("打包远程拉取原包线程异常退出: {e}")))??;
+
+        let raw_rel = format!(
+            "raw/{date_prefix}/{}_{}_scene.zip",
+            original_item.id, safe_stem
+        );
+        let (raw_href, raw_size, raw_sha256) = storage
+            .promote_local_file_to_managed(&staged_zip_path, &raw_rel, "application/zip")
+            .await?;
+
+        let mut extra_props = serde_json::Map::new();
+        extra_props.insert(
+            "cangling:original_catalog_bbox".into(),
+            json!(original_item.bbox),
+        );
+        extra_props.insert(
+            "cangling:remote_pull_cropped".into(),
+            json!(crop_bbox.is_some()),
+        );
+        let ingest_opts = LocalRasterIngestOptions {
+            stac_id: Some(original_item.stac_id.clone()),
+            satellite_id: Some(original_item.satellite_id.clone()),
+            constellation: Some(original_item.constellation.clone()),
+            sensor_type: Some(original_item.sensor_type),
+            product_level: original_item.product_level.clone(),
+            acquisition_time: Some(original_item.acquisition_time),
+            cloud_cover: original_item.cloud_cover,
+            off_nadir: original_item.off_nadir,
+            properties: Some(serde_json::Value::Object(extra_props)),
+            target_item_id: Some(original_item.id),
+        };
+
+        if gf_settings.mode == crate::gf_preproc::GfDispatchMode::Worker {
+            let queue_bytes = (raw_size as i64).max(final_pulled).max(1);
+            let queue_patch = json!({
+                "data_queue": true,
+                "gf_queue": true,
+                "gf_input_path": staged_scene_dir.to_string_lossy(),
+                "staged_cleanup_dir": staged_scene_dir.to_string_lossy(),
+                "upgrade_existing_item_id": original_item.id.to_string(),
+                "raw_href": raw_href,
+                "raw_size_bytes": raw_size,
+                "raw_sha256": raw_sha256,
+                "ingest_opts": ingest_opts,
+                "bands_done": total_bands_done,
+                "bands_total": total_bands_done,
+                "progress_pct": 76,
+                "progress_stage": "远端波段下载完成，已移交 cangling-data 流水线队列等待工作终端处理",
+            });
+            let _ = repo
+                .update_ingest_job_progress(job_id, queue_bytes, Some(queue_bytes), &queue_patch)
+                .await;
+            repo.update_ingest_job_status(
+                job_id,
+                IngestJobStatus::Pending,
+                Some(original_item.id),
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+
+        let _ = repo
+            .update_ingest_job_progress(
+                job_id,
+                final_pulled.max(1),
+                Some(final_pulled.max(1)),
+                &json!({
+                    "progress_pct": 78,
+                    "progress_stage": "远端波段下载完成，正在调用 cangling-data 执行去薄雾、去云掩膜与标准 COG 封装",
+                    "bands_done": total_bands_done,
+                    "bands_total": total_bands_done,
+                }),
+            )
+            .await;
+        repo.update_ingest_job_status(
+            job_id,
+            IngestJobStatus::Normalizing,
+            Some(original_item.id),
+            None,
+        )
+        .await?;
+
+        let bundle_res = crate::gf_preproc::run_local_gf_preproc_and_archive(
+            Some(repo),
+            storage,
+            Some(job_id),
+            &staged_scene_dir,
+            &raw_href,
+            raw_size,
+            &raw_sha256,
+            &format!("{safe_stem}.tif"),
+            ingest_opts,
+        )
+        .await;
+        let _ = fs::remove_dir_all(&staged_scene_dir).await;
+        let bundle = bundle_res?;
+
+        repo.upgrade_item_with_local_archive(
+            original_item.id,
+            original_item.acquisition_time,
+            &bundle.item,
+            &bundle.assets,
+        )
+        .await?;
+
+        let final_bytes = (raw_size as i64).max(final_pulled);
+        let _ = repo
+            .update_ingest_job_progress(
+                job_id,
+                final_bytes,
+                Some(final_bytes),
+                &json!({
+                    "progress_pct": 100,
+                    "progress_stage": "已完成入库归档",
+                }),
+            )
+            .await;
+        repo.update_ingest_job_status(
+            job_id,
+            IngestJobStatus::Completed,
+            Some(original_item.id),
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let assembled_path = staging_dir.join(format!("remote_pull_{job_id}.tif"));
+    let assembled_for_worker = assembled_path.clone();
     let tracker_worker = tracker.clone();
     let pull_res = tokio::task::spawn_blocking(move || {
         pull_and_assemble_via_gdal(
@@ -700,19 +1028,6 @@ async fn run_remote_pull_pipeline(
     .await?;
 
     // 将拉取合成的原始 GeoTIFF 先直接在本地 staging 转码标准 COG + WebP 快视图，再一并提升至目标受管存储（本地目录或 S3）
-    let date_prefix = original_item.acquisition_time.format("%Y/%m").to_string();
-    let safe_stem: String = original_item
-        .stac_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(96)
-        .collect();
     let raw_rel = format!("raw/{date_prefix}/{}_{}.tif", original_item.id, safe_stem);
     let assembled_copy = staging_dir.join(format!("remote_pull_promote_{job_id}.tif"));
     fs::copy(&assembled_path, &assembled_copy)
@@ -794,7 +1109,636 @@ async fn run_remote_pull_pipeline(
     Ok(())
 }
 
-// ---------------- GDAL 窗口定位与多波段合成（阻塞线程池内执行） ----------------
+// ---------------- GDAL 窗口定位、分波段落盘与多波段合成（阻塞线程池内执行） ----------------
+
+/// 仅负责通过分块断点续传代理拉取远端各波段（及原始 SCL 分类波段）落盘至 `scene_dir` 并写入 `scene_manifest.json`，
+/// 像素级波段对齐、薄雾去除 (`HOT`)、软羽化云掩膜 (`SCL + MFC`)、自描述 `CANGLING_*` 标签注入与 COG 封装统一移交 `cangling-data` 执行。
+fn pull_remote_bands_to_scene_dir(
+    vsi_entries: &[(String, String)],
+    scl_vsi: Option<&str>,
+    crop_bbox: Option<[f64; 4]>,
+    original_item: &ImageryItem,
+    scene_dir: &Path,
+    tracker: &PullProgressTracker,
+) -> Result<(), CatalogError> {
+    const STRIP_ROWS: usize = 512;
+
+    let _ = set_config_option("GDAL_DISABLE_READDIR_ON_OPEN", "EMPTY_DIR");
+    let _ = set_config_option("CPL_VSIL_CURL_CHUNK_SIZE", "262144");
+    let _ = set_config_option("GDAL_HTTP_MERGE_CONSECUTIVE_RANGES", "NO");
+
+    if vsi_entries.is_empty() {
+        return Err(CatalogError::InvalidInput(
+            "未提供可拉取的远端波段源".into(),
+        ));
+    }
+
+    let mut datasets = Vec::with_capacity(vsi_entries.len());
+    for (idx, (vsi_url, _)) in vsi_entries.iter().enumerate() {
+        tracker.set_stage(
+            2 + ((idx * 3) / vsi_entries.len().max(1)) as u8,
+            6,
+            format!("解析远端影像头 ({}/{})", idx + 1, vsi_entries.len()),
+        );
+        let ds = Dataset::open(Path::new(vsi_url)).map_err(|e| {
+            CatalogError::Internal(format!("通过分块代理打开远端 COG 失败 ({vsi_url}): {e}"))
+        })?;
+        datasets.push(ds);
+    }
+
+    let first_ds = &datasets[0];
+    let (ds_w, ds_h) = first_ds.raster_size();
+    if ds_w == 0 || ds_h == 0 {
+        return Err(CatalogError::InvalidInput("远端栅格宽高为 0".into()));
+    }
+
+    let gt = first_ds
+        .geo_transform()
+        .map_err(|e| CatalogError::InvalidInput(format!("远端栅格缺少 GeoTransform: {e}")))?;
+    let mut native_srs = first_ds
+        .spatial_ref()
+        .map_err(|e| CatalogError::InvalidInput(format!("远端栅格缺少空间参考 CRS: {e}")))?;
+    native_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+
+    let (xoff, yoff, win_w, win_h, out_w, out_h, out_gt) =
+        compute_pull_window(ds_w, ds_h, &gt, &native_srs, crop_bbox)?;
+
+    let is_multiband_split = datasets.len() >= 3;
+    let single_multi_bands = if datasets.len() == 1 {
+        first_ds.raster_count().clamp(1, 4)
+    } else {
+        1
+    };
+    let total_progress_bands = if is_multiband_split {
+        datasets.len()
+    } else {
+        single_multi_bands
+    };
+    tracker
+        .bands_total
+        .store(total_progress_bands.max(1) as u8, Ordering::Relaxed);
+
+    let total_px = (ds_w as f64) * (ds_h as f64);
+    let eff_ratio = if out_w < win_w || out_h < win_h {
+        (((out_w as f64) * (out_h as f64) / total_px) * 1.35).clamp(0.004, 1.0)
+    } else {
+        ((win_w as f64) * (win_h as f64) / total_px).clamp(0.004, 1.0)
+    };
+    tracker.window_ratio_ppm.store(
+        ((eff_ratio * 1_000_000.0).round() as u64).clamp(1, 1_000_000),
+        Ordering::Relaxed,
+    );
+
+    let gtiff_drv = DriverManager::get_driver_by_name("GTiff")
+        .map_err(|e| CatalogError::Internal(format!("获取 GTiff 驱动失败: {e}")))?;
+    let create_opts =
+        RasterCreationOptions::from_iter(["COMPRESS=DEFLATE", "TILED=YES", "PREDICTOR=2"]);
+    let wkt = native_srs
+        .to_wkt()
+        .map_err(|e| CatalogError::Internal(format!("导出原生 CRS WKT 失败: {e}")))?;
+
+    let mut band_files = HashMap::<String, String>::new();
+
+    // 1) 若存在远端 SCL 分类波段且为分波段光学影像，下载原生 u8 分类值 (0..11) 落盘为 scl.tif 供 cangling-data 执行 SCL+MFC 软羽化融合
+    let has_scl = if is_multiband_split && let Some(url) = scl_vsi {
+        tracker.set_stage(6, 12, "拉取场景分类层 (SCL)");
+        match download_scl_raw_u8_to_tif(
+            url,
+            &native_srs,
+            &wkt,
+            &out_gt,
+            out_w,
+            out_h,
+            &scene_dir.join("scl.tif"),
+        ) {
+            Ok(()) => {
+                band_files.insert("scl".into(), "scl.tif".into());
+                tracker.dl_work_ppm.store(80_000, Ordering::Relaxed);
+                tracker.set_stage(12, 14, "已完成场景分类层 (SCL) 下载");
+                true
+            }
+            Err(err) => {
+                eprintln!("[remote_pull] 拉取远端 SCL 分类层失败，将由 cangling-data 纯光谱 MFC 自动生成云掩膜: {err}");
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    let dl_start_pct: f64 = if has_scl { 12.0 } else { 6.0 };
+    let dl_span_pct: f64 = 74.0 - dl_start_pct;
+    let base_work: f64 = if has_scl { 0.08 } else { 0.0 };
+    let work_span: f64 = 1.0 - base_work;
+    let native_1to1 = win_w == out_w && win_h == out_h;
+
+    let first_band_type = first_ds
+        .rasterband(1)
+        .map_err(|e| CatalogError::Internal(format!("读取远端第 1 波段失败: {e}")))?
+        .band_type();
+    let use_u8 = first_band_type == GdalDataType::UInt8;
+
+    if is_multiband_split {
+        let canonical_keys = ["red", "green", "blue", "nir"];
+        for (idx, src_ds) in datasets.iter().enumerate() {
+            let key = canonical_keys.get(idx).copied().unwrap_or("aux");
+            let file_name = format!("{key}.tif");
+            let out_band_path = scene_dir.join(&file_name);
+            band_files.insert(key.to_string(), file_name);
+
+            let desc = vsi_entries[idx].1.clone();
+            let band_frac0 = (idx as f64) / (datasets.len().max(1) as f64);
+            let band_frac1 = ((idx + 1) as f64) / (datasets.len().max(1) as f64);
+            let band_cap = (dl_start_pct + dl_span_pct * band_frac1).round() as u8;
+            let stage_msg = format!("下载波段 {}/{} · {desc}", idx + 1, datasets.len());
+            tracker.set_stage(
+                (dl_start_pct + dl_span_pct * band_frac0).round() as u8,
+                band_cap,
+                stage_msg.clone(),
+            );
+
+            let sb = src_ds
+                .rasterband(1)
+                .map_err(|e| CatalogError::Internal(format!("读取远端波段失败: {e}")))?;
+            let nodata = sb
+                .no_data_value()
+                .or(if use_u8 { None } else { Some(0.0) });
+
+            if use_u8 {
+                let mut out_ds = gtiff_drv
+                    .create_with_band_type_with_options::<u8, _>(
+                        &out_band_path,
+                        out_w,
+                        out_h,
+                        1,
+                        &create_opts,
+                    )
+                    .map_err(|e| CatalogError::Internal(format!("创建单波段 8-bit GeoTIFF 失败: {e}")))?;
+                out_ds
+                    .set_geo_transform(&out_gt)
+                    .map_err(|e| CatalogError::Internal(format!("写入 GeoTransform 失败: {e}")))?;
+                out_ds
+                    .set_projection(&wkt)
+                    .map_err(|e| CatalogError::Internal(format!("写入 CRS 投影失败: {e}")))?;
+                let mut ob = out_ds
+                    .rasterband(1)
+                    .map_err(|e| CatalogError::Internal(format!("获取输出波段失败: {e}")))?;
+                let _ = ob.set_description(&desc);
+                if let Some(nd) = nodata {
+                    let _ = ob.set_no_data_value(Some(nd));
+                }
+                copy_band_window_u8(
+                    &sb,
+                    &mut ob,
+                    (xoff, yoff, win_w, win_h, out_w, out_h, native_1to1),
+                    STRIP_ROWS,
+                    (band_frac0, band_frac1, dl_start_pct, dl_span_pct, base_work, work_span, band_cap),
+                    &stage_msg,
+                    tracker,
+                )?;
+                out_ds
+                    .flush_cache()
+                    .map_err(|e| CatalogError::Internal(format!("刷盘分波段 GeoTIFF 失败: {e}")))?;
+            } else {
+                let mut out_ds = gtiff_drv
+                    .create_with_band_type_with_options::<u16, _>(
+                        &out_band_path,
+                        out_w,
+                        out_h,
+                        1,
+                        &create_opts,
+                    )
+                    .map_err(|e| CatalogError::Internal(format!("创建单波段 16-bit GeoTIFF 失败: {e}")))?;
+                out_ds
+                    .set_geo_transform(&out_gt)
+                    .map_err(|e| CatalogError::Internal(format!("写入 GeoTransform 失败: {e}")))?;
+                out_ds
+                    .set_projection(&wkt)
+                    .map_err(|e| CatalogError::Internal(format!("写入 CRS 投影失败: {e}")))?;
+                let mut ob = out_ds
+                    .rasterband(1)
+                    .map_err(|e| CatalogError::Internal(format!("获取输出波段失败: {e}")))?;
+                let _ = ob.set_description(&desc);
+                let _ = ob.set_no_data_value(nodata);
+                copy_band_window_u16(
+                    &sb,
+                    &mut ob,
+                    (xoff, yoff, win_w, win_h, out_w, out_h, native_1to1),
+                    STRIP_ROWS,
+                    (band_frac0, band_frac1, dl_start_pct, dl_span_pct, base_work, work_span, band_cap),
+                    &stage_msg,
+                    tracker,
+                )?;
+                out_ds
+                    .flush_cache()
+                    .map_err(|e| CatalogError::Internal(format!("刷盘分波段 GeoTIFF 失败: {e}")))?;
+            }
+            tracker
+                .bands_done
+                .store((idx + 1) as u8, Ordering::Relaxed);
+        }
+    } else {
+        // 单文件远端栅格（如 3 波段 8-bit visual TCI 或单波段 SAR VV/VH）落盘为 single.tif，交由 cangling-data OrthoRaster 流水线处理
+        let out_single_path = scene_dir.join("single.tif");
+        if use_u8 {
+            let mut out_ds = gtiff_drv
+                .create_with_band_type_with_options::<u8, _>(
+                    &out_single_path,
+                    out_w,
+                    out_h,
+                    single_multi_bands,
+                    &create_opts,
+                )
+                .map_err(|e| CatalogError::Internal(format!("创建单文件 8-bit GeoTIFF 失败: {e}")))?;
+            out_ds
+                .set_geo_transform(&out_gt)
+                .map_err(|e| CatalogError::Internal(format!("写入 GeoTransform 失败: {e}")))?;
+            out_ds
+                .set_projection(&wkt)
+                .map_err(|e| CatalogError::Internal(format!("写入 CRS 投影失败: {e}")))?;
+            for b_idx in 1..=single_multi_bands {
+                let desc = if single_multi_bands > 1 {
+                    format!("Band {b_idx}")
+                } else {
+                    vsi_entries[0].1.clone()
+                };
+                let band_frac0 = ((b_idx - 1) as f64) / (single_multi_bands.max(1) as f64);
+                let band_frac1 = (b_idx as f64) / (single_multi_bands.max(1) as f64);
+                let band_cap = (dl_start_pct + dl_span_pct * band_frac1).round() as u8;
+                let stage_msg = format!("下载波段 {b_idx}/{single_multi_bands} · {desc}");
+                let sb = first_ds
+                    .rasterband(b_idx)
+                    .map_err(|e| CatalogError::Internal(format!("读取源波段失败: {e}")))?;
+                let nodata = sb.no_data_value();
+                let mut ob = out_ds
+                    .rasterband(b_idx)
+                    .map_err(|e| CatalogError::Internal(format!("获取输出波段失败: {e}")))?;
+                let _ = ob.set_description(&desc);
+                if let Some(nd) = nodata {
+                    let _ = ob.set_no_data_value(Some(nd));
+                }
+                copy_band_window_u8(
+                    &sb,
+                    &mut ob,
+                    (xoff, yoff, win_w, win_h, out_w, out_h, native_1to1),
+                    STRIP_ROWS,
+                    (band_frac0, band_frac1, dl_start_pct, dl_span_pct, base_work, work_span, band_cap),
+                    &stage_msg,
+                    tracker,
+                )?;
+                tracker.bands_done.store(b_idx as u8, Ordering::Relaxed);
+            }
+            out_ds
+                .flush_cache()
+                .map_err(|e| CatalogError::Internal(format!("刷盘单文件 GeoTIFF 失败: {e}")))?;
+        } else {
+            let mut out_ds = gtiff_drv
+                .create_with_band_type_with_options::<u16, _>(
+                    &out_single_path,
+                    out_w,
+                    out_h,
+                    single_multi_bands,
+                    &create_opts,
+                )
+                .map_err(|e| CatalogError::Internal(format!("创建单文件 16-bit GeoTIFF 失败: {e}")))?;
+            out_ds
+                .set_geo_transform(&out_gt)
+                .map_err(|e| CatalogError::Internal(format!("写入 GeoTransform 失败: {e}")))?;
+            out_ds
+                .set_projection(&wkt)
+                .map_err(|e| CatalogError::Internal(format!("写入 CRS 投影失败: {e}")))?;
+            for b_idx in 1..=single_multi_bands {
+                let desc = if single_multi_bands > 1 {
+                    format!("Band {b_idx}")
+                } else {
+                    vsi_entries[0].1.clone()
+                };
+                let band_frac0 = ((b_idx - 1) as f64) / (single_multi_bands.max(1) as f64);
+                let band_frac1 = (b_idx as f64) / (single_multi_bands.max(1) as f64);
+                let band_cap = (dl_start_pct + dl_span_pct * band_frac1).round() as u8;
+                let stage_msg = format!("下载波段 {b_idx}/{single_multi_bands} · {desc}");
+                let sb = first_ds
+                    .rasterband(b_idx)
+                    .map_err(|e| CatalogError::Internal(format!("读取源波段失败: {e}")))?;
+                let nodata = sb.no_data_value().or(Some(0.0));
+                let mut ob = out_ds
+                    .rasterband(b_idx)
+                    .map_err(|e| CatalogError::Internal(format!("获取输出波段失败: {e}")))?;
+                let _ = ob.set_description(&desc);
+                let _ = ob.set_no_data_value(nodata);
+                copy_band_window_u16(
+                    &sb,
+                    &mut ob,
+                    (xoff, yoff, win_w, win_h, out_w, out_h, native_1to1),
+                    STRIP_ROWS,
+                    (band_frac0, band_frac1, dl_start_pct, dl_span_pct, base_work, work_span, band_cap),
+                    &stage_msg,
+                    tracker,
+                )?;
+                tracker.bands_done.store(b_idx as u8, Ordering::Relaxed);
+            }
+            out_ds
+                .flush_cache()
+                .map_err(|e| CatalogError::Internal(format!("刷盘单文件 GeoTIFF 失败: {e}")))?;
+        }
+    }
+
+    let sun_azimuth = original_item
+        .properties
+        .get("view:sun_azimuth")
+        .and_then(|v| v.as_f64());
+    let sun_elevation = original_item
+        .properties
+        .get("view:sun_elevation")
+        .and_then(|v| v.as_f64());
+    let sensor_id = original_item
+        .properties
+        .get("instruments")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|v| v.as_str())
+        .map(ToOwned::to_owned);
+
+    let mut extra_props = serde_json::Map::new();
+    if let Some(obj) = original_item.properties.as_object() {
+        for (k, v) in obj {
+            extra_props.insert(k.clone(), v.clone());
+        }
+    }
+    extra_props.insert(
+        "cangling:original_catalog_bbox".into(),
+        json!(original_item.bbox),
+    );
+    extra_props.insert(
+        "cangling:remote_pull_cropped".into(),
+        json!(crop_bbox.is_some()),
+    );
+
+    let manifest = json!({
+        "stac_id": original_item.stac_id,
+        "satellite_id": original_item.satellite_id,
+        "constellation": original_item.constellation,
+        "sensor_id": sensor_id,
+        "product_level": original_item.product_level,
+        "acquisition_time": original_item.acquisition_time.to_rfc3339(),
+        "cloud_cover": original_item.cloud_cover,
+        "off_nadir": original_item.off_nadir,
+        "sun_azimuth": sun_azimuth,
+        "sun_elevation": sun_elevation,
+        "band_files": band_files,
+        "extra_properties": extra_props,
+    });
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| CatalogError::Internal(format!("序列化 scene_manifest.json 失败: {e}")))?;
+    std::fs::write(scene_dir.join("scene_manifest.json"), manifest_bytes)
+        .map_err(|e| CatalogError::Internal(format!("写入 scene_manifest.json 失败: {e}")))?;
+
+    tracker.dl_work_ppm.store(1_000_000, Ordering::Relaxed);
+    tracker.set_stage(75, 76, "远端波段下载落盘完毕");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn copy_band_window_u8(
+    sb: &gdal::raster::RasterBand<'_>,
+    ob: &mut gdal::raster::RasterBand<'_>,
+    (xoff, yoff, win_w, win_h, out_w, out_h, native_1to1): (isize, isize, usize, usize, usize, usize, bool),
+    strip_rows: usize,
+    (band_frac0, band_frac1, dl_start_pct, dl_span_pct, base_work, work_span, band_cap): (f64, f64, f64, f64, f64, f64, u8),
+    stage_msg: &str,
+    tracker: &PullProgressTracker,
+) -> Result<(), CatalogError> {
+    tracker.set_stage(
+        (dl_start_pct + dl_span_pct * band_frac0).round() as u8,
+        band_cap,
+        stage_msg.to_string(),
+    );
+    if native_1to1 {
+        let mut strip_y = 0usize;
+        while strip_y < out_h {
+            let cur_h = (out_h - strip_y).min(strip_rows);
+            let mut buf = sb
+                .read_as::<u8>(
+                    (xoff, yoff + strip_y as isize),
+                    (win_w, cur_h),
+                    (out_w, cur_h),
+                    None,
+                )
+                .map_err(|e| CatalogError::Internal(format!("拉取远端 8-bit 波段数据块失败: {e}")))?;
+            ob.write((0, strip_y as isize), (out_w, cur_h), &mut buf)
+                .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
+            strip_y += cur_h;
+            let sub = (strip_y as f64) / (out_h.max(1) as f64);
+            let f = band_frac0 + (band_frac1 - band_frac0) * sub;
+            tracker.dl_work_ppm.store(
+                ((base_work + work_span * f) * 1_000_000.0).round() as u64,
+                Ordering::Relaxed,
+            );
+            tracker.set_stage(
+                (dl_start_pct + dl_span_pct * f).round() as u8,
+                band_cap,
+                stage_msg.to_string(),
+            );
+        }
+    } else {
+        let mut buf = sb
+            .read_as::<u8>(
+                (xoff, yoff),
+                (win_w, win_h),
+                (out_w, out_h),
+                Some(ResampleAlg::Bilinear),
+            )
+            .map_err(|e| CatalogError::Internal(format!("拉取远端 8-bit 波段数据块失败: {e}")))?;
+        ob.write((0, 0), (out_w, out_h), &mut buf)
+            .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
+        tracker.dl_work_ppm.store(
+            ((base_work + work_span * band_frac1) * 1_000_000.0).round() as u64,
+            Ordering::Relaxed,
+        );
+        tracker.set_stage(band_cap, band_cap, stage_msg.to_string());
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn copy_band_window_u16(
+    sb: &gdal::raster::RasterBand<'_>,
+    ob: &mut gdal::raster::RasterBand<'_>,
+    (xoff, yoff, win_w, win_h, out_w, out_h, native_1to1): (isize, isize, usize, usize, usize, usize, bool),
+    strip_rows: usize,
+    (band_frac0, band_frac1, dl_start_pct, dl_span_pct, base_work, work_span, band_cap): (f64, f64, f64, f64, f64, f64, u8),
+    stage_msg: &str,
+    tracker: &PullProgressTracker,
+) -> Result<(), CatalogError> {
+    tracker.set_stage(
+        (dl_start_pct + dl_span_pct * band_frac0).round() as u8,
+        band_cap,
+        stage_msg.to_string(),
+    );
+    if native_1to1 {
+        let mut strip_y = 0usize;
+        while strip_y < out_h {
+            let cur_h = (out_h - strip_y).min(strip_rows);
+            let mut buf = sb
+                .read_as::<u16>(
+                    (xoff, yoff + strip_y as isize),
+                    (win_w, cur_h),
+                    (out_w, cur_h),
+                    None,
+                )
+                .map_err(|e| CatalogError::Internal(format!("拉取远端 16-bit 波段数据块失败: {e}")))?;
+            ob.write((0, strip_y as isize), (out_w, cur_h), &mut buf)
+                .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
+            strip_y += cur_h;
+            let sub = (strip_y as f64) / (out_h.max(1) as f64);
+            let f = band_frac0 + (band_frac1 - band_frac0) * sub;
+            tracker.dl_work_ppm.store(
+                ((base_work + work_span * f) * 1_000_000.0).round() as u64,
+                Ordering::Relaxed,
+            );
+            tracker.set_stage(
+                (dl_start_pct + dl_span_pct * f).round() as u8,
+                band_cap,
+                stage_msg.to_string(),
+            );
+        }
+    } else {
+        let mut buf = sb
+            .read_as::<u16>(
+                (xoff, yoff),
+                (win_w, win_h),
+                (out_w, out_h),
+                Some(ResampleAlg::Bilinear),
+            )
+            .map_err(|e| CatalogError::Internal(format!("拉取远端 16-bit 波段数据块失败: {e}")))?;
+        ob.write((0, 0), (out_w, out_h), &mut buf)
+            .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
+        tracker.dl_work_ppm.store(
+            ((base_work + work_span * band_frac1) * 1_000_000.0).round() as u64,
+            Ordering::Relaxed,
+        );
+        tracker.set_stage(band_cap, band_cap, stage_msg.to_string());
+    }
+    Ok(())
+}
+
+fn download_scl_raw_u8_to_tif(
+    scl_vsi: &str,
+    native_srs: &SpatialRef,
+    wkt: &str,
+    out_gt: &GeoTransform,
+    out_w: usize,
+    out_h: usize,
+    out_scl_path: &Path,
+) -> Result<(), CatalogError> {
+    let scl_ds = Dataset::open(Path::new(scl_vsi))
+        .map_err(|e| CatalogError::Internal(format!("打开远端 SCL 失败: {e}")))?;
+    let mut scl_srs = scl_ds
+        .spatial_ref()
+        .map_err(|e| CatalogError::Internal(format!("SCL 缺少 CRS: {e}")))?;
+    scl_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+    let same_crs =
+        scl_srs.auth_code().ok() == native_srs.auth_code().ok() && scl_srs.auth_code().is_ok();
+    if !same_crs {
+        return Err(CatalogError::InvalidInput(
+            "SCL 与光谱波段坐标系不一致".into(),
+        ));
+    }
+    let scl_gt = scl_ds
+        .geo_transform()
+        .map_err(|e| CatalogError::Internal(format!("SCL 缺少 GeoTransform: {e}")))?;
+    let (scl_w, scl_h) = scl_ds.raster_size();
+
+    let fx0 = (out_gt[0] - scl_gt[0]) / scl_gt[1];
+    let fy0 = (out_gt[3] - scl_gt[3]) / scl_gt[5];
+    let fx1 = fx0 + (out_w as f64) * out_gt[1] / scl_gt[1];
+    let fy1 = fy0 + (out_h as f64) * out_gt[5] / scl_gt[5];
+    let x0 = fx0.floor().max(0.0) as isize;
+    let y0 = fy0.floor().max(0.0) as isize;
+    let x1 = (fx1.ceil() as isize).min(scl_w as isize);
+    let y1 = (fy1.ceil() as isize).min(scl_h as isize);
+    if x1 <= x0 || y1 <= y0 {
+        return Err(CatalogError::InvalidInput("拉取窗口与 SCL 无交集".into()));
+    }
+    let win_w = (x1 - x0) as usize;
+    let win_h = (y1 - y0) as usize;
+    let band = scl_ds
+        .rasterband(1)
+        .map_err(|e| CatalogError::Internal(format!("读取 SCL 波段失败: {e}")))?;
+    let raw = band
+        .read_as::<u8>((x0, y0), (win_w, win_h), (win_w, win_h), None)
+        .map_err(|e| CatalogError::Internal(format!("拉取 SCL 数据块失败: {e}")))?
+        .into_shape_and_vec()
+        .1;
+
+    let mut out_classes = vec![0_u8; out_w * out_h];
+    for oy in 0..out_h {
+        let sy = fy0 + (oy as f64 + 0.5) * out_gt[5] / scl_gt[5];
+        let iy = (sy.floor() as isize) - y0;
+        for ox in 0..out_w {
+            let sx = fx0 + (ox as f64 + 0.5) * out_gt[1] / scl_gt[1];
+            let ix = (sx.floor() as isize) - x0;
+            if ix >= 0 && iy >= 0 && ix < win_w as isize && iy < win_h as isize {
+                out_classes[oy * out_w + ox] = raw[(iy as usize) * win_w + ix as usize];
+            }
+        }
+    }
+
+    let gtiff_drv = DriverManager::get_driver_by_name("GTiff")
+        .map_err(|e| CatalogError::Internal(format!("获取 GTiff 驱动失败: {e}")))?;
+    let create_opts = RasterCreationOptions::from_iter(["COMPRESS=DEFLATE", "TILED=YES"]);
+    let mut out_ds = gtiff_drv
+        .create_with_band_type_with_options::<u8, _>(out_scl_path, out_w, out_h, 1, &create_opts)
+        .map_err(|e| CatalogError::Internal(format!("创建 SCL GeoTIFF 失败: {e}")))?;
+    out_ds
+        .set_geo_transform(out_gt)
+        .map_err(|e| CatalogError::Internal(format!("写入 SCL GeoTransform 失败: {e}")))?;
+    out_ds
+        .set_projection(wkt)
+        .map_err(|e| CatalogError::Internal(format!("写入 SCL CRS 失败: {e}")))?;
+    let mut ob = out_ds
+        .rasterband(1)
+        .map_err(|e| CatalogError::Internal(format!("获取 SCL 输出波段失败: {e}")))?;
+    let _ = ob.set_description("Sentinel-2 Scene Classification Layer (SCL)");
+    let mut buf = gdal::raster::Buffer::new((out_w, out_h), out_classes);
+    ob.write((0, 0), (out_w, out_h), &mut buf)
+        .map_err(|e| CatalogError::Internal(format!("写入 SCL 像素失败: {e}")))?;
+    out_ds
+        .flush_cache()
+        .map_err(|e| CatalogError::Internal(format!("刷盘 SCL GeoTIFF 失败: {e}")))?;
+    Ok(())
+}
+
+fn pack_scene_dir_to_stored_zip(scene_dir: &Path, zip_out_path: &Path) -> Result<(), CatalogError> {
+    use std::io::Write as _;
+    let f = std::fs::File::create(zip_out_path)
+        .map_err(|e| CatalogError::Internal(format!("创建远程拉取归档 ZIP 失败: {e}")))?;
+    let mut zw = zip::ZipWriter::new(f);
+    let opts = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .large_file(true);
+    let entries = std::fs::read_dir(scene_dir)
+        .map_err(|e| CatalogError::Internal(format!("遍历暂存景目录失败: {e}")))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| CatalogError::Internal(format!("读取目录项失败: {e}")))?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        zw.start_file(name, opts)
+            .map_err(|e| CatalogError::Internal(format!("写入归档 ZIP 条目头失败: {e}")))?;
+        let bytes = std::fs::read(&p)
+            .map_err(|e| CatalogError::Internal(format!("读取暂存文件 {name} 失败: {e}")))?;
+        zw.write_all(&bytes)
+            .map_err(|e| CatalogError::Internal(format!("写入归档 ZIP 条目内容失败: {e}")))?;
+    }
+    zw.finish()
+        .map_err(|e| CatalogError::Internal(format!("封装归档 ZIP 失败: {e}")))?;
+    Ok(())
+}
 
 /// 拉取并合成多波段 GeoTIFF。若提供 SCL 场景分类源，则额外写入一个 Alpha 通道：
 /// 云 / 云阴影 / 薄卷云 / 坏像元 / 无数据像素置 0，其余置满值；原始波段像素值完整保留。
@@ -2068,5 +3012,42 @@ mod tests {
         let loopback_err =
             normalize_and_validate_remote_asset_url("http://127.0.0.1:8080/a.tif", false);
         assert!(loopback_err.is_err());
+    }
+
+    #[tokio::test]
+    async fn dynamic_concurrency_limiter_hot_resizes_up_and_down() {
+        let limiter = Arc::new(DynamicConcurrencyLimiter::new(2));
+        let p1 = limiter.acquire().await;
+        let p2 = limiter.acquire().await;
+        assert_eq!(limiter.snapshot(), (2, 2, 0));
+
+        let l_wait = limiter.clone();
+        let (tx_entered, rx_entered) = oneshot::channel();
+        let (tx_release, rx_release) = oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            let _p3 = l_wait.acquire().await;
+            let _ = tx_entered.send(());
+            let _ = rx_release.await;
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(limiter.snapshot(), (2, 2, 1));
+
+        // 实时调大并发上限 2 -> 4，排队任务立即唤醒执行
+        limiter.set_limit(4);
+        tokio::time::timeout(Duration::from_secs(1), rx_entered)
+            .await
+            .expect("waiter should wake immediately when limit increases")
+            .unwrap();
+        assert_eq!(limiter.snapshot(), (4, 3, 0));
+
+        // 实时调小并发上限 4 -> 1，已在运行的 3 个任务平滑收尾，不阻塞也不中断
+        limiter.set_limit(1);
+        assert_eq!(limiter.snapshot(), (1, 3, 0));
+        drop(p1);
+        drop(p2);
+        let _ = tx_release.send(());
+        waiter.await.unwrap();
+        assert_eq!(limiter.snapshot(), (1, 0, 0));
     }
 }

@@ -493,15 +493,35 @@ pub fn translate_gf_stage_cn(stage: &str, raw_msg: &str) -> String {
         .chars()
         .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
     match stage {
-        "unpack_and_probe" => "正在安全解包高分原始景并解析 XML / RPC00B 模型".into(),
+        "unpack_and_probe" => {
+            if has_cjk {
+                trimmed.to_string()
+            } else {
+                "正在解包影像数据并执行元数据与几何模型预检".into()
+            }
+        }
         "load_dem" => "正在加载 DEM 地形高程网格".into(),
-        "auto_coregister" => "正在基于参考正射底图自动校准 RPC 几何位置".into(),
+        "auto_coregister" => "正在基于参考正射底图自动校准几何位置".into(),
         "fit_pan_fusion" => "正在拟合 4 波段近红外补偿全色锐化模型".into(),
         "ortho_and_fuse" => {
             if has_cjk {
                 trimmed.to_string()
             } else {
-                format!("正在执行 GPU 正射纠正与全色融合 ({trimmed})")
+                format!("正在执行正射纠正与多波段对齐融合 ({trimmed})")
+            }
+        }
+        "cloud_and_dehaze" => {
+            if has_cjk {
+                trimmed.to_string()
+            } else {
+                "正在执行自适应 HOT 薄云退霾与软羽化云掩膜提取".into()
+            }
+        }
+        "cog_encode" => {
+            if has_cjk {
+                trimmed.to_string()
+            } else {
+                "正在封装标准 ZSTD COG 金字塔、内嵌 CANGLING 元数据与快视图".into()
             }
         }
         "radiometric_and_gpu_overviews" => {
@@ -744,6 +764,7 @@ where
     let accuracy_json_path = out_dir.join("accuracy_report.json");
     let analytic_path = out_dir.join("analytic_cog.tif");
     let visual_path = out_dir.join("visual_cog.tif");
+    let cloud_mask_path = out_dir.join("cloud_mask.tif");
     let quicklook_path = out_dir.join("quicklook.webp");
 
     let stac_bytes = tokio::fs::read(&stac_path).await.map_err(|e| {
@@ -758,10 +779,12 @@ where
         json!({})
     };
 
-    if !analytic_path.is_file() {
+    let has_analytic = analytic_path.is_file();
+    let has_visual = visual_path.is_file();
+    if !has_analytic && !has_visual {
         return Err(CatalogError::Internal(format!(
-            "缺少 16-bit 分析级 COG 产物: {}",
-            analytic_path.display()
+            "缺少 cangling-data 输出 COG 产物（analytic_cog.tif 或 visual_cog.tif）: {}",
+            out_dir.display()
         )));
     }
     if !quicklook_path.is_file() {
@@ -808,58 +831,57 @@ where
     let item_id = opts.target_item_id.unwrap_or_else(Uuid::new_v4);
     let date_prefix = acq_time.format("%Y/%m").to_string();
 
-    // 读取生成的 COG 栅格真实 RasterMeta (width, height, bands, EPSG:4326, geotransform)
-    let analytic_for_meta = analytic_path.clone();
-    let visual_for_meta = if visual_path.is_file() {
-        Some(visual_path.clone())
-    } else {
-        None
-    };
-    let ((analytic_meta, analytic_dtype, analytic_bands, analytic_cangling), visual_probe_opt) =
-        tokio::task::spawn_blocking(
-            move || -> Result<
-                (
-                    (RasterMeta, String, Vec<Value>, Option<Value>),
-                    Option<(RasterMeta, String, Vec<Value>, Option<Value>)>,
-                ),
-                CatalogError,
-            > {
-                let a_probe = crate::probe_raster_file_cangling_meta(&analytic_for_meta)?;
-                let v_probe = match visual_for_meta {
-                    Some(vp) => Some(crate::probe_raster_file_cangling_meta(&vp)?),
-                    None => None,
-                };
-                Ok((a_probe, v_probe))
-            },
-        )
-        .await
-        .map_err(|e| CatalogError::Internal(format!("读取 GF COG 元数据线程失败: {e}")))??;
+    // 读取生成的 COG 栅格真实 RasterMeta (支持 analytic_cog + 可选 visual_cog，或 8-bit DOM 的仅 visual_cog)
+    let analytic_for_meta = has_analytic.then(|| analytic_path.clone());
+    let visual_for_meta = has_visual.then(|| visual_path.clone());
+    let (analytic_probe_opt, visual_probe_opt) = tokio::task::spawn_blocking(
+        move || -> Result<
+            (
+                Option<(RasterMeta, String, Vec<Value>, Option<Value>)>,
+                Option<(RasterMeta, String, Vec<Value>, Option<Value>)>,
+            ),
+            CatalogError,
+        > {
+            let a_probe = match analytic_for_meta {
+                Some(ap) => Some(crate::probe_raster_file_cangling_meta(&ap)?),
+                None => None,
+            };
+            let v_probe = match visual_for_meta {
+                Some(vp) => Some(crate::probe_raster_file_cangling_meta(&vp)?),
+                None => None,
+            };
+            Ok((a_probe, v_probe))
+        },
+    )
+    .await
+    .map_err(|e| CatalogError::Internal(format!("读取 COG 元数据线程失败: {e}")))??;
+
     let (visual_meta_opt, visual_dtype_opt, visual_bands_opt, visual_cangling_opt) =
         match visual_probe_opt {
             Some((m, dt, bs, cg)) => (Some(m), Some(dt), Some(bs), cg),
             None => (None, None, None, None),
         };
 
-    // 归档 16-bit 多光谱分析 COG (`analytic_cog`) 与 8-bit 真彩色预览 COG (`visual_cog`) + `quicklook`
-    let analytic_mb = tokio::fs::metadata(&analytic_path)
-        .await
-        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
-    let msg_a = format!("正在归档 16-bit 多光谱 COG 原图至受管存储 (0 / {analytic_mb:.0} MB)");
-    on_progress(91, &msg_a);
-    if let (Some(r), Some(jid)) = (repo, job_id) {
-        let _ = r
-            .update_ingest_job_progress(
-                jid,
-                raw_size_bytes as i64,
-                Some(raw_size_bytes as i64),
-                &json!({ "progress_pct": 91, "progress_stage": msg_a, "gf_engine": "local-subprocess" }),
-            )
-            .await;
-    }
+    // 归档 16-bit 多光谱分析 COG (`analytic_cog`) 与 8-bit 真彩色/DOM COG (`visual_cog`) + `quicklook`
+    let analytic_promoted = if has_analytic {
+        let analytic_mb = tokio::fs::metadata(&analytic_path)
+            .await
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let msg_a = format!("正在归档多光谱分析级 COG 原图至受管存储 (0 / {analytic_mb:.0} MB)");
+        on_progress(91, &msg_a);
+        if let (Some(r), Some(jid)) = (repo, job_id) {
+            let _ = r
+                .update_ingest_job_progress(
+                    jid,
+                    raw_size_bytes as i64,
+                    Some(raw_size_bytes as i64),
+                    &json!({ "progress_pct": 91, "progress_stage": msg_a, "gf_engine": "local-subprocess" }),
+                )
+                .await;
+        }
 
-    let analytic_rel = format!("cog/{date_prefix}/{item_id}_analytic.tif");
-    let (analytic_href, analytic_size, analytic_sha) = {
+        let analytic_rel = format!("cog/{date_prefix}/{item_id}_analytic.tif");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(u8, String)>();
         let mut last_reported_bytes: u64 = 0;
         let upload_fut = async {
@@ -869,7 +891,6 @@ where
                     &analytic_rel,
                     "image/tiff; application=geotiff; profile=cloud-optimized",
                     |done_b, total_b| {
-                        // Throttle updates to every >= 128 MiB or completion
                         if done_b >= total_b || done_b.saturating_sub(last_reported_bytes) >= 128 * 1024 * 1024 {
                             last_reported_bytes = done_b;
                             let ratio = (done_b as f64 / total_b.max(1) as f64).clamp(0.0, 1.0);
@@ -879,7 +900,7 @@ where
                             let _ = tx.send((
                                 pct,
                                 format!(
-                                    "正在归档 16-bit 多光谱 COG 原图至受管存储 ({done_mb:.0} / {tot_mb:.0} MB · {:.0}%)",
+                                    "正在归档多光谱分析级 COG 原图至受管存储 ({done_mb:.0} / {tot_mb:.0} MB · {:.0}%)",
                                     ratio * 100.0
                                 ),
                             ));
@@ -906,7 +927,9 @@ where
             }
         };
         let (res, _) = tokio::join!(upload_fut, drain_fut);
-        res?
+        Some(res?)
+    } else {
+        None
     };
 
     let visual_promoted = if visual_path.is_file() {
@@ -973,6 +996,22 @@ where
         };
         let (res, _) = tokio::join!(upload_fut, drain_fut);
         Some(res?)
+    } else {
+        None
+    };
+
+    let cloud_mask_promoted = if cloud_mask_path.is_file() {
+        let cm_rel = format!("cog/{date_prefix}/{item_id}_cloud_mask.tif");
+        Some(
+            storage
+                .promote_local_file_to_managed_with_progress(
+                    &cloud_mask_path,
+                    &cm_rel,
+                    "image/tiff; application=geotiff; profile=cloud-optimized",
+                    |_, _| {},
+                )
+                .await?,
+        )
     } else {
         None
     };
@@ -1088,6 +1127,10 @@ where
             merged_props.insert(k, v);
         }
     }
+    merged_props.insert("cangling:pipeline".into(), json!("cangling-data"));
+    if let Some(pk) = report_val.get("pipeline_kind").and_then(Value::as_str) {
+        merged_props.insert("cangling:pipeline_kind".into(), json!(pk));
+    }
     if let Some(timings) = report_val.get("timings_ms") {
         merged_props.insert("cangling:preproc_timings_ms".into(), timings.clone());
     }
@@ -1121,18 +1164,44 @@ where
             merged_props.insert("cangling:accuracy_grade".into(), json!(grade));
         }
     }
-    merged_props.insert("cangling:native_crs".into(), json!(analytic_meta.crs));
+    let primary_meta = analytic_probe_opt
+        .as_ref()
+        .map(|(m, _, _, _)| m)
+        .or(visual_meta_opt.as_ref())
+        .ok_or_else(|| CatalogError::Internal("缺少主 COG 栅格元数据".into()))?;
+    merged_props.insert("cangling:native_crs".into(), json!(primary_meta.crs));
     merged_props.insert(
         "cangling:raster_size".into(),
-        json!([analytic_meta.width, analytic_meta.height]),
+        json!([primary_meta.width, primary_meta.height]),
     );
-    merged_props.insert("cangling:band_count".into(), json!(analytic_meta.bands));
+    merged_props.insert("cangling:band_count".into(), json!(primary_meta.bands));
 
     let cog_compress_name = merged_props
         .get("cangling:cog_compression")
         .and_then(Value::as_str)
         .unwrap_or("ZSTD")
         .to_string();
+    let cloud_mask_algo_name = merged_props
+        .get("cangling:cloud_mask_algorithm")
+        .and_then(Value::as_str)
+        .unwrap_or("MFC-4Band-v1")
+        .to_string();
+
+    let resolved_product_level = opts
+        .product_level
+        .or_else(|| {
+            merged_props
+                .get("cangling:source_product_level")
+                .and_then(Value::as_str)
+                .filter(|s| {
+                    !matches!(
+                        s.to_ascii_uppercase().as_str(),
+                        "LEVEL1A" | "L1A" | "LEVEL1B" | "L1B"
+                    )
+                })
+                .map(ToOwned::to_owned)
+        })
+        .or_else(|| Some("L2A_ORTHO_COG".into()));
 
     let now = Utc::now();
     let item = ImageryItem {
@@ -1144,7 +1213,7 @@ where
         sensor_type: opts.sensor_type.unwrap_or(SensorType::Optical),
         parent_strip_id: None,
         geometry_granularity: GeometryGranularity::Scene,
-        product_level: opts.product_level.or_else(|| Some("L2A_ORTHO_COG".into())),
+        product_level: resolved_product_level,
         acquisition_time: acq_time,
         start_datetime,
         end_datetime,
@@ -1172,26 +1241,33 @@ where
     };
     let raw_mime = if is_gf_archive_name(file_name) {
         "application/gzip"
+    } else if is_zip_archive_name(file_name) {
+        "application/zip"
     } else {
         "image/tiff; application=geotiff"
     };
 
-    let mut assets = vec![
-        ImageryAsset {
-            asset_id: Uuid::new_v4(),
-            item_id,
-            item_acq_time: acq_time,
-            asset_key: "raw_archive".into(),
-            asset_role: "archive".into(),
-            storage_backend: raw_backend,
-            href: raw_href.to_string(),
-            mime_type: raw_mime.into(),
-            file_size_bytes: Some(raw_size_bytes as i64),
-            checksum_sha256: Some(raw_sha256.to_string()),
-            raster_meta: None,
-            extra_metadata: json!({"original_file_name": file_name}),
-        },
-        ImageryAsset {
+    let mut assets = vec![ImageryAsset {
+        asset_id: Uuid::new_v4(),
+        item_id,
+        item_acq_time: acq_time,
+        asset_key: "raw_archive".into(),
+        asset_role: "archive".into(),
+        storage_backend: raw_backend,
+        href: raw_href.to_string(),
+        mime_type: raw_mime.into(),
+        file_size_bytes: Some(raw_size_bytes as i64),
+        checksum_sha256: Some(raw_sha256.to_string()),
+        raster_meta: None,
+        extra_metadata: json!({"original_file_name": file_name}),
+    }];
+
+    if let (
+        Some((analytic_href, analytic_size, analytic_sha)),
+        Some((analytic_meta, analytic_dtype, analytic_bands, analytic_cangling)),
+    ) = (analytic_promoted, analytic_probe_opt)
+    {
+        assets.push(ImageryAsset {
             asset_id: Uuid::new_v4(),
             item_id,
             item_acq_time: acq_time,
@@ -1217,30 +1293,32 @@ where
                 }
                 em
             },
-        },
-        ImageryAsset {
-            asset_id: Uuid::new_v4(),
-            item_id,
-            item_acq_time: acq_time,
-            asset_key: "quicklook".into(),
-            asset_role: "overview".into(),
-            storage_backend: active_backend,
-            href: ql_href,
-            mime_type: "image/webp".into(),
-            file_size_bytes: Some(ql_size as i64),
-            checksum_sha256: Some(ql_sha),
-            raster_meta: None,
-            extra_metadata: json!({"bbox": norm_fp.bbox}),
-        },
-    ];
+        });
+    }
+
+    assets.push(ImageryAsset {
+        asset_id: Uuid::new_v4(),
+        item_id,
+        item_acq_time: acq_time,
+        asset_key: "quicklook".into(),
+        asset_role: "overview".into(),
+        storage_backend: active_backend,
+        href: ql_href,
+        mime_type: "image/webp".into(),
+        file_size_bytes: Some(ql_size as i64),
+        checksum_sha256: Some(ql_sha),
+        raster_meta: None,
+        extra_metadata: json!({"bbox": norm_fp.bbox, "stretch_version": 2}),
+    });
 
     if let Some((v_href, v_size, v_sha)) = visual_promoted {
+        let v_role = if has_analytic { "visual" } else { "data" };
         assets.push(ImageryAsset {
             asset_id: Uuid::new_v4(),
             item_id,
             item_acq_time: acq_time,
             asset_key: "visual_cog".into(),
-            asset_role: "visual".into(),
+            asset_role: v_role.into(),
             storage_backend: active_backend,
             href: v_href,
             mime_type: "image/tiff; application=geotiff; profile=cloud-optimized".into(),
@@ -1261,6 +1339,28 @@ where
                 }
                 em
             },
+        });
+    }
+
+    if let Some((cm_href, cm_size, cm_sha)) = cloud_mask_promoted {
+        assets.push(ImageryAsset {
+            asset_id: Uuid::new_v4(),
+            item_id,
+            item_acq_time: acq_time,
+            asset_key: "cloud_mask".into(),
+            asset_role: "cloud-mask".into(),
+            storage_backend: active_backend,
+            href: cm_href,
+            mime_type: "image/tiff; application=geotiff; profile=cloud-optimized".into(),
+            file_size_bytes: Some(cm_size as i64),
+            checksum_sha256: Some(cm_sha),
+            raster_meta: None,
+            extra_metadata: json!({
+                "profile": "COG",
+                "data_type": "UInt8",
+                "algorithm": cloud_mask_algo_name,
+                "title": "软羽化云与云影权重掩膜"
+            }),
         });
     }
 
@@ -1363,15 +1463,207 @@ fn infer_constellation_for_satellite(sat: &str) -> String {
         "GAOFEN".into()
     } else if up.starts_with("JL1") {
         "JILIN-1".into()
+    } else if up.starts_with("ZY") {
+        "ZIYUAN".into()
     } else if up.starts_with("SV") {
         "SUPERVIEW".into()
     } else if up.starts_with("BJ") {
         "BEIJING".into()
-    } else if up.starts_with("S2") {
+    } else if up.starts_with("S2") || up.starts_with("SENTINEL-2") {
         "SENTINEL-2".into()
-    } else if up.starts_with("LC0") {
+    } else if up.starts_with("S1") || up.starts_with("SENTINEL-1") {
+        "SENTINEL-1".into()
+    } else if up.starts_with("LC0") || up.starts_with("LO0") || up.starts_with("LANDSAT") {
         "LANDSAT".into()
+    } else if up == "DOM" || up == "ORTHO" {
+        "DOM".into()
     } else {
-        "GAOFEN".into()
+        "CUSTOM".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gdal::DriverManager;
+    use gdal::raster::Buffer;
+    use gdal::spatial_ref::{AxisMappingStrategy, SpatialRef};
+
+    #[tokio::test]
+    async fn end_to_end_cangling_data_l2_multiband_and_ortho_dom_roundtrip() {
+        let gf_settings = GfPreprocSettings::from_env();
+        if !gf_settings.bin_path.is_file() {
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = PosixStorage::init(&tmp.path().join("managed")).await.unwrap();
+
+        // 1) L2Multiband: 模拟 REMOTE_PULL 落盘的分波段 16-bit Sentinel-2 场景 + SCL + scene_manifest.json
+        let s2_dir = tmp.path().join("s2_staged_scene");
+        std::fs::create_dir_all(&s2_dir).unwrap();
+        let gtiff = DriverManager::get_driver_by_name("GTiff").unwrap();
+        let mut srs = SpatialRef::from_epsg(32650).unwrap();
+        srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        let gt = [500_000.0, 10.0, 0.0, 4_100_000.0, 0.0, -10.0];
+
+        for (fname, base_dn) in [
+            ("red.tif", 1350_u16),
+            ("green.tif", 1500_u16),
+            ("blue.tif", 1200_u16),
+            ("nir.tif", 2900_u16),
+        ] {
+            let mut ds = gtiff
+                .create_with_band_type::<u16, _>(s2_dir.join(fname), 64, 64, 1)
+                .unwrap();
+            ds.set_geo_transform(&gt).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+            let mut pixels = vec![base_dn; 64 * 64];
+            for y in 16..32 {
+                for x in 16..32 {
+                    pixels[y * 64 + x] = 8600;
+                }
+            }
+            let mut band = ds.rasterband(1).unwrap();
+            band.set_no_data_value(Some(0.0)).unwrap();
+            let mut buf = Buffer::new((64, 64), pixels);
+            band.write((0, 0), (64, 64), &mut buf).unwrap();
+            ds.flush_cache().unwrap();
+        }
+        {
+            let mut ds = gtiff
+                .create_with_band_type::<u8, _>(s2_dir.join("scl.tif"), 64, 64, 1)
+                .unwrap();
+            ds.set_geo_transform(&gt).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+            let mut scl_px = vec![4_u8; 64 * 64];
+            for y in 16..32 {
+                for x in 16..32 {
+                    scl_px[y * 64 + x] = 9; // high-probability cloud
+                }
+            }
+            let mut band = ds.rasterband(1).unwrap();
+            let mut buf = Buffer::new((64, 64), scl_px);
+            band.write((0, 0), (64, 64), &mut buf).unwrap();
+            ds.flush_cache().unwrap();
+        }
+        std::fs::write(
+            s2_dir.join("scene_manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "stac_id": "S2C_50SMG_20261224_0_L2A",
+                "satellite_id": "S2C",
+                "constellation": "SENTINEL-2",
+                "product_level": "L2A",
+                "acquisition_time": "2026-12-24T03:05:10Z",
+                "band_files": {
+                    "red": "red.tif",
+                    "green": "green.tif",
+                    "blue": "blue.tif",
+                    "nir": "nir.tif",
+                    "scl": "scl.tif"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let s2_bundle = run_local_gf_preproc_and_archive(
+            None,
+            &storage,
+            None,
+            &s2_dir,
+            "raw/2026/12/s2_test.zip",
+            4096,
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "S2C_50SMG_20261224_0_L2A.tif",
+            LocalRasterIngestOptions {
+                stac_id: Some("S2C_50SMG_20261224_0_L2A".into()),
+                satellite_id: Some("S2C".into()),
+                constellation: Some("SENTINEL-2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("run cangling-data L2Multiband roundtrip");
+
+        assert_eq!(s2_bundle.item.satellite_id, "S2C");
+        assert_eq!(s2_bundle.item.constellation, "SENTINEL-2");
+        assert_eq!(
+            s2_bundle.item.properties["cangling:pipeline"],
+            json!("cangling-data")
+        );
+        assert_eq!(
+            s2_bundle.item.properties["cangling:pipeline_kind"],
+            json!("l2_multiband")
+        );
+        assert!(
+            s2_bundle
+                .assets
+                .iter()
+                .any(|a| a.asset_key == "analytic_cog"),
+            "L2Multiband must produce analytic_cog"
+        );
+        assert!(
+            s2_bundle.assets.iter().any(|a| a.asset_key == "cloud_mask"),
+            "L2Multiband must produce companion cloud_mask"
+        );
+        assert!(
+            s2_bundle
+                .assets
+                .iter()
+                .any(|a| a.asset_key == "accuracy_report_html"),
+            "L2Multiband must produce HTML quality report"
+        );
+
+        // 2) OrthoRaster: 8-bit 3 波段 RGB DOM GeoTIFF -> visual_cog-only 归档模式
+        let dom_tif = tmp.path().join("DOM_SHANGHE_RGB8.tif");
+        {
+            let mut ds = gtiff
+                .create_with_band_type::<u8, _>(&dom_tif, 64, 64, 3)
+                .unwrap();
+            ds.set_geo_transform(&gt).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+            for b in 1..=3 {
+                let mut band = ds.rasterband(b).unwrap();
+                let px: Vec<u8> = (0..(64 * 64))
+                    .map(|i| (40 + ((i + b * 25) % 160)) as u8)
+                    .collect();
+                let mut buf = Buffer::new((64, 64), px);
+                band.write((0, 0), (64, 64), &mut buf).unwrap();
+            }
+            ds.flush_cache().unwrap();
+        }
+
+        let dom_bundle = run_local_gf_preproc_and_archive(
+            None,
+            &storage,
+            None,
+            &dom_tif,
+            "raw/2026/12/dom_test.tif",
+            2048,
+            "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+            "DOM_SHANGHE_RGB8.tif",
+            LocalRasterIngestOptions::default(),
+        )
+        .await
+        .expect("run cangling-data OrthoRaster 8-bit DOM roundtrip");
+
+        assert!(dom_bundle.item.area_km2 > 0.0);
+        assert_eq!(dom_bundle.item.footprint_geojson["type"], "MultiPolygon");
+        assert_eq!(
+            dom_bundle.item.properties["cangling:pipeline_kind"],
+            json!("ortho_raster")
+        );
+        assert!(
+            dom_bundle
+                .assets
+                .iter()
+                .any(|a| a.asset_key == "visual_cog"),
+            "8-bit DOM OrthoRaster must archive visual_cog"
+        );
+        assert!(
+            dom_bundle.assets.iter().any(|a| a.asset_key == "quicklook"),
+            "8-bit DOM OrthoRaster must archive quicklook"
+        );
     }
 }

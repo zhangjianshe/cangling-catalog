@@ -64,3 +64,32 @@
 4. **`cangling-catalog` 自描述识别与 UI 联动**
    - 单文件 `.tif` 独立入库时，若探查到 `CANGLING_JSON`（且栅格四至未发生二次裁剪），自动无损恢复真实卫星/星座、UTC 采集时间、精确四角有效 `footprint`（消除外包矩形 `NoData` 黑边）、云量、侧摆角与全部 `cangling:*` 几何/高程精度属性；
    - 详情面板 **「数据文件」** 列表项自动提取并展示波段波长信息及 COG 内嵌几何配准精度徽标（如 `RMSE 2.25m`）。
+
+
+---
+
+## 5. 四波段云/云影检测（改进型 `MFC`）、自适应 `HOT` 薄云退霾与无损动态去云镶嵌规范
+
+针对国产高分（`GF-1`、`GF-2`、`GF-6`、`GF-7` 等）仅具备 `[Blue, Green, Red, NIR]` 4 个波段（无短波红外与热红外波段）的载荷特征，采用 **「单景自适应 `HOT` 薄云退霾 + 无损伴生 `MFC` 软羽化云/云影掩膜 + 数据集动态 Porter-Duff 补洞镶嵌」** 双层架构：
+
+1. **自适应 `HOT` 薄云/薄霾辐射校正（`DehazeMode::Auto | On | Off`，默认 `Auto`）**：
+   - 在正射阶段同步统计 `64×64` 粗网格晴空暗目标分位数，拟合晴空蓝-红基线 $B_{\text{clear}} = a \cdot R + b$ 并提取空间平滑的过剩薄霾路径辐射场 $\Delta H(x,y) = \max(0, \text{HOT}_{P20}(x,y) - \text{HOT}_{\text{floor}})$（高斯核平滑尺度 `~300–500 m`，避免单栋高亮建筑或大棚局部失真；在不透明厚云核内自动衰减 $\Delta H \to 0$）。
+   - 按瑞利/米氏波长散射比例（$\Delta B : \Delta G : \Delta R : \Delta \text{NIR} = 1.00 : 0.76 : 0.58 : 0.30$）在 Stage-6 流式分块内同步扣除薄霾路径辐射并补偿透射率对比度；完全晴空景 $\max \Delta H \approx 0$ 时自动跳过（零色偏）。
+2. **改进型 `MFC`（Multi-Feature Combined）四波段厚云与云阴影检测 + 余弦软羽化掩膜（`cloud_mask.tif`）**：
+   - 直接在内存 `~16–24 m` GSD 金字塔层执行：
+     - **光谱联合初筛**：综合高四波段归一化亮度、低光谱色散（白度 Whiteness）、高 $\text{HOT}$ 偏移以及低 $|\text{NDVI}|$ / $|\text{NDWI}|$；
+     - **空间尺度与边缘纹理防误判**：按物理面积剔除孤立高亮人工建筑（如 `< 0.012 km²` 的白色彩钢瓦厂房、塑料大棚），并结合内部高频边缘密度抑制规则亮屋顶误检；
+     - **太阳几何投影云影配对**：读取元数据 `SolarAzimuth` 与 `SolarElevation`，沿反太阳方位角在云高 `0.4 ~ 5.5 km` 投影路径上匹配近红外（`NIR`）局部暗区（排除 `NDWI > 0.18` 的真实水体），锁定伴生云阴影；
+     - **距离场余弦软羽化**：对厚云与云影向外膨胀 `~45 m` 并建立 `~75 m` 余弦渐变过渡带，输出单波段 `UInt8` ZSTD COG 伴生资产 `cloud_mask.tif`（`0` = 景外无效值 `NoData`；`2..=254` = 厚云/云影/羽化过渡权重；`255` = `100%` 晴空像素），不破坏 `analytic_cog.tif` 原始 `u16` 像素。
+   - 同步计算像素级实测 `cangling:cloud_cover_measured_pct` 与 `cangling:cloud_shadow_pct` 注入 `CANGLING_*` GeoTIFF Tag、精度报告与 `eo:cloud_cover`（修正原始 XML 虚报 `0%` 或缺失云量的问题）。
+3. **数据集动态无云软融合镶嵌与历史存量懒加载补全（`catalog-tile` `decloud=1`）**：
+   - 单景预览默认展示完整原图；数据集多景镶嵌默认开启 `decloud=1`（可在地图顶部工具栏一键开关对比）：按 `sort_order ASC` 自顶向下执行 Porter-Duff `over` 软权重合成——晴空区（`255`）顶层直接占满并提前短路，厚云/云影区（`<= 16`）自动透明穿透并经余弦羽化带无缝融合下层无云历史影像；
+   - **无黑洞兜底**：若某像素在所有重叠历史景中均为云区，自动回退保留晴空权重最高（云最薄）一景的真实像素，绝不产生黑洞；
+   - **存量历史 COG 自动补全**：对早期已入库尚未携带 `*_cloud_mask.tif` 的本地 4 波段/3 波段 COG，首次去云镶嵌时自动从其内置金字塔层计算并原子落盘缓存伴生 `*_cloud_mask.tif`。
+
+
+---
+
+## 6. 演进说明：由高分专属预处理升级为全类型统一多流水线引擎
+
+自 2026-12-24 重构起，`cangling-data` 已从仅处理高分 L1A RPC 原始包扩展为承接平台全量栅格入库的**统一多流水线处理引擎**（自动识别并路由 `L1_RPC_ORTHO`、`L2_MULTIBAND`、`ORTHO_RASTER` 三类流水线），`cangling-catalog` 进程内不再直接承担重型多波段合成与 COG 转码。完整职责边界、流水线路由矩阵与标准产物契约详见 [05-unified-data-pipeline-architecture.md](05-unified-data-pipeline-architecture.md)。

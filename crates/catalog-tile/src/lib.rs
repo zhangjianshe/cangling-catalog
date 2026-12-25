@@ -17,16 +17,20 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use catalog_core::{CatalogError, hex_encode};
-use catalog_geo::xyz_tile_bounds_3857;
+use catalog_core::{
+    CatalogError, DatasetLabelClass, DatasetSampleFeature, RasterMeta, hex_encode,
+};
+use catalog_geo::{xyz_tile_bounds_3857, xyz_tile_bounds_4326};
 use gdal::{
-    Dataset, DriverManager, GeoTransformEx as _,
+    Dataset, DriverManager, GeoTransformEx as _, Metadata as _,
     raster::{Buffer, ColorInterpretation, GdalDataType, RasterCreationOptions, ResampleAlg},
     spatial_ref::{AxisMappingStrategy, CoordTransform, SpatialRef},
     vsi::{get_vsi_mem_file_bytes_owned, unlink_mem_file},
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+
+pub mod cloud_mask;
 
 type PercentileMap = HashMap<(PathBuf, usize), [f32; 2]>;
 static NEXT_VSI_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -122,10 +126,20 @@ pub enum StretchMode {
 pub struct RasterStyleSpec {
     pub bands: BandSelection,
     pub stretch: StretchMode,
+    /// 多景数据集镶嵌时是否启用软羽化云/云影穿透补洞融合（单景默认 `false`）
+    pub decloud: bool,
 }
 
 impl RasterStyleSpec {
     pub fn parse(bands_raw: Option<&str>, stretch_raw: Option<&str>) -> Result<Self, CatalogError> {
+        Self::parse_with_decloud(bands_raw, stretch_raw, None)
+    }
+
+    pub fn parse_with_decloud(
+        bands_raw: Option<&str>,
+        stretch_raw: Option<&str>,
+        decloud_raw: Option<&str>,
+    ) -> Result<Self, CatalogError> {
         let bands = match bands_raw.map(str::trim).filter(|s| !s.is_empty()) {
             None => BandSelection::AutoRgb,
             Some(s) => parse_band_selection(s)?,
@@ -134,11 +148,20 @@ impl RasterStyleSpec {
             None => StretchMode::Default,
             Some(s) => parse_stretch_mode(s)?,
         };
-        Ok(Self { bands, stretch })
+        let decloud = decloud_raw
+            .map(str::trim)
+            .is_some_and(|s| matches!(s.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"));
+        Ok(Self {
+            bands,
+            stretch,
+            decloud,
+        })
     }
 
     pub fn is_default(&self) -> bool {
-        matches!(self.bands, BandSelection::AutoRgb) && matches!(self.stretch, StretchMode::Default)
+        matches!(self.bands, BandSelection::AutoRgb)
+            && matches!(self.stretch, StretchMode::Default)
+            && !self.decloud
     }
 
     /// 生成确定性样式签名，供 `cangling-tile` 构建缓存图层键。
@@ -170,7 +193,11 @@ impl RasterStyleSpec {
             }
             StretchMode::None => "none".to_string(),
         };
-        format!("bands={b_part}&stretch={s_part}")
+        if self.decloud {
+            format!("bands={b_part}&stretch={s_part}&decloud=1")
+        } else {
+            format!("bands={b_part}&stretch={s_part}")
+        }
     }
 }
 
@@ -723,20 +750,39 @@ pub fn render_mosaic_window_in_process(
 
     let dst_srs = parse_spatial_ref(target_crs)?;
 
-    for path in ordered_paths {
-        if filled_px >= total_px {
-            break;
+    if style.decloud && !ordered_paths.is_empty() {
+        let mut dc_canvas = DecloudMosaicCanvas::new(total_px);
+        for path in ordered_paths {
+            if dc_canvas.saturated_px >= total_px {
+                break;
+            }
+            composite_single_scene_decloud(
+                path,
+                &dst_srs,
+                bbox,
+                width as usize,
+                height as usize,
+                style,
+                &mut dc_canvas,
+            )?;
         }
-        let newly_filled = composite_single_scene_onto_canvas(
-            path,
-            &dst_srs,
-            bbox,
-            width as usize,
-            height as usize,
-            style,
-            &mut rgba_canvas,
-        )?;
-        filled_px += newly_filled;
+        filled_px = dc_canvas.finalize_into_rgba(&mut rgba_canvas);
+    } else {
+        for path in ordered_paths {
+            if filled_px >= total_px {
+                break;
+            }
+            let newly_filled = composite_single_scene_onto_canvas(
+                path,
+                &dst_srs,
+                bbox,
+                width as usize,
+                height as usize,
+                style,
+                &mut rgba_canvas,
+            )?;
+            filled_px += newly_filled;
+        }
     }
 
     if filled_px == 0 && width == 256 && height == 256 {
@@ -786,6 +832,85 @@ fn parse_spatial_ref(crs_def: &str) -> Result<SpatialRef, CatalogError> {
     .map_err(|e| CatalogError::InvalidInput(format!("无法解析目标空间参考系 '{trimmed}': {e}")))?;
     srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
     Ok(srs)
+}
+
+fn is_scl_cloud_alpha_band(rb: &gdal::raster::RasterBand) -> bool {
+    rb.color_interpretation() == ColorInterpretation::AlphaBand
+        && rb
+            .description()
+            .map(|d| d.to_ascii_uppercase().contains("SCL"))
+            .unwrap_or(false)
+}
+
+fn read_alpha_window_u8(
+    ab: &gdal::raster::RasterBand,
+    chosen_ov: Option<usize>,
+    level_w: usize,
+    level_h: usize,
+    src_w: usize,
+    src_h: usize,
+    scale_x: f64,
+    scale_y: f64,
+    win_x0: isize,
+    win_y0: isize,
+    win_x1: isize,
+    win_y1: isize,
+    win_w: usize,
+    win_h: usize,
+    resample: ResampleAlg,
+) -> Option<Vec<u8>> {
+    if let Some(ov_idx) = chosen_ov
+        && let Ok(ov_ab) = ab.overview(ov_idx)
+        && ov_ab.size() == (level_w, level_h)
+    {
+        if ov_ab.band_type() == GdalDataType::UInt16 {
+            ov_ab
+                .read_as::<u16>((win_x0, win_y0), (win_w, win_h), (win_w, win_h), None)
+                .ok()
+                .map(|b| {
+                    b.into_shape_and_vec()
+                        .1
+                        .into_iter()
+                        .map(|v| (v >> 8) as u8)
+                        .collect()
+                })
+        } else {
+            ov_ab
+                .read_as::<u8>((win_x0, win_y0), (win_w, win_h), (win_w, win_h), None)
+                .ok()
+                .map(|b| b.into_shape_and_vec().1)
+        }
+    } else {
+        let fx0 = ((win_x0 as f64) / scale_x).floor() as isize;
+        let fy0 = ((win_y0 as f64) / scale_y).floor() as isize;
+        let fx1 = (((win_x1 as f64) / scale_x).ceil() as isize).clamp(fx0 + 1, src_w as isize);
+        let fy1 = (((win_y1 as f64) / scale_y).ceil() as isize).clamp(fy0 + 1, src_h as isize);
+        if ab.band_type() == GdalDataType::UInt16 {
+            ab.read_as::<u16>(
+                (fx0.max(0), fy0.max(0)),
+                ((fx1 - fx0.max(0)) as usize, (fy1 - fy0.max(0)) as usize),
+                (win_w, win_h),
+                Some(resample),
+            )
+            .ok()
+            .map(|b| {
+                b.into_shape_and_vec()
+                    .1
+                    .into_iter()
+                    .map(|v| (v >> 8) as u8)
+                    .collect()
+            })
+        } else {
+            ab.read_as::<u8>(
+                (fx0.max(0), fy0.max(0)),
+                ((fx1 - fx0.max(0)) as usize, (fy1 - fy0.max(0)) as usize),
+                (win_w, win_h),
+                Some(resample),
+            )
+            .ok()
+            .map(|b| b.into_shape_and_vec().1)
+        }
+    }
 }
 
 struct LoadedBandWindow {
@@ -1011,39 +1136,31 @@ fn composite_single_scene_onto_canvas(
         );
     }
 
-    let alpha_buf: Option<Vec<u8>> = if let Some(ab_idx) = alpha_band_idx {
-        if let Ok(ab) = ds.rasterband(ab_idx) {
-            if let Some(ov_idx) = chosen_ov
-                && let Ok(ov_ab) = ab.overview(ov_idx)
-                && ov_ab.size() == (level_w, level_h)
-            {
-                ov_ab
-                    .read_as::<u8>((win_x0, win_y0), (win_w, win_h), (win_w, win_h), None)
-                    .ok()
-                    .map(|b| b.into_shape_and_vec().1)
-            } else {
-                // 无同尺寸金字塔时直接从原分辨率按最邻近重采样到同一窗口（云掩膜等离散 Alpha 不可插值）
-                let fx0 = ((win_x0 as f64) / scale_x).floor() as isize;
-                let fy0 = ((win_y0 as f64) / scale_y).floor() as isize;
-                let fx1 =
-                    (((win_x1 as f64) / scale_x).ceil() as isize).clamp(fx0 + 1, src_w as isize);
-                let fy1 =
-                    (((win_y1 as f64) / scale_y).ceil() as isize).clamp(fy0 + 1, src_h as isize);
-                ab.read_as::<u8>(
-                    (fx0.max(0), fy0.max(0)),
-                    ((fx1 - fx0.max(0)) as usize, (fy1 - fy0.max(0)) as usize),
-                    (win_w, win_h),
-                    Some(ResampleAlg::NearestNeighbour),
-                )
-                .ok()
-                .map(|b| b.into_shape_and_vec().1)
-            }
-        } else {
-            None
+    // 单景查看 / 快视图 / 未开启去云融合时：仅对真正的幅外透明通道做裁剪；
+    // 若第 5 波段是 Sentinel-2 SCL 云掩膜，保留云像素正常显示白色云层，避免单景出现黑洞/透明镂空（幅外无数据已由波段 NoData=0 剔除）。
+    let alpha_buf: Option<Vec<u8>> = alpha_band_idx.and_then(|ab_idx| {
+        let ab = ds.rasterband(ab_idx).ok()?;
+        if is_scl_cloud_alpha_band(&ab) {
+            return None;
         }
-    } else {
-        None
-    };
+        read_alpha_window_u8(
+            &ab,
+            chosen_ov,
+            level_w,
+            level_h,
+            src_w,
+            src_h,
+            scale_x,
+            scale_y,
+            win_x0,
+            win_y0,
+            win_x1,
+            win_y1,
+            win_w,
+            win_h,
+            ResampleAlg::NearestNeighbour,
+        )
+    });
 
     // 5. 逐像素重投影采样、无黑边双线性插值、辐射拉伸与透明合成
     let mut newly_filled = 0_usize;
@@ -1206,6 +1323,467 @@ fn composite_single_scene_onto_canvas(
     Ok(newly_filled)
 }
 
+struct DecloudMosaicCanvas {
+    acc_r: Vec<f32>,
+    acc_g: Vec<f32>,
+    acc_b: Vec<f32>,
+    rem_transmittance: Vec<f32>,
+    saturated_px: usize,
+}
+
+impl DecloudMosaicCanvas {
+    fn new(total_px: usize) -> Self {
+        Self {
+            acc_r: vec![0.0; total_px],
+            acc_g: vec![0.0; total_px],
+            acc_b: vec![0.0; total_px],
+            rem_transmittance: vec![1.0; total_px],
+            saturated_px: 0,
+        }
+    }
+
+    fn finalize_into_rgba(&self, rgba_canvas: &mut [u8]) -> usize {
+        let total_px = self.rem_transmittance.len();
+        let mut filled = 0_usize;
+        for p_idx in 0..total_px {
+            let cov = (1.0 - self.rem_transmittance[p_idx]).clamp(0.0, 1.0);
+            let out_a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            if out_a == 0 {
+                continue;
+            }
+            let dst_off = p_idx * 4;
+            let inv_cov = 1.0 / cov.max(1e-5);
+            rgba_canvas[dst_off] = (self.acc_r[p_idx] * inv_cov).round().clamp(0.0, 255.0) as u8;
+            rgba_canvas[dst_off + 1] =
+                (self.acc_g[p_idx] * inv_cov).round().clamp(0.0, 255.0) as u8;
+            rgba_canvas[dst_off + 2] =
+                (self.acc_b[p_idx] * inv_cov).round().clamp(0.0, 255.0) as u8;
+            rgba_canvas[dst_off + 3] = out_a;
+            filled += 1;
+        }
+        filled
+    }
+}
+
+/// 单景或多景软羽化去云合成（优先由下层无云影像填补，无下层晴空覆盖处按余弦羽化透明剔除云层以透出底图）。
+fn composite_single_scene_decloud(
+    path: &Path,
+    dst_srs: &SpatialRef,
+    bbox: [f64; 4],
+    out_w: usize,
+    out_h: usize,
+    style: &RasterStyleSpec,
+    canvas: &mut DecloudMosaicCanvas,
+) -> Result<(), CatalogError> {
+    let ds = Dataset::open(path).map_err(|e| {
+        CatalogError::Internal(format!("打开栅格资产 {} 失败: {e}", path.display()))
+    })?;
+    let (src_w, src_h) = ds.raster_size();
+    let total_bands = ds.raster_count();
+    if src_w == 0 || src_h == 0 || total_bands == 0 {
+        return Ok(());
+    }
+
+    let src_gt = ds
+        .geo_transform()
+        .map_err(|e| CatalogError::Internal(format!("读取栅格仿射变换失败: {e}")))?;
+    let inv_gt = src_gt
+        .invert()
+        .map_err(|e| CatalogError::Internal(format!("求逆栅格仿射变换失败: {e}")))?;
+
+    let mut src_srs = ds
+        .spatial_ref()
+        .map_err(|e| CatalogError::Internal(format!("读取栅格 CRS 失败: {e}")))?;
+    src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+    let ct = CoordTransform::new(dst_srs, &src_srs)
+        .map_err(|e| CatalogError::Internal(format!("初始化坐标重投影转换器失败: {e}")))?;
+
+    const GRID_STEP: usize = 16;
+    let gx_nodes = out_w.div_ceil(GRID_STEP) + 1;
+    let gy_nodes = out_h.div_ceil(GRID_STEP) + 1;
+    let node_count = gx_nodes * gy_nodes;
+
+    let mut xs = Vec::with_capacity(node_count);
+    let mut ys = Vec::with_capacity(node_count);
+    let span_x = bbox[2] - bbox[0];
+    let span_y = bbox[3] - bbox[1];
+    for gy in 0..gy_nodes {
+        let py = (gy * GRID_STEP).min(out_h) as f64;
+        let ty = bbox[3] - (py / (out_h as f64)) * span_y;
+        for gx in 0..gx_nodes {
+            let px = (gx * GRID_STEP).min(out_w) as f64;
+            let tx = bbox[0] + (px / (out_w as f64)) * span_x;
+            xs.push(tx);
+            ys.push(ty);
+        }
+    }
+    let mut zs = vec![0.0_f64; node_count];
+    if ct.transform_coords(&mut xs, &mut ys, &mut zs).is_err() {
+        return Ok(());
+    }
+
+    let mut grid_cols = vec![f64::NAN; node_count];
+    let mut grid_rows = vec![f64::NAN; node_count];
+    let mut min_col = f64::INFINITY;
+    let mut max_col = f64::NEG_INFINITY;
+    let mut min_row = f64::INFINITY;
+    let mut max_row = f64::NEG_INFINITY;
+    for i in 0..node_count {
+        if xs[i].is_finite() && ys[i].is_finite() {
+            let (col, row) = inv_gt.apply(xs[i], ys[i]);
+            if col.is_finite() && row.is_finite() {
+                grid_cols[i] = col;
+                grid_rows[i] = row;
+                min_col = min_col.min(col);
+                max_col = max_col.max(col);
+                min_row = min_row.min(row);
+                max_row = max_row.max(row);
+            }
+        }
+    }
+    if !min_col.is_finite()
+        || max_col <= 0.0
+        || min_col >= (src_w as f64)
+        || max_row <= 0.0
+        || min_row >= (src_h as f64)
+    {
+        return Ok(());
+    }
+
+    let alpha_band_idx = (1..=total_bands).find(|&b| {
+        ds.rasterband(b)
+            .map(|rb| rb.color_interpretation() == ColorInterpretation::AlphaBand)
+            .unwrap_or(false)
+    });
+    let usable_color_bands = match alpha_band_idx {
+        Some(ab) if ab == total_bands => total_bands.saturating_sub(1).max(1),
+        _ => total_bands,
+    };
+
+    let mut tagged_r = None;
+    let mut tagged_g = None;
+    let mut tagged_b = None;
+    for b in 1..=usable_color_bands {
+        if let Ok(rb) = ds.rasterband(b) {
+            match rb.color_interpretation() {
+                ColorInterpretation::RedBand if tagged_r.is_none() => tagged_r = Some(b),
+                ColorInterpretation::GreenBand if tagged_g.is_none() => tagged_g = Some(b),
+                ColorInterpretation::BlueBand if tagged_b.is_none() => tagged_b = Some(b),
+                _ => {}
+            }
+        }
+    }
+    let detected_rgb = match (tagged_r, tagged_g, tagged_b) {
+        (Some(r), Some(g), Some(b)) => Some([r, g, b]),
+        _ => None,
+    };
+
+    let resolved_plan =
+        resolve_band_plan(&style.bands, usable_color_bands, total_bands, detected_rgb)?;
+    let required_bands = resolved_plan.unique_bands();
+
+    let full_span_x = (max_col.min(src_w as f64) - min_col.max(0.0)).max(1.0);
+    let full_span_y = (max_row.min(src_h as f64) - min_row.max(0.0)).max(1.0);
+    let target_decimation = (full_span_x / (out_w as f64)).min(full_span_y / (out_h as f64));
+
+    let band1 = ds
+        .rasterband(required_bands[0])
+        .map_err(|e| CatalogError::Internal(format!("读取主波段失败: {e}")))?;
+    let ov_count = band1.overview_count().unwrap_or(0).max(0) as usize;
+    let mut chosen_ov: Option<usize> = None;
+    let mut chosen_factor = 1.0_f64;
+    let mut level_w = src_w;
+    let mut level_h = src_h;
+
+    if target_decimation > 1.8 && ov_count > 0 {
+        for idx in 0..ov_count {
+            if let Ok(ov) = band1.overview(idx) {
+                let (ow, oh) = ov.size();
+                if ow > 0 && oh > 0 {
+                    let factor = ((src_w as f64) / (ow as f64)).min((src_h as f64) / (oh as f64));
+                    if factor <= target_decimation * 1.15 && factor > chosen_factor {
+                        chosen_factor = factor;
+                        chosen_ov = Some(idx);
+                        level_w = ow;
+                        level_h = oh;
+                    }
+                }
+            }
+        }
+    }
+
+    let scale_x = (level_w as f64) / (src_w as f64);
+    let scale_y = (level_h as f64) / (src_h as f64);
+
+    let win_x0 = ((min_col * scale_x).floor() as isize - 2).clamp(0, (level_w as isize) - 1);
+    let win_y0 = ((min_row * scale_y).floor() as isize - 2).clamp(0, (level_h as isize) - 1);
+    let win_x1 = ((max_col * scale_x).ceil() as isize + 2).clamp(win_x0 + 1, level_w as isize);
+    let win_y1 = ((max_row * scale_y).ceil() as isize + 2).clamp(win_y0 + 1, level_h as isize);
+    let win_w = (win_x1 - win_x0) as usize;
+    let win_h = (win_y1 - win_y0) as usize;
+
+    let mut loaded_map: HashMap<usize, LoadedBandWindow> =
+        HashMap::with_capacity(required_bands.len());
+    for &b_idx in &required_bands {
+        let rb = ds
+            .rasterband(b_idx)
+            .map_err(|e| CatalogError::Internal(format!("读取波段 {b_idx} 失败: {e}")))?;
+        let is_uint8 = rb.band_type() == GdalDataType::UInt8;
+        let nodata = rb.no_data_value();
+
+        let buf = if let Some(ov_idx) = chosen_ov
+            && let Ok(ov_band) = rb.overview(ov_idx)
+            && ov_band.size() == (level_w, level_h)
+        {
+            ov_band
+                .read_as::<f32>((win_x0, win_y0), (win_w, win_h), (win_w, win_h), None)
+                .map_err(|e| CatalogError::Internal(format!("读取金字塔波段窗口失败: {e}")))?
+                .into_shape_and_vec()
+                .1
+        } else {
+            let fx0 = ((win_x0 as f64) / scale_x).floor() as isize;
+            let fy0 = ((win_y0 as f64) / scale_y).floor() as isize;
+            let fx1 = (((win_x1 as f64) / scale_x).ceil() as isize).clamp(fx0 + 1, src_w as isize);
+            let fy1 = (((win_y1 as f64) / scale_y).ceil() as isize).clamp(fy0 + 1, src_h as isize);
+            rb.read_as::<f32>(
+                (fx0.max(0), fy0.max(0)),
+                ((fx1 - fx0.max(0)) as usize, (fy1 - fy0.max(0)) as usize),
+                (win_w, win_h),
+                None,
+            )
+            .map_err(|e| CatalogError::Internal(format!("读取原始波段窗口失败: {e}")))?
+            .into_shape_and_vec()
+            .1
+        };
+
+        let (stretch_range, gamma) =
+            resolve_band_stretch(&ds, path, b_idx, is_uint8, style.stretch)?;
+        loaded_map.insert(
+            b_idx,
+            LoadedBandWindow {
+                buf,
+                nodata,
+                is_uint8,
+                stretch_range,
+                gamma,
+            },
+        );
+    }
+
+    let is_scl_alpha = alpha_band_idx
+        .and_then(|ab_idx| ds.rasterband(ab_idx).ok())
+        .is_some_and(|ab| is_scl_cloud_alpha_band(&ab));
+
+    let (alpha_buf, scl_clear_buf): (Option<Vec<u8>>, Option<Vec<u8>>) =
+        if let Some(ab_idx) = alpha_band_idx
+            && let Ok(ab) = ds.rasterband(ab_idx)
+        {
+            if is_scl_alpha {
+                (
+                    None,
+                    read_alpha_window_u8(
+                        &ab,
+                        chosen_ov,
+                        level_w,
+                        level_h,
+                        src_w,
+                        src_h,
+                        scale_x,
+                        scale_y,
+                        win_x0,
+                        win_y0,
+                        win_x1,
+                        win_y1,
+                        win_w,
+                        win_h,
+                        ResampleAlg::Bilinear,
+                    ),
+                )
+            } else {
+                (
+                    read_alpha_window_u8(
+                        &ab,
+                        chosen_ov,
+                        level_w,
+                        level_h,
+                        src_w,
+                        src_h,
+                        scale_x,
+                        scale_y,
+                        win_x0,
+                        win_y0,
+                        win_x1,
+                        win_y1,
+                        win_w,
+                        win_h,
+                        ResampleAlg::NearestNeighbour,
+                    ),
+                    None,
+                )
+            }
+        } else {
+            (None, None)
+        };
+
+    let cloud_weight_buf = cloud_mask::load_or_build_cloud_mask_window(
+        path, src_w, src_h, level_w, level_h, win_x0, win_y0, win_w, win_h,
+    );
+
+    let src_wf = src_w as f64;
+    let src_hf = src_h as f64;
+
+    for py in 0..out_h {
+        let cy = py / GRID_STEP;
+        let y_start = cy * GRID_STEP;
+        let y_end = ((cy + 1) * GRID_STEP).min(out_h);
+        let ty = if y_end > y_start {
+            ((py as f64 + 0.5) - (y_start as f64)) / ((y_end - y_start) as f64)
+        } else {
+            0.0
+        };
+
+        for px in 0..out_w {
+            let p_idx = py * out_w + px;
+            if canvas.rem_transmittance[p_idx] <= 0.004 {
+                continue;
+            }
+
+            let cx = px / GRID_STEP;
+            let x_start = cx * GRID_STEP;
+            let x_end = ((cx + 1) * GRID_STEP).min(out_w);
+            let tx = if x_end > x_start {
+                ((px as f64 + 0.5) - (x_start as f64)) / ((x_end - x_start) as f64)
+            } else {
+                0.0
+            };
+
+            let i00 = cy * gx_nodes + cx;
+            let i10 = i00 + 1;
+            let i01 = (cy + 1) * gx_nodes + cx;
+            let i11 = i01 + 1;
+
+            let full_col = bilerp(
+                grid_cols[i00],
+                grid_cols[i10],
+                grid_cols[i01],
+                grid_cols[i11],
+                tx,
+                ty,
+            );
+            let full_row = bilerp(
+                grid_rows[i00],
+                grid_rows[i10],
+                grid_rows[i01],
+                grid_rows[i11],
+                tx,
+                ty,
+            );
+
+            if !full_col.is_finite()
+                || !full_row.is_finite()
+                || full_col < 0.0
+                || full_col >= src_wf
+                || full_row < 0.0
+                || full_row >= src_hf
+            {
+                continue;
+            }
+
+            let local_x = full_col * scale_x - (win_x0 as f64) - 0.5;
+            let local_y = full_row * scale_y - (win_y0 as f64) - 0.5;
+            let ix = (local_x.round() as isize).clamp(0, (win_w as isize) - 1) as usize;
+            let iy = (local_y.round() as isize).clamp(0, (win_h as isize) - 1) as usize;
+
+            if let Some(ref abuf) = alpha_buf
+                && abuf[iy * win_w + ix] == 0
+            {
+                continue;
+            }
+
+            let rgb_opt: Option<[u8; 3]> = match resolved_plan {
+                ResolvedBandPlan::Rgb([b_r, b_g, b_b]) => (|| {
+                    let v_r =
+                        sample_window_valid(loaded_map.get(&b_r)?, win_w, win_h, local_x, local_y)?;
+                    let v_g =
+                        sample_window_valid(loaded_map.get(&b_g)?, win_w, win_h, local_x, local_y)?;
+                    let v_b =
+                        sample_window_valid(loaded_map.get(&b_b)?, win_w, win_h, local_x, local_y)?;
+                    let lw_r = loaded_map.get(&b_r)?;
+                    if !lw_r.is_uint8 && v_r == 0.0 && v_g == 0.0 && v_b == 0.0 {
+                        return None;
+                    }
+                    let lw_g = loaded_map.get(&b_g)?;
+                    let lw_b = loaded_map.get(&b_b)?;
+                    Some([
+                        apply_stretch(v_r, lw_r.stretch_range, lw_r.gamma, lw_r.is_uint8),
+                        apply_stretch(v_g, lw_g.stretch_range, lw_g.gamma, lw_g.is_uint8),
+                        apply_stretch(v_b, lw_b.stretch_range, lw_b.gamma, lw_b.is_uint8),
+                    ])
+                })(),
+                ResolvedBandPlan::Index {
+                    kind,
+                    pos_band,
+                    neg_band,
+                } => (|| {
+                    let lw_pos = loaded_map.get(&pos_band)?;
+                    let lw_neg = loaded_map.get(&neg_band)?;
+                    let vp = sample_window_valid(lw_pos, win_w, win_h, local_x, local_y)?;
+                    let vn = sample_window_valid(lw_neg, win_w, win_h, local_x, local_y)?;
+                    if !lw_pos.is_uint8 && vp == 0.0 && vn == 0.0 {
+                        return None;
+                    }
+                    let denom = vp + vn;
+                    if denom.abs() < 1e-6 {
+                        return None;
+                    }
+                    let idx_val = ((vp - vn) / denom).clamp(-1.0, 1.0);
+                    Some(match kind {
+                        SpectralIndexKind::Ndvi => colormap_ndvi(idx_val),
+                        SpectralIndexKind::Ndwi => colormap_ndwi(idx_val),
+                    })
+                })(),
+            };
+
+            let Some([r, g, b]) = rgb_opt else {
+                continue;
+            };
+
+            // Swath-interior pixel is valid: clamp clear weight >= 2 so border overview rounding never loses swath edge
+            let mut clear_w = cloud_weight_buf
+                .as_ref()
+                .map(|cb| cb[iy * win_w + ix].max(2))
+                .unwrap_or(255);
+            if let Some(ref sb) = scl_clear_buf {
+                let scl_w = sb[iy * win_w + ix].max(4);
+                clear_w = clear_w.min(scl_w);
+            }
+
+            let alpha_k = if clear_w >= 253 {
+                1.0_f32
+            } else if clear_w <= 16 {
+                0.0_f32
+            } else {
+                ((clear_w - 16) as f32) / 237.0_f32
+            };
+
+            if alpha_k > 0.0 {
+                let rem = canvas.rem_transmittance[p_idx];
+                let contrib = rem * alpha_k;
+                canvas.acc_r[p_idx] += contrib * (r as f32);
+                canvas.acc_g[p_idx] += contrib * (g as f32);
+                canvas.acc_b[p_idx] += contrib * (b as f32);
+                let next_rem = (rem * (1.0 - alpha_k)).max(0.0);
+                canvas.rem_transmittance[p_idx] = next_rem;
+                if rem > 0.004 && next_rem <= 0.004 {
+                    canvas.saturated_px += 1;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 enum ResolvedBandPlan {
     Rgb([usize; 3]),
@@ -1309,7 +1887,8 @@ fn resolve_band_stretch(
     }
 }
 
-/// 从 COG 最顶层概览图（Overview）快速统计并缓存整景 2%–98% 分位数区间，确保跨瓦片零色差接缝。
+/// 从 COG 最顶层概览图（Overview）快速统计并缓存整景晴空地表 2%–98% 分位数区间，
+/// 自动剔除厚云/云边亮斑对高分位的拉偏，避免含云多光谱影像（如 Sentinel-2 / 高分）晴空地面被压缩发黑。
 fn get_or_compute_scene_percentiles(
     ds: &Dataset,
     path: &Path,
@@ -1330,44 +1909,176 @@ fn get_or_compute_scene_percentiles(
     let nodata = rb.no_data_value();
     let ov_count = rb.overview_count().unwrap_or(0).max(0) as usize;
 
-    let samples: Vec<f32> = if ov_count > 0
+    let (sw, sh, samples): (usize, usize, Vec<f32>) = if ov_count > 0
         && let Ok(coarsest) = rb.overview(ov_count - 1)
     {
         let (ow, oh) = coarsest.size();
         let sw = ow.clamp(1, 256);
         let sh = oh.clamp(1, 256);
-        coarsest
+        let vec = coarsest
             .read_as::<f32>((0, 0), (ow, oh), (sw, sh), None)
             .map_err(|e| CatalogError::Internal(format!("读取概览图分位数样本失败: {e}")))?
             .into_shape_and_vec()
-            .1
+            .1;
+        (sw, sh, vec)
     } else {
         let (bw, bh) = rb.size();
         let sw = bw.clamp(1, 256);
         let sh = bh.clamp(1, 256);
-        rb.read_as::<f32>((0, 0), (bw, bh), (sw, sh), None)
+        let vec = rb
+            .read_as::<f32>((0, 0), (bw, bh), (sw, sh), None)
             .map_err(|e| CatalogError::Internal(format!("采样波段分位数失败: {e}")))?
             .into_shape_and_vec()
-            .1
+            .1;
+        (sw, sh, vec)
     };
 
-    let mut valid: Vec<f32> = samples
-        .into_iter()
-        .filter(|v| {
-            if !v.is_finite() {
-                return false;
-            }
-            if let Some(nd) = nodata
-                && ((*v as f64) - nd).abs() < 1e-5
+    let sample_len = samples.len();
+    let mut clear_flags = vec![true; sample_len];
+
+    if !is_uint8 && sample_len > 0 {
+        let total_bands = ds.raster_count();
+        let alpha_band_idx = (1..=total_bands).find(|&b| {
+            ds.rasterband(b)
+                .map(|b_ref| b_ref.color_interpretation() == ColorInterpretation::AlphaBand)
+                .unwrap_or(false)
+        });
+
+        // 1) 若自带 Alpha / Sentinel-2 SCL 云掩膜波段，仅保留严格晴空核心像素参与拉伸统计
+        if let Some(ab_idx) = alpha_band_idx
+            && let Ok(ab) = ds.rasterband(ab_idx)
+        {
+            let full_alpha = if ab.band_type() == GdalDataType::UInt16 {
+                65535.0_f32
+            } else {
+                255.0_f32
+            };
+            let alpha_samples = if ov_count > 0
+                && let Ok(ab_ov) = ab.overview(ab.overview_count().unwrap_or(0).max(1) as usize - 1)
             {
-                return false;
+                let (aow, aoh) = ab_ov.size();
+                ab_ov.read_as::<f32>((0, 0), (aow, aoh), (sw, sh), None).ok()
+            } else {
+                let (abw, abh) = ab.size();
+                ab.read_as::<f32>((0, 0), (abw, abh), (sw, sh), None).ok()
+            };
+            if let Some(ab_buf) = alpha_samples {
+                let av = ab_buf.into_shape_and_vec().1;
+                if av.len() == sample_len {
+                    let thr = full_alpha * 0.96;
+                    for i in 0..sample_len {
+                        if av[i] < thr {
+                            clear_flags[i] = false;
+                        }
+                    }
+                }
             }
-            if !is_uint8 && *v <= 0.0 {
-                return false;
+        }
+
+        // 2) 若本地已存在伴生 `*_cloud_mask.tif`，进一步剔除云/云影像素
+        if let Some(plan) = cloud_mask::resolve_cloud_mask_plan(path)
+            && plan.local_mask_path.is_file()
+            && let Ok(cm_ds) = Dataset::open(&plan.local_mask_path)
+            && let Ok(cm_b) = cm_ds.rasterband(1)
+        {
+            let (cmw, cmh) = cm_ds.raster_size();
+            if cmw > 0
+                && cmh > 0
+                && let Ok(cm_buf) = cm_b.read_as::<u8>((0, 0), (cmw, cmh), (sw, sh), None)
+            {
+                let cv = cm_buf.into_shape_and_vec().1;
+                if cv.len() == sample_len {
+                    for i in 0..sample_len {
+                        if cv[i] < 230 {
+                            clear_flags[i] = false;
+                        }
+                    }
+                }
             }
-            true
-        })
-        .collect();
+        }
+
+        // 3) 对无 SCL/伴生云掩膜的多波段 16-bit 影像，基于三可见光波段高亮无色差特征自动剔除厚白云像元
+        let usable_color = match alpha_band_idx {
+            Some(ab) if ab == total_bands => total_bands.saturating_sub(1),
+            _ => total_bands,
+        };
+        if usable_color >= 3 {
+            let read_small = |b_no: usize| -> Option<Vec<f32>> {
+                let b = ds.rasterband(b_no).ok()?;
+                let ov_c = b.overview_count().unwrap_or(0).max(0) as usize;
+                if ov_c > 0
+                    && let Ok(ov) = b.overview(ov_c - 1)
+                {
+                    let (ow, oh) = ov.size();
+                    ov.read_as::<f32>((0, 0), (ow, oh), (sw, sh), None)
+                        .ok()
+                        .map(|buf| buf.into_shape_and_vec().1)
+                } else {
+                    let (bw, bh) = b.size();
+                    b.read_as::<f32>((0, 0), (bw, bh), (sw, sh), None)
+                        .ok()
+                        .map(|buf| buf.into_shape_and_vec().1)
+                }
+            };
+            if let (Some(c1), Some(c2), Some(c3)) = (read_small(1), read_small(2), read_small(3))
+                && c1.len() == sample_len
+                && c2.len() == sample_len
+                && c3.len() == sample_len
+            {
+                let mut min_vis: Vec<f32> = Vec::with_capacity(sample_len);
+                for i in 0..sample_len {
+                    let mn = c1[i].min(c2[i]).min(c3[i]);
+                    if mn.is_finite() && mn > 0.0 {
+                        min_vis.push(mn);
+                    }
+                }
+                if min_vis.len() >= 64 {
+                    min_vis.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    let ground_ref = min_vis[(min_vis.len() * 35) / 100];
+                    let cloud_min_thr = (ground_ref * 2.35).max(ground_ref + 450.0);
+                    for i in 0..sample_len {
+                        let mn = c1[i].min(c2[i]).min(c3[i]);
+                        let mx = c1[i].max(c2[i]).max(c3[i]);
+                        if mx > 0.0 && mn > cloud_min_thr && (mx - mn) < mx * 0.32 {
+                            clear_flags[i] = false;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_valid_px = |v: f32| -> bool {
+        if !v.is_finite() {
+            return false;
+        }
+        if let Some(nd) = nodata
+            && ((v as f64) - nd).abs() < 1e-5
+        {
+            return false;
+        }
+        if !is_uint8 && v <= 0.0 {
+            return false;
+        }
+        true
+    };
+
+    let mut all_valid: Vec<f32> = Vec::with_capacity(sample_len);
+    let mut clear_valid: Vec<f32> = Vec::with_capacity(sample_len);
+    for (i, &v) in samples.iter().enumerate() {
+        if is_valid_px(v) {
+            all_valid.push(v);
+            if clear_flags[i] {
+                clear_valid.push(v);
+            }
+        }
+    }
+
+    let mut valid = if !is_uint8 && clear_valid.len() >= (all_valid.len() / 12).max(48) {
+        clear_valid
+    } else {
+        all_valid
+    };
 
     let range = if valid.is_empty() {
         if is_uint8 {
@@ -1379,7 +2090,16 @@ fn get_or_compute_scene_percentiles(
         valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
         let len = valid.len();
         let low = valid[(len * 2) / 100];
-        let high = valid[((len * 98) / 100).min(len - 1)];
+        let p50 = valid[(len * 50) / 100];
+        let p88 = valid[(len * 88) / 100];
+        let mut high = valid[((len * 98) / 100).min(len - 1)];
+        // 抑制残余薄云/云晕长尾尖峰将 P98 顶高导致晴空地表整体发暗
+        if !is_uint8 && p88 > low + 1e-3 {
+            let tail_cap = low + (p88 - low) * 1.55;
+            if high > tail_cap && high > p50 * 2.10 {
+                high = tail_cap;
+            }
+        }
         if high > low + 1e-4 {
             [low, high]
         } else {
@@ -1607,7 +2327,802 @@ fn encode_rgba_via_gdal(
         let _ = unlink_mem_file(&vsi_path);
         CatalogError::Internal(format!("读取 /vsimem 编码字节流失败: {e}"))
     })?;
+    let _ = unlink_mem_file(&vsi_path);
     Ok(bytes)
+}
+
+fn encode_gray_u8_png_via_gdal(
+    gray: &[u8],
+    width: usize,
+    height: usize,
+) -> Result<Vec<u8>, CatalogError> {
+    let mem_drv = DriverManager::get_driver_by_name("MEM")
+        .map_err(|e| CatalogError::Internal(format!("获取 GDAL MEM 驱动失败: {e}")))?;
+    let mem_ds = mem_drv
+        .create_with_band_type::<u8, _>("", width, height, 1)
+        .map_err(|e| CatalogError::Internal(format!("创建单通道掩膜画布失败: {e}")))?;
+    {
+        let mut band = mem_ds
+            .rasterband(1)
+            .map_err(|e| CatalogError::Internal(format!("访问掩膜波段失败: {e}")))?;
+        let _ = band.set_color_interpretation(ColorInterpretation::GrayIndex);
+        let mut buf = Buffer::new((width, height), gray.to_vec());
+        band.write((0, 0), (width, height), &mut buf)
+            .map_err(|e| CatalogError::Internal(format!("写入单通道掩膜缓冲失败: {e}")))?;
+    }
+    let seq = NEXT_VSI_SEQ.fetch_add(1, Ordering::Relaxed);
+    let vsi_path = format!("/vsimem/cangling_mask_{}_{seq}.png", std::process::id());
+    let png_drv = DriverManager::get_driver_by_name("PNG")
+        .map_err(|e| CatalogError::Internal(format!("获取 GDAL PNG 驱动失败: {e}")))?;
+    let opts = RasterCreationOptions::default();
+    let copied = mem_ds
+        .create_copy(&png_drv, &vsi_path, &opts)
+        .map_err(|e| CatalogError::Internal(format!("GDAL 编码无损掩膜 PNG 失败: {e}")))?;
+    drop(copied);
+    drop(mem_ds);
+    let bytes = get_vsi_mem_file_bytes_owned(&vsi_path).map_err(|e| {
+        let _ = unlink_mem_file(&vsi_path);
+        CatalogError::Internal(format!("读取 /vsimem 掩膜 PNG 失败: {e}"))
+    })?;
+    let _ = unlink_mem_file(&vsi_path);
+    Ok(bytes)
+}
+
+fn fill_polygon_rings_scanline(
+    rings: &[serde_json::Value],
+    bbox_wgs84: [f64; 4],
+    width: usize,
+    height: usize,
+    fill_val: u8,
+    canvas: &mut [u8],
+) {
+    let [west, south, east, north] = bbox_wgs84;
+    let lon_span = (east - west).max(1e-12);
+    let lat_span = (north - south).max(1e-12);
+    let wf = width as f64;
+    let hf = height as f64;
+
+    let mut parsed_rings: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut min_py = height;
+    let mut max_py = 0usize;
+
+    for ring_val in rings {
+        let Some(pts_arr) = ring_val.as_array() else {
+            continue;
+        };
+        let mut pts = Vec::with_capacity(pts_arr.len());
+        for pt in pts_arr {
+            if let Some(arr) = pt.as_array()
+                && arr.len() >= 2
+                && let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64())
+            {
+                let px = (lon - west) / lon_span * wf;
+                let py = (north - lat) / lat_span * hf;
+                if py.is_finite() && px.is_finite() {
+                    let y_floor = py.floor().max(0.0) as usize;
+                    let y_ceil = py.ceil().max(0.0) as usize;
+                    min_py = min_py.min(y_floor);
+                    max_py = max_py.max(y_ceil.min(height));
+                    pts.push((px, py));
+                }
+            }
+        }
+        if pts.len() >= 3 {
+            if pts.first() != pts.last() {
+                pts.push(pts[0]);
+            }
+            parsed_rings.push(pts);
+        }
+    }
+
+    if parsed_rings.is_empty() || min_py >= height || max_py == 0 {
+        return;
+    }
+
+    let y_start = min_py.min(height - 1);
+    let y_end = max_py.min(height);
+    let mut x_hits: Vec<f64> = Vec::new();
+
+    for row in y_start..y_end {
+        let y_center = row as f64 + 0.5;
+        x_hits.clear();
+        for ring in &parsed_rings {
+            for edge in ring.windows(2) {
+                let (x0, y0) = edge[0];
+                let (x1, y1) = edge[1];
+                if (y0 <= y_center && y1 > y_center) || (y1 <= y_center && y0 > y_center) {
+                    let t = (y_center - y0) / (y1 - y0);
+                    x_hits.push(x0 + t * (x1 - x0));
+                }
+            }
+        }
+        if x_hits.len() < 2 {
+            continue;
+        }
+        x_hits.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let row_offset = row * width;
+        for pair in x_hits.chunks_exact(2) {
+            let x_left = (pair[0] - 0.0001).ceil().max(0.0) as usize;
+            let x_right = (pair[1] + 0.0001).floor().max(0.0) as usize;
+            if x_right >= x_left && x_left < width {
+                let end_col = (x_right + 1).min(width);
+                for col in x_left..end_col {
+                    canvas[row_offset + col] = fill_val;
+                }
+            }
+        }
+    }
+}
+
+fn paint_sample_geometry_to_canvas(
+    geom: &serde_json::Value,
+    bbox_wgs84: [f64; 4],
+    width: usize,
+    height: usize,
+    fill_val: u8,
+    canvas: &mut [u8],
+) {
+    let Some(gtype) = geom.get("type").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    let Some(coords) = geom.get("coordinates") else {
+        return;
+    };
+    match gtype {
+        "Polygon" => {
+            if let Some(rings) = coords.as_array() {
+                fill_polygon_rings_scanline(rings, bbox_wgs84, width, height, fill_val, canvas);
+            }
+        }
+        "MultiPolygon" => {
+            if let Some(polys) = coords.as_array() {
+                for poly in polys {
+                    if let Some(rings) = poly.as_array() {
+                        fill_polygon_rings_scanline(
+                            rings, bbox_wgs84, width, height, fill_val, canvas,
+                        );
+                    }
+                }
+            }
+        }
+        "Point" => {
+            if let Some(arr) = coords.as_array()
+                && arr.len() >= 2
+                && let (Some(lon), Some(lat)) = (arr[0].as_f64(), arr[1].as_f64())
+            {
+                let [west, south, east, north] = bbox_wgs84;
+                let cx = ((lon - west) / (east - west).max(1e-12) * width as f64).floor() as isize;
+                let cy = ((north - lat) / (north - south).max(1e-12) * height as f64).floor() as isize;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let px = cx + dx;
+                        let py = cy + dy;
+                        if px >= 0 && py >= 0 && (px as usize) < width && (py as usize) < height {
+                            canvas[py as usize * width + px as usize] = fill_val;
+                        }
+                    }
+                }
+            }
+        }
+        "MultiPoint" => {
+            if let Some(pts) = coords.as_array() {
+                for pt in pts {
+                    let sub = serde_json::json!({ "type": "Point", "coordinates": pt });
+                    paint_sample_geometry_to_canvas(&sub, bbox_wgs84, width, height, fill_val, canvas);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 将数据集交互标绘样本按指定 WGS84 窗口实时栅格化为单通道无损类别 ID PNG 掩膜：
+/// - 若 `roi_ignore == true` 且样本集中包含 `ROI_BOX` 样方框，则框外未标注区域填充 `255` (`ignore_index`)，样方框内空白区域填充 `0`（可靠负样本背景）；
+/// - 否则画布初始为 `0`，依次写入 `ANNOTATION` 要素对应的 `class_id (0..=254)`。
+pub fn rasterize_samples_mask_png(
+    samples: &[DatasetSampleFeature],
+    bbox_wgs84: [f64; 4],
+    width: u32,
+    height: u32,
+    roi_ignore: bool,
+) -> Result<Vec<u8>, CatalogError> {
+    let [west, south, east, north] = bbox_wgs84;
+    if !(west.is_finite() && south.is_finite() && east.is_finite() && north.is_finite())
+        || west >= east
+        || south >= north
+    {
+        return Err(CatalogError::InvalidInput(
+            "实时栅格化样本掩膜需要合法的 bbox [west, south, east, north]".into(),
+        ));
+    }
+    let w = width.clamp(16, 4096) as usize;
+    let h = height.clamp(16, 4096) as usize;
+
+    let has_roi = samples.iter().any(|s| s.feature_kind == "ROI_BOX");
+    let init_val = if roi_ignore && has_roi { 255_u8 } else { 0_u8 };
+    let mut canvas = vec![init_val; w * h];
+
+    if has_roi {
+        for s in samples.iter().filter(|s| s.feature_kind == "ROI_BOX") {
+            paint_sample_geometry_to_canvas(&s.geometry, bbox_wgs84, w, h, 0, &mut canvas);
+        }
+    }
+
+    // 按创建时间正序绘制，后绘制的精细图斑覆盖先绘制的底层图斑
+    let mut annotations: Vec<&DatasetSampleFeature> = samples
+        .iter()
+        .filter(|s| s.feature_kind != "ROI_BOX")
+        .collect();
+    annotations.sort_by_key(|s| s.created_at);
+    for s in annotations {
+        let cid = s.class_id.clamp(0, 254) as u8;
+        paint_sample_geometry_to_canvas(&s.geometry, bbox_wgs84, w, h, cid, &mut canvas);
+    }
+
+    encode_gray_u8_png_via_gdal(&canvas, w, h)
+}
+
+/// 按规则网格标准切片窗口 `patch_bbox`（尺寸恒为 `tile_size × tile_size`，如 `512×512` 或 `1024×1024`）生成无损单通道类别掩膜 PNG：
+/// - 画布初始填充 `255` (`ignore_index`)；
+/// - 将所有已完成任务格（本格及相邻已完成邻居格）的 `core_bbox` 填充为 `0`（可靠负样本背景）；
+/// - 将落入窗口内的 `ANNOTATION` 矢量样本绘制为对应 `class_id (1..=254)`（跨格边缘已完整勾绘的地物在缓冲环内保留真实类别，未标注的邻居缓冲环保持 `255`）。
+pub fn rasterize_grid_patch_mask_png(
+    completed_core_bboxes: &[[f64; 4]],
+    samples: &[DatasetSampleFeature],
+    patch_bbox: [f64; 4],
+    tile_size: u32,
+) -> Result<Vec<u8>, CatalogError> {
+    let [west, south, east, north] = patch_bbox;
+    if !(west.is_finite() && south.is_finite() && east.is_finite() && north.is_finite())
+        || west >= east
+        || south >= north
+    {
+        return Err(CatalogError::InvalidInput(
+            "网格标准切片掩膜需要合法的 patch_bbox".into(),
+        ));
+    }
+    let side = tile_size.clamp(64, 4096) as usize;
+    let mut canvas = vec![255_u8; side * side];
+
+    for &[cw, cs, ce, cn] in completed_core_bboxes {
+        let ring = serde_json::json!([
+            [[cw, cs], [ce, cs], [ce, cn], [cw, cn], [cw, cs]]
+        ]);
+        if let Some(rings) = ring.as_array() {
+            fill_polygon_rings_scanline(rings, patch_bbox, side, side, 0, &mut canvas);
+        }
+    }
+
+    let mut annotations: Vec<&DatasetSampleFeature> = samples
+        .iter()
+        .filter(|s| s.feature_kind == "ANNOTATION")
+        .collect();
+    annotations.sort_by_key(|s| s.created_at);
+    for s in annotations {
+        let cid = s.class_id.clamp(0, 254) as u8;
+        paint_sample_geometry_to_canvas(&s.geometry, patch_bbox, side, side, cid, &mut canvas);
+    }
+
+    encode_gray_u8_png_via_gdal(&canvas, side, side)
+}
+
+/// 生成地块/实例边界三值分离掩膜 PNG（`boundaries/{split}/*.png`）：
+/// - `255` (`ignore_index`)：尚未完成标注的责任格外部区域；
+/// - `0`：已完成责任格内的可靠背景；
+/// - `1`：实例多边形内部区域（Interior）；
+/// - `2`：实例多边形边界环（Boundary，默认半径 1 像素即共边处约 2px 分界带，确保同类别共边耕地/大棚不发生连通域粘连）。
+pub fn rasterize_grid_patch_boundary_mask_png(
+    completed_core_bboxes: &[[f64; 4]],
+    samples: &[DatasetSampleFeature],
+    patch_bbox: [f64; 4],
+    tile_size: u32,
+) -> Result<Vec<u8>, CatalogError> {
+    let [west, south, east, north] = patch_bbox;
+    if !(west.is_finite() && south.is_finite() && east.is_finite() && north.is_finite())
+        || west >= east
+        || south >= north
+    {
+        return Err(CatalogError::InvalidInput(
+            "网格边界掩膜需要合法的 patch_bbox".into(),
+        ));
+    }
+    let side = tile_size.clamp(64, 4096) as usize;
+    let mut canvas = vec![255_u8; side * side];
+
+    for &[cw, cs, ce, cn] in completed_core_bboxes {
+        let ring = serde_json::json!([[[cw, cs], [ce, cs], [ce, cn], [cw, cn], [cw, cs]]]);
+        if let Some(rings) = ring.as_array() {
+            fill_polygon_rings_scanline(rings, patch_bbox, side, side, 0, &mut canvas);
+        }
+    }
+
+    let mut annotations: Vec<&DatasetSampleFeature> = samples
+        .iter()
+        .filter(|s| s.feature_kind == "ANNOTATION")
+        .collect();
+    annotations.sort_by_key(|s| s.created_at);
+
+    let mut scratch = vec![0_u8; side * side];
+    for s in annotations {
+        scratch.fill(0);
+        paint_sample_geometry_to_canvas(&s.geometry, patch_bbox, side, side, 1, &mut scratch);
+        for y in 0..side {
+            for x in 0..side {
+                let idx = y * side + x;
+                if scratch[idx] == 0 {
+                    continue;
+                }
+                let mut is_edge = false;
+                for dy in -1_isize..=1 {
+                    for dx in -1_isize..=1 {
+                        if dx == 0 && dy == 0 {
+                            continue;
+                        }
+                        let nx = x as isize + dx;
+                        let ny = y as isize + dy;
+                        if nx >= 0
+                            && ny >= 0
+                            && (nx as usize) < side
+                            && (ny as usize) < side
+                            && scratch[ny as usize * side + nx as usize] == 0
+                        {
+                            is_edge = true;
+                            break;
+                        }
+                    }
+                    if is_edge {
+                        break;
+                    }
+                }
+                if is_edge {
+                    canvas[idx] = 2;
+                } else if canvas[idx] != 2 {
+                    canvas[idx] = 1;
+                }
+            }
+        }
+    }
+
+    encode_gray_u8_png_via_gdal(&canvas, side, side)
+}
+
+/// 在缺乏全区 AI 预解译矢量时，基于数据集镶嵌影像低分缩略图（如 256×256）的局部梯度边缘能量，
+/// 快速估算地物密集区分布点集（建筑物/大棚/道路密集区产生高频梯度点从而触发四叉树细分为小责任格，平坦农田/水体保持大责任格）。
+pub fn estimate_mosaic_texture_density_points(
+    ordered_paths: &[PathBuf],
+    extent_bbox: [f64; 4],
+) -> Vec<[f64; 2]> {
+    if ordered_paths.is_empty() {
+        return Vec::new();
+    }
+    const SIDE: u32 = 256;
+    let style = RasterStyleSpec::default();
+    let Ok(png_bytes) = render_mosaic_window_in_process(
+        ordered_paths,
+        "EPSG:4326",
+        extent_bbox,
+        SIDE,
+        SIDE,
+        OutputTileFormat::Png,
+        &style,
+    ) else {
+        return Vec::new();
+    };
+
+    let seq = NEXT_VSI_SEQ.fetch_add(1, Ordering::Relaxed);
+    let vsi_path = format!("/vsimem/cangling_dens_{}_{seq}.png", std::process::id());
+    if gdal::vsi::create_mem_file(&vsi_path, png_bytes).is_err() {
+        return Vec::new();
+    }
+    let res = (|| -> Option<Vec<[f64; 2]>> {
+        let ds = Dataset::open(&vsi_path).ok()?;
+        let w = SIDE as usize;
+        let h = SIDE as usize;
+        let r = ds.rasterband(1).ok()?.read_as::<u8>((0, 0), (w, h), (w, h), None).ok()?;
+        let g = ds.rasterband(2).ok()?.read_as::<u8>((0, 0), (w, h), (w, h), None).ok()?;
+        let b = ds.rasterband(3).ok()?.read_as::<u8>((0, 0), (w, h), (w, h), None).ok()?;
+        let a_opt = ds
+            .rasterband(4)
+            .ok()
+            .and_then(|ab| ab.read_as::<u8>((0, 0), (w, h), (w, h), None).ok());
+        let rd = r.data();
+        let gd = g.data();
+        let bd = b.data();
+
+        let mut lum = vec![0.0_f32; w * h];
+        let mut valid = vec![false; w * h];
+        for i in 0..(w * h) {
+            let av = a_opt.as_ref().map(|ab| ab.data()[i]).unwrap_or(255);
+            if av > 16 {
+                valid[i] = true;
+                lum[i] = 0.299 * f32::from(rd[i]) + 0.587 * f32::from(gd[i]) + 0.114 * f32::from(bd[i]);
+            }
+        }
+
+        let [west, south, east, north] = extent_bbox;
+        let mut pts = Vec::new();
+        for y in 1..(h - 1) {
+            for x in 1..(w - 1) {
+                let idx = y * w + x;
+                if !(valid[idx] && valid[idx - 1] && valid[idx + 1] && valid[idx - w] && valid[idx + w]) {
+                    continue;
+                }
+                let gx = (lum[idx + 1] - lum[idx - 1]).abs();
+                let gy = (lum[idx + w] - lum[idx - w]).abs();
+                let mag = gx + gy;
+                // 仅在显著地物纹理边缘处按能量强度生成 1..=3 个代表点
+                if mag >= 34.0 {
+                    let lon = west + ((x as f64 + 0.5) / w as f64) * (east - west);
+                    let lat = north - ((y as f64 + 0.5) / h as f64) * (north - south);
+                    let mult = if mag >= 85.0 {
+                        3
+                    } else if mag >= 56.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    for _ in 0..mult {
+                        pts.push([lon, lat]);
+                    }
+                }
+            }
+        }
+        Some(pts)
+    })();
+    let _ = unlink_mem_file(&vsi_path);
+    res.unwrap_or_default()
+}
+
+/// 使用 GDAL 探测栅格解译掩膜（COG / GeoTIFF / PNG）的几何尺寸与地理包络框（若有空间参考则自动换算至 WGS84）。
+pub fn probe_raster_mask_metadata(
+    gdal_path: &Path,
+) -> Result<(RasterMeta, Option<[f64; 4]>), CatalogError> {
+    let ds = Dataset::open(gdal_path).map_err(|e| {
+        CatalogError::InvalidInput(format!(
+            "GDAL 无法打开栅格掩膜文件 {}: {e}",
+            gdal_path.display()
+        ))
+    })?;
+    let (w, h) = ds.raster_size();
+    let bands = ds.raster_count() as u32;
+    let gt = ds.geo_transform().unwrap_or([0.0, 1.0, 0.0, 0.0, 0.0, -1.0]);
+    let srs_opt = ds.spatial_ref().ok();
+    let crs_str = srs_opt
+        .as_ref()
+        .and_then(|s| {
+            s.auth_name()
+                .zip(s.auth_code().ok())
+                .map(|(n, c)| format!("{n}:{c}"))
+                .or_else(|| s.to_proj4().ok())
+        })
+        .unwrap_or_else(|| "UNREFERENCED".to_string());
+
+    let mut bbox_4326: Option<[f64; 4]> = None;
+    if ds.geo_transform().is_ok()
+        && let Some(mut src_srs) = srs_opt
+    {
+        src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        if let Ok(mut dst_4326) = SpatialRef::from_epsg(4326) {
+            dst_4326.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+            if let Ok(ct) = CoordTransform::new(&src_srs, &dst_4326) {
+                let corners_px = [
+                    (0.0, 0.0),
+                    (w as f64, 0.0),
+                    (w as f64, h as f64),
+                    (0.0, h as f64),
+                ];
+                let mut xs = Vec::with_capacity(4);
+                let mut ys = Vec::with_capacity(4);
+                for (px, py) in corners_px {
+                    let (gx, gy) = gt.apply(px, py);
+                    xs.push(gx);
+                    ys.push(gy);
+                }
+                let mut zs = [0.0; 4];
+                if ct.transform_coords(&mut xs, &mut ys, &mut zs).is_ok() {
+                    let min_lon = xs.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max_lon = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let min_lat = ys.iter().copied().fold(f64::INFINITY, f64::min);
+                    let max_lat = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    if min_lon.is_finite()
+                        && max_lon.is_finite()
+                        && min_lat.is_finite()
+                        && max_lat.is_finite()
+                        && min_lon < max_lon
+                        && min_lat < max_lat
+                        && min_lon >= -180.5
+                        && max_lon <= 180.5
+                    {
+                        bbox_4326 = Some([
+                            min_lon.clamp(-180.0, 180.0),
+                            min_lat.clamp(-90.0, 90.0),
+                            max_lon.clamp(-180.0, 180.0),
+                            max_lat.clamp(-90.0, 90.0),
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((
+        RasterMeta {
+            width: w as u32,
+            height: h as u32,
+            bands,
+            crs: crs_str,
+            geotransform: gt,
+        },
+        bbox_4326,
+    ))
+}
+
+fn parse_hex_rgb(hex: &str) -> Option<[u8; 3]> {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6 {
+        let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+        let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+        let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+        Some([r, g, b])
+    } else if s.len() == 3 {
+        let r = u8::from_str_radix(&s[0..1], 16).ok()? * 17;
+        let g = u8::from_str_radix(&s[1..2], 16).ok()? * 17;
+        let b = u8::from_str_radix(&s[2..3], 16).ok()? * 17;
+        Some([r, g, b])
+    } else {
+        None
+    }
+}
+
+fn fallback_class_color(class_id: u8) -> [u8; 3] {
+    const PALETTE: &[[u8; 3]] = &[
+        [46, 204, 113],
+        [59, 130, 246],
+        [245, 158, 11],
+        [239, 68, 68],
+        [6, 182, 212],
+        [139, 92, 246],
+        [236, 72, 153],
+        [20, 184, 166],
+    ];
+    PALETTE[(class_id as usize).saturating_sub(1) % PALETTE.len()]
+}
+
+/// 渲染数据集栅格解译掩膜资产（无损单通道类别 ID PNG / ZSTD COG 或已着色 RGBA 掩膜）的 256×256 透明叠加瓦片。
+pub fn render_raster_mask_xyz_tile(
+    gdal_path: &Path,
+    fallback_bbox_wgs84: Option<[f64; 4]>,
+    classes: &[DatasetLabelClass],
+    coord: XyzTileCoord,
+    format: OutputTileFormat,
+) -> Result<Vec<u8>, CatalogError> {
+    const TILE_SIZE: usize = 256;
+    let mut rgba = vec![0_u8; TILE_SIZE * TILE_SIZE * 4];
+
+    let ds = match Dataset::open(gdal_path) {
+        Ok(d) => d,
+        Err(_) => return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format),
+    };
+    let (ds_w, ds_h) = ds.raster_size();
+    let band_count = ds.raster_count();
+    if ds_w == 0 || ds_h == 0 || band_count == 0 {
+        return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+    }
+
+    // 构建类别 ID -> RGB 查找表
+    let mut lut = [[0_u8; 4]; 256];
+    for cid in 1..=254_u8 {
+        let rgb = classes
+            .iter()
+            .find(|c| c.id == i32::from(cid))
+            .and_then(|c| parse_hex_rgb(&c.color))
+            .unwrap_or_else(|| fallback_class_color(cid));
+        lut[cid as usize] = [rgb[0], rgb[1], rgb[2], 188];
+    }
+    // 兼容 OpenCV / Python 二值分割输出 (0=背景, 255=前景目标)：若波段未将 255 声明为 NoData，则映射为首类别配色
+    let band1 = ds
+        .rasterband(1)
+        .map_err(|e| CatalogError::Internal(format!("读取掩膜首波段失败: {e}")))?;
+    let nodata_u8 = band1.no_data_value().map(|v| v.round() as i32);
+    if nodata_u8 != Some(255) {
+        let primary_rgb = classes
+            .iter()
+            .find(|c| c.id > 0)
+            .and_then(|c| parse_hex_rgb(&c.color))
+            .unwrap_or([46, 204, 113]);
+        lut[255] = [primary_rgb[0], primary_rgb[1], primary_rgb[2], 188];
+    }
+    if let Some(nd) = nodata_u8
+        && (0..=255).contains(&nd)
+    {
+        lut[nd as usize] = [0, 0, 0, 0];
+    }
+
+    let has_georef = ds.geo_transform().is_ok() && ds.spatial_ref().is_ok();
+    let [tile_min_x, tile_min_y, tile_max_x, tile_max_y] =
+        xyz_tile_bounds_3857(coord.z, coord.x, coord.y)?;
+    let [tile_w, tile_s, tile_e, tile_n] = xyz_tile_bounds_4326(coord.z, coord.x, coord.y)?;
+
+    // 计算每个输出瓦片像素中心对应的源栅格像素坐标 (col, row)
+    let mut sample_coords: Vec<Option<(usize, usize)>> = vec![None; TILE_SIZE * TILE_SIZE];
+    let mut min_col = ds_w;
+    let mut max_col = 0usize;
+    let mut min_row = ds_h;
+    let mut max_row = 0usize;
+
+    if has_georef {
+        let gt = ds.geo_transform().unwrap();
+        let Ok(inv_gt) = gt.invert() else {
+            return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+        };
+        let mut src_srs = ds.spatial_ref().unwrap();
+        src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        let mut srs_3857 = SpatialRef::from_epsg(3857)
+            .map_err(|e| CatalogError::Internal(format!("初始化 EPSG:3857 失败: {e}")))?;
+        srs_3857.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        let Ok(ct) = CoordTransform::new(&srs_3857, &src_srs) else {
+            return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+        };
+
+        let dx = (tile_max_x - tile_min_x) / TILE_SIZE as f64;
+        let dy = (tile_max_y - tile_min_y) / TILE_SIZE as f64;
+        let mut xs = Vec::with_capacity(TILE_SIZE * TILE_SIZE);
+        let mut ys = Vec::with_capacity(TILE_SIZE * TILE_SIZE);
+        for ty in 0..TILE_SIZE {
+            let my = tile_max_y - (ty as f64 + 0.5) * dy;
+            for tx in 0..TILE_SIZE {
+                let mx = tile_min_x + (tx as f64 + 0.5) * dx;
+                xs.push(mx);
+                ys.push(my);
+            }
+        }
+        let mut zs = vec![0.0; xs.len()];
+        if ct.transform_coords(&mut xs, &mut ys, &mut zs).is_err() {
+            return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+        }
+        for idx in 0..xs.len() {
+            let (px, py) = inv_gt.apply(xs[idx], ys[idx]);
+            if px >= 0.0 && py >= 0.0 && px < ds_w as f64 && py < ds_h as f64 {
+                let c = px.floor() as usize;
+                let r = py.floor() as usize;
+                min_col = min_col.min(c);
+                max_col = max_col.max(c);
+                min_row = min_row.min(r);
+                max_row = max_row.max(r);
+                sample_coords[idx] = Some((c, r));
+            }
+        }
+    } else if let Some([bw, bs, be, bn]) = fallback_bbox_wgs84 {
+        if tile_e <= bw || tile_w >= be || tile_n <= bs || tile_s >= bn {
+            return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+        }
+        let mut srs_3857 = SpatialRef::from_epsg(3857)
+            .map_err(|e| CatalogError::Internal(format!("初始化 EPSG:3857 失败: {e}")))?;
+        srs_3857.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        let mut srs_4326 = SpatialRef::from_epsg(4326)
+            .map_err(|e| CatalogError::Internal(format!("初始化 EPSG:4326 失败: {e}")))?;
+        srs_4326.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        let Ok(ct) = CoordTransform::new(&srs_3857, &srs_4326) else {
+            return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+        };
+        let dx = (tile_max_x - tile_min_x) / TILE_SIZE as f64;
+        let dy = (tile_max_y - tile_min_y) / TILE_SIZE as f64;
+        let mut xs = Vec::with_capacity(TILE_SIZE * TILE_SIZE);
+        let mut ys = Vec::with_capacity(TILE_SIZE * TILE_SIZE);
+        for ty in 0..TILE_SIZE {
+            let my = tile_max_y - (ty as f64 + 0.5) * dy;
+            for tx in 0..TILE_SIZE {
+                let mx = tile_min_x + (tx as f64 + 0.5) * dx;
+                xs.push(mx);
+                ys.push(my);
+            }
+        }
+        let mut zs = vec![0.0; xs.len()];
+        if ct.transform_coords(&mut xs, &mut ys, &mut zs).is_err() {
+            return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+        }
+        let lon_span = (be - bw).max(1e-12);
+        let lat_span = (bn - bs).max(1e-12);
+        for idx in 0..xs.len() {
+            let px = (xs[idx] - bw) / lon_span * ds_w as f64;
+            let py = (bn - ys[idx]) / lat_span * ds_h as f64;
+            if px >= 0.0 && py >= 0.0 && px < ds_w as f64 && py < ds_h as f64 {
+                let c = px.floor() as usize;
+                let r = py.floor() as usize;
+                min_col = min_col.min(c);
+                max_col = max_col.max(c);
+                min_row = min_row.min(r);
+                max_row = max_row.max(r);
+                sample_coords[idx] = Some((c, r));
+            }
+        }
+    } else {
+        return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+    }
+
+    if min_col > max_col || min_row > max_row {
+        return encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format);
+    }
+
+    let win_w = max_col - min_col + 1;
+    let win_h = max_row - min_row + 1;
+    // 读取窗口（若窗口过大则按最多 1024×1024 最邻近降采样读取以保护内存与延迟）
+    let read_w = win_w.min(1024);
+    let read_h = win_h.min(1024);
+
+    if band_count >= 3 {
+        let b1 = ds.rasterband(1).map_err(|e| CatalogError::Internal(e.to_string()))?;
+        let b2 = ds.rasterband(2).map_err(|e| CatalogError::Internal(e.to_string()))?;
+        let b3 = ds.rasterband(3).map_err(|e| CatalogError::Internal(e.to_string()))?;
+        let r_buf = b1
+            .read_as::<u8>((min_col as isize, min_row as isize), (win_w, win_h), (read_w, read_h), Some(ResampleAlg::NearestNeighbour))
+            .map_err(|e| CatalogError::Internal(format!("读取 RGB 掩膜 R 波段失败: {e}")))?;
+        let g_buf = b2
+            .read_as::<u8>((min_col as isize, min_row as isize), (win_w, win_h), (read_w, read_h), Some(ResampleAlg::NearestNeighbour))
+            .map_err(|e| CatalogError::Internal(format!("读取 RGB 掩膜 G 波段失败: {e}")))?;
+        let b_buf = b3
+            .read_as::<u8>((min_col as isize, min_row as isize), (win_w, win_h), (read_w, read_h), Some(ResampleAlg::NearestNeighbour))
+            .map_err(|e| CatalogError::Internal(format!("读取 RGB 掩膜 B 波段失败: {e}")))?;
+        let a_opt = if band_count >= 4 {
+            ds.rasterband(4).ok().and_then(|b4| {
+                b4.read_as::<u8>(
+                    (min_col as isize, min_row as isize),
+                    (win_w, win_h),
+                    (read_w, read_h),
+                    Some(ResampleAlg::NearestNeighbour),
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
+        let rd = r_buf.data();
+        let gd = g_buf.data();
+        let bd = b_buf.data();
+        for (idx, sc) in sample_coords.iter().enumerate() {
+            let Some((c, r)) = *sc else { continue };
+            let lc = ((c - min_col) * read_w / win_w).min(read_w - 1);
+            let lr = ((r - min_row) * read_h / win_h).min(read_h - 1);
+            let bi = lr * read_w + lc;
+            let rv = rd[bi];
+            let gv = gd[bi];
+            let bv = bd[bi];
+            let av = a_opt
+                .as_ref()
+                .map(|ab| ab.data()[bi])
+                .unwrap_or_else(|| if rv == 0 && gv == 0 && bv == 0 { 0 } else { 188 });
+            if av > 0 {
+                let off = idx * 4;
+                rgba[off] = rv;
+                rgba[off + 1] = gv;
+                rgba[off + 2] = bv;
+                rgba[off + 3] = av;
+            }
+        }
+    } else {
+        let buf = band1
+            .read_as::<u8>(
+                (min_col as isize, min_row as isize),
+                (win_w, win_h),
+                (read_w, read_h),
+                Some(ResampleAlg::NearestNeighbour),
+            )
+            .map_err(|e| CatalogError::Internal(format!("读取单波段分类掩膜失败: {e}")))?;
+        let data = buf.data();
+        for (idx, sc) in sample_coords.iter().enumerate() {
+            let Some((c, r)) = *sc else { continue };
+            let lc = ((c - min_col) * read_w / win_w).min(read_w - 1);
+            let lr = ((r - min_row) * read_h / win_h).min(read_h - 1);
+            let val = data[lr * read_w + lc] as usize;
+            let color = lut[val];
+            if color[3] > 0 {
+                let off = idx * 4;
+                rgba[off..off + 4].copy_from_slice(&color);
+            }
+        }
+    }
+
+    encode_rgba_via_gdal(&rgba, TILE_SIZE, TILE_SIZE, format)
 }
 
 pub fn build_cache_item_key(item_prefix: &str, style_signature: &str) -> String {
@@ -1615,7 +3130,7 @@ pub fn build_cache_item_key(item_prefix: &str, style_signature: &str) -> String 
     if sig.is_empty() || sig == "default" {
         format!("{item_prefix}_default")
     } else {
-        let digest = Sha256::digest(sig.as_bytes());
+        let digest = Sha256::digest(format!("dcv2:{sig}").as_bytes());
         let short = &hex_encode(&digest)[..8];
         format!("{item_prefix}_{short}")
     }
@@ -1700,5 +3215,309 @@ mod tests {
         .unwrap();
         assert!(mosaic_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(mosaic_png.len() > 200);
+    }
+
+    #[test]
+    fn decloud_mosaic_replaces_top_cloud_with_clear_underlay_and_preserves_non_overlapping_cloud() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gtiff = DriverManager::get_driver_by_name("GTiff").unwrap();
+        let srs = SpatialRef::from_epsg(4326).unwrap();
+
+        // Top scene (`top.tif`): covers west..east `[117.00..117.16]`, pure white cloud `(250,250,250)` everywhere,
+        // with companion `top_cloud_mask.tif` marking the center `[16..48, 16..48]` as thick cloud (`weight = 2`).
+        let top_path = tmp.path().join("top.tif");
+        let top_mask_path = tmp.path().join("top_cloud_mask.tif");
+        // Bottom scene (`bot.tif`): covers only left half `[117.00..117.08]`, clear green farmland `(40, 180, 50)`,
+        // with companion `bot_cloud_mask.tif` 100% clear (`weight = 255`).
+        let bot_path = tmp.path().join("bot.tif");
+        let bot_mask_path = tmp.path().join("bot_cloud_mask.tif");
+
+        {
+            let mut ds = gtiff.create_with_band_type::<u8, _>(&top_path, 64, 64, 3).unwrap();
+            ds.set_geo_transform(&[117.00, 0.0025, 0.0, 37.36, 0.0, -0.0025]).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+            for b in 1..=3 {
+                let mut rb = ds.rasterband(b).unwrap();
+                let mut buf = Buffer::new((64, 64), vec![250_u8; 64 * 64]);
+                rb.write((0, 0), (64, 64), &mut buf).unwrap();
+            }
+            let mut mds = gtiff.create_with_band_type::<u8, _>(&top_mask_path, 64, 64, 1).unwrap();
+            mds.set_geo_transform(&[117.00, 0.0025, 0.0, 37.36, 0.0, -0.0025]).unwrap();
+            mds.set_spatial_ref(&srs).unwrap();
+            // Whole top scene is cloudy (`weight = 2`)
+            let mut mbuf = Buffer::new((64, 64), vec![2_u8; 64 * 64]);
+            mds.rasterband(1).unwrap().write((0, 0), (64, 64), &mut mbuf).unwrap();
+        }
+        {
+            let mut ds = gtiff.create_with_band_type::<u8, _>(&bot_path, 32, 64, 3).unwrap();
+            ds.set_geo_transform(&[117.00, 0.0025, 0.0, 37.36, 0.0, -0.0025]).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+            for (b, val) in [(1, 40_u8), (2, 180_u8), (3, 50_u8)] {
+                let mut rb = ds.rasterband(b).unwrap();
+                let mut buf = Buffer::new((32, 64), vec![val; 32 * 64]);
+                rb.write((0, 0), (32, 64), &mut buf).unwrap();
+            }
+            let mut mds = gtiff.create_with_band_type::<u8, _>(&bot_mask_path, 32, 64, 1).unwrap();
+            mds.set_geo_transform(&[117.00, 0.0025, 0.0, 37.36, 0.0, -0.0025]).unwrap();
+            mds.set_spatial_ref(&srs).unwrap();
+            let mut mbuf = Buffer::new((32, 64), vec![255_u8; 32 * 64]);
+            mds.rasterband(1).unwrap().write((0, 0), (32, 64), &mut mbuf).unwrap();
+        }
+
+        let style_decloud =
+            RasterStyleSpec::parse_with_decloud(None, None, Some("1")).unwrap();
+        assert!(style_decloud.decloud);
+        assert_eq!(
+            style_decloud.canonical_signature(),
+            "bands=auto&stretch=default&decloud=1"
+        );
+
+        let png = render_mosaic_window_in_process(
+            &[top_path, bot_path],
+            "EPSG:4326",
+            [117.00, 37.20, 117.16, 37.36],
+            64,
+            64,
+            OutputTileFormat::Png,
+            &style_decloud,
+        )
+        .unwrap();
+
+        let out_tmp = tmp.path().join("rendered.png");
+        std::fs::write(&out_tmp, &png).unwrap();
+        let out_ds = Dataset::open(&out_tmp).unwrap();
+        let r = out_ds.rasterband(1).unwrap().read_as::<u8>((0, 0), (64, 64), (64, 64), None).unwrap().into_shape_and_vec().1;
+        let g = out_ds.rasterband(2).unwrap().read_as::<u8>((0, 0), (64, 64), (64, 64), None).unwrap().into_shape_and_vec().1;
+        let a = out_ds.rasterband(4).unwrap().read_as::<u8>((0, 0), (64, 64), (64, 64), None).unwrap().into_shape_and_vec().1;
+
+        // Left half (`x = 12, y = 32`, overlapped by clear bottom scene): cloud replaced by green `(40, 180)`!
+        assert_eq!(r[32 * 64 + 12], 40);
+        assert_eq!(g[32 * 64 + 12], 180);
+        assert_eq!(a[32 * 64 + 12], 255);
+
+        // Right half (`x = 48, y = 32`, NO clear scene underneath): cloud is cleanly removed (`alpha = 0`) when decloud=1!
+        assert_eq!(a[32 * 64 + 48], 0);
+    }
+
+    #[test]
+    fn cloudy_sentinel2_scl_scene_renders_bright_clear_ground_without_black_holes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s2_path = tmp.path().join("s2_cloudy_scl.tif");
+        let gtiff = DriverManager::get_driver_by_name("GTiff").unwrap();
+        let mut srs = SpatialRef::from_epsg(4326).unwrap();
+        srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+
+        {
+            let mut ds = gtiff.create_with_band_type::<u16, _>(&s2_path, 64, 64, 5).unwrap();
+            ds.set_geo_transform(&[117.00, 0.0025, 0.0, 37.36, 0.0, -0.0025]).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+
+            // Left 60% (`x < 38`) = clear winter farmland (`DN ~ 600..1600`);
+            // Right 40% (`x >= 38`) = thick white cloud (`DN = 12500`) with Band 5 SCL Alpha = 0.
+            for (b, desc, base_ground) in [
+                (1, "Red (B04)", 1150_u16),
+                (2, "Green (B03)", 960_u16),
+                (3, "Blue (B02)", 680_u16),
+                (4, "NIR (B08)", 2500_u16),
+            ] {
+                let mut pixels = vec![0_u16; 64 * 64];
+                for y in 0..64 {
+                    for x in 0..64 {
+                        pixels[y * 64 + x] = if x < 38 {
+                            base_ground + ((x * 12 + y * 5) as u16)
+                        } else {
+                            12_500
+                        };
+                    }
+                }
+                let mut rb = ds.rasterband(b).unwrap();
+                rb.set_description(desc).unwrap();
+                rb.set_no_data_value(Some(0.0)).unwrap();
+                let mut buf = Buffer::new((64, 64), pixels);
+                rb.write((0, 0), (64, 64), &mut buf).unwrap();
+            }
+
+            let mut scl_alpha = vec![65535_u16; 64 * 64];
+            for y in 0..64 {
+                for x in 38..64 {
+                    scl_alpha[y * 64 + x] = 0;
+                }
+            }
+            let mut ab = ds.rasterband(5).unwrap();
+            ab.set_color_interpretation(ColorInterpretation::AlphaBand).unwrap();
+            ab.set_description("Cloud mask from Sentinel-2 SCL (0 = cloud/shadow/nodata)").unwrap();
+            let mut abuf = Buffer::new((64, 64), scl_alpha);
+            ab.write((0, 0), (64, 64), &mut abuf).unwrap();
+        }
+
+        let png = render_window_in_process(
+            s2_path,
+            "EPSG:4326",
+            [117.00, 37.20, 117.16, 37.36],
+            64,
+            64,
+            OutputTileFormat::Png,
+        )
+        .unwrap();
+
+        let out_tmp = tmp.path().join("s2_rendered.png");
+        std::fs::write(&out_tmp, &png).unwrap();
+        let out_ds = Dataset::open(&out_tmp).unwrap();
+        let r = out_ds.rasterband(1).unwrap().read_as::<u8>((0, 0), (64, 64), (64, 64), None).unwrap().into_shape_and_vec().1;
+        let a = out_ds.rasterband(4).unwrap().read_as::<u8>((0, 0), (64, 64), (64, 64), None).unwrap().into_shape_and_vec().1;
+
+        // Clear ground (`x = 18, y = 32`) must be bright & clearly visible (`R >= 90`), NOT crushed black!
+        assert!(
+            r[32 * 64 + 18] >= 90,
+            "expected clear ground R >= 90, got {}",
+            r[32 * 64 + 18]
+        );
+        assert_eq!(a[32 * 64 + 18], 255);
+
+        // Cloud region (`x = 50, y = 32`) in single-scene view must render as opaque white cloud (`255`), NOT black/transparent holes!
+        assert!(r[32 * 64 + 50] >= 250);
+        assert_eq!(a[32 * 64 + 50], 255);
+    }
+
+    #[test]
+    fn rasterize_samples_mask_png_supports_roi_ignore_and_annotations() {
+        let now = serde_json::from_value(serde_json::json!("2026-12-24T00:00:00Z")).unwrap();
+        let ds_id = serde_json::from_value(serde_json::json!(
+            "00000000-0000-0000-0000-000000000001"
+        ))
+        .unwrap();
+        let roi_sample = DatasetSampleFeature {
+            sample_id: serde_json::from_value(serde_json::json!(
+                "00000000-0000-0000-0000-000000000010"
+            ))
+            .unwrap(),
+            dataset_id: ds_id,
+            feature_kind: "ROI_BOX".into(),
+            class_id: 0,
+            class_name: "ROI".into(),
+            class_color: "#f59e0b".into(),
+            sample_split: "train".into(),
+            geometry: serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [[[117.02, 37.22], [117.08, 37.22], [117.08, 37.28], [117.02, 37.28], [117.02, 37.22]]]
+            }),
+            bbox: [117.02, 37.22, 117.08, 37.28],
+            area_m2: 1000.0,
+            source_item_id: None,
+            notes: None,
+            properties: serde_json::json!({}),
+            created_by: Some("admin".into()),
+            created_at: now,
+            updated_at: now,
+        };
+        let parcel_sample = DatasetSampleFeature {
+            sample_id: serde_json::from_value(serde_json::json!(
+                "00000000-0000-0000-0000-000000000011"
+            ))
+            .unwrap(),
+            dataset_id: ds_id,
+            feature_kind: "ANNOTATION".into(),
+            class_id: 2,
+            class_name: "设施大棚".into(),
+            class_color: "#f59e0b".into(),
+            sample_split: "train".into(),
+            geometry: serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [[[117.04, 37.24], [117.06, 37.24], [117.06, 37.26], [117.04, 37.26], [117.04, 37.24]]]
+            }),
+            bbox: [117.04, 37.24, 117.06, 37.26],
+            area_m2: 200.0,
+            source_item_id: None,
+            notes: None,
+            properties: serde_json::json!({}),
+            created_by: Some("admin".into()),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let png = rasterize_samples_mask_png(
+            &[roi_sample, parcel_sample],
+            [117.00, 37.20, 117.10, 37.30],
+            100,
+            100,
+            true,
+        )
+        .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mask_path = tmp.path().join("mask.png");
+        std::fs::write(&mask_path, &png).unwrap();
+        let ds = Dataset::open(&mask_path).unwrap();
+        assert_eq!(ds.raster_count(), 1);
+        let data = ds
+            .rasterband(1)
+            .unwrap()
+            .read_as::<u8>((0, 0), (100, 100), (100, 100), None)
+            .unwrap()
+            .into_shape_and_vec()
+            .1;
+        // Outside ROI_BOX (top-left pixel 5,5 => lon=117.005, lat=37.295) => ignore_index 255
+        assert_eq!(data[5 * 100 + 5], 255);
+        // Inside ROI_BOX but outside ANNOTATION (pixel 25,75 => lon=117.025, lat=37.225) => reliable background 0
+        assert_eq!(data[75 * 100 + 25], 0);
+        // Inside ANNOTATION (center pixel 50,50 => lon=117.05, lat=37.25) => class_id 2
+        assert_eq!(data[50 * 100 + 50], 2);
+    }
+
+    #[test]
+    fn grid_patch_mask_keeps_exact_512_size_with_buffer_ignore_index() {
+        let now = serde_json::from_value(serde_json::json!("2026-12-24T00:00:00Z")).unwrap();
+        let ds_id = serde_json::from_value(serde_json::json!(
+            "00000000-0000-0000-0000-000000000001"
+        ))
+        .unwrap();
+        // tile_size = 512, overlap = 64 => pad_px = 32, core_px = 448
+        // patch_bbox spans [0.0, 0.0, 0.512, 0.512], core_bbox spans [0.032, 0.032, 0.480, 0.480]
+        let patch_bbox = [0.0, 0.0, 0.512, 0.512];
+        let core_bbox = [0.032, 0.032, 0.480, 0.480];
+        let parcel = DatasetSampleFeature {
+            sample_id: serde_json::from_value(serde_json::json!(
+                "00000000-0000-0000-0000-000000000022"
+            ))
+            .unwrap(),
+            dataset_id: ds_id,
+            feature_kind: "ANNOTATION".into(),
+            class_id: 1,
+            class_name: "耕地".into(),
+            class_color: "#2ecc71".into(),
+            sample_split: "train".into(),
+            geometry: serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [[[0.200, 0.200], [0.300, 0.200], [0.300, 0.300], [0.200, 0.300], [0.200, 0.200]]]
+            }),
+            bbox: [0.200, 0.200, 0.300, 0.300],
+            area_m2: 1000.0,
+            source_item_id: None,
+            notes: None,
+            properties: serde_json::json!({}),
+            created_by: Some("admin".into()),
+            created_at: now,
+            updated_at: now,
+        };
+
+        let png = rasterize_grid_patch_mask_png(&[core_bbox], &[parcel], patch_bbox, 512).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("grid_512.png");
+        std::fs::write(&p, &png).unwrap();
+        let ds = Dataset::open(&p).unwrap();
+        assert_eq!(ds.raster_size(), (512, 512));
+        let data = ds
+            .rasterband(1)
+            .unwrap()
+            .read_as::<u8>((0, 0), (512, 512), (512, 512), None)
+            .unwrap()
+            .into_shape_and_vec()
+            .1;
+        // Outer 32px buffer ring (e.g. x=10, y=10) belongs to uncompleted neighbor => 255
+        assert_eq!(data[10 * 512 + 10], 255);
+        // Inside 448x448 core background (e.g. x=60, y=60) => 0
+        assert_eq!(data[60 * 512 + 60], 0);
+        // Inside drawn parcel (x=256, y=256) => 1
+        assert_eq!(data[256 * 512 + 256], 1);
     }
 }

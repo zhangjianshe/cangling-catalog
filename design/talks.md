@@ -1406,3 +1406,415 @@
      - 为 `Hud::prepare()` / `Hud::trim()`（`glyphon` 文字排版与图集裁剪）引入脏标记，文字与屏幕坐标未变化时零 CPU 排版、零顶点重传。
   3. **按需跨界帧事件与平滑 FPS 计量（`web.rs`、[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)）**：
      - 引入 `watch_frames` 按需开关：仅在交互与惯性运动窗口内派发 `cangling-earth-frame` 并同步视角，静止空闲时零 WASM↔JS DOM 事件与 `setTimeout` JSON 轮询；FPS 统计窗口升级为 `1.0s` 平滑计量消除半秒量化跳变。
+
+
+---
+
+## #146 — 2026-12-24：流水线接入改进型 `MFC` 四波段云/云影检测掩膜、自适应 `HOT` 薄云退霾与数据集动态无云软镶嵌
+
+- **时间**：2026-12-24
+- **议题**：为国产高分 4 波段（`[B, G, R, NIR]`）预处理流水线与数据集多时相镶嵌接入去云能力（先落地路线 1 `MFC` 物理+空间纹理+太阳几何云/云影掩膜与软羽化补洞 + 路线 2 自适应 `HOT` 单景薄云/去霾辐射校正，预留后续路线 3 ONNX 分割扩展）。
+- **核心结论与变更**：
+  1. **`cangling-data` 新增 `cloud` 模块（自适应 `HOT` 退霾 + 改进型 `MFC` 云/云影检测）**：
+     - 在正射与辐射阶段融合粗网格晴空线 `HOT` 薄霾路径辐射场自适应扣除（`DehazeMode::Auto`，晴空零色偏、不捏造纹理）；
+     - 在 `~16–24m` 金字塔层执行四波段光谱白度 + `HOT` + 连通域物理面积/边缘锐度防彩钢瓦误判 + 太阳方位/高度角几何投影云影配对 + 余弦距离场软羽化，无损产出伴生 `cloud_mask.tif`（单波段 `UInt8` ZSTD COG）并修正实测云量指标、更新精度报告与 `CANGLING_*` GeoTIFF Tag。
+  2. **`cangling-catalog` 入库归档、存量懒加载补全与动态去云软镶嵌（`catalog-tile` & Web UI）**：
+     - `gf_preproc` 自动归档伴生 `cloud_mask` 资产；对历史存量无伴生掩膜的本地 COG 支持从内置金字塔层按需懒加载生成并缓存 `*_cloud_mask.tif`；
+     - `catalog-tile` 扩展 `RasterStyleSpec::decloud`（`cangling-tile` 独立缓存签名 `dc=1`），在数据集多景镶嵌中采用 Porter-Duff 软权重穿透顶层厚云/云影并用下层无云影像无缝填补（全云区自动兜底保留最薄云像素防黑洞）；前端自动流水线拓扑图新增「去云退霾」环节，地图工具栏新增「去云融合」开关。
+
+
+---
+
+## #147 外部目录远程拉取（`REMOTE_PULL`）并发参数纳入系统参数热配置
+
+- **时间**：2026-12-24
+- **议题**：将外部卫星目录直接拉取任务（`REMOTE_PULL`）的并发数量上限从硬编码常量升级为「系统参数」可视化持久化与实时热生效配置
+- **核心结论与变更**：
+  1. **可热伸缩并发限流器**：将 `catalog-ingest/src/remote_pull.rs` 中的静态 `Semaphore::new(2)` 升级为支持运行时动态扩缩容的 `DynamicConcurrencyLimiter`（范围 `1 ~ 32`，默认 `2`，支持 `CATALOG_REMOTE_PULL_CONCURRENCY` 环境变量初始化），并支持动态配置单任务中断自动恢复重试上限（`0 ~ 10`，默认 `3`）。调大上限时立即唤醒等待队列中的拉取任务；调小上限时不中断已在下载中的任务，平滑收敛并发槽位。
+  2. **系统参数持久化与界面集成**：在 `SystemParamsStored`（持久化于 `cc_system_settings.system_params_config`）及 `/api/v1/settings/system-params` 接口中新增 `remote_pull` 配置段与实时槽位统计（当前生效上限、运行中任务数、排队等待数）；前端「系统参数配置」对话框新增「远程拉取配置」页签，并支持在「数据入库」实时拓扑图中直接点击「外部目录拉取」节点快捷打开该配置页。
+
+
+---
+
+## #148 修复含云 Sentinel-2 / 16-bit 多光谱影像拉取入库后画面整体发黑问题
+
+- **时间**：2026-12-24
+- **议题**：用户下载含云哨兵二号（`S2C_50SNG_20261214_0_L2A`，云量 `25.75%`）处理入库后画面整体发黑的根因定位与修复
+- **核心结论与变更**：
+  1. **双重根因**：
+     - **拉伸分位数被厚云拉高**：原 `get_or_compute_scene_percentiles` 对整景全部非零像元统计 `[P02, P98]`，26% 的高反射率厚白云（`DN = 8,400 ~ 19,170`）把 `P98` 顶至 `~9,000`，导致晴空冬季农田地表（`DN ~ 670 ~ 1,150`）被压缩至 `RGB(11 ~ 29)` 接近纯黑；
+     - **单景 `SCL` Alpha 镂空**：`REMOTE_PULL` 将 `SCL` 云/云影（占全幅 `36.26%`）写为第 5 波段 `Alpha = 0`，单景渲染时又把这部分高亮云层直接置为透明镂空，形成“右侧 36% 被挖空 + 左侧 64% 晴空地表被压缩成纯黑”的整景发黑现象。
+  2. **修复方案**：
+     - **晴空感知自适应拉伸**：`catalog-tile` 统计 16-bit 分位数时自动联合剔除 `SCL` / `Alpha` 非晴空像元、伴生 `*_cloud_mask.tif` 云影区及三可见光波段高亮无色差厚云像元，并加入残余薄云晕长尾上限保护（`low + (P88 - low) * 1.55`），对无云高分影像保持原有拉伸完全不变，对含云哨兵影像将晴空地表拉伸上限精准收敛至 `~2,360`（对齐 ESA 官方 TCI 标准）；
+     - **非破坏式 `SCL` 渲染与多景去云联动**：单景查看、快视图与未开启去云融合时不再将 `SCL` 云波段当作幅外透明镂空（正常显示明亮地面与白色云层）；多景数据集开启「去云融合」时将 `SCL` 权重与 `MFC` 伴生掩膜融合，由下层无云历史影像平滑替换云层（无下层覆盖时自动保留原像素防黑洞）；同时在 `quicklook.webp` 接口为已入库的含云存量影像提供一次性自动重绘自愈。
+
+
+---
+
+## #149 `cangling-catalog` 与 `cangling-data` 职责彻底解耦及统一多流水线重构
+
+- **时间**：2026-12-24
+- **议题**：按“编目中心管获取/调度/存储/展示，数据引擎管多类型流水线处理与标准化入库产物”的目标架构制定重构方案并落地代码与验证
+- **核心结论与变更**：
+  1. **架构设计归档**：新增 [05-unified-data-pipeline-architecture.md](05-unified-data-pipeline-architecture.md) 并更新 `04-gf-preprocess-and-distributed-workers.md`。
+  2. **`cangling-data` 多流水线路由引擎**：新增输入分类器与 `L1_RPC_ORTHO`（原始 RPC 卫片正射+配准+融合+退霾去云）、`L2_MULTIBAND`（Sentinel-2/Landsat/远程拉取分波段对齐+HOT退霾+`SCL+MFC` 软羽化伴生 `cloud_mask.tif`）、`ORTHO_RASTER`（已正射 DOM/无人机/单文件 GeoTIFF 精确有效足迹提取+光学去云+无损 ZSTD COG）三条流水线，统一输出 `COG + CANGLING_* Tag + cloud_mask.tif + quicklook.webp + stac_item.json + accuracy_report.html`。
+  3. **`cangling-catalog` 计算剥离与统一委派**：外部目录拉取（`REMOTE_PULL`）、自动盯盘/目录扫描与客户端上传在完成原始文件/波段获取与空间参考初筛后，统一通过 `scene_manifest.json` 透传先验元数据并移交 `cangling-data`（支持分布式 Worker 队列认领与本地按需子进程兜底，新增 `/api/v1/ingest/data-preproc/*` 路由并兼容 `/api/v1/ingest/gf-preproc/*`）。
+
+---
+
+## #150 任务队列筛选标签细化：新增「接收中」并将「全部」调整为「排队中」
+
+- **时间**：2026-12-24
+- **议题**：对齐统一流水线架构下的任务生命周期，将任务队列筛选标签按阶段精确拆分
+- **核心结论与变更**：
+  1. **六阶段正交标签页**：任务队列子面板顶栏调整为 `接收中`（`RECEIVING`：`UPLOADING` / `VERIFYING`，正在从外部目录下载或接收客户端分片上传与完整性校验）、`排队中`（`QUEUED`：`PENDING`，替代原“全部”，表示已接收或扫描完毕、等待调度至 `cangling-data` Worker 的任务）、`进行中`（`NORMALIZING`，已调度至 Worker 正在执行流水线处理）、`待审核`（`NEEDS_REVIEW`）、`已入库`（`COMPLETED`）、`失败`（`FAILED` / `REJECTED`）。
+  2. **统计与拓扑联动**：`IngestJobQueueSummary` 新增 `receiving_count` 与 `queued_count` 细分计数；上方「处理信息 → 待处理」卡片动态回显 `排队 X · 接收 Y`，点击「任务中心」节点直达 `排队中`，点击「客户端推送」节点直达 `接收中`。
+
+---
+
+## #151 数据集交互样本标绘（`cc_dataset_samples`）与解译结果资产（`cc_dataset_assets`）设计及落地
+
+- **时间**：2026-12-24
+- **议题**：为数据集扩充「样本」与「解译结果」两类业务资产，支持基于当前数据集镶嵌影像在地图上直接人工交互绘制样本并与 AI 解译结果闭环打通
+- **核心结论与变更**：
+  1. **设计先行归档**：新增 [06-dataset-samples-and-inference-assets.md](06-dataset-samples-and-inference-assets.md) 并同步更新 `02-metadata-schema-and-storage.md`（迁移 `0022`）。
+  2. **双态建模（活样本 vs 版本化解译资产）**：
+     - `cc_model_datasets.label_classes` 维护数据集类别与配色体系；
+     - `cc_dataset_samples` 采用 PostGIS 空间要素表存储地图交互绘制或导入的标注图斑（`ANNOTATION`）与完备标注样方框（`ROI_BOX`），支持在线导出 GeoJSON 与实时栅格化无损 `mask.png` 训练切片，锁定数据集时冻结修改并纳入 `manifest_sha256`；
+     - `cc_dataset_assets` 采用 S3/本地目录受管存储管理模型产出的多版本解译结果（矢量 `GeoJSON / FlatGeobuf` 或无损掩膜 `PNG / ZSTD COG`），支持地图叠加、卷帘对比及「一键采纳转入样本库」数据飞轮。
+
+---
+
+## #152 升级为规则网格协同分包标绘（Grid Tasking）与恒定 `512/1024` 含缓冲切片导出机制
+
+- **时间**：2026-12-24
+- **议题**：用基于数据集 `patch_spec`（`512` / `1024`）自动生成的固定规则网格替代手工自由画样方框，支持多人分格领任务标注，并澄清与实现「带 `overlap` 缓冲区但保持模型输入恒为标准 `512×512` / `1024×1024`」的切片导出机制
+- **核心结论与变更**：
+  1. **核心格与缓冲区的精确几何关系（恒定模型输入维度）**：
+     - 模型输入尺寸始终恒定为 $T \times T$（`tile_size = 512` 或 `1024`），绝不产生 `512 + 2×overlap` 的非标输入尺寸；
+     - 设单侧缓冲 $P = \lfloor \text{overlap} / 2 \rfloor$（如 `overlap = 64` 时 $P = 32\text{ px}$），则地图上用于多人无重叠分包的**核心责任格步长**为 $S_{\text{core}} = T - 2P$（如 `448 × 448 px`）；
+     - 导出已完成任务格时，以 `core_bbox` 向四周各外扩 $P$ 像素得到 `patch_bbox`（精确对应 $448 + 2 \times 32 = \mathbf{512 \times 512}$）：影像片具备完整边缘上下文，掩膜片在已完成格区域输出 `0`（可靠负样本）或 `1..K`（正样本），在外围 $P$ 像素缓冲环中尚未标注的邻居格区域自动填 `255` (`ignore_index`)。
+  2. **规则网格任务分包表（迁移 `0023`：`cc_dataset_grid_cells`）**：
+     - 支持在数据集有效范围内空间均匀抽样激活、地图点选激活或全量激活任务格，并均衡轮询指派给数据集协作者；
+     - 任务格具备 `PENDING -> IN_PROGRESS -> COMPLETED -> APPROVED` 状态流转及按格绑定 `train / val / test` 划分，一键打包导出标准 `images/ + masks/ + metadata.json` ZIP 训练集。
+
+---
+
+## #153 解耦「大尺度/四叉树自适应作业责任格」与「按模型规格重叠滑窗切片导出」
+
+- **时间**：2026-12-24
+- **议题**：解决原 `448px` 责任格在亚米级县域影像上过小碎裂的问题，按作业人员单格最佳工作量（如每格约 20 个地物，或 `2048~8192 px` 大格）划分责任格，并在导出时按模型要求的尺寸与重叠度动态滑窗切块输出
+- **核心结论与变更**：
+  1. **责任格与模型输入切片彻底解耦（迁移 `0024`）**：
+     - 责任格面向人的作业效率设计，默认升至 `4096×4096 px`（可选 `2048 / 4096 / 8192 px`），并新增 **四叉树目标密度自适应切格（`quadtree`）**：优先读取数据集已有的 AI 预解译矢量图斑（或已标样本 / 卫片低分纹理边缘密度）从 `8192 px` 向下递归四叉树细分至最细 `1024 px`，使每格预估包含约 `20` 个目标（`target_objects_per_cell` 可配），并按预估工作量贪心均衡分派给各协作者。
+  2. **按目标模型规格任意重叠滑窗导出**：
+     - `GET .../samples/export-patches.zip` 支持动态传入 `patch_size`（`256 / 512 / 1024`）与 `overlap`（`0 / 64 / 128 / 256`），对已完成的责任格以步长 `patch_size - overlap`（外扩单侧缓冲 `overlap/2`）自动二维滑窗切出多张恒定 `patch_size × patch_size` 重叠样本对；
+     - `train / val / test` 划分保持绑定在大责任格层级，确保重叠滑窗切片绝不跨训练/验证集发生空间数据泄漏。
+
+
+---
+
+## #154 数据集协作者与 AccessToken 升级五位定长 `0/1` 权限位串（`"10000"` / `"01001"`：只读 / 影像编辑 / 样本编辑 / 样本审核 / 样本导出）
+
+- **时间**：2026-12-24
+- **议题**：将数据集协作者（用户）与数据集级 `AccessToken` 原有的二元 `read / write` 权限升级为可自由组合的五个细粒度权限点，并使用 5 位 `0/1` 定长位串（每一位对应一个权限点，如 `"01001"`）持久化与传输
+- **核心结论与变更**：
+  1. **5 位 `0/1` 权限位串编码（迁移 `0025`）**：
+     - `cc_dataset_collaborators.permission` 与 `cc_dataset_access_tokens.permission` 采用 `^[01]{5}$`（且非 `'00000'`）的 5 位位掩码字符串，从左到右依次表示：`bit[0]` 只读、`bit[1]` 影像编辑、`bit[2]` 样本编辑、`bit[3]` 样本审核、`bit[4]` 样本导出（例如 `"10000"` 为只读，`"01001"` 为影像编辑 + 样本导出，`"01111"` 为全读写导出）；
+     - 历史 `"read"` / `"write"` 记录及 API 简写自动兼容映射为 `"10000"` / `"01111"`；新增 `PATCH /api/v1/model/datasets/{code_or_id}/tokens/{token_id}` 支持在线调整已有令牌的 5 位权限位串。
+  2. **前后端全链路最小权限管控与质检闭环**：
+     - 后端按操作动作精确校验对应位，并在责任格列表中为具备第 4 位「样本审核」（或 `owner`）的用户开放「审核通过 (`APPROVED`) / 退回重标」质检操作；
+     - 「编辑数据集 → 协作者 / AccessToken」及「添加协作者」弹窗支持直观点击组合五个权限点并实时同步展示 5 位 `0/1` 权限码（如 `01001`）。
+
+
+---
+
+## #155 数据集高效遥感几何标绘与 PostGIS 拓扑编辑工具链（旋转矩形 / 道路定宽缓冲 / 流式套索 / 磁吸 / 一刀切分 / 挖洞 / 复制阵列 / 直角化）
+
+- **时间**：2026-12-25
+- **议题**：面向大棚/建筑、连片耕地地块、道路及自然水林边界的高效生产需求，全面升级数据集「样本」工作台的交互绘制与拓扑编辑能力
+- **核心结论与变更**：
+  1. **前端米制几何绘制、磁吸咬合与快捷操作**：
+     - 新增 **三点旋转矩形（`rot-rect`）**（局部切平面米制正交投影，3 次点击绘制任意朝向直角大棚/厂房）、**流式手绘套索（`lasso`）**（按住拖滑 + 米制 `Douglas-Peucker` 自动抽稀）、**复制平移阵列（`clone`）**（选中图斑连续点击盖章摆放成排大棚）、**一键直角化（`Q`）**、**顶点右键删点**、**顶点/边线/责任格框自动磁吸** 及 **`Ctrl+Z` 多步操作撤销栈**。
+  2. **后端 PostGIS 精确椭球缓冲与零缝隙拓扑算子**：
+     - 新增 `POST .../samples/road-buffer`（基于 `ST_Buffer(line::geography, width_m / 2.0, 'endcap=flat join=round')` 生成真实地理米宽的道路面样本）；
+     - 新增 `POST .../samples/split`（基于 `ST_Split` 沿折线一刀切分连片地块，共边零缝隙零重叠）与 `POST .../samples/erase`（基于 `ST_Difference` 在大面内部镂空挖洞或裁剪边缘）。
+
+
+---
+
+## #156 「影像底图数据集」与「样本工程（Sample Projects）」M:N 解耦及四类标注任务全栈架构
+
+- **时间**：2026-12-25
+- **议题**：突破原有「单数据集 1:1 内嵌样本 + 单一分割掩膜导出」对地物分割、目标检测、变化检测、场景分类四类任务的限制，设计并落地 M:N 解耦的样本工程体系
+- **核心结论与变更**：
+  1. **底图与样本工程 M:N 解耦（迁移 `0026`：`cc_sample_projects` + `cc_sample_project_sources`）**：
+     - 同一底图数据集可被多个不同任务/类别体系的样本工程只读复用（`1 -> N`）；同一样本工程可挂载多个区域/传感器的数据集采区并按统一 `target_gsd_m` 重采样聚合导出（`N -> 1`）；
+     - 变化检测样本工程在采区层原生绑定 **`(dataset_id [T1 前期底图], compare_dataset_id [T2 后期底图])`** 双时相配对；历史单数据集内的既有样本与责任格由迁移脚本自动无损升级为默认样本工程。
+  2. **四类任务自适应地图工作台与原生模型格式导出器**：
+     - **地物分割（`segmentation`）**：保留多边形/拓扑切分/道路定宽缓冲工具，导出新增 **`boundaries/` 地块实例分界三值掩膜（内部/边界/背景）** 防止相邻同类别图斑粘连；
+     - **目标检测（`detection`）**：提供带车船头朝向箭头的 **有向旋转框（OBB）**、**正框（HBB）** 与 **困难样本（`difficult`）** 标记，滑窗自动过滤截断残框并原生导出 **YOLO-OBB（含 `dataset.yaml`）+ DOTA + COCO**；
+     - **变化检测（`change_detection`）**：地图自动进入 **`T1 前期影像 ↔ T2 后期影像`** WebGL 双底图卷帘对比与 **`Space` 空格键快速闪现对比**，同步裁切输出 **LEVIR-CD / Open-CD 标准 `A/ + B/ + label/`** 三目录包；
+     - **场景分类（`classification`）**：免手绘多边形，提供格级 **点选赋类 / 框选刷类 / 多标签开关**（持久化于 `cc_dataset_grid_cells.class_ids`），直接导出 **`ImageFolder` (`{split}/{class_key}/*.png`) + `labels.csv`**。
+
+
+---
+
+## #157 顶部一级导航菜单新增「样本工程」独立工作区入口
+
+- **时间**：2026-12-25
+- **议题**：在一级导航菜单「数据集」右侧新增「样本工程」独立一级入口（`影像检索 | 数据入库 | 数据集 | 样本工程 | 卫星与接口`）
+- **核心结论与变更**：
+  1. **全幅三维地球样本工程专属工作区（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在顶栏 `.top-nav` 中紧邻「数据集」之后新增 **`样本工程`**（`data-tab="sample-projects"`），与「数据集」共享全幅无侧栏三维地球布局（切换零闪烁），并在地图顶部操作栏左侧展示 **`打开样本工程`** 与 **`创建样本工程`** 专属按钮；
+     - 新增 **`打开样本工程` 选择器弹窗（`#modal-sample-project-picker`）**：支持按任务范式（`全部 | 分割 | 检测 | 变化 | 分类`）与关键词（工程名称/编码/关联底图采区/创建人）即时过滤与分页浏览，直观展示任务徽标、多源底图采区或 `T1 ↔ T2` 双时相摘要、统一重采样 GSD、责任格完成进度及一键下载原生训练集 ZIP / 配置 / 删除操作；
+     - 点击任一样本工程（或新建保存工程）后自动加载其挂载的底图数据集镶嵌画面，**直接落入卡片 `样本` 标签页** 并自动弹出右侧浮动 **样本工具栏** 与靠右竖排 **样本类型栏**（变化检测工程自动开启 `T1 ↔ T2` 双底图卷帘对比）。
+
+
+---
+
+## #158 数据集卡片与样本工程卡片彻底独立解耦（数据集移除「样本」TAB，样本工程采用专属工作台卡片）
+
+- **时间**：2026-12-25
+- **议题**：消除「样本工程」打开时复用「数据集卡片」的耦合，移除数据集卡片中的「样本」TAB，并为样本工程提供全新的独立样本工程卡片
+- **核心结论与变更**：
+  1. **数据集卡片纯粹化（`#dataset-inspector-card`）**：
+     - 从数据集卡片中移除 **`样本`** 标签页与对应面板，保留纯粹的四标签结构：**`基本信息 | 影像 | 解译 | 历史`**；
+     - 在「数据集」工作区浏览数据集时不再加载或绘制任何样本工程的责任网格与标注图斑，亦不弹出样本浮动工具栏。
+  2. **全新独立样本工程工作台卡片（`#sample-project-inspector-card`）**：
+     - 浮动停靠于地图左侧（`#dataset-inspector-card` 保持隐藏），顶栏展示锁定状态图标、四类任务范式徽标（地物分割 / 目标检测 / 变化检测 / 场景分类）、工程名称及快捷操作栏（定位、导出训练集、配置工程、删除工程）；
+     - 内设专属三标签页：**`标注作业`**（默认激活，承载底图采区快捷切换条、标准训练集导出面板、责任网格抽样派单/质检审核与标注对象列表，并联动地图上方浮动样本工具栏与右侧竖排样本类型栏）、**`底图采区`**（多源挂载数据集 / `T1 ↔ T2` 双时相对切换及当前采区单景图层只读显隐控制）与 **`工程信息`**（工程编码、任务范式与导出目录规范、类别字典色卡、分辨率重采样策略、总体进度及共享/版本锁定快捷开关）。
+
+
+---
+
+## #159 点选激活责任格保持当前视角不自动缩放并支持连续点选加格
+
+- **时间**：2026-12-25
+- **议题**：点选激活创建新的责任格后禁止自动缩放（zoom）相机视图，支持在宏观视角下连续点击创建多个责任格
+- **核心结论与变更**：
+  1. **连续点选加格零视角跳变（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `activateGridCellAtLonLat` 激活新责任格后改为 `focusDatasetGridCell(created.cell_id, { flyTo: false })`，不再触发 `flyEarthToBbox` 拉近镜头，且静默激活不再弹出 Toast 提示干扰连续操作；
+     - 持续保持 `pick-grid`（点选加格）工具处于激活态（配合右键拖动平移地图、滚轮缩放），用户可在宏观区域连续左键点击批量布设责任格，直至按 `Esc` 或点击「退出」结束加格（若需单独拉近某一格，点击责任格列表行或右侧准星定位图标即可）。
+
+
+---
+
+## #160 样本工程「标注作业」TAB 聚焦责任网格并支持列表视图 / Grid 视图切换
+
+- **时间**：2026-12-25
+- **议题**：精简样本工程卡片「标注作业」TAB，移除顶部采区列表与底部目标对象列表，释放全幅纵向空间承载责任格，并新增列表视图与 Grid 网格视图切换按钮
+- **核心结论与变更**：
+  1. **「标注作业」面板纯粹聚焦责任网格（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 从「标注作业」TAB 中移除冗余的顶部采区切换条（采区管理与切换统一由「底图采区」TAB 承载）及底部单个目标列表，同时解除责任格容器的原 `168px` 高度限制以铺满卡片滚动区；
+     - 在地图浮动样本工具栏补充「删除」按钮并支持 `Delete` / `Backspace` 快捷键直接删除地图上选中的标注对象（支持 `Ctrl+Z` 撤销）。
+  2. **责任格列表视图（List）↔ 网格视图（Grid）一键切换**：
+     - 在责任格筛选栏右侧新增分段图标切换器（列表视图 / 3 列紧凑 Grid 卡片视图），两种视图均完整支持点击定位聚焦、一键打卡「完成」及质检「审核」。
+
+
+---
+
+## #161 精简样本工程卡片右上角图标栏并将「导出训练包」升级为独立模态对话框
+
+- **时间**：2026-12-25
+- **议题**：移除样本工程卡片标签栏右侧冗余的「下载」「删除」图标按钮，并将「导出训练包」由卡片内联展开面板改为独立弹出对话框
+- **核心结论与变更**：
+  1. **样本工程卡片标签栏图标精简（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `#sp-insp-links` 移除「下载」与「删除」图标按钮，仅保留高频的 **`定位`** 与 **`编辑配置`** 按钮（工程删除入口保留在配置对话框左下角与工程列表操作中）。
+  2. **「导出训练包」独立弹出对话框（`#modal-export-sample-patches`）（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 点击「导出训练包」不再挤压卡片内责任格列表空间，而是弹出独立对话框，集中展示当前工程与挂载采区概览、对应任务范式的导出目录结构说明、模型切片尺寸/滑窗重叠度、防粘连边界掩膜 `boundaries/` / 跳过纯背景 / 去云软羽化选项与预计导出切片数，点击「下载训练包 ZIP」执行下载并自动关闭对话框。
+
+
+---
+
+## #162 样本工程「批量添加责任格」与「分配责任格」解耦及新增「作业人员」权限管理 TAB
+
+- **时间**：2026-12-25
+- **议题**：将原「抽样派单」拆分为独立的「批量添加」（弹窗生成未分配责任格）与「分配责任格」（弹窗选择作业人对未分配责任格平均分配），并在样本工程卡片顶部新增「作业人员」TAB 管理人员与（编辑、审核、导出）三点权限
+- **核心结论与变更**：
+  1. **样本工程专属作业人员与三点权限模型（迁移 `0027`：`cc_sample_project_members`）**：
+     - 新增 `cc_sample_project_members`（遵循 `cc_` / `idx_cc_` 命名规范），采用 3 位 `'0'/'1'` 权限串分别映射 **`[0]编辑`、`[1]审核`、`[2]导出`**，支持样本工程独立于底层影像数据集管理专属标注团队与细粒度授权；
+     - 样本工程卡片顶部导航扩充为 **`标注作业 | 底图采区 | 作业人员 | 工程信息`**，「作业人员」TAB 支持通过用户选择器添加人员、实时点按切换每个人的 `编辑 / 审核 / 导出` 权限胶囊及移除人员。
+  2. **「批量添加」与「分配责任格」两阶段独立弹窗工作流**：
+     - **批量添加责任格（`#modal-sp-batch-add-grid`）**：按四叉树自适应或固定像素规格批量生成未分配责任格（`assignee = NULL`），并支持清空未锁定网格；
+     - **分配责任格（`#modal-sp-assign-grid` + `POST .../grid/assign`）**：自动统计当前采区未分配责任格总数，勾选参与作业的人员后实时预览人均分配格数，确认后按空间相邻顺序将未分配责任格平均分配给所选作业人。
+
+
+---
+
+## #163 标注作业 TAB 固定顶部三行操作栏、仅下方责任格列表独立滚动
+
+- **时间**：2026-12-25
+- **议题**：「标注作业」TAB 保持上方三行（导入/导出行、责任格操作行、筛选与视图切换行）固定在顶部不随内容滚走，滚动区域仅限下方责任格任务列表
+- **核心结论与变更**：
+  1. **Flex 分离固定头栏与独立滚动列表（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 将 `#sp-insp-pane-work` 与 `#sp-insp-pane-work > .ds-grid-panel` 设为 `overflow: hidden`，并将顶部三行（`.ds-insp-pane-head`、`.ds-grid-head`、`.ds-grid-filter-bar`）设为 `flex-shrink: 0` 固定在上方；
+     - 仅将下方 `#ds-grid-cells-list` 设为 `flex: 1 1 0; min-height: 0; overflow-y: auto`（同时为 `.ds-grid-cells-list.is-grid-view` 设置 `align-content: start` 防止少量卡片时纵向拉伸）。
+
+
+---
+
+## #164 分割与变化检测新增「防重叠自动避让（Avoid Overlap）」开关与已有重叠多边形「去重叠」一键拓扑裁齐
+
+- **时间**：2026-12-25
+- **议题**：解决用斜矩形/多边形连续勾绘紧邻大棚、建筑或耕地时边缘易产生细长重叠窄条（导致实例防粘连边界 `boundaries/` 出现双边伪影及面积重复计算）的问题
+- **核心结论与变更**：
+  1. **绘制与修边实时拓扑避让（`avoid_overlap`，默认开启）**：
+     - 在 `catalog-storage`（`insert_dataset_samples_batch_scoped_opts`、`insert_road_buffer_dataset_sample_scoped_opts`、`update_dataset_sample`）中引入 PostGIS `ST_Difference` + `< 0.12 m²` 碎屑滤除逻辑；
+     - 在地物分割与变化检测工具栏新增 **`防重叠`** 开关（默认激活，快捷键 `V`）：开启状态下使用多边形、斜矩形、套索、道路线、复制、修顶点或直角化时，新绘/修改图斑若局部越界伸入相邻已有图斑，松手入库瞬间自动贴着旧图斑边界裁齐为 **100% 共边零重叠多边形**。
+  2. **已有重叠多边形一键拓扑修齐（`POST /api/v1/model/datasets/{code}/samples/resolve-overlaps`）**：
+     - 工具栏同步提供 **`去重叠`** 按钮：基于 DE-9IM `ST_Relate(..., '2********')` 精准检出存在二维面积重叠的多边形，按绘制先后（先画保留、后画避让）批量裁去重叠窄条，并返回修改前快照接入前端 `Ctrl+Z` 撤销栈。
+
+
+---
+
+## #165 样本工程作业模式下屏蔽空白处点击弹出影像详情面板，并将底图影像边框置为中性灰
+
+- **时间**：2026-12-25
+- **议题**：在样本工程作业时，点击责任格/样本区域外不应弹出单景影像信息面板（`#inspector-card`），且将底图单景影像的亮黄色边框改为低调的灰色以免干扰标注视线
+- **核心结论与变更**：
+  1. **屏蔽样本工程模式下的地图点击单景查图（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在 `handleEarthGroundClick` 与 `handleEarthScenePickByItemId` 中拦截 `state.workspaceCardMode === "sample-project"`：点击样本或责任格之外的区域时仅取消当前样本选中态，不再触发 `selectAndInspectScene` 弹出 `#inspector-card`。
+  2. **样本工程模式下底图单景边框改为中性灰色（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在 `syncEarthVectorScene` 中，当处于 `sample-project` 模式时，将 `dataset-mosaic-local` 与 `dataset-mosaic-remote` 影像轮廓线由高亮琥珀黄 `#f0b429` 切换为中性灰（深色主题 `#8b949e` / 浅色主题 `#6e7781`），避免与责任格及标注多边形产生色彩混淆。
+
+
+---
+
+## #166 样本多边形 `Shift + 点击` 多选与末选对象 `Break（不保留自己）` / `Break All（保留自己）` 切割拆分
+
+- **时间**：2026-12-25
+- **议题**：支持按住 `Shift + 点击` 顺序选择多个样本对象，并用**最后选中的一个对象**将其余已选对象 `Break` 分割（可选“不保留自己”或“`Break All` 保留自己”）
+- **核心结论与变更**：
+  1. **三维地球桥接与前端有序多选高亮（[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 地球 Canvas `vectorPick` / `groundClick` 透传 `shiftKey` 与落点经纬度，嵌套重叠图斑点击按面积从小到大优先命中；
+     - 维护有序选择队列 `state.dsSelectedSampleIds`：多选 `>= 2` 个对象时，前序被切割目标显示**青色高亮（`#22d3ee`）**，最后选中的切割刀对象显示**亮橙色高亮（`#fb923c`）**，并将 `防重叠` 默认置为按需开启以便自由绘制重叠切割图形。
+  2. **PostGIS `ST_Difference + ST_Dump` 切割拆分接口与工具栏操作（`POST .../samples/break`）**：
+     - 后端 `break_dataset_samples_by_cutter_scoped` 使用最后选中对象对其余已选相交多边形求差集并执行 `ST_Dump` 连通块拆散（贯穿切割自动拆成多个独立 `Polygon` 对象）；
+     - 工具栏新增 **`Break`**（`keep_cutter = false`，切割其他已选对象后移除自己，快捷键 `B`）与 **`Break All`**（`keep_cutter = true`，切割其他已选对象并保留自己，快捷键 `Shift+B`），全量接入 `Ctrl+Z` 一键撤销。
+
+
+---
+
+## #167 样本浮动工具栏全面升级为 `28×28` 矢量几何图标 + 即时悬停 Tip
+
+- **时间**：2026-12-25
+- **议题**：将地图上方的样本浮动工具栏（分割 / 检测 / 变化 / 分类）由多行长文字按钮升级为紧凑单行几何矢量图标 + 悬停 Tip（含功能说明、开关状态与快捷键）
+- **核心结论与变更**：
+  1. **全套 `16×16` 几何矢量图标与按下/弹起交互（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 统一替换 21 个跨任务工具与开关按钮（浏览、多边形、斜矩形、道路线、套索、旋转框 OBB、正框 HBB、点选/框选刷类、修顶点、一刀切、挖洞、`Break` 虚线裁刀、`Break All` 实心保留刀、复制、直角化、困难样本、删除、磁吸、防重叠、去重叠、撤销）为 `28×28` 几何图标按钮，单行紧凑停靠在样本工程卡片右侧，不再折行遮挡卫星底图。
+  2. **低延迟 Primer 悬停 Tip 与动态状态提示（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 采用 `data-tip` 即时浮层提示替代浏览器慢速原生 `title`，并根据开关状态与多选对象数量动态更新提示文案（如 `Break 分割 · 不保留自己（将用末选橙色对象切割其余 N 个对象 · B）`），同时杜绝 `.textContent` 覆盖 SVG 图标。
+
+
+---
+
+## #168 支持按空格键（Space）与回车键（Enter）同样结束当前样本绘制或顶点编辑
+
+- **时间**：2026-12-25
+- **议题**：在样本标绘与修边过程中，除 `Enter` 外，支持按 **`Space`（空格键）** 同样立即结束当前几何绘制或顶点编辑
+- **核心结论与变更**：
+  1. **捕获阶段统一拦截 `Enter` / `Space` 完成当前编辑（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)）**：
+     - 在多边形（`≥3` 点）、挖洞（`≥3` 点）、道路线（`≥2` 点）、一刀切（`≥2` 点）草稿绘制中，按 **`Space`** 或 **`Enter`** 均调用 `finishActivePolygonDraft()` 闭合提交；在「修顶点（`modify`）」模式下按 **`Space`** 或 **`Enter`** 结束顶点编辑回到浏览态；
+     - 浮动工具栏按钮点击后自动 `blur()` 释放焦点并在 `keydown` 捕获阶段拦截空格默认行为，杜绝按空格误触发焦点按钮点击（变化检测的 `Space` 闪现仅在未处于绘制/编辑态的浏览模式下触发）。
+
+
+---
+
+## #169 多选合并（Merge）、重叠绘制自动平面分割与多选批量设定样本类型
+
+- **时间**：2026-12-25
+- **议题**：完善样本工程多边形平面拓扑编辑闭环：1. 多选后允许合并；2. 绘制或编辑多边形与其他多边形存在重叠时，编辑结束直接将各个多边形相互分割；3. 多选后可统一设定新的样本类型
+- **核心结论与变更**：
+  1. **绘制/编辑重叠多边形自动相互平面分割（`split_overlaps: true`，[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在分割与变化检测任务中（未开启单向 `avoid_overlap` 时），绘制多边形（多边形、斜矩形、套索、道路定宽缓冲、复制阵列）或修改顶点/直角化结束时，后端 `try_planar_mutual_split_polygon_in_tx` 自动检测二维重叠面积 $\ge 0.12\text{ m}^2$ 的相邻多边形（仅共边磁吸贴合不误触发），在单事务内把重叠区与各自外侧余量拆散为 `A_i \ B`、`rem_B ∩ A_i`、`B \ ∪A_i` 各个 100% 互不重叠的独立 `Polygon` 对象，整体支持 `Ctrl+Z` 一步撤销。
+  2. **多选一键合并（`POST .../samples/merge`，快捷键 `G`，[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 浮动图标工具栏新增 **`合并`** 几何图标按钮（`#btn-ds-merge-selected`）与即时 `data-tip` 提示；`Shift + 点击` 多选 $\ge 2$ 个多边形后点击或按 `G`，通过 PostGIS `ST_UnaryUnion` 消融内部公共边线融合为单个整体多边形，支持 `Ctrl+Z` 撤销回合并前各图斑。
+  3. **多选统一设定样本类型（`POST .../samples/batch-class`）**：
+     - 当多选多个对象（或在浏览/修顶点模式下选中已有对象）时，右侧类型栏标题自动提示 `样本类型 · 改选(N)`，点击任一类别标签立即批量更新全部已选对象的样本类型与渲染颜色，保持多选状态并支持 `Ctrl+Z` 精确恢复每个对象原先各自的类别。
+
+
+---
+
+## #170 修复多边形合并产生 `GeometryCollection` 导致地球矢量层拒收卡死的问题
+
+- **时间**：2026-12-25
+- **议题**：排查修复执行多选合并后地图无变化且无法继续其他标绘/选择操作的故障
+- **核心结论与变更**：
+  1. **根因定位**：相邻多边形合并时，原先经 `ST_AsGeoJSON` 默认 9 位小数截断后再执行 `ST_MakeValid` 且未套用 `ST_CollectionExtract(..., 3)`，导致公共缝隙处的零面积退化边被剥离为 `[Polygon, LineString]` 的 `GeometryCollection`；而三维地球 WebAssembly 矢量引擎 `keeper_command("vector_scene", ...)` 仅接受 6 种标准原子几何（不含 `GeometryCollection`），一旦列表中混入一条 `GeometryCollection` 即整批拒绝更新 `vector_scene`，造成画布冻结在合并前画面且后续任何矢量交互均无法在地球上刷新。
+  2. **三层根治（[0028_repair_sample_geometry_collections.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0028_repair_sample_geometry_collections.sql)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - **库表迁移与强约束**：新增 `0028` 迁移自动修复存量 `GEOMETRYCOLLECTION` 记录并加上 `cc_dataset_samples_geom_no_collection_check` 表级约束；
+     - **后端零损合并与提取**：`merge_dataset_samples_scoped` 改为在数据库内直接对二进制 `geom` 执行 `ST_UnaryUnion` + `ST_Buffer(..., 0.0)` + `ST_CollectionExtract(..., 3)` 一步写入，彻底消除 GeoJSON 9 位小数往返截断，同时所有分割/写入路径统一补齐 `ST_CollectionExtract` 与 15 位精度；
+     - **前端渲染兜底**：新增 `sanitizeEarthRenderableGeometry` 自动展开清洗任何潜在 `GeometryCollection`，保证单条异常几何绝不阻塞地球矢量层刷新。
+
+
+---
+
+## #171 按选中责任格按需拉取/显示相交对象与单格编辑权限门控
+
+- **时间**：2026-12-25
+- **议题**：改造样本工程作业流为「仅在选中某个责任格后才拉取并显示与该责任格相交的编辑对象，并解锁编辑工具」
+- **核心结论与变更**：
+  1. **未选责任格（全局网格总览态）**：
+     - 打开样本工程或切换采区时默认不选中任何责任格，仅调用 `GET .../grid` 渲染责任网格线框（含工程总样本数摘要），**零样本拉取、零多边形渲染**，浮动工具栏中所有矢量标绘与拓扑编辑工具置灰锁定（场景分类刷格工具与点选添加责任格除外）。
+  2. **选中责任格（单格按需空间相交加载 + 协同门控，[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `GET /api/v1/model/datasets/{code_or_id}/samples?cell_id=<uuid>` 基于所选责任格的 `patch_bbox`（核心框 + 外扩缓冲圈）执行 `ST_Intersects` GiST 索引检索，仅返回与该责任格相交的图斑（兼顾接边跨界对象磁吸）；
+     - 校验责任格编辑资格：已 `APPROVED`（质检审核通过）或指派给其他作业员（且当前用户无审核权限）的责任格进入**只读查看态**，前后端同步拦截写操作；`一键去重叠` 携带 `cell_id` 仅处理当前责任格相交图斑，点击「退出选格」或按 `Esc` 即可收起样本退回全局网格总览。
+
+
+---
+
+## #172 数据集协作者与专属 AccessToken 移除样本相关权限点（收敛为 2 位权限串）
+
+- **时间**：2026-12-25
+- **议题**：样本工程已与影像数据集完全独立并拥有自身的作业人员权限体系，需将数据集协作者与数据集级 `AccessToken` 中的样本相关权限（样本编辑、样本审核、样本导出）全部移除
+- **核心结论与变更**：
+  1. **数据库迁移与约束收敛（[0029_dataset_two_bit_permissions.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0029_dataset_two_bit_permissions.sql)）**：
+     - 将 `cc_dataset_collaborators.permission` 与 `cc_dataset_access_tokens.permission` 存量 5 位权限记录自动按第 2 位（影像编辑）折叠迁移为 2 位规范串 `"10"`（只读）或 `"01"`（影像编辑）；
+     - 更新检查约束 `cc_dataset_collaborators_permission_chk` 与 `cc_dataset_access_tokens_permission_chk` 为 `CHECK (permission ~ '^[01]{2}$' AND permission <> '00')`。
+  2. **前后端权限模型与解译资产鉴权对齐（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-core/src/lib.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `DatasetPermissionSet` 持久化解析与输出改为 2 位 `"10"` / `"01"`（拒绝 `sample_edit` / `sample_review` / `sample_export`，同时对历史 5 位串保留兼容折叠）；样本工程自身的 `cc_sample_project_members` 3 位权限（`[0]编辑、[1]审核、[2]导出`）保持不变；
+     - 前端「编辑数据集 → 协作者 / AccessToken」及「添加数据集协作者」弹窗移除 `样本编辑 / 样本审核 / 样本导出` 三个按钮，仅展示 **`只读`** 与 **`影像编辑`** 及 2 位权限码（`10` / `01`）；数据集卡片「解译」页签改为依据数据集权限判定（`只读` 可查看/下载 `INFERENCE` 解译成果，`影像编辑` 可上传/删除解译成果）。
+
+
+---
+
+## #173 全局 1–254 非连续样本分类库、自定义类别扩展与自托管 Nerd Fonts 图标集成
+
+- **时间**：2026-12-25
+- **议题**：支持全局预定义 `1~254` 非连续样本类别体系（供样本工程按需勾选或自定义扩展），并引入离线自托管 Nerd Fonts 图标体系美化与标识各类别
+- **核心结论与变更**：
+  1. **自托管 Nerd Fonts 符号字体（[NerdSymbols.woff](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/fonts/NerdSymbols.woff)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 使用 `pyftsubset` 提取 `U+E000-F8FF` 与 `U+F0000-FFFFD` 共 10,390 个 Nerd Fonts 符号字形封装为单文件内嵌资源 `/ui/fonts/NerdSymbols.woff`（1.1 MB，无需外网 CDN，跨客户端零方块渲染），通过 `unicode-range` 隔离保护正文字体度量。
+  2. **全局 `1~254` 分段地物分类库与工程选类/自定义机制（[0030_global_sample_label_catalog.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0030_global_sample_label_catalog.sql)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 新建 `cc_sample_label_catalog` 表，按六大遥感专题号段（`10~179` 非连续预留空号）预置 42 类标准地物/目标及专属配色与 Nerd Font 图标，保留 `200~254` 为工程自定义扩展号段（`0` 为背景、`255` 为 `ignore_index`）；
+     - 新增 `/api/v1/model/label-catalog` 查询与维护接口；前端在「新建/配置样本工程」、地图右侧「样本类型 → + 类别」及「全局样本分类库」弹窗中支持按专题勾选全局类别、可视化挑选 Nerd Font 图标、自定义任意未占用的 `1~254` 非连续编号，并在「导出训练包」弹窗中支持切换「保留全局类别 ID（附带 LUT 映射表）」与「自动紧凑重排为连续 `1..K`」。
+
+
+---
+
+## #174 样本类型浮动栏单行紧凑排版优化与选中责任格组合聚光取景高亮
+
+- **时间**：2026-12-25
+- **议题**：优化地图右侧样本类型浮动栏布局（去掉选中项左侧加粗边框、修复多字折行），并增强三维地球上当前选中责任格的视觉高亮辨识度
+- **核心结论与变更**：
+  1. **样本类型浮动栏单行排版（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 将冗余的「色块 + 彩色图标」合并为 `20×20` 同色系圆角图标徽标（`.ds-class-icon-badge`），加宽浮动栏至 `186px`，名称强制单行左对齐、`#ID` 右对齐，选中项采用均匀 `1px` 边框无左侧加粗内阴影。
+  2. **选中责任格取景框高亮与左边框视口截断修复（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - **修复平移时责任格左侧边框被视口框提前裁掉的问题**：扩大宽屏横向视口裁剪余量（`×1.65`），并对责任格框线直接输出完整闭合五点 `LineString` 环，不做线段截断，确保四条边在任意平移位置始终完整闭合；
+     - **随缩放自适应加粗外框 + 四角亮黄 L 型取景角标（不压暗外部底图）**：去掉外围暗幕遮罩，统一采用标准逆时针（`CCW`）矩形 `Polygon` 构建紧贴外沿的自适应亮青色加粗环带与四角 L 型取景角标，完全不遮挡格内外底图纹理；
+     - **左侧列表/网格双视图联动定位**：地图点选责任格时自动滚动居中左侧对应条目（若被筛选条件隐藏则自动切回「全部」）并显示醒目「当前」标签。
+
+
+---
+
+## #175 全量 10,390 个 Nerd Fonts 图标语义检索与分类分页浏览器
+
+- **时间**：2026-12-25
+- **议题**：在样本类别配置面板中支持直接搜索、按字集分类浏览并点选全部 10,390 个内嵌 Nerd Fonts 字形，修复图标输入框的符号字体回显
+- **核心结论与变更**：
+  1. **内嵌全量图标语义字典（[nerd-glyphs.json](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/fonts/nerd-glyphs.json)）**：
+     - 从原版字体提取全部 10,390 个 PUA 图标的真实语义名与码位（Material Design 6,880、Font Awesome 1,645、Codicons 438、Octicons 308、Weather 228、Dev/Seti 891），按需异步加载缓存。
+  2. **全量图标检索与分页选择器（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 为 `#inp-sp-lc-icon` 挂载 `CanglingNerdSymbols` 首选符号字体解决文本输入框方框 `☒` 问题，并实时回显当前字形的语义名与码位（如 `md-grid · U+F02C1`）；
+     - 新增「更多图标 (10,390) ▾」展开栏，支持**中文语义词（如“卫星/雷达/树/船/光伏/桥”）、英文词根（如 `satellite` / `solar`）及 16 进制码位**毫秒级检索、7 大图标字集标签筛选与每页 140 个无卡顿分页点选。
