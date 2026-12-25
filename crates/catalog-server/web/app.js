@@ -142,10 +142,13 @@ const state = {
   dsSamples: [],
   dsSelectedSampleId: null,
   dsSelectedSampleIds: [], // Shift+点击多选有序 ID 列表（最后一个为末选切割对象 cutter）
-  dsSampleTool: "none", // "none" | "polygon" | "rot-rect" | "obb-rect" | "rect" | "road-line" | "lasso" | "cls-paint" | "cls-box" | "cls-erase" | "modify" | "split" | "erase" | "clone" | "pick-grid"
+  dsSampleTool: "none", // "none" | "box-select" | "polygon" | "rot-rect" | "obb-rect" | "rect" | "road-line" | "lasso" | "magic-wand" | "cls-paint" | "cls-box" | "cls-erase" | "modify" | "split" | "erase" | "clone" | "pick-grid"
   dsSampleDraftCoords: [],
   dsSampleDraftHover: null,
   dsRoadWidthM: 6.0,
+  dsMagicWandTolerance: 22,
+  dsMagicWandPreviewGeom: null,
+  dsMagicWandRasterCache: null,
   dsSnapEnabled: true,
   dsAvoidOverlap: false,
   dsSnapHit: null, // { lon, lat, kind: "vertex" | "edge" }
@@ -15789,7 +15792,17 @@ function canEditFocusedCellSamples() {
   return getFocusedGridCellEditStatus().editable;
 }
 
-function syncFocusedCellLocalSampleCounts(deltaTotal = 0) {
+function touchFocusedGridCellTimestamp() {
+  const fc = getFocusedGridCell();
+  if (fc) {
+    fc.updated_at = new Date().toISOString();
+  }
+}
+
+function syncFocusedCellLocalSampleCounts(deltaTotal = 0, { touchTimestamp = true } = {}) {
+  if (touchTimestamp) {
+    touchFocusedGridCellTimestamp();
+  }
   if (Number.isFinite(deltaTotal) && deltaTotal !== 0) {
     state.dsSourceTotalSampleCount = Math.max(
       0,
@@ -15859,23 +15872,27 @@ function labelSampleTaskShort(taskType) {
 const TASK_ALLOWED_TOOLS = {
   segmentation: [
     "none",
+    "box-select",
     "polygon",
     "rot-rect",
     "rect",
     "road-line",
     "lasso",
+    "magic-wand",
     "modify",
     "split",
     "erase",
     "clone",
     "pick-grid",
   ],
-  detection: ["none", "obb-rect", "rect", "modify", "clone", "pick-grid"],
+  detection: ["none", "box-select", "obb-rect", "rect", "modify", "clone", "pick-grid"],
   change_detection: [
     "none",
+    "box-select",
     "polygon",
     "rot-rect",
     "lasso",
+    "magic-wand",
     "modify",
     "split",
     "erase",
@@ -16048,7 +16065,7 @@ async function fetchSamplesForFocusedGridCell(code = state.activeMosaicDatasetCo
         ? sData.samples.map(normalizeSampleRecordClient)
         : [];
       setSelectedSampleIds(getOrderedSelectedSampleIds());
-      syncFocusedCellLocalSampleCounts(0);
+      syncFocusedCellLocalSampleCounts(0, { touchTimestamp: false });
     }
   } catch (err) {
     console.warn("[fetchSamplesForFocusedGridCell]", err);
@@ -17363,14 +17380,21 @@ function renderDatasetGridPanel() {
     return;
   }
 
-  const filtered = cells.filter((c) => {
-    if (state.dsGridFilter === "mine") return c.assignee === state.username;
-    if (state.dsGridFilter === "pending")
-      return c.status !== "COMPLETED" && c.status !== "APPROVED";
-    if (state.dsGridFilter === "done")
-      return c.status === "COMPLETED" || c.status === "APPROVED";
-    return true;
-  });
+  const filtered = cells
+    .filter((c) => {
+      if (state.dsGridFilter === "mine") return c.assignee === state.username;
+      if (state.dsGridFilter === "pending")
+        return c.status !== "COMPLETED" && c.status !== "APPROVED";
+      if (state.dsGridFilter === "done")
+        return c.status === "COMPLETED" || c.status === "APPROVED";
+      return true;
+    })
+    .sort((a, b) => {
+      const ta = Date.parse(a?.updated_at || a?.created_at || "") || 0;
+      const tb = Date.parse(b?.updated_at || b?.created_at || "") || 0;
+      if (tb !== ta) return tb - ta;
+      return String(a?.cell_code || "").localeCompare(String(b?.cell_code || ""));
+    });
 
   if (filtered.length === 0) {
     cellsListEl.classList.remove("is-grid-view");
@@ -17410,12 +17434,16 @@ function renderDatasetGridPanel() {
         getActiveSampleTaskType() === "classification"
           ? clsNames || "待赋类"
           : `已标 ${c.annotation_count || 0}`;
+      const opTimeRaw = c.updated_at || c.created_at;
+      const opTimeTip = opTimeRaw
+        ? ` · 最近操作 ${new Date(opTimeRaw).toLocaleString("zh-CN", { hour12: false })}`
+        : "";
 
       if (isGridView) {
         return `<div class="ds-grid-cell-tile${isDone ? " is-done" : ""}${
           focused ? " is-focused" : ""
         }" data-grid-cell-row="${escapeHtml(c.cell_id)}" title="${escapeHtml(
-          `${c.cell_code} (${cellPx}×${cellPx}px · ${spanBadge} · ${c.sample_split}) · ${assigneeStr} · ${annStr}（点击定位）`
+          `${c.cell_code} (${cellPx}×${cellPx}px · ${spanBadge} · ${c.sample_split}) · ${assigneeStr} · ${annStr}${opTimeTip}（点击定位）`
         )}">
           <div class="ds-grid-tile-top">
             <span class="ds-grid-dot${isDone ? " is-done" : ""}"></span>
@@ -17463,7 +17491,7 @@ function renderDatasetGridPanel() {
           ${focused ? `<span class="ds-grid-focus-pill">当前</span>` : ""}
           <span class="ds-badge-mini">${escapeHtml(spanBadge)}</span>
           <span class="ds-badge-mini">${escapeHtml(c.sample_split)}</span>
-          <span class="ds-grid-meta" title="${escapeHtml(`${assigneeStr} · ${annStr}`)}">${escapeHtml(
+          <span class="ds-grid-meta" title="${escapeHtml(`${assigneeStr} · ${annStr}${opTimeTip}`)}">${escapeHtml(
             `${assigneeStr} · ${annStr}`
           )}</span>
         </div>
@@ -18178,10 +18206,13 @@ function renderDatasetInspectorSamplesPane() {
   document.querySelectorAll("[data-sample-tool]").forEach((btn) => {
     const tool = btn.dataset.sampleTool;
     const isBrowse = tool === "none";
+    const isBoxSelect = tool === "box-select";
     const isPickGrid = tool === "pick-grid";
     const isClsTool = tool === "cls-paint" || tool === "cls-box" || tool === "cls-erase";
     if (isBrowse) {
       btn.disabled = false;
+    } else if (isBoxSelect) {
+      btn.disabled = !editSt.hasCell;
     } else if (isPickGrid || isClsTool) {
       btn.disabled = !projectCanWrite;
     } else {
@@ -19170,6 +19201,13 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
         });
       }
     }
+  } else if (tool === "magic-wand" && state.dsMagicWandPreviewGeom) {
+    draftFillOpacity = 0.34;
+    draftFeats.push({
+      type: "Feature",
+      properties: {},
+      geometry: state.dsMagicWandPreviewGeom,
+    });
   }
 
   if (draftFeats.length > 0) {
@@ -20149,6 +20187,7 @@ async function orthogonalizeSelectedDatasetSample() {
     });
     const idx = state.dsSamples.findIndex((x) => x.sample_id === sel.sample_id);
     if (idx >= 0) state.dsSamples[idx] = data.sample;
+    touchFocusedGridCellTimestamp();
     renderDatasetInspectorSamplesPane();
     syncEarthVectorScene();
     showToast("已规整为 90° 标准直角");
@@ -20158,12 +20197,14 @@ async function orthogonalizeSelectedDatasetSample() {
 }
 
 const VALID_SAMPLE_TOOLS = [
+  "box-select",
   "polygon",
   "rot-rect",
   "obb-rect",
   "rect",
   "road-line",
   "lasso",
+  "magic-wand",
   "cls-paint",
   "cls-box",
   "cls-erase",
@@ -20176,7 +20217,13 @@ const VALID_SAMPLE_TOOLS = [
 
 function setDatasetSampleTool(nextTool) {
   const tool = VALID_SAMPLE_TOOLS.includes(nextTool) ? nextTool : "none";
-  if (
+  if (tool === "box-select") {
+    const editSt = getFocusedGridCellEditStatus();
+    if (!editSt.hasCell) {
+      showToast("请先点选一个责任格加载格内对象后再拉框选择");
+      nextTool = "none";
+    }
+  } else if (
     tool !== "none" &&
     tool !== "pick-grid" &&
     tool !== "cls-paint" &&
@@ -20201,12 +20248,14 @@ function setDatasetSampleTool(nextTool) {
   state.dsSampleTool = finalTool;
   state.dsSampleDraftCoords = [];
   state.dsSampleDraftHover = null;
+  state.dsMagicWandPreviewGeom = null;
   state.dsSnapHit = null;
 
   const glass = $("sample-draw-glass");
   const hud = $("sample-draw-hud");
   const hudText = $("sample-draw-hud-text");
   const roadWidthWrap = $("wrap-sample-road-width");
+  const wandTolWrap = $("wrap-sample-wand-tol");
   const undoBtn = $("btn-sample-draw-undo");
   const finishBtn = $("btn-sample-draw-finish");
   const cancelBtn = $("btn-sample-draw-cancel");
@@ -20225,10 +20274,17 @@ function setDatasetSampleTool(nextTool) {
   if ($("inp-sample-road-width")) {
     $("inp-sample-road-width").value = String(state.dsRoadWidthM || 6);
   }
+  wandTolWrap?.classList.toggle("hidden", finalTool !== "magic-wand");
+  if ($("inp-sample-wand-tol")) {
+    $("inp-sample-wand-tol").value = String(state.dsMagicWandTolerance || 22);
+  }
 
   if (hud && hudText) {
     hud.classList.toggle("hidden", finalTool === "none");
-    if (finalTool === "polygon") {
+    if (finalTool === "box-select") {
+      hudText.textContent =
+        "拉框选择：按住左键拖拽框选目标（Shift+拉框追加 · Alt+拉框仅选全包含 · 单击点选/清空 · 右键平移）";
+    } else if (finalTool === "polygon") {
       hudText.textContent = "左键落点（支持磁吸）· 右键拖动平移地图 · 双击或按 Enter / 空格 闭合保存";
     } else if (finalTool === "obb-rect") {
       hudText.textContent =
@@ -20249,6 +20305,9 @@ function setDatasetSampleTool(nextTool) {
       hudText.textContent = "沿道路中心点画折线（Alt+滚轮调宽，右键拖动平移）· 双击生成路面";
     } else if (finalTool === "lasso") {
       hudText.textContent = "按住左键沿边界顺滑拖拽闭合 · 右键拖动平移地图";
+    } else if (finalTool === "magic-wand") {
+      hudText.textContent =
+        "魔术棒：单击提取相邻同色像素 · 按住左键左右拖拽实时预览容差 · Alt+滚轮微调容差 · 右键平移";
     } else if (finalTool === "split") {
       hudText.textContent = "画切分折线贯穿目标图斑（右键拖动平移）· 双击或按 Enter / 空格 一刀切分";
     } else if (finalTool === "erase") {
@@ -20306,6 +20365,7 @@ function syncPolygonDraftHudButtons() {
     ) {
       hud.classList.remove("hidden");
       $("wrap-sample-road-width")?.classList.add("hidden");
+      $("wrap-sample-wand-tol")?.classList.add("hidden");
       $("btn-sample-draw-undo")?.classList.add("hidden");
       $("btn-sample-draw-finish")?.classList.add("hidden");
       if (cancelBtn) {
@@ -20315,6 +20375,7 @@ function syncPolygonDraftHudButtons() {
       hudText.textContent = `已多选 ${multiIds.length} 个对象 · 合并 [G] · 点击右侧「样本类型」统一改类 · Break 分割 [B / Shift+B]`;
     } else if (hud && hudText && taskType !== "classification") {
       $("wrap-sample-road-width")?.classList.add("hidden");
+      $("wrap-sample-wand-tol")?.classList.add("hidden");
       $("btn-sample-draw-undo")?.classList.add("hidden");
       $("btn-sample-draw-finish")?.classList.add("hidden");
       if (!editSt.hasCell) {
@@ -20355,8 +20416,22 @@ function syncPolygonDraftHudButtons() {
     ((tool === "polygon" || tool === "erase") && n >= 3) ||
     ((tool === "road-line" || tool === "split") && n >= 2);
   $("btn-sample-draw-finish")?.classList.toggle("hidden", !canFinish);
+  $("wrap-sample-wand-tol")?.classList.toggle("hidden", tool !== "magic-wand");
 
   if (!hudText) return;
+  if (tool === "magic-wand" && !state.dsMagicWandPreviewGeom) {
+    hudText.textContent =
+      "魔术棒：单击提取相邻同色像素 · 按住左键左右拖拽实时预览容差 · Alt+滚轮微调容差 · 右键平移";
+    return;
+  }
+  if (tool === "box-select") {
+    const selCount = getOrderedSelectedSampleIds().length;
+    hudText.textContent =
+      selCount > 0
+        ? `拉框选择：已选中 ${selCount} 个对象 · Delete 批量删除 · 点右侧「样本类型」统一改类 · G 合并 · B 分割（Shift+拉框追加）`
+        : "拉框选择：按住左键拖拽框选目标（Shift+拉框追加 · Alt+拉框仅选全包含 · 单击空白清空 · 右键平移）";
+    return;
+  }
   if (tool === "polygon") {
     hudText.textContent =
       n === 0
@@ -20661,6 +20736,7 @@ async function batchUpdateSelectedSamplesClass(nextClassId, explicitIds = null) 
     const updMap = new Map(updatedList.map((s) => [s.sample_id, s]));
     state.dsSamples = state.dsSamples.map((s) => updMap.get(s.sample_id) || s);
     setSelectedSampleIds(targetIds);
+    touchFocusedGridCellTimestamp();
 
     const clsObj = (state.dsLabelClasses || []).find((c) => c.id === Number(nextClassId));
     const clsLabel = clsObj?.name || updatedList[0]?.class_name || `类别 ${nextClassId}`;
@@ -21232,6 +21308,802 @@ function findEditableVertexOrEdgeTarget(lon, lat) {
   return null;
 }
 
+// ---------------- 拉框选择（精确多边形-矩形几何相交 / 全包含测试） ----------------
+
+function segmentsIntersect2D(ax, ay, bx, by, cx, cy, dx, dy) {
+  const orient = (px, py, qx, qy, rx, ry) => (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const onSeg = (px, py, qx, qy, rx, ry) =>
+    qx >= Math.min(px, rx) - 1e-12 &&
+    qx <= Math.max(px, rx) + 1e-12 &&
+    qy >= Math.min(py, ry) - 1e-12 &&
+    qy <= Math.max(py, ry) + 1e-12;
+
+  const o1 = orient(ax, ay, bx, by, cx, cy);
+  const o2 = orient(ax, ay, bx, by, dx, dy);
+  const o3 = orient(cx, cy, dx, dy, ax, ay);
+  const o4 = orient(cx, cy, dx, dy, bx, by);
+
+  if (((o1 > 0 && o2 < 0) || (o1 < 0 && o2 > 0)) && ((o3 > 0 && o4 < 0) || (o3 < 0 && o4 > 0))) {
+    return true;
+  }
+  if (Math.abs(o1) <= 1e-15 && onSeg(ax, ay, cx, cy, bx, by)) return true;
+  if (Math.abs(o2) <= 1e-15 && onSeg(ax, ay, dx, dy, bx, by)) return true;
+  if (Math.abs(o3) <= 1e-15 && onSeg(cx, cy, ax, ay, dx, dy)) return true;
+  if (Math.abs(o4) <= 1e-15 && onSeg(cx, cy, bx, by, dx, dy)) return true;
+  return false;
+}
+
+function sampleGeometryMatchesSelectBox(geom, [w, s, eLon, n], { containOnly = false } = {}) {
+  if (!geom || !geom.type) return false;
+  const ptInBox = (lon, lat) => lon >= w && lon <= eLon && lat >= s && lat <= n;
+
+  if (geom.type === "Point") {
+    const [lon, lat] = geom.coordinates || [];
+    return Number.isFinite(lon) && Number.isFinite(lat) && ptInBox(lon, lat);
+  }
+
+  const rings = [];
+  if (geom.type === "Polygon") {
+    if (Array.isArray(geom.coordinates?.[0])) rings.push(geom.coordinates[0]);
+  } else if (geom.type === "MultiPolygon") {
+    for (const poly of geom.coordinates || []) {
+      if (Array.isArray(poly?.[0])) rings.push(poly[0]);
+    }
+  } else if (geom.type === "LineString") {
+    if (Array.isArray(geom.coordinates)) rings.push(geom.coordinates);
+  }
+  if (rings.length === 0) return false;
+
+  if (containOnly) {
+    for (const ring of rings) {
+      if (!ring.length) return false;
+      for (const pt of ring) {
+        if (!Array.isArray(pt) || pt.length < 2 || !ptInBox(pt[0], pt[1])) {
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  // 相交模式：1. 快速 AABB 排除；2. 任一多边形顶点在框内；3. 任一框角点在多边形内；4. 任一边与框四边相交
+  const boxEdges = [
+    [w, s, eLon, s],
+    [eLon, s, eLon, n],
+    [eLon, n, w, n],
+    [w, n, w, s],
+  ];
+  for (const ring of rings) {
+    let rMinX = Infinity;
+    let rMinY = Infinity;
+    let rMaxX = -Infinity;
+    let rMaxY = -Infinity;
+    for (const pt of ring) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const [px, py] = pt;
+      if (ptInBox(px, py)) return true;
+      if (px < rMinX) rMinX = px;
+      if (px > rMaxX) rMaxX = px;
+      if (py < rMinY) rMinY = py;
+      if (py > rMaxY) rMaxY = py;
+    }
+    if (rMaxX < w || rMinX > eLon || rMaxY < s || rMinY > n) continue;
+
+    for (let i = 0; i < ring.length - 1; i++) {
+      const a = ring[i];
+      const b = ring[i + 1];
+      if (!a || !b) continue;
+      for (const [cx, cy, dx, dy] of boxEdges) {
+        if (segmentsIntersect2D(a[0], a[1], b[0], b[1], cx, cy, dx, dy)) {
+          return true;
+        }
+      }
+    }
+  }
+  const corners = [
+    [w, s],
+    [eLon, s],
+    [eLon, n],
+    [w, n],
+  ];
+  if (geom.type === "Polygon" || geom.type === "MultiPolygon") {
+    for (const [cx, cy] of corners) {
+      if (pointInGeojsonGeometry(cx, cy, geom)) return true;
+    }
+  }
+  return false;
+}
+
+function applyBoxSelectionInBbox([w, s, eLon, n], { shiftKey = false, altKey = false } = {}) {
+  const candidates = (state.dsSamples || []).filter(
+    (item) =>
+      item &&
+      item.sample_id &&
+      item.feature_kind !== "ROI_BOX" &&
+      item.geometry &&
+      sampleGeometryMatchesSelectBox(item.geometry, [w, s, eLon, n], {
+        containOnly: Boolean(altKey),
+      })
+  );
+  const hitIds = candidates.map((item) => item.sample_id);
+  if (shiftKey) {
+    const merged = [...getOrderedSelectedSampleIds()];
+    for (const id of hitIds) {
+      if (!merged.includes(id)) merged.push(id);
+    }
+    setSelectedSampleIds(merged);
+  } else {
+    setSelectedSampleIds(hitIds);
+  }
+  renderDatasetInspectorSamplesPane();
+  syncEarthVectorScene();
+  if (hitIds.length > 0) {
+    showToast(
+      `已框选 ${getOrderedSelectedSampleIds().length} 个目标${
+        altKey ? "（严格全包含模式）" : ""
+      }`
+    );
+  } else if (!shiftKey) {
+    showToast(
+      altKey
+        ? "框内无完全包含的目标（松开 Alt 拉框可选择相交目标）"
+        : "选框内未命中任何标注目标"
+    );
+  }
+}
+
+// ---------------- 纯前端离屏瓦片 Canvas 魔术棒（Flood-Fill + 60FPS 容差实时预览） ----------------
+
+function lonLatToWebMercatorGlobalPx(lon, lat, z) {
+  const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+  const sinLat = Math.sin((clampedLat * Math.PI) / 180);
+  const worldPx = 256 * Math.pow(2, z);
+  const gx = ((lon + 180) / 360) * worldPx;
+  const gy = (0.5 - Math.log((1 + sinLat) / (1 - sinLat)) / (4 * Math.PI)) * worldPx;
+  return [gx, gy];
+}
+
+function webMercatorGlobalPxToLonLat(gx, gy, z) {
+  const worldPx = 256 * Math.pow(2, z);
+  const lon = (gx / worldPx) * 360 - 180;
+  const mercN = Math.PI - (2 * Math.PI * gy) / worldPx;
+  const lat = (180 / Math.PI) * Math.atan(0.5 * (Math.exp(mercN) - Math.exp(-mercN)));
+  return [Math.round(lon * 1e7) / 1e7, Math.round(lat * 1e7) / 1e7];
+}
+
+function resolveMagicWandVisibleTileSource(nx, ny) {
+  const cdPair = getActiveChangeDetectionPair();
+  const decloudOn = $("chk-layer-decloud") ? $("chk-layer-decloud").checked : true;
+  const decloudParam = decloudOn ? "&decloud=1" : "";
+
+  if (cdPair) {
+    let showT1 = Boolean(state.cdBlinkShowT1Only);
+    if (!showT1 && state.overlaySwipeEnabled) {
+      const isAxisY = state.overlaySwipeAxis === "y";
+      const rawRatio = isAxisY ? state.overlaySwipeRatioY : state.overlaySwipeRatioX;
+      const ratio = Number.isFinite(rawRatio) ? rawRatio : 0.5;
+      const isSwapped = Boolean(
+        isAxisY ? state.overlaySwipeFlippedY : state.overlaySwipeFlippedX
+      );
+      const coord = isAxisY ? ny : nx;
+      // 未互换时 < ratio 为上层 T2，>= ratio 为下层 T1；互换后相反
+      showT1 = isSwapped ? coord < ratio : coord >= ratio;
+    }
+    const role = showT1 ? "cd_t1" : "cd_t2";
+    const dsCode = showT1 ? cdPair.t1Code : cdPair.t2Code;
+    const qs = getRasterStyleQueryForRole(role);
+    const ampStyle = qs ? `&${qs.slice(1)}` : "";
+    const meta = state.cdMosaicInfoCache.get(dsCode);
+    const maxZoom = maxZoomForGsd(Number.isFinite(meta?.minGsd) ? meta.minGsd : 10.0);
+    return {
+      layerTag: showT1 ? "t1" : "t2",
+      maxZoom,
+      urlTpl: `/tiles/dataset/${encodeURIComponent(dsCode)}/{z}/{x}/{y}.webp?cd_role=${
+        showT1 ? "t1" : "t2"
+      }${ampStyle}${decloudParam}`,
+    };
+  }
+
+  const code = state.activeMosaicDatasetCode;
+  if (!code) return null;
+  const qs = getCurrentRasterStyleQuery();
+  const ampStyle = qs ? `&${qs.slice(1)}` : "";
+  const hiddenIds = state.hiddenMosaicSceneIds || new Set();
+  const localScenes = (state.activeMosaicScenes || []).filter(
+    (s) => s && !hiddenIds.has(String(s.id || "")) && s.has_local_cog
+  );
+  const dsRev = shortDatasetRevision(localScenes);
+  const excludeParam =
+    hiddenIds.size > 0
+      ? `&exclude_items=${encodeURIComponent(Array.from(hiddenIds).join(","))}`
+      : "";
+  const dsMinGsd = localScenes.reduce((acc, sc) => {
+    const g = Number(sc?.gsd);
+    return Number.isFinite(g) && g > 0 ? Math.min(acc, g) : acc;
+  }, Infinity);
+  const maxZoom = maxZoomForGsd(Number.isFinite(dsMinGsd) ? dsMinGsd : 0.65);
+  return {
+    layerTag: "mosaic",
+    maxZoom,
+    urlTpl: `/tiles/dataset/${encodeURIComponent(code)}/{z}/{x}/{y}.webp?rev=${encodeURIComponent(
+      dsRev
+    )}${ampStyle}${decloudParam}${excludeParam}`,
+  };
+}
+
+function loadTileImageAsync(url) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+async function ensureMagicWandRasterCache(cell, seedLon, seedLat, tileSrc) {
+  const inBox = (b) =>
+    Array.isArray(b) &&
+    b.length === 4 &&
+    b[2] > b[0] &&
+    b[3] > b[1] &&
+    seedLon >= b[0] &&
+    seedLon <= b[2] &&
+    seedLat >= b[1] &&
+    seedLat <= b[3];
+
+  const winBbox = inBox(cell.core_bbox)
+    ? cell.core_bbox
+    : inBox(cell.patch_bbox)
+      ? cell.patch_bbox
+      : null;
+  if (!winBbox) {
+    throw new Error(`请点击在当前选中责任格 ${cell.cell_code} 范围内提取相邻同色像素`);
+  }
+
+  const [bw, bs, be, bn] = winBbox;
+  const midLatRad = (((bs + bn) * 0.5) * Math.PI) / 180;
+  const cosLat = Math.max(0.2, Math.cos(midLatRad));
+  const earth = getEarth();
+  const camH = Number(earth?.getView()?.height) || 2500;
+  // 匹配当前屏幕视口实际显示的瓦片精细层级（H 米相机高度对应约 H/1100 米/像素）
+  const screenGsd = Math.max(0.15, camH / 1100);
+  const screenZ = Math.round(Math.log2((156_543.03 * cosLat) / screenGsd));
+  const z = Math.max(
+    4,
+    Math.min(20, Number(tileSrc.maxZoom) || 19, screenZ)
+  );
+
+  const nTiles = Math.pow(2, z);
+  const [gxBox0, gyBox0] = lonLatToWebMercatorGlobalPx(bw, bn, z);
+  const [gxBox1, gyBox1] = lonLatToWebMercatorGlobalPx(be, bs, z);
+  const cellTx0 = Math.max(0, Math.min(nTiles - 1, Math.floor(gxBox0 / 256)));
+  const cellTy0 = Math.max(0, Math.min(nTiles - 1, Math.floor(gyBox0 / 256)));
+  const cellTx1 = Math.max(0, Math.min(nTiles - 1, Math.floor(gxBox1 / 256)));
+  const cellTy1 = Math.max(0, Math.min(nTiles - 1, Math.floor(gyBox1 / 256)));
+
+  const [seedGx, seedGy] = lonLatToWebMercatorGlobalPx(seedLon, seedLat, z);
+  const seedTx = Math.max(0, Math.min(nTiles - 1, Math.floor(seedGx / 256)));
+  const seedTy = Math.max(0, Math.min(nTiles - 1, Math.floor(seedGy / 256)));
+
+  // 若高倍率下整个责任格超过 3x3 瓦片，则以点击瓦片为中心取 3x3（768x768px）高精局部窗口并仍严格裁剪在责任格内
+  const tx0 = cellTx1 - cellTx0 <= 2 ? cellTx0 : Math.max(cellTx0, seedTx - 1);
+  const tx1 = cellTx1 - cellTx0 <= 2 ? cellTx1 : Math.min(cellTx1, seedTx + 1);
+  const ty0 = cellTy1 - cellTy0 <= 2 ? cellTy0 : Math.max(cellTy0, seedTy - 1);
+  const ty1 = cellTy1 - cellTy0 <= 2 ? cellTy1 : Math.min(cellTy1, seedTy + 1);
+
+  const cacheKey = `${tileSrc.urlTpl}|${cell.cell_id}|${winBbox.join(",")}|${z}|${tx0},${ty0},${tx1},${ty1}`;
+  if (state.dsMagicWandRasterCache && state.dsMagicWandRasterCache.cacheKey === cacheKey) {
+    return state.dsMagicWandRasterCache;
+  }
+
+  const cols = tx1 - tx0 + 1;
+  const rows = ty1 - ty0 + 1;
+  const rawW = cols * 256;
+  const rawH = rows * 256;
+  const scale = Math.max(1, Math.max(rawW, rawH) / 640);
+  const w = Math.max(16, Math.round(rawW / scale));
+  const h = Math.max(16, Math.round(rawH / scale));
+  const tileDrawW = 256 / scale;
+  const tileDrawH = 256 / scale;
+
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx2d = canvas.getContext("2d", { willReadFrequently: true });
+  if (!ctx2d) {
+    throw new Error("浏览器不支持离屏 2D Canvas 像素读取");
+  }
+
+  const jobs = [];
+  for (let ty = ty0; ty <= ty1; ty++) {
+    for (let tx = tx0; tx <= tx1; tx++) {
+      const url = tileSrc.urlTpl
+        .replace("{z}", String(z))
+        .replace("{x}", String(tx))
+        .replace("{y}", String(ty));
+      jobs.push(
+        loadTileImageAsync(url).then((img) => ({
+          img,
+          dx: (tx - tx0) * tileDrawW,
+          dy: (ty - ty0) * tileDrawH,
+        }))
+      );
+    }
+  }
+  const loaded = await Promise.all(jobs);
+  let drawnAny = false;
+  for (const item of loaded) {
+    if (item.img) {
+      ctx2d.drawImage(item.img, item.dx, item.dy, tileDrawW, tileDrawH);
+      drawnAny = true;
+    }
+  }
+  if (!drawnAny) {
+    throw new Error("未能读取当前区域的影像瓦片，请稍候待底图瓦片加载完成后点击");
+  }
+
+  const rgba = ctx2d.getImageData(0, 0, w, h).data;
+  const n = w * h;
+  const rawR = new Float32Array(n);
+  const rawG = new Float32Array(n);
+  const rawB = new Float32Array(n);
+  const valid = new Uint8Array(n);
+  const originGx = tx0 * 256;
+  const originGy = ty0 * 256;
+  const [boxGx0, boxGy0] = lonLatToWebMercatorGlobalPx(bw, bn, z);
+  const [boxGx1, boxGy1] = lonLatToWebMercatorGlobalPx(be, bs, z);
+
+  for (let y = 0; y < h; y++) {
+    const gy = originGy + (y + 0.5) * scale;
+    const inLat = gy >= boxGy0 && gy <= boxGy1;
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      const off = idx * 4;
+      const rv = rgba[off];
+      const gv = rgba[off + 1];
+      const bv = rgba[off + 2];
+      const av = rgba[off + 3];
+      rawR[idx] = rv;
+      rawG[idx] = gv;
+      rawB[idx] = bv;
+      const gx = originGx + (x + 0.5) * scale;
+      if (inLat && gx >= boxGx0 && gx <= boxGx1 && av > 24 && (rv > 2 || gv > 2 || bv > 2)) {
+        valid[idx] = 1;
+      }
+    }
+  }
+
+  // 预计算一次 3x3 轻度平滑场以抑制遥感传感器单像元散粒噪声，后续实时拖拽容差直接复用
+  const br = new Float32Array(n);
+  const bg = new Float32Array(n);
+  const bb = new Float32Array(n);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - 1);
+    const y1 = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - 1);
+      const x1 = Math.min(w - 1, x + 1);
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let cnt = 0;
+      for (let yy = y0; yy <= y1; yy++) {
+        const rowOff = yy * w;
+        for (let xx = x0; xx <= x1; xx++) {
+          const k = rowOff + xx;
+          if (valid[k]) {
+            sr += rawR[k];
+            sg += rawG[k];
+            sb += rawB[k];
+            cnt += 1;
+          }
+        }
+      }
+      const idx = y * w + x;
+      if (cnt > 0) {
+        br[idx] = sr / cnt;
+        bg[idx] = sg / cnt;
+        bb[idx] = sb / cnt;
+      } else {
+        br[idx] = rawR[idx];
+        bg[idx] = rawG[idx];
+        bb[idx] = rawB[idx];
+      }
+    }
+  }
+
+  const cacheObj = {
+    cacheKey,
+    layerTag: tileSrc.layerTag,
+    z,
+    scale,
+    originGx,
+    originGy,
+    w,
+    h,
+    br,
+    bg,
+    bb,
+    valid,
+    bbox: winBbox,
+  };
+  state.dsMagicWandRasterCache = cacheObj;
+  return cacheObj;
+}
+
+function traceMagicWandOuterRingGrid(pixels, compMask, w, h) {
+  // 有向边界边保持前景像素在右侧（x 向右、y 向下）：0=E, 1=S, 2=W, 3=N
+  const adj = new Map();
+  const vKey = (vx, vy) => vy * (w + 1) + vx;
+  const pushEdge = (ux, uy, vx, vy, dir) => {
+    const k = vKey(ux, uy);
+    let arr = adj.get(k);
+    if (!arr) {
+      arr = [];
+      adj.set(k, arr);
+    }
+    arr.push({ vx, vy, dir });
+  };
+
+  for (let i = 0; i < pixels.length; i++) {
+    const p = pixels[i];
+    const x = p % w;
+    const y = (p - x) / w;
+    if (y === 0 || !compMask[(y - 1) * w + x]) pushEdge(x, y, x + 1, y, 0);
+    if (x + 1 >= w || !compMask[y * w + x + 1]) pushEdge(x + 1, y, x + 1, y + 1, 1);
+    if (y + 1 >= h || !compMask[(y + 1) * w + x]) pushEdge(x + 1, y + 1, x, y + 1, 2);
+    if (x === 0 || !compMask[y * w + x - 1]) pushEdge(x, y + 1, x, y, 3);
+  }
+  if (adj.size === 0) return null;
+
+  let bestRing = null;
+  let bestArea2 = 0;
+  const maxGuard = pixels.length * 4 + 16;
+
+  for (const [startKey, startList] of adj.entries()) {
+    while (startList.length > 0) {
+      const startVx = startKey % (w + 1);
+      const startVy = (startKey - startVx) / (w + 1);
+      const first = startList.pop();
+      let curVx = first.vx;
+      let curVy = first.vy;
+      let dir = first.dir;
+      const ring = [[startVx, startVy]];
+      let guard = 0;
+
+      while ((curVx !== startVx || curVy !== startVy) && guard < maxGuard) {
+        guard += 1;
+        ring.push([curVx, curVy]);
+        const ck = vKey(curVx, curVy);
+        const list = adj.get(ck);
+        if (!list || list.length === 0) break;
+        // 在度为 4 的对角捏合顶点优先右转 (dir + 1) % 4，彻底避免 8 字自相交环
+        const prefDir = (dir + 1) & 3;
+        let pickIdx = 0;
+        for (let j = 0; j < list.length; j++) {
+          if (list[j].dir === prefDir) {
+            pickIdx = j;
+            break;
+          }
+        }
+        const nxt = list[pickIdx];
+        list[pickIdx] = list[list.length - 1];
+        list.pop();
+        curVx = nxt.vx;
+        curVy = nxt.vy;
+        dir = nxt.dir;
+      }
+
+      if (curVx === startVx && curVy === startVy && ring.length >= 4) {
+        // 合并共线网格顶点
+        const compact = [];
+        const m = ring.length;
+        for (let j = 0; j < m; j++) {
+          const prev = ring[(j + m - 1) % m];
+          const pt = ring[j];
+          const next = ring[(j + 1) % m];
+          const dx1 = pt[0] - prev[0];
+          const dy1 = pt[1] - prev[1];
+          const dx2 = next[0] - pt[0];
+          const dy2 = next[1] - pt[1];
+          if (dx1 * dy2 !== dy1 * dx2) {
+            compact.push(pt);
+          }
+        }
+        if (compact.length >= 4) {
+          let area2 = 0;
+          for (let j = 0; j < compact.length; j++) {
+            const a = compact[j];
+            const b = compact[(j + 1) % compact.length];
+            area2 += a[0] * b[1] - b[0] * a[1];
+          }
+          const absA = Math.abs(area2);
+          if (absA > bestArea2) {
+            bestArea2 = absA;
+            bestRing = compact;
+          }
+        }
+      }
+    }
+  }
+  return bestRing;
+}
+
+function simplifyClosedGridRingPx(openGridPts, epsPx) {
+  if (openGridPts.length < 6 || epsPx <= 0) return openGridPts;
+  const anchor = openGridPts[0];
+  let farIdx = 1;
+  let farD2 = -1;
+  for (let i = 1; i < openGridPts.length; i++) {
+    const dx = openGridPts[i][0] - anchor[0];
+    const dy = openGridPts[i][1] - anchor[1];
+    const d2 = dx * dx + dy * dy;
+    if (d2 > farD2) {
+      farD2 = d2;
+      farIdx = i;
+    }
+  }
+  const eps2 = epsPx * epsPx;
+  const rdpChain = (pts) => {
+    if (pts.length <= 2) return pts;
+    const a = pts[0];
+    const b = pts[pts.length - 1];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len2 = dx * dx + dy * dy;
+    let maxD2 = -1;
+    let split = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const p = pts[i];
+      let d2;
+      if (len2 <= 1e-12) {
+        d2 = (p[0] - a[0]) ** 2 + (p[1] - a[1]) ** 2;
+      } else {
+        const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2));
+        const px = a[0] + t * dx;
+        const py = a[1] + t * dy;
+        d2 = (p[0] - px) ** 2 + (p[1] - py) ** 2;
+      }
+      if (d2 > maxD2) {
+        maxD2 = d2;
+        split = i;
+      }
+    }
+    if (maxD2 > eps2 && split > 0) {
+      const left = rdpChain(pts.slice(0, split + 1));
+      const right = rdpChain(pts.slice(split));
+      return [...left.slice(0, -1), ...right];
+    }
+    return [a, b];
+  };
+
+  const half1 = rdpChain(openGridPts.slice(0, farIdx + 1));
+  const half2 = rdpChain([...openGridPts.slice(farIdx), anchor]);
+  const merged = [...half1.slice(0, -1), ...half2.slice(0, -1)];
+  return merged.length >= 3 ? merged : openGridPts;
+}
+
+function computeMagicWandPolygonFromCache(cache, seedLon, seedLat, tolerance) {
+  const { w, h, br, bg, bb, valid, z, scale, originGx, originGy } = cache;
+  const [seedGx, seedGy] = lonLatToWebMercatorGlobalPx(seedLon, seedLat, z);
+  const sx = Math.max(0, Math.min(w - 1, Math.floor((seedGx - originGx) / scale)));
+  const sy = Math.max(0, Math.min(h - 1, Math.floor((seedGy - originGy) / scale)));
+  const seedIdx = sy * w + sx;
+  if (!valid[seedIdx]) {
+    return null;
+  }
+
+  // 种子 3x3 邻域鲁棒光谱基准
+  let sr = 0;
+  let sg = 0;
+  let sb = 0;
+  let sc = 0;
+  for (let yy = Math.max(0, sy - 1); yy <= Math.min(h - 1, sy + 1); yy++) {
+    for (let xx = Math.max(0, sx - 1); xx <= Math.min(w - 1, sx + 1); xx++) {
+      const k = yy * w + xx;
+      if (valid[k]) {
+        sr += br[k];
+        sg += bg[k];
+        sb += bb[k];
+        sc += 1;
+      }
+    }
+  }
+  const r0 = sc > 0 ? sr / sc : br[seedIdx];
+  const g0 = sc > 0 ? sg / sc : bg[seedIdx];
+  const b0 = sc > 0 ? sb / sc : bb[seedIdx];
+
+  const tol = Math.max(2, Math.min(110, Number(tolerance) || 22));
+  const tolSq = tol * tol;
+  const stepTol = Math.max(6.5, tol * 0.76);
+  const stepTolSq = stepTol * stepTol;
+
+  const n = w * h;
+  const flooded = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  let qHead = 0;
+  let qTail = 0;
+  flooded[seedIdx] = 1;
+  queue[qTail++] = seedIdx;
+
+  while (qHead < qTail) {
+    const cidx = queue[qHead++];
+    const cx = cidx % w;
+    const cy = (cidx - cx) / w;
+    const cr = br[cidx];
+    const cg = bg[cidx];
+    const cb = bb[cidx];
+
+    const checkNbr = (nidx) => {
+      if (flooded[nidx] || !valid[nidx]) return;
+      const nr = br[nidx];
+      const ng = bg[nidx];
+      const nb = bb[nidx];
+      const dr0 = nr - r0;
+      const dg0 = ng - g0;
+      const db0 = nb - b0;
+      const dSeedSq = 0.3 * dr0 * dr0 + 0.59 * dg0 * dg0 + 0.11 * db0 * db0;
+      if (dSeedSq > tolSq) return;
+      const dr1 = nr - cr;
+      const dg1 = ng - cg;
+      const db1 = nb - cb;
+      const dStepSq = 0.3 * dr1 * dr1 + 0.59 * dg1 * dg1 + 0.11 * db1 * db1;
+      if (dStepSq <= stepTolSq) {
+        flooded[nidx] = 1;
+        queue[qTail++] = nidx;
+      }
+    };
+
+    if (cx > 0) checkNbr(cidx - 1);
+    if (cx + 1 < w) checkNbr(cidx + 1);
+    if (cy > 0) checkNbr(cidx - w);
+    if (cy + 1 < h) checkNbr(cidx + w);
+  }
+
+  // 填补内部微小噪点孔洞 (<= 64 px)
+  const visitedBg = new Uint8Array(n);
+  const holePix = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (flooded[idx] || visitedBg[idx]) continue;
+      visitedBg[idx] = 1;
+      let bh = 0;
+      let bt = 0;
+      queue[bt++] = idx;
+      holePix.length = 0;
+      let touchesBorder = false;
+      while (bh < bt) {
+        const cur = queue[bh++];
+        holePix.push(cur);
+        const cx = cur % w;
+        const cy = (cur - cx) / w;
+        if (cx === 0 || cy === 0 || cx + 1 === w || cy + 1 === h) touchesBorder = true;
+        if (cx > 0 && !flooded[cur - 1] && !visitedBg[cur - 1]) {
+          visitedBg[cur - 1] = 1;
+          queue[bt++] = cur - 1;
+        }
+        if (cx + 1 < w && !flooded[cur + 1] && !visitedBg[cur + 1]) {
+          visitedBg[cur + 1] = 1;
+          queue[bt++] = cur + 1;
+        }
+        if (cy > 0 && !flooded[cur - w] && !visitedBg[cur - w]) {
+          visitedBg[cur - w] = 1;
+          queue[bt++] = cur - w;
+        }
+        if (cy + 1 < h && !flooded[cur + w] && !visitedBg[cur + w]) {
+          visitedBg[cur + w] = 1;
+          queue[bt++] = cur + w;
+        }
+      }
+      if (!touchesBorder && holePix.length <= 64) {
+        for (let k = 0; k < holePix.length; k++) flooded[holePix[k]] = 1;
+      }
+    }
+  }
+
+  // 3x3 闭运算（膨胀 -> 腐蚀）平顺锯齿边缘
+  const dilated = new Uint8Array(n);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - 1);
+    const y1 = Math.min(h - 1, y + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - 1);
+      const x1 = Math.min(w - 1, x + 1);
+      let any = 0;
+      for (let yy = y0; yy <= y1 && !any; yy++) {
+        const rOff = yy * w;
+        for (let xx = x0; xx <= x1; xx++) {
+          if (flooded[rOff + xx]) {
+            any = 1;
+            break;
+          }
+        }
+      }
+      dilated[y * w + x] = any;
+    }
+  }
+  const closed = new Uint8Array(n);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (!dilated[idx]) continue;
+      let all = 1;
+      for (let dy = -1; dy <= 1 && all; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) {
+          all = 0;
+          break;
+        }
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx;
+          if (nx < 0 || nx >= w || !dilated[ny * w + nx]) {
+            all = 0;
+            break;
+          }
+        }
+      }
+      closed[idx] = all;
+    }
+  }
+  const activeMask = closed[seedIdx] ? closed : flooded;
+
+  // 提取包含种子点的单一 4 连通分量
+  const compMask = new Uint8Array(n);
+  const compPixels = [];
+  qHead = 0;
+  qTail = 0;
+  compMask[seedIdx] = 1;
+  queue[qTail++] = seedIdx;
+  while (qHead < qTail) {
+    const cur = queue[qHead++];
+    compPixels.push(cur);
+    const cx = cur % w;
+    const cy = (cur - cx) / w;
+    if (cx > 0 && activeMask[cur - 1] && !compMask[cur - 1]) {
+      compMask[cur - 1] = 1;
+      queue[qTail++] = cur - 1;
+    }
+    if (cx + 1 < w && activeMask[cur + 1] && !compMask[cur + 1]) {
+      compMask[cur + 1] = 1;
+      queue[qTail++] = cur + 1;
+    }
+    if (cy > 0 && activeMask[cur - w] && !compMask[cur - w]) {
+      compMask[cur - w] = 1;
+      queue[qTail++] = cur - w;
+    }
+    if (cy + 1 < h && activeMask[cur + w] && !compMask[cur + w]) {
+      compMask[cur + w] = 1;
+      queue[qTail++] = cur + w;
+    }
+  }
+  if (compPixels.length < 2) return null;
+
+  const gridRing = traceMagicWandOuterRingGrid(compPixels, compMask, w, h);
+  if (!gridRing || gridRing.length < 3) return null;
+  const simpGrid = simplifyClosedGridRingPx(gridRing, 0.92);
+  const lonLatRing = simpGrid.map(([vx, vy]) =>
+    webMercatorGlobalPxToLonLat(originGx + vx * scale, originGy + vy * scale, z)
+  );
+  if (lonLatRing.length < 3) return null;
+
+  let signedArea2 = 0;
+  for (let i = 0; i < lonLatRing.length; i++) {
+    const a = lonLatRing[i];
+    const b = lonLatRing[(i + 1) % lonLatRing.length];
+    signedArea2 += a[0] * b[1] - b[0] * a[1];
+  }
+  if (Math.abs(signedArea2) <= 1e-16) return null;
+  if (signedArea2 < 0) lonLatRing.reverse();
+  lonLatRing.push([...lonLatRing[0]]);
+
+  return {
+    type: "Polygon",
+    coordinates: [lonLatRing],
+  };
+}
+
 function initDatasetSampleDrawGlass() {
   const glass = $("sample-draw-glass");
   const rectEl = $("sample-drag-rect");
@@ -21240,11 +22112,12 @@ function initDatasetSampleDrawGlass() {
 
   let rectDragStart = null;
   let lassoActive = false;
+  let magicWandDragCtx = null;
   let modifyDragCtx = null;
   let rightPanCtx = null;
   let lastClickMs = 0;
 
-  // 允许在标绘模式下直接使用滚轮缩放底图；道路线模式下按住 Alt + 滚轮实时微调路宽
+  // 允许在标绘模式下直接使用滚轮缩放底图；道路线 / 魔术棒模式下按住 Alt + 滚轮实时微调路宽或容差
   glass.addEventListener(
     "wheel",
     (e) => {
@@ -21261,6 +22134,25 @@ function initDatasetSampleDrawGlass() {
         }
         syncPolygonDraftHudButtons();
         syncEarthVectorScene();
+        return;
+      }
+      if (state.dsSampleTool === "magic-wand" && e.altKey) {
+        const cur = Number(state.dsMagicWandTolerance) || 22;
+        const next = Math.max(2, Math.min(100, Math.round(cur + (e.deltaY < 0 ? 2 : -2))));
+        state.dsMagicWandTolerance = next;
+        if ($("inp-sample-wand-tol")) {
+          $("inp-sample-wand-tol").value = String(next);
+        }
+        if (magicWandDragCtx?.cache) {
+          magicWandDragCtx.liveTol = next;
+          state.dsMagicWandPreviewGeom = computeMagicWandPolygonFromCache(
+            magicWandDragCtx.cache,
+            magicWandDragCtx.seedLon,
+            magicWandDragCtx.seedLat,
+            next
+          );
+          syncEarthVectorScene();
+        }
         return;
       }
       earth.zoomByFactor(e.deltaY < 0 ? 0.84 : 1.19);
@@ -21442,6 +22334,26 @@ function initDatasetSampleDrawGlass() {
       return;
     }
 
+    if (tool === "box-select") {
+      const hit = earth.pickNormalized(nx, ny);
+      rectDragStart = {
+        x: e.clientX - bounds.left,
+        y: e.clientY - bounds.top,
+        dragging: false,
+        isBoxSelect: true,
+        shiftKey: Boolean(e.shiftKey),
+        altKey: Boolean(e.altKey),
+        firstLonLat:
+          hit && Number.isFinite(hit.longitude) && Number.isFinite(hit.latitude)
+            ? [hit.longitude, hit.latitude]
+            : null,
+      };
+      glass.setPointerCapture?.(e.pointerId);
+      rectEl.classList.remove("is-roi-rect", "is-erase-rect");
+      rectEl.classList.add("is-box-select-rect");
+      return;
+    }
+
     if (tool === "cls-box" || tool === "cls-erase") {
       const hit = earth.pickNormalized(nx, ny);
       rectDragStart = {
@@ -21477,6 +22389,84 @@ function initDatasetSampleDrawGlass() {
       state.dsSampleDraftHover = null;
       glass.setPointerCapture?.(e.pointerId);
       syncEarthVectorScene();
+      return;
+    }
+
+    if (tool === "magic-wand") {
+      const editSt = getFocusedGridCellEditStatus();
+      if (!editSt.editable || !editSt.cell) {
+        showToast(editSt.reason || "请先选择一个可编辑的责任格后再使用魔术棒");
+        return;
+      }
+      const hit = earth.pickNormalized(nx, ny);
+      if (!hit || !Number.isFinite(hit.longitude) || !Number.isFinite(hit.latitude)) {
+        showToast("请点击在有效卫星影像区域内");
+        return;
+      }
+      const tileSrc = resolveMagicWandVisibleTileSource(nx, ny);
+      if (!tileSrc) return;
+
+      const pointerId = e.pointerId;
+      const startX = e.clientX;
+      const baseTol = Math.max(2, Math.min(100, Number(state.dsMagicWandTolerance) || 22));
+      const ctxObj = {
+        pointerId,
+        startX,
+        baseTol,
+        liveTol: baseTol,
+        seedLon: hit.longitude,
+        seedLat: hit.latitude,
+        layerTag: tileSrc.layerTag,
+        cancelSeq: state.dsMagicWandCancelSeq || 0,
+        cache: null,
+        ready: false,
+        releasedBeforeReady: false,
+        cancelled: false,
+      };
+      magicWandDragCtx = ctxObj;
+      glass.setPointerCapture?.(pointerId);
+
+      try {
+        const cache = await ensureMagicWandRasterCache(
+          editSt.cell,
+          hit.longitude,
+          hit.latitude,
+          tileSrc
+        );
+        if (ctxObj.cancelled || magicWandDragCtx !== ctxObj) return;
+        ctxObj.cache = cache;
+        ctxObj.ready = true;
+        const poly = computeMagicWandPolygonFromCache(
+          cache,
+          ctxObj.seedLon,
+          ctxObj.seedLat,
+          ctxObj.liveTol
+        );
+        if (ctxObj.releasedBeforeReady) {
+          magicWandDragCtx = null;
+          state.dsMagicWandPreviewGeom = null;
+          syncEarthVectorScene();
+          if (!poly) {
+            showToast("点击位置无有效同色连通像素（可调大容差或点击在影像有效区内）");
+            return;
+          }
+          await submitDrawnDatasetSample(poly, "ANNOTATION", {
+            magic_wand: true,
+            tolerance: ctxObj.liveTol,
+            source_layer: ctxObj.layerTag,
+          });
+          return;
+        }
+        state.dsMagicWandPreviewGeom = poly;
+        syncEarthVectorScene();
+      } catch (err) {
+        if (magicWandDragCtx === ctxObj) {
+          magicWandDragCtx = null;
+          state.dsMagicWandPreviewGeom = null;
+          syncEarthVectorScene();
+        }
+        showToast(err?.message || String(err));
+      }
       return;
     }
 
@@ -21676,9 +22666,10 @@ function initDatasetSampleDrawGlass() {
       const curX = Math.min(bounds.width, Math.max(0, e.clientX - bounds.left));
       const curY = Math.min(bounds.height, Math.max(0, e.clientY - bounds.top));
       const distPx = Math.hypot(curX - rectDragStart.x, curY - rectDragStart.y);
-      if (!rectDragStart.dragging && distPx >= 8) {
+      if (!rectDragStart.dragging && distPx >= 6) {
         rectDragStart.dragging = true;
         rectEl.classList.remove("is-roi-rect");
+        rectEl.classList.toggle("is-box-select-rect", Boolean(rectDragStart.isBoxSelect));
         rectEl.classList.toggle(
           "is-erase-rect",
           Boolean(rectDragStart.isErase || rectDragStart.isClsErase)
@@ -21711,6 +22702,41 @@ function initDatasetSampleDrawGlass() {
         if (Math.hypot(dx, dy) >= minStepM) {
           state.dsSampleDraftCoords.push([hit.longitude, hit.latitude]);
           syncEarthVectorScene();
+        }
+      }
+      return;
+    }
+
+    if (magicWandDragCtx && tool === "magic-wand" && e.pointerId === magicWandDragCtx.pointerId) {
+      if (magicWandDragCtx.cancelSeq !== (state.dsMagicWandCancelSeq || 0)) {
+        magicWandDragCtx = null;
+        return;
+      }
+      const dx = e.clientX - magicWandDragCtx.startX;
+      if (Math.abs(dx) >= 4) {
+        const nextTol = Math.max(
+          2,
+          Math.min(100, Math.round(magicWandDragCtx.baseTol + dx * 0.32))
+        );
+        if (nextTol !== magicWandDragCtx.liveTol) {
+          magicWandDragCtx.liveTol = nextTol;
+          state.dsMagicWandTolerance = nextTol;
+          if ($("inp-sample-wand-tol")) {
+            $("inp-sample-wand-tol").value = String(nextTol);
+          }
+          if ($("sample-draw-hud-text")) {
+            $("sample-draw-hud-text").textContent =
+              `魔术棒实时预览：当前容差 ${nextTol} · 左右拖动继续调节，松开左键生成图斑（Esc 取消）`;
+          }
+          if (magicWandDragCtx.ready && magicWandDragCtx.cache) {
+            state.dsMagicWandPreviewGeom = computeMagicWandPolygonFromCache(
+              magicWandDragCtx.cache,
+              magicWandDragCtx.seedLon,
+              magicWandDragCtx.seedLat,
+              nextTol
+            );
+            syncEarthVectorScene();
+          }
         }
       }
       return;
@@ -21807,11 +22833,69 @@ function initDatasetSampleDrawGlass() {
       return;
     }
 
+    if (magicWandDragCtx && e.pointerId === magicWandDragCtx.pointerId) {
+      const ctxObj = magicWandDragCtx;
+      if (ctxObj.cancelSeq !== (state.dsMagicWandCancelSeq || 0)) {
+        magicWandDragCtx = null;
+        state.dsMagicWandPreviewGeom = null;
+        syncEarthVectorScene();
+        return;
+      }
+      if (!ctxObj.ready) {
+        // 瓦片首次异步解码尚未返回时用户已松开单击：标记在就绪后立即自动提交
+        ctxObj.releasedBeforeReady = true;
+        return;
+      }
+      magicWandDragCtx = null;
+      const commitGeom =
+        state.dsMagicWandPreviewGeom ||
+        (ctxObj.cache
+          ? computeMagicWandPolygonFromCache(
+              ctxObj.cache,
+              ctxObj.seedLon,
+              ctxObj.seedLat,
+              ctxObj.liveTol
+            )
+          : null);
+      state.dsMagicWandPreviewGeom = null;
+      if ($("sample-draw-hud-text") && state.dsSampleTool === "magic-wand") {
+        $("sample-draw-hud-text").textContent =
+          "魔术棒：单击提取相邻同色像素 · 按住左键左右拖拽实时预览容差 · Alt+滚轮微调容差 · 右键平移";
+      }
+      syncEarthVectorScene();
+      if (!commitGeom) {
+        showToast("点击位置无有效同色连通像素（可调大容差或点击在影像有效区内）");
+        return;
+      }
+      await submitDrawnDatasetSample(commitGeom, "ANNOTATION", {
+        magic_wand: true,
+        tolerance: ctxObj.liveTol,
+        source_layer: ctxObj.layerTag,
+      });
+      return;
+    }
+
     if (rectDragStart) {
       const start = rectDragStart;
       rectDragStart = null;
       rectEl.classList.add("hidden");
-      rectEl.classList.remove("is-erase-rect");
+      rectEl.classList.remove("is-erase-rect", "is-box-select-rect");
+
+      if (!start.dragging && start.isBoxSelect) {
+        if (start.firstLonLat) {
+          const picked = pickBestSampleAtLonLat(start.firstLonLat[0], start.firstLonLat[1]);
+          if (picked) {
+            selectSampleById(picked.sample_id, { shiftKey: Boolean(e.shiftKey || start.shiftKey) });
+          } else if (!e.shiftKey && !start.shiftKey) {
+            setSelectedSampleIds([]);
+          }
+        } else if (!e.shiftKey && !start.shiftKey) {
+          setSelectedSampleIds([]);
+        }
+        renderDatasetInspectorSamplesPane();
+        syncEarthVectorScene();
+        return;
+      }
 
       if (!start.dragging && start.firstLonLat) {
         if (start.isClsErase) {
@@ -21869,7 +22953,12 @@ function initDatasetSampleDrawGlass() {
           ],
         ],
       };
-      if (start.isClsBox || start.isClsErase) {
+      if (start.isBoxSelect) {
+        applyBoxSelectionInBbox([w, s, eLon, n], {
+          shiftKey: Boolean(e.shiftKey || start.shiftKey),
+          altKey: Boolean(e.altKey || start.altKey),
+        });
+      } else if (start.isClsBox || start.isClsErase) {
         await applyClassificationTagInBbox([w, s, eLon, n], {
           erase: Boolean(start.isClsErase),
         });
@@ -21948,6 +23037,7 @@ function initDatasetSampleDrawGlass() {
               const idx = state.dsSamples.findIndex((x) => x.sample_id === data.sample.sample_id);
               if (idx >= 0) state.dsSamples[idx] = data.sample;
             }
+            touchFocusedGridCellTimestamp();
             renderDatasetInspectorSamplesPane();
             syncEarthVectorScene();
           } else if (!resp.ok) {
@@ -22901,6 +23991,12 @@ function bindDatasetSamplesAndInferencesEvents() {
       syncEarthVectorScene();
     }
   });
+  $("inp-sample-wand-tol")?.addEventListener("input", (e) => {
+    const val = Number(e.target.value);
+    if (Number.isFinite(val) && val >= 1 && val <= 120) {
+      state.dsMagicWandTolerance = Math.round(val);
+    }
+  });
 
   $("btn-sample-draw-cancel")?.addEventListener("click", () => {
     if (state.dsSampleDraftCoords.length > 0) {
@@ -22996,7 +24092,16 @@ function bindDatasetSamplesAndInferencesEvents() {
       }
 
       if (e.key === "Escape") {
-        if (state.dsSampleDraftCoords.length > 0) {
+        if (state.dsMagicWandPreviewGeom) {
+          e.preventDefault();
+          state.dsMagicWandCancelSeq = (state.dsMagicWandCancelSeq || 0) + 1;
+          state.dsMagicWandPreviewGeom = null;
+          if ($("sample-draw-hud-text") && state.dsSampleTool === "magic-wand") {
+            $("sample-draw-hud-text").textContent =
+              "已取消本次魔术棒预览 · 单击提取相邻同色像素，或按住左键左右拖拽实时预览容差";
+          }
+          syncEarthVectorScene();
+        } else if (state.dsSampleDraftCoords.length > 0) {
           e.preventDefault();
           state.dsSampleDraftCoords = [];
           state.dsSampleDraftHover = null;
@@ -23044,6 +24149,7 @@ function bindDatasetSamplesAndInferencesEvents() {
     if (taskType === "detection") {
       shortcutMap = {
         "1": "none",
+        x: "box-select",
         "2": "obb-rect",
         "3": "rect",
         "6": "modify",
@@ -23059,9 +24165,11 @@ function bindDatasetSamplesAndInferencesEvents() {
     } else if (taskType === "change_detection") {
       shortcutMap = {
         "1": "none",
+        x: "box-select",
         "2": "polygon",
         "3": "rot-rect",
         "5": "lasso",
+        w: "magic-wand",
         "6": "modify",
         "7": "split",
         s: "split",
@@ -23072,10 +24180,12 @@ function bindDatasetSamplesAndInferencesEvents() {
     } else {
       shortcutMap = {
         "1": "none",
+        x: "box-select",
         "2": "polygon",
         "3": "rot-rect",
         "4": "road-line",
         "5": "lasso",
+        w: "magic-wand",
         "6": "modify",
         "7": "split",
         s: "split",

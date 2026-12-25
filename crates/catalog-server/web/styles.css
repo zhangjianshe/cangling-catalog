@@ -3074,6 +3074,7 @@ th {
 }
 
 .ds-float-toolbar .ds-float-icon-btn[data-tip]:first-of-type::after,
+.ds-float-toolbar .ds-float-icon-btn[data-sample-tool="box-select"][data-tip]::after,
 .ds-float-toolbar #btn-ds-cd-swipe-toggle[data-tip]::after,
 .ds-float-toolbar #btn-ds-cd-blink-toggle[data-tip]::after,
 .ds-float-toolbar .ds-float-icon-btn[data-sample-tool="polygon"][data-tip]::after,
@@ -3098,6 +3099,7 @@ th {
 }
 
 .ds-float-toolbar .ds-float-icon-btn[data-tip]:first-of-type:hover::after,
+.ds-float-toolbar .ds-float-icon-btn[data-sample-tool="box-select"][data-tip]:hover::after,
 .ds-float-toolbar #btn-ds-cd-swipe-toggle[data-tip]:hover::after,
 .ds-float-toolbar #btn-ds-cd-blink-toggle[data-tip]:hover::after,
 .ds-float-toolbar .ds-float-icon-btn[data-sample-tool="polygon"][data-tip]:hover::after,
@@ -3293,6 +3295,14 @@ th {
   border-style: dashed;
   border-color: #ef4444;
   background: rgba(239, 68, 68, 0.14);
+}
+
+.sample-drag-rect.is-box-select-rect {
+  border-style: dashed;
+  border-width: 1.5px;
+  border-color: #22d3ee;
+  background: rgba(34, 211, 238, 0.15);
+  box-shadow: 0 0 0 1px rgba(8, 145, 178, 0.28);
 }
 
 .infer-pick-banner {

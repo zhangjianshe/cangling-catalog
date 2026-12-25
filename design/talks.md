@@ -1899,3 +1899,44 @@
      - 裁剪至所选责任格 `core_bbox`，默认通过 PostGIS `ST_Difference` 自动避让格内已有手工图斑并执行两两去重、`ST_MakeValid` 与 `::geography` 真实面积入库，写入 `properties.ai_extracted = true`。
   3. **前端一键提取与右键参数配置（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
      - 样本浮动工具栏新增 **`AI`** 星芒按钮（快捷键 `A`）：左键单击立即对当前选中责任格执行自动提取并赋予右侧当前选中的样本类别，提取期间按钮显示加载动画，结果实时渲染落图并压入单步 `Ctrl+Z` 批量撤销栈；右键点击（或点击 HUD `AI 设置`）可切换具体模型、灵敏度及追加/覆盖模式。
+
+
+---
+
+## #181 样本浮动工具栏新增纯前端「魔术棒」相邻同色像素自动提取与实时容差预览工具
+
+- **时间**：2026-12-26
+- **议题**：在样本工具栏添加魔术棒按钮，采用纯前端离屏瓦片 Canvas Flood-Fill 将点击位置的相邻同色连通像素自动提取为矢量多边形样本
+- **核心结论与变更**：
+  1. **离屏同源瓦片 Canvas 缓存与双时相图层感知（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 直接复用浏览器已加载的同源 XYZ 影像瓦片 `/tiles/dataset/{code}/{z}/{x}/{y}.webp`（携带当前波段、拉伸、去云样式，并在变化检测卷帘/闪现模式下自动识别点击屏幕坐标可见的 `T1` 或 `T2` 图层）拼绘到离屏 `<canvas>`，彻底避免 WebGL `readPixels` 受地图矢量边框、责任格高亮线与 3D 透视畸变干扰，且无需新增后端 GDAL 接口。
+  2. **前端 `TypedArray` 双准则泛洪生长 + 60FPS 拖拽容差实时预览**：
+     - 在浏览器侧以 `Float32Array` / `Uint8Array` 执行 `3×3` 种子邻域鲁棒均值、全局感知色差 + 局部梯度步长双准则 4 邻域泛洪、微小孔洞填补、形态学闭运算、无自相交边界环追踪与反墨卡托 `EPSG:4326` 坐标抽稀（单帧 `2~5 ms`）；
+     - 样本工具栏绘制组新增 **魔术棒** 按钮（`data-sample-tool="magic-wand"`，快捷键 `W`），既支持**左键单击即提**，也支持**按住左键左右拖拽实时增减容差并在地图 60FPS 动态预览连通轮廓**（同时提供 HUD `容差` 输入框与 `Alt + 滚轮` 快捷微调），松手后复用 `POST .../samples` 入库，完整兼容防重叠裁边、重叠自动分割与 `Ctrl+Z` 一键撤销。
+
+
+---
+
+## #182 样本浮动工具栏新增「拉框选择」批量对象框选按钮
+
+- **时间**：2026-12-26
+- **议题**：在样本工具栏添加拉框选择目标按钮，支持拖拽框选多个已标注/AI 提取的样本对象以执行批量删除、合并或统一修改类别
+- **核心结论与变更**：
+  1. **工具栏入口与青色选框视觉反馈（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 在「浏览与点选」指针按钮右侧紧邻新增 **拉框选择** 按钮（`data-sample-tool="box-select"`，快捷键 `X`，覆盖分割、目标检测与变化检测三大矢量范式），拖拽时显示青色虚线半透明选框（`.is-box-select-rect`）。
+  2. **精确多边形-矩形相交测试与组合键（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 实现多边形环与选框的精确几何相交判定（拒绝仅 AABB 包络框重叠导致的斜向误选）：默认拖拽**相交即选**，按住 `Alt + 拖拽` 为**严格全包含**，按住 `Shift + 拖拽/单击` 为**追加多选**，原地单击空白处清空选择、右键拖拽平滑平移地图；框选结果即时联动批量删除（`Delete`）、右侧样本类型栏批量改类、合并（`G`）与 Break 分割（`B`）。
+
+
+---
+
+## #183 责任格列表按最近修改时间（操作时间）倒序排列
+
+- **时间**：2026-12-26
+- **议题**：责任格列表（含列表视图与宫格视图）统一按照最近修改时间 / 实际标注操作时间倒序排列，使刚点选加格、分配、打卡/审核或正在格内绘制/修改/删除/AI提取样本的责任格自动置顶
+- **核心结论与变更**：
+  1. **后端复合最后操作时间与写操作自动触达（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - `list_dataset_grid_cells_scoped` 与 `get_dataset_grid_cell_scoped` 通过单次 `LEFT JOIN LATERAL` 同时聚合 `annotation_count` 与格内相交样本最新修改时间 `MAX(s.updated_at)`，以 `GREATEST(gc.updated_at, COALESCE(ss.latest_sample_at, gc.updated_at))` 作为责任格综合最近操作时间并按 `DESC` 倒序返回；
+     - 新增 `touch_dataset_grid_cell_updated_at` 并在 `ensure_grid_cell_editable_if_specified`（覆盖新增、修改顶点、删除、一刀切分、挖洞、Break、合并、批量改类及 AI 提取等全部写操作）通过校验后自动刷新 `cc_dataset_grid_cells.updated_at = NOW()`，确保即便删除格内最后一条样本也能准确记录最新操作时刻（纯点击切换浏览责任格不改写时间戳，避免列表浏览跳动）。
+  2. **前端乐观时间戳同步与悬停提示（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `renderDatasetGridPanel` 对筛选后的责任格按 `updated_at || created_at` 严格倒序排列（同时间戳按 `cell_code` 稳定兜底），并在本地增删改样本、拖拽修点、直角化及批量改类成功后即时刷新当前格 `updated_at` 并置顶展示，悬停提示同步显示最近操作时间。

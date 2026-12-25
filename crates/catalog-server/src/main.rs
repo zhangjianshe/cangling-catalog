@@ -8781,6 +8781,9 @@ async fn ensure_grid_cell_editable_if_specified(
             }
         }
     }
+    let _ = repo
+        .touch_dataset_grid_cell_updated_at(dataset_id, project_id, cid)
+        .await;
     Ok(Some(cell))
 }
 

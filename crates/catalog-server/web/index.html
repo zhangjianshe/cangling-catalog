@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=187" />
+  <link rel="stylesheet" href="/ui/styles.css?v=192" />
 </head>
 <body>
   <div class="app">
@@ -905,6 +905,12 @@
                     <path d="M3.6 2.2 12.6 8.2 8.4 9.2 6.6 13.5 3.6 2.2Z" />
                   </svg>
                 </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="box-select" data-task-modes="segmentation,detection,change_detection" disabled aria-label="拉框选择目标 (X)" data-tip="拉框选择：拖拽框选多个目标（Shift+拉框追加 · Alt+拉框仅选全包含 · X）">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.2 5V3.1a.9.9 0 0 1 .9-.9H5M8.2 2.2h1.9M12.1 2.2h.8a.9.9 0 0 1 .9.9V5M2.2 8.2v1.9M2.2 12.1v.8a.9.9 0 0 0 .9.9H5" />
+                    <path d="M8.8 8.4 14.2 11.7l-2.3.6-.8 2.2-2.3-6.1Z" fill="currentColor" fill-opacity="0.28" />
+                  </svg>
+                </button>
 
                 <!-- 变化检测专属双时相比对控件 -->
                 <button type="button" id="btn-ds-cd-swipe-toggle" class="ds-sort-pill ds-float-icon-btn" data-task-modes="change_detection" aria-label="T1↔T2 双时相卷帘对比" data-tip="T1↔T2 双时相卷帘拉动对比">
@@ -949,6 +955,13 @@
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M8.3 2.7c3.1 0 5.3 1.9 5.3 4.4 0 2.7-2.4 4.7-5.7 4.7-3.1 0-5.4-1.7-5.4-4.3 0-2.5 2.5-4.8 5.8-4.8Z" />
                     <path d="M5.4 11.4c-.4 1.3-1.4 2.1-2.7 2.4" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="magic-wand" data-task-modes="segmentation,change_detection" aria-label="魔术棒同色提取 (W)" data-tip="魔术棒：点击影像提取相邻同色像素 · 按住左右拖拽实时调容差预览 · Alt+滚轮调容差 (W)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.4 13.6 9.8 6.2" stroke-width="1.55" />
+                    <path d="M11.4 1.7 12.1 3.6 14 4.3 12.1 5 11.4 6.9 10.7 5 8.8 4.3 10.7 3.6 11.4 1.7Z" fill="currentColor" fill-opacity="0.24" />
+                    <path d="M5.2 2.2v2M4.2 3.2h2M12.8 9.8v2M11.8 10.8h2" />
                   </svg>
                 </button>
 
@@ -1106,6 +1119,10 @@
                   <span>路宽</span>
                   <input id="inp-sample-road-width" type="number" min="0.5" max="200" step="0.5" value="6" />
                   <span>m</span>
+                </label>
+                <label id="wrap-sample-wand-tol" class="sample-hud-width-field hidden" title="魔术棒同色连通容差（2~100），支持按住左键左右拖拽实时预览或按住 Alt + 滚轮微调">
+                  <span>容差</span>
+                  <input id="inp-sample-wand-tol" type="number" min="2" max="100" step="2" value="22" />
                 </label>
                 <button type="button" id="btn-sample-draw-undo" class="btn btn-xs hidden" title="撤销上一个草稿顶点 (Backspace)">撤销点</button>
                 <button type="button" id="btn-sample-draw-finish" class="btn btn-xs primary hidden" title="确认完成当前几何 (Enter / 空格 / 双击)">完成</button>
@@ -3520,6 +3537,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=187"></script>
+  <script type="module" src="/ui/app.js?v=192"></script>
 </body>
 </html>

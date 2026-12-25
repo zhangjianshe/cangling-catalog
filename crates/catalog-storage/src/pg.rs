@@ -6139,6 +6139,28 @@ impl CatalogRepository {
         .map_err(|e| CatalogError::Internal(format!("统计样本标注总数失败: {e}")))
     }
 
+    pub async fn touch_dataset_grid_cell_updated_at(
+        &self,
+        dataset_id: Uuid,
+        project_id: Option<Uuid>,
+        cell_id: Uuid,
+    ) -> Result<(), CatalogError> {
+        sqlx::query(
+            "UPDATE cc_dataset_grid_cells
+             SET updated_at = NOW()
+             WHERE dataset_id = $1
+               AND cell_id = $2
+               AND ($3::uuid IS NULL OR project_id = $3)",
+        )
+        .bind(dataset_id)
+        .bind(cell_id)
+        .bind(project_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("更新责任格最近操作时间失败: {e}")))?;
+        Ok(())
+    }
+
     pub async fn get_dataset_grid_cell_scoped(
         &self,
         dataset_id: Uuid,
@@ -6151,19 +6173,22 @@ impl CatalogRepository {
                     gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
                     gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
                     gc.reviewed_by, gc.reviewed_at, gc.notes, gc.estimated_targets,
-                    gc.created_at, gc.updated_at,
+                    gc.created_at,
+                    GREATEST(gc.updated_at, COALESCE(ss.latest_sample_at, gc.updated_at)) AS updated_at,
                     GREATEST(
                         COALESCE(cardinality(gc.class_ids), 0)::bigint,
-                        (
-                            SELECT COUNT(*)::bigint
-                            FROM cc_dataset_samples s
-                            WHERE s.dataset_id = gc.dataset_id
-                              AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
-                              AND s.feature_kind = 'ANNOTATION'
-                              AND ST_Intersects(s.geom, gc.core_geom)
-                        )
+                        COALESCE(ss.sample_cnt, 0)::bigint
                     ) AS annotation_count
              FROM cc_dataset_grid_cells gc
+             LEFT JOIN LATERAL (
+                 SELECT COUNT(*)::bigint AS sample_cnt,
+                        MAX(s.updated_at) AS latest_sample_at
+                 FROM cc_dataset_samples s
+                 WHERE s.dataset_id = gc.dataset_id
+                   AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
+                   AND s.feature_kind = 'ANNOTATION'
+                   AND ST_Intersects(s.geom, gc.core_geom)
+             ) ss ON TRUE
              WHERE gc.dataset_id = $1
                AND gc.cell_id = $2
                AND ($3::uuid IS NULL OR gc.project_id = $3)",
@@ -9215,22 +9240,29 @@ impl CatalogRepository {
                     gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
                     gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
                     gc.reviewed_by, gc.reviewed_at, gc.notes, gc.estimated_targets,
-                    gc.created_at, gc.updated_at,
+                    gc.created_at,
+                    GREATEST(gc.updated_at, COALESCE(ss.latest_sample_at, gc.updated_at)) AS updated_at,
                     GREATEST(
                         COALESCE(cardinality(gc.class_ids), 0)::bigint,
-                        (
-                            SELECT COUNT(*)::bigint
-                            FROM cc_dataset_samples s
-                            WHERE s.dataset_id = gc.dataset_id
-                              AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
-                              AND s.feature_kind = 'ANNOTATION'
-                              AND ST_Intersects(s.geom, gc.core_geom)
-                        )
+                        COALESCE(ss.sample_cnt, 0)::bigint
                     ) AS annotation_count
              FROM cc_dataset_grid_cells gc
+             LEFT JOIN LATERAL (
+                 SELECT COUNT(*)::bigint AS sample_cnt,
+                        MAX(s.updated_at) AS latest_sample_at
+                 FROM cc_dataset_samples s
+                 WHERE s.dataset_id = gc.dataset_id
+                   AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
+                   AND s.feature_kind = 'ANNOTATION'
+                   AND ST_Intersects(s.geom, gc.core_geom)
+             ) ss ON TRUE
              WHERE gc.dataset_id = $1
                AND ($2::uuid IS NULL OR gc.project_id = $2)
-             ORDER BY gc.quad_level ASC, gc.grid_row ASC, gc.grid_col ASC",
+             ORDER BY GREATEST(gc.updated_at, COALESCE(ss.latest_sample_at, gc.updated_at)) DESC,
+                      gc.created_at DESC,
+                      gc.quad_level ASC,
+                      gc.grid_row ASC,
+                      gc.grid_col ASC",
         )
         .bind(dataset_id)
         .bind(project_id)
