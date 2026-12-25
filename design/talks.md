@@ -1818,3 +1818,20 @@
   2. **全量图标检索与分页选择器（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
      - 为 `#inp-sp-lc-icon` 挂载 `CanglingNerdSymbols` 首选符号字体解决文本输入框方框 `☒` 问题，并实时回显当前字形的语义名与码位（如 `md-grid · U+F02C1`）；
      - 新增「更多图标 (10,390) ▾」展开栏，支持**中文语义词（如“卫星/雷达/树/船/光伏/桥”）、英文词根（如 `satellite` / `solar`）及 16 进制码位**毫秒级检索、7 大图标字集标签筛选与每页 140 个无卡顿分页点选。
+
+
+---
+
+## #176 新增管理员专属「系统日志」菜单、五大模块分级采集与服务端分页检索
+
+- **时间**：2026-12-25
+- **议题**：在顶部系统设置菜单中新增仅管理员可见的「系统日志」功能，支持按模块区分与分页浏览系统重要日志
+- **核心结论与变更**：
+  1. **数据库表与存量重要事件回填（[0031_system_audit_logs.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0031_system_audit_logs.sql)）**：
+     - 新建 `cc_system_logs` 表（严格遵循 `cc_` / `idx_cc_` 命名规范），将系统重要事件划分为五大模块：`auth`（认证与账号）、`ingest`（数据入库）、`dataset`（影像数据集）、`sample`（样本工程）、`system`（系统与运维），以及三个级别（`INFO` / `WARN` / `ERROR`），并在首次迁移时自动回填存量入库任务、数据集/样本工程关键里程碑与账号初始化记录。
+  2. **全链路重要事件埋点与管理员分页接口（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 在仓储层统一收敛入库任务终态（`COMPLETED` / `FAILED` / `NEEDS_REVIEW` / `REJECTED`）与数据集/样本网格关键动作（过滤高频单图斑点击噪音），并在认证登录/登出/失败拦截、用户与令牌管理、样本工程与全局分类库维护、训练包导出、系统参数与缓存运维接口补齐异步非阻塞审计写入；
+     - 新增管理员专属接口 `GET /api/v1/admin/system-logs`（校验 `verify_machine_or_admin`），支持按 `module`、`level`、`q`（摘要/操作人/动作/目标检索）及 `page` / `page_size` 服务端分页，同时返回各模块实时计数。
+  3. **前端管理员「系统日志」菜单与对话框（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在右上角设置菜单新增 `#btn-system-logs`（`系统日志`，与 `系统参数`、`用户管理` 同级，仅管理员登录后显示）；
+     - 弹窗顶部提供模块切换标签栏（`全部` / `认证与账号` / `数据入库` / `影像数据集` / `样本工程` / `系统与运维`，附带数量角标）、级别筛选（`全部级别` / `信息` / `告警` / `错误`）与关键词搜索，中部表格展示时间、模块标签、级别、操作动作、执行人、重要摘要及可展开的 JSON 详情，底部提供标准分页导航。

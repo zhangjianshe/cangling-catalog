@@ -1509,6 +1509,42 @@ pub struct DatasetAccessTokenView {
     pub created_at: DateTime<Utc>,
 }
 
+/// 全局系统重要审计与运行日志记录（`cc_system_logs`）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemLogEntry {
+    pub log_id: i64,
+    pub module: String,
+    pub level: String,
+    pub action: String,
+    pub actor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub summary: String,
+    pub details: Value,
+    pub created_at: DateTime<Utc>,
+}
+
+/// 管理员分页检索系统重要日志过滤参数
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SystemLogQueryFilter {
+    pub module: Option<String>,
+    pub level: Option<String>,
+    pub q: Option<String>,
+    pub page: i64,
+    pub page_size: i64,
+}
+
+/// 系统重要日志分页响应（含五大模块计数摘要）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SystemLogPageResponse {
+    pub items: Vec<SystemLogEntry>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
+    pub total_pages: i64,
+    pub module_counts: std::collections::BTreeMap<String, i64>,
+}
+
 /// 当前登录用户个人资料视图（不含密码哈希）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserProfileView {

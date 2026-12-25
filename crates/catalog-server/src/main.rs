@@ -26,7 +26,7 @@ use catalog_core::{
     DatasetGridSpec, DatasetLabelClass, DatasetPermissionSet, DatasetSampleFeature,
     DatasetWorkGridConfig, DirectoryScanReport, ImageryAsset, IngestJob, IngestJobQueueSummary,
     IngestJobStatus, IngestStatsResponse, LeaseSigner, ModelDataset, NewDatasetSampleInput,
-    SampleProject, SampleProjectPermissionSet, SensorType, StacSyncRequest,
+    SampleProject, SampleProjectPermissionSet, SensorType, StacSyncRequest, SystemLogQueryFilter,
     UpdateDatasetSampleInput,
     UpdateModelDatasetRequest, UpdateSampleProjectInput, UpsertDatasetAssetInput,
     UpsertGlobalSampleLabelInput, hex_encode,
@@ -1403,6 +1403,23 @@ async fn async_main(cli: Cli) -> Result<()> {
         "cangling-catalog 启动就绪"
     );
 
+    if let Some(ref repo) = state.repo {
+        repo.append_system_log_quiet(
+            "system",
+            "INFO",
+            "SERVER_START",
+            "system",
+            Some(&cli.addr.to_string()),
+            &format!("苍灵空间数据编目中心服务启动就绪（监听 {}）", cli.addr),
+            &json!({
+                "addr": cli.addr.to_string(),
+                "data_dir": cli.data_dir.display().to_string(),
+                "remote_tile_cache": state.tiles.remote_cache_enabled(),
+            }),
+        )
+        .await;
+    }
+
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(cli.addr).await?;
     axum::serve(listener, app)
@@ -1459,6 +1476,10 @@ pub fn build_router(state: AppState) -> Router {
             delete(api_revoke_my_issued_dataset_token),
         )
         .route("/api/v1/users", get(api_list_users).post(api_create_user))
+        .route(
+            "/api/v1/admin/system-logs",
+            get(api_admin_list_system_logs),
+        )
         .route("/api/v1/users/directory", get(api_search_user_directory))
         .route(
             "/api/v1/users/{username}/password",
@@ -2053,8 +2074,28 @@ async fn api_auth_login(
     }
     let Some((token, principal)) = state.admin_auth.login(&req.username, &req.password).await?
     else {
+        emit_system_log(
+            &state,
+            "auth",
+            "WARN",
+            "LOGIN_FAILED",
+            req.username.trim(),
+            Some(req.username.trim()),
+            format!("账号「{}」本地登录失败（密码错误或账号已停用）", req.username.trim()),
+            json!({ "username": req.username.trim(), "auth_source": "local" }),
+        );
         return Err(CatalogError::Unauthorized("用户名或密码错误，或账号已被停用".into()).into());
     };
+    emit_system_log(
+        &state,
+        "auth",
+        "INFO",
+        "LOGIN_LOCAL",
+        &principal.username,
+        Some(&principal.username),
+        format!("用户「{}」({}) 通过本地密码登录系统", principal.username, principal.role),
+        json!({ "username": principal.username, "role": principal.role, "auth_source": principal.auth_source }),
+    );
     let cookie = state.admin_auth.build_session_set_cookie(&token);
     let cookie_val = HeaderValue::from_str(&cookie)
         .map_err(|_| CatalogError::Internal("生成会话 Cookie 头失败".into()))?;
@@ -2330,6 +2371,16 @@ async fn api_auth_oidc_callback(
         oidc_sub = %sub,
         mapped_role = %mapped_role,
         "OIDC 单点登录成功并签发编目控制台会话"
+    );
+    emit_system_log(
+        &state,
+        "auth",
+        "INFO",
+        "LOGIN_OIDC",
+        &effective_username,
+        Some(&effective_username),
+        format!("用户「{effective_username}」({mapped_role}) 通过 OIDC 单点登录系统"),
+        json!({ "username": effective_username, "oidc_sub": sub, "role": mapped_role }),
     );
     resp
 }
@@ -2772,6 +2823,25 @@ async fn api_set_system_params(
     if let Ok(mut guard) = state.system_params.write() {
         *guard = next_cfg.clone();
     }
+    emit_system_log(
+        &state,
+        "system",
+        "INFO",
+        "UPDATE_SYSTEM_PARAMS",
+        "admin",
+        Some(SYSTEM_PARAMS_SETTING_KEY),
+        format!(
+            "更新系统运行参数（瓦片远程缓存: {}，OIDC 单点登录: {}，最大并发拉取: {}）",
+            if next_cfg.tile_cache.remote_enabled { "开启" } else { "关闭" },
+            if next_cfg.oidc.enabled { "开启" } else { "关闭" },
+            next_cfg.remote_pull.max_concurrency
+        ),
+        json!({
+            "remote_tile_enabled": next_cfg.tile_cache.remote_enabled,
+            "oidc_enabled": next_cfg.oidc.enabled,
+            "max_concurrent_pulls": next_cfg.remote_pull.max_concurrency,
+        }),
+    );
 
     let payload =
         tokio::task::spawn_blocking(move || build_system_params_public_json(&state, &next_cfg))
@@ -2848,7 +2918,7 @@ async fn api_clear_earth_cache(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    let actor = verify_machine_or_admin(&headers, &state).await?;
     let root = state.storage.root().to_path_buf();
     let (removed_files, removed_bytes) = tokio::task::spawn_blocking(move || {
         let (before_files, before_bytes) = measure_earth_cache_stats(&root);
@@ -2861,6 +2931,17 @@ async fn api_clear_earth_cache(
     })
     .await
     .map_err(|e| CatalogError::Internal(format!("清理地球本地瓦片缓存失败: {e}")))?;
+
+    emit_system_log(
+        &state,
+        "system",
+        "WARN",
+        "CLEAR_EARTH_CACHE",
+        &actor.username,
+        Some("earth_cache"),
+        format!("清理三维地球本地瓦片缓存（共移除 {removed_files} 个文件，释放 {removed_bytes} 字节）"),
+        json!({ "removed_files": removed_files, "removed_bytes": removed_bytes }),
+    );
 
     Ok(Json(json!({
         "ok": true,
@@ -2929,6 +3010,18 @@ async fn api_auth_logout(
         .flatten();
 
     state.admin_auth.logout_headers(&headers).await?;
+    if let Some(ref p) = prev_principal {
+        emit_system_log(
+            &state,
+            "auth",
+            "INFO",
+            "LOGOUT",
+            &p.username,
+            Some(&p.username),
+            format!("用户「{}」退出控制台登录会话", p.username),
+            json!({ "username": p.username, "auth_source": p.auth_source }),
+        );
+    }
 
     let should_sso_logout = oidc_marker.as_deref() != Some("local")
         || prev_principal
@@ -3153,12 +3246,66 @@ async fn api_search_user_directory(
     Ok(Json(users))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_system_log(
+    state: &AppState,
+    module: &str,
+    level: &str,
+    action: &str,
+    actor: &str,
+    target_id: Option<&str>,
+    summary: impl Into<String>,
+    details: Value,
+) {
+    let Some(repo) = state.repo.clone() else {
+        return;
+    };
+    let m = module.to_string();
+    let l = level.to_string();
+    let act = action.to_string();
+    let who = actor.to_string();
+    let tgt = target_id.map(ToString::to_string);
+    let sum = summary.into();
+    tokio::spawn(async move {
+        repo.append_system_log_quiet(&m, &l, &act, &who, tgt.as_deref(), &sum, &details)
+            .await;
+    });
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AdminSystemLogsQuery {
+    module: Option<String>,
+    level: Option<String>,
+    q: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+async fn api_admin_list_system_logs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AdminSystemLogsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let resp = repo
+        .query_system_logs(&SystemLogQueryFilter {
+            module: q.module,
+            level: q.level,
+            q: q.q,
+            page: q.page.unwrap_or(1),
+            page_size: q.page_size.unwrap_or(20),
+        })
+        .await?;
+    Ok(Json(resp))
+}
+
 async fn api_create_user(
     State(state): State<AppState>,
     headers: HeaderMap,
     Json(req): Json<CreateConsoleUserRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    let actor = verify_machine_or_admin(&headers, &state).await?;
     let role = req.role.trim().to_ascii_lowercase();
     state
         .admin_auth
@@ -3169,6 +3316,16 @@ async fn api_create_user(
             req.display_name.as_deref(),
         )
         .await?;
+    emit_system_log(
+        &state,
+        "auth",
+        "INFO",
+        "CREATE_USER",
+        &actor.username,
+        Some(req.username.trim()),
+        format!("管理员创建本地用户账号「{}」（角色: {role}）", req.username.trim()),
+        json!({ "username": req.username.trim(), "role": role, "display_name": req.display_name }),
+    );
     Ok((
         StatusCode::CREATED,
         Json(json!({
@@ -3191,11 +3348,21 @@ async fn api_admin_reset_user_password(
     headers: HeaderMap,
     Json(req): Json<AdminResetUserPasswordRequest>,
 ) -> Result<impl IntoResponse, ApiError> {
-    verify_machine_or_admin(&headers, &state).await?;
+    let actor = verify_machine_or_admin(&headers, &state).await?;
     state
         .admin_auth
         .set_user_password(username.trim(), &req.new_password)
         .await?;
+    emit_system_log(
+        &state,
+        "auth",
+        "WARN",
+        "ADMIN_RESET_PASSWORD",
+        &actor.username,
+        Some(username.trim()),
+        format!("管理员重置了账号「{}」的本地登录密码", username.trim()),
+        json!({ "target_username": username.trim() }),
+    );
     Ok(Json(json!({
         "updated": true,
         "username": username.trim(),
@@ -3223,6 +3390,19 @@ async fn api_admin_set_user_disabled(
     }
     let repo = require_repo(&state)?;
     repo.set_console_user_disabled(uname, req.disabled).await?;
+    emit_system_log(
+        &state,
+        "auth",
+        if req.disabled { "WARN" } else { "INFO" },
+        if req.disabled { "DISABLE_USER" } else { "ENABLE_USER" },
+        &actor.username,
+        Some(uname),
+        format!(
+            "管理员{}了账号「{uname}」",
+            if req.disabled { "停用" } else { "重新启用" }
+        ),
+        json!({ "target_username": uname, "disabled": req.disabled }),
+    );
     Ok(Json(json!({
         "updated": true,
         "username": uname,
@@ -3740,6 +3920,16 @@ async fn api_upsert_public_stac_source(
         repo.set_system_setting_json("public_stac_sources", &json!({ "sources": updated_list }))
             .await?;
     }
+    emit_system_log(
+        &state,
+        "system",
+        "INFO",
+        "UPSERT_PUBLIC_SOURCE",
+        "admin",
+        Some(&source_id),
+        format!("保存外部公开 STAC 目录数据源（ID: {source_id}）"),
+        json!({ "source_id": source_id, "total_sources": updated_list.len() }),
+    );
 
     Ok(Json(build_online_settings_payload(&state.online_policy)))
 }
@@ -3773,6 +3963,16 @@ async fn api_delete_public_stac_source(
         repo.set_system_setting_json("public_stac_sources", &json!({ "sources": updated_list }))
             .await?;
     }
+    emit_system_log(
+        &state,
+        "system",
+        "WARN",
+        "DELETE_PUBLIC_SOURCE",
+        "admin",
+        Some(target),
+        format!("移除外部公开 STAC 目录数据源（ID: {target}）"),
+        json!({ "source_id": target, "total_sources": updated_list.len() }),
+    );
 
     Ok(Json(build_online_settings_payload(&state.online_policy)))
 }
@@ -7601,6 +7801,16 @@ async fn api_delete_model_dataset(
             removed_asset_files += 1;
         }
     }
+    emit_system_log(
+        &state,
+        "dataset",
+        "WARN",
+        "DELETE_DATASET",
+        &principal.username,
+        Some(&ds.code),
+        format!("删除数据集「{}」({})", ds.name, ds.code),
+        json!({ "dataset_id": ds.dataset_id, "code": ds.code, "name": ds.name, "removed_assets": removed_asset_files }),
+    );
     Ok(Json(json!({
         "deleted": true,
         "datasetId": ds.dataset_id,
@@ -7641,6 +7851,16 @@ async fn api_delete_item(
         }
     }
 
+    emit_system_log(
+        &state,
+        "ingest",
+        "WARN",
+        "DELETE_IMAGERY_ITEM",
+        &principal.username,
+        Some(&stac_id),
+        format!("删除编目影像「{stac_id}」（清理物理文件 {removed_files} 个，影响数据集 {} 个）", affected_datasets.len()),
+        json!({ "item_id": item_id, "stac_id": stac_id, "removed_files": removed_files, "affected_datasets": affected_datasets.len() }),
+    );
     Ok(Json(json!({
         "deleted": true,
         "itemId": item_id,
@@ -12418,6 +12638,16 @@ async fn api_create_sample_project(
     let created = repo
         .create_sample_project(&req, &principal.username)
         .await?;
+    emit_system_log(
+        &state,
+        "sample",
+        "INFO",
+        "CREATE_SAMPLE_PROJECT",
+        &principal.username,
+        Some(&created.code),
+        format!("新建样本工程「{}」({}，任务范式: {})", created.name, created.code, created.task_type),
+        json!({ "project_id": created.project_id, "code": created.code, "task_type": created.task_type }),
+    );
     let grant = DatasetAccessGrant {
         actor_username: principal.username,
         effective_permission: "owner".into(),
@@ -12470,6 +12700,16 @@ async fn api_update_sample_project(
     let updated = repo
         .update_sample_project(&project_code_or_id, &req)
         .await?;
+    emit_system_log(
+        &state,
+        "sample",
+        "INFO",
+        "UPDATE_SAMPLE_PROJECT",
+        &grant.actor_username,
+        Some(&updated.code),
+        format!("更新样本工程「{}」({}) 配置", updated.name, updated.code),
+        json!({ "project_id": updated.project_id, "code": updated.code, "is_frozen": updated.is_frozen }),
+    );
     let view = enrich_sample_project_json(repo, &updated, &grant).await;
     Ok(Json(view))
 }
@@ -12529,6 +12769,16 @@ async fn api_upsert_global_label_catalog(
         }
     }
     let saved = repo.upsert_global_sample_label_catalog_item(&req).await?;
+    emit_system_log(
+        &state,
+        "sample",
+        "INFO",
+        "UPSERT_GLOBAL_LABEL_CLASS",
+        &principal.username,
+        Some(&saved.class_id.to_string()),
+        format!("维护全局样本分类字典：#{} {} ({})", saved.class_id, saved.name, saved.class_key),
+        json!({ "class_id": saved.class_id, "class_key": saved.class_key, "name": saved.name }),
+    );
     Ok(Json(saved))
 }
 
@@ -12573,6 +12823,16 @@ async fn api_delete_sample_project(
         );
     }
     let deleted = repo.delete_sample_project(&project_code_or_id).await?;
+    emit_system_log(
+        &state,
+        "sample",
+        "WARN",
+        "DELETE_SAMPLE_PROJECT",
+        &principal.username,
+        Some(&deleted.code),
+        format!("删除样本工程「{}」({})", deleted.name, deleted.code),
+        json!({ "project_id": deleted.project_id, "code": deleted.code, "name": deleted.name }),
+    );
     Ok(Json(json!({
         "deleted": true,
         "projectId": deleted.project_id,
@@ -13476,6 +13736,16 @@ async fn api_export_sample_project_zip(
     let cd = format!(
         "attachment; filename=\"{}_{}_{}x{}.zip\"",
         proj.code, proj.task_type, patch_size, patch_size
+    );
+    emit_system_log(
+        &state,
+        "sample",
+        "INFO",
+        "EXPORT_TRAINING_ZIP",
+        &grant.actor_username,
+        Some(&proj.code),
+        format!("导出样本工程「{}」深度学习训练包（{}×{}px，范式: {}）", proj.name, patch_size, patch_size, proj.task_type),
+        json!({ "project_code": proj.code, "task_type": proj.task_type, "patch_size": patch_size, "overlap": overlap, "remap_contiguous": remap_contiguous }),
     );
     let cd_val = HeaderValue::from_str(&cd)
         .unwrap_or_else(|_| HeaderValue::from_static("attachment; filename=\"sample_project.zip\""));

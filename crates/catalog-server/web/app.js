@@ -3231,6 +3231,7 @@ function applyAuthState(auth) {
   const myTokensBtn = $("btn-my-tokens");
   const usersMgmtBtn = $("btn-users-mgmt");
   const sysParamsBtn = $("btn-system-params");
+  const sysLogsBtn = $("btn-system-logs");
   const whoBox = $("user-menu-who-box");
   const whoEl = $("who");
   const notice = $("ingest-auth-notice");
@@ -3262,6 +3263,7 @@ function applyAuthState(auth) {
     if (myTokensBtn) myTokensBtn.hidden = false;
     if (usersMgmtBtn) usersMgmtBtn.hidden = !isAdminUser();
     if (sysParamsBtn) sysParamsBtn.hidden = !isAdminUser();
+    if (sysLogsBtn) sysLogsBtn.hidden = !isAdminUser();
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.remove("hidden");
     if ($("auth-action-label")) $("auth-action-label").textContent = "退出";
     else menuAuthBtn.textContent = "退出";
@@ -3294,6 +3296,7 @@ function applyAuthState(auth) {
     if (myTokensBtn) myTokensBtn.hidden = true;
     if (usersMgmtBtn) usersMgmtBtn.hidden = true;
     if (sysParamsBtn) sysParamsBtn.hidden = true;
+    if (sysLogsBtn) sysLogsBtn.hidden = true;
     if (dsAdminScopeTabs) dsAdminScopeTabs.classList.add("hidden");
     if ($("auth-action-label")) $("auth-action-label").textContent = "账号登录";
     else menuAuthBtn.textContent = "账号登录";
@@ -14472,6 +14475,11 @@ function bindEvents() {
     setUserMenuOpen(false);
     openSystemParamsModal();
   });
+  $("btn-system-logs")?.addEventListener("click", () => {
+    setUserMenuOpen(false);
+    openSystemLogsModal();
+  });
+  bindSystemLogsModalEvents();
   document.querySelectorAll("[data-sysparam-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       switchSystemParamsTab(btn.dataset.sysparamTab || "base-data");
@@ -14643,6 +14651,7 @@ function bindEvents() {
         "modal-users",
         "modal-user-profile",
         "modal-system-params",
+        "modal-system-logs",
       ];
       const hadOpenTopModal = topModals.some((id) => !$(id)?.classList.contains("hidden"));
       topModals.forEach(closeModal);
@@ -23939,6 +23948,285 @@ function bindSampleLabelCatalogModalEvents() {
       }
     } finally {
       if (btn) btn.disabled = false;
+    }
+  });
+}
+
+// ---------------- 管理员专属「系统日志」（五大模块 + 服务端分页） ----------------
+
+const SYSLOG_MODULE_LABELS = {
+  auth: "认证与账号",
+  ingest: "数据入库",
+  dataset: "影像数据集",
+  sample: "样本工程",
+  system: "系统与运维",
+};
+
+function formatSystemLogTime(isoStr) {
+  if (!isoStr) return "--";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return String(isoStr);
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(
+    d.getHours()
+  )}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function openSystemLogsModal() {
+  if (!isAdminUser()) {
+    showToast("仅系统管理员可查阅全局系统日志");
+    return;
+  }
+  if (!state.sysLogState) {
+    state.sysLogState = {
+      module: "all",
+      level: "",
+      q: "",
+      page: 1,
+      pageSize: 20,
+      expandedIds: new Set(),
+      searchTimer: null,
+    };
+  } else {
+    state.sysLogState.page = 1;
+  }
+  if ($("inp-syslog-query")) $("inp-syslog-query").value = state.sysLogState.q || "";
+  if ($("sel-syslog-level")) $("sel-syslog-level").value = state.sysLogState.level || "";
+  if ($("sel-syslog-page-size")) {
+    $("sel-syslog-page-size").value = String(state.sysLogState.pageSize || 20);
+  }
+  syncSystemLogModuleTabsUi();
+  openModal("modal-system-logs");
+  fetchAndRenderSystemLogs();
+}
+
+function syncSystemLogModuleTabsUi(counts = null) {
+  const curMod = state.sysLogState?.module || "all";
+  document.querySelectorAll("#syslog-module-tabs [data-syslog-mod]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.syslogMod === curMod);
+  });
+  if (counts && typeof counts === "object") {
+    for (const key of ["all", "auth", "ingest", "dataset", "sample", "system"]) {
+      const el = $(`syslog-cnt-${key}`);
+      if (el) el.textContent = String(Number(counts[key]) || 0);
+    }
+  }
+}
+
+async function fetchAndRenderSystemLogs() {
+  const wrapEl = $("syslog-list-wrap");
+  const infoEl = $("syslog-page-info");
+  const ctrlEl = $("syslog-page-controls");
+  if (!wrapEl) return;
+
+  const st = state.sysLogState || {
+    module: "all",
+    level: "",
+    q: "",
+    page: 1,
+    pageSize: 20,
+    expandedIds: new Set(),
+  };
+
+  const qs = new URLSearchParams({
+    page: String(st.page || 1),
+    page_size: String(st.pageSize || 20),
+  });
+  if (st.module && st.module !== "all") qs.set("module", st.module);
+  if (st.level) qs.set("level", st.level);
+  if (st.q && st.q.trim()) qs.set("q", st.q.trim());
+
+  try {
+    const resp = await fetch(`/api/v1/admin/system-logs?${qs.toString()}`);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      wrapEl.innerHTML = `<div class="empty-hint" style="padding:28px">${escapeHtml(
+        data.error || "读取系统日志失败"
+      )}</div>`;
+      return;
+    }
+
+    syncSystemLogModuleTabsUi(data.module_counts || {});
+    const items = Array.isArray(data.items) ? data.items : [];
+    const total = Number(data.total) || 0;
+    const page = Number(data.page) || 1;
+    const totalPages = Math.max(1, Number(data.total_pages) || 1);
+    st.page = page;
+
+    if (infoEl) {
+      const modName =
+        st.module && st.module !== "all"
+          ? `${SYSLOG_MODULE_LABELS[st.module] || st.module} · `
+          : "";
+      infoEl.textContent = `${modName}共 ${total} 条重要日志 · 第 ${page} / ${totalPages} 页`;
+    }
+
+    if (items.length === 0) {
+      wrapEl.innerHTML = `<div class="empty-hint" style="padding:36px 12px">当前模块与筛选条件下暂无系统日志记录</div>`;
+    } else {
+      wrapEl.innerHTML = items
+        .map((item) => {
+          const modKey = String(item.module || "system");
+          const modLabel = SYSLOG_MODULE_LABELS[modKey] || modKey;
+          const lvl = String(item.level || "INFO").toUpperCase();
+          const hasDetails =
+            item.details &&
+            typeof item.details === "object" &&
+            Object.keys(item.details).length > 0;
+          const isExp = st.expandedIds?.has(item.log_id);
+          const targetHtml = item.target_id
+            ? `<span class="syslog-target-code" translate="no">${escapeHtml(
+                item.target_id
+              )}</span>`
+            : "";
+          const detailPreHtml =
+            hasDetails && isExp
+              ? `<pre class="syslog-detail-pre" translate="no">${escapeHtml(
+                  JSON.stringify(
+                    { action: item.action, target_id: item.target_id, ...item.details },
+                    null,
+                    2
+                  )
+                )}</pre>`
+              : "";
+          return `<div class="syslog-row">
+            <div class="syslog-row-main">
+              <span class="syslog-time" translate="no">${escapeHtml(
+                formatSystemLogTime(item.created_at)
+              )}</span>
+              <span class="syslog-mod-badge mod-${escapeHtml(modKey)}">${escapeHtml(
+                modLabel
+              )}</span>
+              <span class="syslog-lvl-badge lvl-${escapeHtml(lvl)}" translate="no">${escapeHtml(
+                lvl
+              )}</span>
+              <div class="syslog-summary" title="动作编码: ${escapeHtml(item.action || "")}">
+                ${escapeHtml(item.summary || "")}${targetHtml}
+              </div>
+              <div class="syslog-meta-right">
+                <span class="syslog-actor" translate="no">@${escapeHtml(
+                  item.actor || "system"
+                )}</span>
+                ${
+                  hasDetails
+                    ? `<button type="button" class="btn btn-xs" data-syslog-toggle-detail="${
+                        item.log_id
+                      }">${isExp ? "收起" : "详情"}</button>`
+                    : ""
+                }
+              </div>
+            </div>
+            ${detailPreHtml}
+          </div>`;
+        })
+        .join("");
+
+      wrapEl.querySelectorAll("[data-syslog-toggle-detail]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const lid = Number(btn.dataset.syslogToggleDetail);
+          if (!st.expandedIds) st.expandedIds = new Set();
+          if (st.expandedIds.has(lid)) st.expandedIds.delete(lid);
+          else st.expandedIds.add(lid);
+          fetchAndRenderSystemLogs();
+        });
+      });
+    }
+
+    if (ctrlEl) {
+      const btns = [];
+      btns.push(
+        `<button type="button" class="ds-page-btn" data-syslog-page="${page - 1}" ${
+          page <= 1 ? "disabled" : ""
+        }>‹ 上一页</button>`
+      );
+      const windowRadius = 2;
+      let startP = Math.max(1, page - windowRadius);
+      let endP = Math.min(totalPages, page + windowRadius);
+      if (startP > 1) {
+        btns.push(`<button type="button" class="ds-page-btn" data-syslog-page="1">1</button>`);
+        if (startP > 2) btns.push(`<span class="ds-page-info" style="padding:0 3px">…</span>`);
+      }
+      for (let p = startP; p <= endP; p += 1) {
+        btns.push(
+          `<button type="button" class="ds-page-btn${
+            p === page ? " active" : ""
+          }" data-syslog-page="${p}">${p}</button>`
+        );
+      }
+      if (endP < totalPages) {
+        if (endP < totalPages - 1) {
+          btns.push(`<span class="ds-page-info" style="padding:0 3px">…</span>`);
+        }
+        btns.push(
+          `<button type="button" class="ds-page-btn" data-syslog-page="${totalPages}">${totalPages}</button>`
+        );
+      }
+      btns.push(
+        `<button type="button" class="ds-page-btn" data-syslog-page="${page + 1}" ${
+          page >= totalPages ? "disabled" : ""
+        }>下一页 ›</button>`
+      );
+      ctrlEl.innerHTML = btns.join("");
+      ctrlEl.querySelectorAll("[data-syslog-page]").forEach((b) => {
+        b.addEventListener("click", () => {
+          const targetP = Number(b.dataset.syslogPage);
+          if (!Number.isFinite(targetP) || targetP < 1 || targetP > totalPages || targetP === page) {
+            return;
+          }
+          st.page = targetP;
+          fetchAndRenderSystemLogs();
+        });
+      });
+    }
+  } catch (err) {
+    wrapEl.innerHTML = `<div class="empty-hint" style="padding:28px">请求系统日志异常: ${escapeHtml(
+      String(err)
+    )}</div>`;
+  }
+}
+
+function bindSystemLogsModalEvents() {
+  document.querySelectorAll("#syslog-module-tabs [data-syslog-mod]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (!state.sysLogState) return;
+      state.sysLogState.module = btn.dataset.syslogMod || "all";
+      state.sysLogState.page = 1;
+      syncSystemLogModuleTabsUi();
+      fetchAndRenderSystemLogs();
+    });
+  });
+
+  $("sel-syslog-level")?.addEventListener("change", (e) => {
+    if (!state.sysLogState) return;
+    state.sysLogState.level = e.target.value || "";
+    state.sysLogState.page = 1;
+    fetchAndRenderSystemLogs();
+  });
+
+  $("sel-syslog-page-size")?.addEventListener("change", (e) => {
+    if (!state.sysLogState) return;
+    state.sysLogState.pageSize = Number(e.target.value) || 20;
+    state.sysLogState.page = 1;
+    fetchAndRenderSystemLogs();
+  });
+
+  $("inp-syslog-query")?.addEventListener("input", (e) => {
+    if (!state.sysLogState) return;
+    state.sysLogState.q = e.target.value || "";
+    state.sysLogState.page = 1;
+    if (state.sysLogState.searchTimer) clearTimeout(state.sysLogState.searchTimer);
+    state.sysLogState.searchTimer = setTimeout(() => {
+      fetchAndRenderSystemLogs();
+    }, 200);
+  });
+
+  $("btn-syslog-refresh")?.addEventListener("click", () => {
+    fetchAndRenderSystemLogs();
+  });
+
+  $("modal-system-logs")?.addEventListener("click", (e) => {
+    if (e.target === $("modal-system-logs")) {
+      closeModal("modal-system-logs");
     }
   });
 }

@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=180" />
+  <link rel="stylesheet" href="/ui/styles.css?v=183" />
 </head>
 <body>
   <div class="app">
@@ -31,7 +31,7 @@
           </svg>
           <div class="brand-copy">
             <h1>数据资产</h1>
-            <span id="app-ver" class="app-ver">v0.2.4</span>
+            <span id="app-ver" class="app-ver">v0.2.5</span>
           </div>
         </a>
 
@@ -124,6 +124,13 @@
                 <path d="M16 5.13a3.5 3.5 0 0 1 0 5.74M21 19a5.5 5.5 0 0 0-4-5.3" />
               </svg>
               <span>用户管理</span>
+            </button>
+            <button type="button" class="btn" id="btn-system-logs" hidden title="按模块分页查阅系统重要审计与运行日志（仅管理员）">
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                <path d="M14 2v6h6M8 13h8M8 17h6M8 9h2" />
+              </svg>
+              <span>系统日志</span>
             </button>
             <a class="btn menu-link" href="/stac/v1" target="_blank" rel="noopener">
               <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -3370,6 +3377,56 @@
     </div>
   </div>
 
+  <!-- 模态框：管理员专属「系统日志」（按五大模块区分 + 级别与关键词筛选 + 服务端分页） -->
+  <div id="modal-system-logs" class="overlay hidden" style="z-index: 68" role="dialog" aria-modal="true" aria-labelledby="modal-system-logs-title">
+    <div class="modal syslog-modal">
+      <div class="modal-head">
+        <h3 id="modal-system-logs-title">系统重要日志</h3>
+        <div class="sp-picker-head-actions">
+          <button type="button" id="btn-syslog-refresh" class="btn btn-xs" title="立即刷新日志列表">刷新</button>
+          <button type="button" class="close-btn" data-close-modal="modal-system-logs" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="syslog-toolbar">
+        <div id="syslog-module-tabs" class="syslog-module-tabs" role="tablist" aria-label="按业务模块筛选系统日志">
+          <button type="button" class="syslog-mod-tab active" data-syslog-mod="all">全部 <span id="syslog-cnt-all" class="syslog-mod-cnt">0</span></button>
+          <button type="button" class="syslog-mod-tab" data-syslog-mod="auth">认证与账号 <span id="syslog-cnt-auth" class="syslog-mod-cnt">0</span></button>
+          <button type="button" class="syslog-mod-tab" data-syslog-mod="ingest">数据入库 <span id="syslog-cnt-ingest" class="syslog-mod-cnt">0</span></button>
+          <button type="button" class="syslog-mod-tab" data-syslog-mod="dataset">影像数据集 <span id="syslog-cnt-dataset" class="syslog-mod-cnt">0</span></button>
+          <button type="button" class="syslog-mod-tab" data-syslog-mod="sample">样本工程 <span id="syslog-cnt-sample" class="syslog-mod-cnt">0</span></button>
+          <button type="button" class="syslog-mod-tab" data-syslog-mod="system">系统与运维 <span id="syslog-cnt-system" class="syslog-mod-cnt">0</span></button>
+        </div>
+
+        <div class="syslog-filter-row">
+          <input id="inp-syslog-query" type="search" placeholder="搜索日志摘要、操作人、动作编码或目标对象 ID…" autocomplete="off" spellcheck="false" />
+          <select id="sel-syslog-level" aria-label="按日志级别筛选">
+            <option value="">全部级别</option>
+            <option value="INFO">INFO · 常规信息</option>
+            <option value="WARN">WARN · 重要告警</option>
+            <option value="ERROR">ERROR · 异常错误</option>
+          </select>
+          <select id="sel-syslog-page-size" aria-label="每页显示条数">
+            <option value="15">15 条 / 页</option>
+            <option value="20" selected>20 条 / 页</option>
+            <option value="50">50 条 / 页</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="syslog-list-wrap" class="syslog-list-wrap">
+        <div class="empty-hint">加载系统日志中…</div>
+      </div>
+
+      <div id="syslog-pagination" class="ds-pagination syslog-pagination" aria-label="系统日志分页导航">
+        <span id="syslog-page-info" class="ds-page-info">共 0 条</span>
+        <div id="syslog-page-controls" class="ds-page-controls"></div>
+      </div>
+    </div>
+  </div>
+
   <!-- 通用二次确认对话框（替代浏览器原生 window.confirm，适配 Primer 深浅双主题） -->
   <div id="modal-confirm-dialog" class="overlay overlay-top hidden" style="z-index: 95" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
     <div class="modal modal-md" style="width: min(460px, 100%)">
@@ -3392,6 +3449,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=180"></script>
+  <script type="module" src="/ui/app.js?v=183"></script>
 </body>
 </html>

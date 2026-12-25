@@ -3392,6 +3392,8 @@ mod tests {
             ))
             .unwrap(),
             dataset_id: ds_id,
+            project_id: None,
+            source_id: None,
             feature_kind: "ROI_BOX".into(),
             class_id: 0,
             class_name: "ROI".into(),
@@ -3416,6 +3418,8 @@ mod tests {
             ))
             .unwrap(),
             dataset_id: ds_id,
+            project_id: None,
+            source_id: None,
             feature_kind: "ANNOTATION".into(),
             class_id: 2,
             class_name: "设施大棚".into(),
@@ -3481,6 +3485,8 @@ mod tests {
             ))
             .unwrap(),
             dataset_id: ds_id,
+            project_id: None,
+            source_id: None,
             feature_kind: "ANNOTATION".into(),
             class_id: 1,
             class_name: "耕地".into(),

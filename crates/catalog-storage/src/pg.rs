@@ -11,7 +11,8 @@ use catalog_core::{
     ModelDatasetManifest, ModelDatasetManifestItem, NewDatasetSampleInput, RasterMeta,
     SampleProject, SampleProjectMember, SampleProjectPermissionSet, SampleProjectSourceInput,
     SampleProjectSourceView, Satellite,
-    SatelliteTleRecord, SensorType, StorageBackendKind, UpdateDatasetSampleInput,
+    SatelliteTleRecord, SensorType, StorageBackendKind, SystemLogEntry, SystemLogPageResponse,
+    SystemLogQueryFilter, UpdateDatasetSampleInput,
     UpdateModelDatasetRequest, UpdateSampleProjectInput, UpsertDatasetAssetInput,
     UpsertGlobalSampleLabelInput, CreateSampleProjectInput, UserDirectoryEntry,
     UserIssuedDatasetTokenView, UserPersonalTokenView, UserProfileView,
@@ -1730,22 +1731,73 @@ impl CatalogRepository {
         target_item_id: Option<Uuid>,
         error_message: Option<&str>,
     ) -> Result<(), CatalogError> {
-        sqlx::query(
+        let row_opt = sqlx::query(
             "UPDATE cc_ingest_jobs
              SET status = $2,
                  target_item_id = COALESCE($3, target_item_id),
                  error_message = $4,
                  updated_at = NOW()
-             WHERE job_id = $1",
+             WHERE job_id = $1
+             RETURNING file_name, source_kind, target_item_id",
         )
         .bind(job_id)
         .bind(status.as_db_str())
         .bind(target_item_id)
         .bind(error_message)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map(|_| ())
-        .map_err(|e| CatalogError::Internal(format!("更新入库任务状态失败: {e}")))
+        .map_err(|e| CatalogError::Internal(format!("更新入库任务状态失败: {e}")))?;
+
+        if let Some(r) = row_opt {
+            let fname: String = r.get("file_name");
+            let skind: String = r.get("source_kind");
+            let final_item: Option<Uuid> = r.get("target_item_id");
+            let st_str = status.as_db_str();
+            let log_meta = match st_str {
+                "COMPLETED" => Some((
+                    "INFO",
+                    "INGEST_COMPLETED",
+                    format!("影像入库完成：{fname}（来源: {skind}）"),
+                )),
+                "FAILED" => Some((
+                    "ERROR",
+                    "INGEST_FAILED",
+                    format!(
+                        "影像入库失败：{fname} — {}",
+                        error_message.unwrap_or("未知错误")
+                    ),
+                )),
+                "REJECTED" => Some((
+                    "WARN",
+                    "INGEST_REJECTED",
+                    format!(
+                        "入库人工审核驳回：{fname} — {}",
+                        error_message.unwrap_or("未提供原因")
+                    ),
+                )),
+                _ => None,
+            };
+            if let Some((lvl, act, sum)) = log_meta {
+                self.append_system_log_quiet(
+                    "ingest",
+                    lvl,
+                    act,
+                    "system",
+                    Some(&job_id.to_string()),
+                    &sum,
+                    &json!({
+                        "job_id": job_id,
+                        "file_name": fname,
+                        "source_kind": skind,
+                        "status": st_str,
+                        "target_item_id": final_item,
+                        "error_message": error_message,
+                    }),
+                )
+                .await;
+            }
+        }
+        Ok(())
     }
 
     pub async fn mark_ingest_job_needs_review(
@@ -1754,21 +1806,42 @@ impl CatalogRepository {
         reason: &str,
         review_context: &Value,
     ) -> Result<(), CatalogError> {
-        sqlx::query(
+        let row_opt = sqlx::query(
             "UPDATE cc_ingest_jobs
              SET status = 'NEEDS_REVIEW',
                  error_message = $2,
                  review_context = $3,
                  updated_at = NOW()
-             WHERE job_id = $1",
+             WHERE job_id = $1
+             RETURNING file_name, source_kind",
         )
         .bind(job_id)
         .bind(reason)
         .bind(review_context)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await
-        .map(|_| ())
-        .map_err(|e| CatalogError::Internal(format!("标记入库任务待人工审核失败: {e}")))
+        .map_err(|e| CatalogError::Internal(format!("标记入库任务待人工审核失败: {e}")))?;
+
+        if let Some(r) = row_opt {
+            let fname: String = r.get("file_name");
+            let skind: String = r.get("source_kind");
+            self.append_system_log_quiet(
+                "ingest",
+                "WARN",
+                "INGEST_NEEDS_REVIEW",
+                "system",
+                Some(&job_id.to_string()),
+                &format!("影像入库待人工审核：{fname} — {reason}"),
+                &json!({
+                    "job_id": job_id,
+                    "file_name": fname,
+                    "source_kind": skind,
+                    "reason": reason,
+                }),
+            )
+            .await;
+        }
+        Ok(())
     }
 
     pub async fn list_recent_ingest_jobs(
@@ -3568,6 +3641,53 @@ impl CatalogRepository {
         .execute(&self.pool)
         .await
         .map_err(|e| CatalogError::Internal(format!("写入数据集变更历史记录失败: {e}")))?;
+
+        // 将非单图斑微操的重要数据集与样本网格里程碑同步镜像至全局系统日志表
+        if !matches!(
+            action_type,
+            "ADD_SAMPLES"
+                | "UPDATE_SAMPLE"
+                | "REMOVE_SAMPLE"
+                | "SPLIT_SAMPLES"
+                | "MERGE_SAMPLES"
+                | "BREAK_SAMPLES"
+        ) {
+            let ds_meta: Option<(String, String)> = sqlx::query_as(
+                "SELECT code, name FROM cc_model_datasets WHERE dataset_id = $1",
+            )
+            .bind(dataset_id)
+            .fetch_optional(&self.pool)
+            .await
+            .ok()
+            .flatten();
+            let (target_code, full_sum) = match ds_meta {
+                Some((ref c, ref n)) => (c.clone(), format!("【{n}】{summary}")),
+                None => (dataset_id.to_string(), summary.to_string()),
+            };
+            let sys_mod = if matches!(
+                action_type,
+                "UPDATE_CLASSES"
+                    | "ACTIVATE_GRID"
+                    | "ASSIGN_GRID"
+                    | "REVIEW_GRID"
+                    | "PROMOTE_INFERENCE"
+                    | "CLEAR_SAMPLES"
+            ) {
+                "sample"
+            } else {
+                "dataset"
+            };
+            self.append_system_log_quiet(
+                sys_mod,
+                "INFO",
+                &format!("DATASET_{action_type}"),
+                actor,
+                Some(&target_code),
+                &full_sum,
+                details,
+            )
+            .await;
+        }
         Ok(())
     }
 
@@ -5482,6 +5602,217 @@ fn validate_and_normalize_label_classes(
 }
 
 impl CatalogRepository {
+    /// 写入单条全局系统重要日志（`cc_system_logs`）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_system_log(
+        &self,
+        module: &str,
+        level: &str,
+        action: &str,
+        actor: &str,
+        target_id: Option<&str>,
+        summary: &str,
+        details: &Value,
+    ) -> Result<(), CatalogError> {
+        let valid_mod = match module.trim().to_ascii_lowercase().as_str() {
+            "auth" => "auth",
+            "ingest" => "ingest",
+            "dataset" => "dataset",
+            "sample" => "sample",
+            _ => "system",
+        };
+        let valid_lvl = match level.trim().to_ascii_uppercase().as_str() {
+            "ERROR" => "ERROR",
+            "WARN" | "WARNING" => "WARN",
+            _ => "INFO",
+        };
+        let clean_action: String = action.trim().chars().take(64).collect();
+        let clean_actor: String = {
+            let t = actor.trim();
+            if t.is_empty() {
+                "system".to_string()
+            } else {
+                t.chars().take(96).collect()
+            }
+        };
+        let clean_target = target_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(128).collect::<String>());
+
+        sqlx::query(
+            "INSERT INTO cc_system_logs (module, level, action, actor, target_id, summary, details)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(valid_mod)
+        .bind(valid_lvl)
+        .bind(if clean_action.is_empty() { "EVENT" } else { &clean_action })
+        .bind(&clean_actor)
+        .bind(clean_target)
+        .bind(summary.trim())
+        .bind(details)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("写入系统日志失败: {e}")))?;
+        Ok(())
+    }
+
+    /// 静默写入系统重要日志（失败仅记 tracing::warn，绝不阻塞主业务流程）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn append_system_log_quiet(
+        &self,
+        module: &str,
+        level: &str,
+        action: &str,
+        actor: &str,
+        target_id: Option<&str>,
+        summary: &str,
+        details: &Value,
+    ) {
+        if let Err(e) = self
+            .append_system_log(module, level, action, actor, target_id, summary, details)
+            .await
+        {
+            tracing::warn!("记录系统审计日志失败 ({module}/{action}): {e}");
+        }
+    }
+
+    /// 按模块、日志级别与关键词执行服务端分页检索系统重要日志，并统计五大模块各自数量。
+    pub async fn query_system_logs(
+        &self,
+        filter: &SystemLogQueryFilter,
+    ) -> Result<SystemLogPageResponse, CatalogError> {
+        let page_size = if filter.page_size <= 0 {
+            20
+        } else {
+            filter.page_size.clamp(5, 100)
+        };
+        let mod_filter = filter
+            .module
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .filter(|m| matches!(m.as_str(), "auth" | "ingest" | "dataset" | "sample" | "system"));
+        let lvl_filter = filter
+            .level
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_uppercase)
+            .filter(|l| matches!(l.as_str(), "INFO" | "WARN" | "ERROR"));
+        let kw_pattern = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{s}%"));
+
+        // 统计各模块在当前级别与关键词条件下的日志条数（便于顶部模块页签展示实时数字角标）
+        let mut cnt_qb = QueryBuilder::<Postgres>::new(
+            "SELECT module, COUNT(*)::bigint AS cnt FROM cc_system_logs WHERE 1=1",
+        );
+        if let Some(ref lvl) = lvl_filter {
+            cnt_qb.push(" AND level = ").push_bind(lvl.clone());
+        }
+        if let Some(ref pat) = kw_pattern {
+            cnt_qb
+                .push(" AND (summary ILIKE ")
+                .push_bind(pat.clone())
+                .push(" OR actor ILIKE ")
+                .push_bind(pat.clone())
+                .push(" OR action ILIKE ")
+                .push_bind(pat.clone())
+                .push(" OR COALESCE(target_id, '') ILIKE ")
+                .push_bind(pat.clone())
+                .push(")");
+        }
+        cnt_qb.push(" GROUP BY module");
+        let cnt_rows = cnt_qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("统计各模块系统日志数量失败: {e}")))?;
+
+        let mut module_counts = std::collections::BTreeMap::new();
+        for m in ["auth", "ingest", "dataset", "sample", "system"] {
+            module_counts.insert(m.to_string(), 0);
+        }
+        let mut all_sum = 0_i64;
+        for r in cnt_rows {
+            let m: String = r.get("module");
+            let c: i64 = r.get("cnt");
+            all_sum += c;
+            module_counts.insert(m, c);
+        }
+        module_counts.insert("all".to_string(), all_sum);
+
+        let total = if let Some(ref mf) = mod_filter {
+            *module_counts.get(mf).unwrap_or(&0)
+        } else {
+            all_sum
+        };
+        let total_pages = ((total + page_size - 1) / page_size).max(1);
+        let page = filter.page.max(1).min(total_pages);
+        let offset = (page - 1) * page_size;
+
+        let mut list_qb = QueryBuilder::<Postgres>::new(
+            "SELECT log_id, module, level, action, actor, target_id, summary, details, created_at
+             FROM cc_system_logs WHERE 1=1",
+        );
+        if let Some(ref mf) = mod_filter {
+            list_qb.push(" AND module = ").push_bind(mf.clone());
+        }
+        if let Some(ref lvl) = lvl_filter {
+            list_qb.push(" AND level = ").push_bind(lvl.clone());
+        }
+        if let Some(ref pat) = kw_pattern {
+            list_qb
+                .push(" AND (summary ILIKE ")
+                .push_bind(pat.clone())
+                .push(" OR actor ILIKE ")
+                .push_bind(pat.clone())
+                .push(" OR action ILIKE ")
+                .push_bind(pat.clone())
+                .push(" OR COALESCE(target_id, '') ILIKE ")
+                .push_bind(pat.clone())
+                .push(")");
+        }
+        list_qb
+            .push(" ORDER BY created_at DESC, log_id DESC LIMIT ")
+            .push_bind(page_size)
+            .push(" OFFSET ")
+            .push_bind(offset);
+
+        let rows = list_qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("分页查询系统重要日志失败: {e}")))?;
+
+        let items = rows
+            .into_iter()
+            .map(|r| SystemLogEntry {
+                log_id: r.get("log_id"),
+                module: r.get("module"),
+                level: r.get("level"),
+                action: r.get("action"),
+                actor: r.get("actor"),
+                target_id: r.get("target_id"),
+                summary: r.get("summary"),
+                details: r.get("details"),
+                created_at: r.get("created_at"),
+            })
+            .collect();
+
+        Ok(SystemLogPageResponse {
+            items,
+            total,
+            page,
+            page_size,
+            total_pages,
+            module_counts,
+        })
+    }
+
     /// 读取全局预定义 `1..=254` 遥感样本分类字典（按 `class_id ASC` 排序）。
     pub async fn list_global_sample_label_catalog(
         &self,

@@ -850,3 +850,39 @@ CREATE INDEX IF NOT EXISTS idx_cc_sample_label_catalog_group
   - `1..=199` 按遥感专题分段预置 42 类标准地物与目标（耕地农林 `10~29`、水体湿地 `30~49`、建筑城镇 `50~69`、能源工矿 `70~89`、交通路网与移动目标 `90~129`、自然裸地与变化监测 `130~179`），中间预留空号供机构标准扩展；
   - `200..=254` 作为**用户自定义扩展号段**（新建自定义类别默认自动分配 `200..=254` 内首个空闲编号，亦允许指定 `1..=254` 任意未占用编号），彻底消除跨工程样本合并时的类别 ID 冲突；
   - 每个类别绑定自托管 `NerdSymbols.woff` 图标字形（`icon` 字段），在样本类型浮动栏、新建/配置工程弹窗及全局字典管理界面统一渲染；导出深度学习训练包时支持**保留全局非连续 ID（附带 `class_id_to_train_index` 查找表）**或**一键紧凑重排为连续 `1..K` 像素值**。
+
+### 3.11 全局系统重要审计与运行日志表（`cc_system_logs`，按模块与级别分区检索，迁移 `0031`）
+
+```sql
+CREATE TABLE IF NOT EXISTS cc_system_logs (
+    log_id              BIGSERIAL
+                        CONSTRAINT cc_system_logs_pkey PRIMARY KEY,
+    module              VARCHAR(32) NOT NULL
+                        CONSTRAINT cc_system_logs_module_chk
+                        CHECK (module IN ('auth', 'ingest', 'dataset', 'sample', 'system')),
+    level               VARCHAR(16) NOT NULL DEFAULT 'INFO'
+                        CONSTRAINT cc_system_logs_level_chk
+                        CHECK (level IN ('INFO', 'WARN', 'ERROR')),
+    action              VARCHAR(64) NOT NULL,
+    actor               VARCHAR(96) NOT NULL DEFAULT 'system',
+    target_id           VARCHAR(128),
+    summary             TEXT NOT NULL,
+    details             JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_system_logs_created_at
+    ON cc_system_logs (created_at DESC, log_id DESC);
+CREATE INDEX IF NOT EXISTS idx_cc_system_logs_module_created
+    ON cc_system_logs (module, created_at DESC, log_id DESC);
+CREATE INDEX IF NOT EXISTS idx_cc_system_logs_level_created
+    ON cc_system_logs (level, created_at DESC, log_id DESC);
+```
+
+- **五大核心模块划分（`module`）**：
+  - `auth`（认证与账号）：本地密码与 OIDC 单点登录/退出、登录失败告警、账号创建/停用/启用、密码重置、个人访问令牌签发与吊销；
+  - `ingest`（数据入库）：本地目录扫描、上传会话、外部 STAC 拉取、高分预处理流水线完成/失败、待人工审核/驳回、影像资产删除；
+  - `dataset`（影像数据集）：数据集创建/配置/删除、增删影像与镶嵌重排、版本锁定/解锁、开放共享切换、协作者与专属令牌变更、解译成果上传/清理；
+  - `sample`（样本工程）：样本工程创建/配置/删除、作业人员权限维护、批量生成与分配责任格、质检审核、全局 `1~254` 分类字典维护、标准深度学习训练包导出；
+  - `system`（系统与运维）：服务启动与数据库迁移就绪、系统运行参数更新、外部公开 STAC 源维护、地球三维瓦片缓存清理。
+- **访问控制与分页检索**：仅系统管理员（`role = 'admin'`）或机器管理令牌可调用 `GET /api/v1/admin/system-logs` 按 `module`、`level`、关键词 `q` 进行服务端分页查询，并同步返回各模块日志计数摘要。
