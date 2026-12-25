@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=183" />
+  <link rel="stylesheet" href="/ui/styles.css?v=187" />
 </head>
 <body>
   <div class="app">
@@ -701,6 +701,11 @@
             <span>去云融合</span>
           </label>
           <span class="hud-divider" aria-hidden="true"></span>
+          <div id="cd-raster-target-group" class="cd-raster-target-group hidden" role="group" aria-label="双时相影像显示调节目标">
+            <button type="button" class="cd-target-pill active" data-cd-style-target="both" title="同步调节前期 T1（下层）与后期 T2（上层）的色彩模式和亮度增强">T1+T2</button>
+            <button type="button" class="cd-target-pill" data-cd-style-target="t2" title="单独调节上面影像（后期 T2）的色彩模式与亮度增强">上层 T2</button>
+            <button type="button" class="cd-target-pill" data-cd-style-target="t1" title="单独调节底下影像（前期 T1）的色彩模式与亮度增强">下层 T1</button>
+          </div>
           <label class="hud-select" title="切换多光谱波段组合，突出植被或水体特征">
             <span>色彩模式</span>
             <select id="sel-band-preset">
@@ -713,11 +718,14 @@
             </select>
           </label>
           <input id="inp-custom-bands" type="text" class="hud-mini-input hidden" placeholder="如 3,2,1" />
-          <label class="hud-select" title="将 16 位深色原始卫星数据自动提亮为适合人眼观看的亮度">
+          <label class="hud-select" title="将 16 位深色原始卫星数据提亮或统一固定物理色阶（变化检测跨期比对推荐选固定色阶或单独微调上/下层）">
             <span>亮度增强</span>
             <select id="sel-stretch-preset">
               <option value="">自动均衡亮度</option>
-              <option value="s2">哨兵卫星标准亮度</option>
+              <option value="s2">哨兵标准色阶 (跨期同尺度)</option>
+              <option value="minmax:80,2200,1.25">固定色阶 · 提亮 (+25%)</option>
+              <option value="minmax:60,1700,1.32">固定色阶 · 强提亮 (+50%)</option>
+              <option value="minmax:160,3800,1.08">固定色阶 · 压暗去雾 (-20%)</option>
               <option value="minmax:150,2400,1.2">高对比度增强</option>
               <option value="auto">整图重新均衡</option>
               <option value="none">原始亮度 (不调亮)</option>
@@ -1081,6 +1089,14 @@
                     <path d="M2.6 6.7h6.7a3.6 3.6 0 0 1 0 7.2H6.6" transform="translate(0 -1)" />
                   </svg>
                 </button>
+                <span class="ds-float-sep" data-task-modes="segmentation,detection,change_detection,classification" aria-hidden="true"></span>
+                <button type="button" id="btn-ds-ai-extract" class="ds-tool-btn ds-float-icon-btn is-action-btn is-ai-extract-btn" data-task-modes="segmentation,detection,change_detection,classification" disabled aria-label="AI 自动提取选中责任格 (A)" data-tip="AI 自动提取：请先点选一个可编辑的责任格（左键立即提取 · 右键配置模型与灵敏度 · A）">
+                  <svg class="ai-sparkle-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M7.3 1.8 8.6 5.4 12.2 6.7 8.6 8 7.3 11.6 6 8 2.4 6.7 6 5.4 7.3 1.8Z" fill="currentColor" fill-opacity="0.22" />
+                    <path d="M12.6 10.2 13.2 11.9 14.9 12.5 13.2 13.1 12.6 14.8 12 13.1 10.3 12.5 12 11.9 12.6 10.2Z" />
+                  </svg>
+                  <span class="ai-btn-label" translate="no">AI</span>
+                </button>
               </div>
 
               <!-- 当前绘制工具动态操作提示条（激活标绘工具时紧贴在样本工具栏下方） -->
@@ -1268,7 +1284,15 @@
                   <div class="ds-grid-head">
                     <span id="ds-grid-spec-label" class="ds-grid-spec-label">责任网格计算中…</span>
                     <div class="ds-local-add-actions">
-                      <button type="button" class="ds-sort-pill" data-sample-tool="pick-grid" title="在三维地球影像上连续点击任意位置，激活该处的责任格">点选加格</button>
+                      <select id="sel-sp-pick-grid-size" class="ds-pick-grid-size-select" aria-label="点选添加责任格大小" title="选择点选添加责任格的像素尺寸">
+                        <option value="fixed:512">512 px</option>
+                        <option value="fixed:1024">1024 px</option>
+                        <option value="fixed:2048">2048 px</option>
+                        <option value="fixed:4096" selected>4096 px</option>
+                        <option value="fixed:8192">8192 px</option>
+                        <option value="quadtree">四叉树</option>
+                      </select>
+                      <button type="button" class="ds-sort-pill" data-sample-tool="pick-grid" title="按左侧所选尺寸，在三维地球影像上连续点击任意位置添加责任格">点选加格</button>
                       <button type="button" id="btn-sp-grid-batch-add" class="ds-sort-pill" title="弹出对话框按规格批量添加未分配责任格">+ 批量添加</button>
                       <button type="button" id="btn-sp-grid-assign" class="ds-sort-pill is-accent-pill" title="弹出对话框选择作业人，对未分配责任格执行平均分配">分配责任格</button>
                     </div>
@@ -3427,6 +3451,53 @@
     </div>
   </div>
 
+  <!-- AI 责任格自动提取参数配置对话框（右键或 Shift+点击工具栏 AI 按钮弹出） -->
+  <div id="modal-sp-ai-extract" class="overlay overlay-top hidden" style="z-index: 82" role="dialog" aria-modal="true" aria-labelledby="sp-ai-extract-title">
+    <div class="modal modal-md" style="width: min(450px, 100%)">
+      <div class="modal-head">
+        <h3 id="sp-ai-extract-title">AI 责任格自动提取设置</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-sp-ai-extract" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad">
+        <p id="sp-ai-extract-cell-desc" class="subcard-desc" style="margin: 0">对当前选中的责任格自动提取地物/变化图斑，赋予右侧「样本类型」栏当前选中的类别，并自动拓扑避让已有手绘样本（支持 Ctrl+Z 一键撤销）。</p>
+        <label class="field">
+          <span>提取模型引擎</span>
+          <select id="sel-sp-ai-model">
+            <option value="auto" selected>自动优选（按任务范式与类别匹配最佳 GPU 模型）</option>
+            <option value="sam2">SAM 2.1 Base · 零样本全要素精细分割</option>
+            <option value="ftw">FTW v3.1 · 4 波段多光谱农田耕地提取</option>
+            <option value="yolo_obb">YOLO11m-OBB · 遥感有向目标旋转框检测</option>
+            <option value="bitemporal_cd">双时相辐射配准 CVA + SAM 2.1 变化提取</option>
+            <option value="builtin_rust">内置多光谱快速提取（纯 Rust 免 GPU 引擎）</option>
+          </select>
+        </label>
+        <div class="field-grid-2">
+          <label class="field">
+            <span>提取灵敏度</span>
+            <select id="sel-sp-ai-sensitivity">
+              <option value="0.3">严格（高置信度·少碎斑）</option>
+              <option value="0.5" selected>标准（均衡精度与召回）</option>
+              <option value="0.72">灵敏（高召回·捕捉细微目标）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>格内已有样本处理</span>
+            <select id="sel-sp-ai-replace">
+              <option value="append" selected>保留并自动裁边避让</option>
+              <option value="replace">清空本格已有样本后重提</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btn-sp-ai-save-only" class="btn">仅保存偏好</button>
+        <button type="button" id="btn-sp-ai-run-now" class="btn primary">保存并提取当前格</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 通用二次确认对话框（替代浏览器原生 window.confirm，适配 Primer 深浅双主题） -->
   <div id="modal-confirm-dialog" class="overlay overlay-top hidden" style="z-index: 95" role="dialog" aria-modal="true" aria-labelledby="confirm-dialog-title">
     <div class="modal modal-md" style="width: min(460px, 100%)">
@@ -3449,6 +3520,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=183"></script>
+  <script type="module" src="/ui/app.js?v=187"></script>
 </body>
 </html>

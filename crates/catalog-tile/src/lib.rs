@@ -30,7 +30,12 @@ use gdal::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+pub mod builtin_extract;
 pub mod cloud_mask;
+
+pub use builtin_extract::{
+    BuiltinExtractRequest, BuiltinExtractResult, extract_cell_features_builtin_from_png,
+};
 
 type PercentileMap = HashMap<(PathBuf, usize), [f32; 2]>;
 static NEXT_VSI_SEQ: AtomicU64 = AtomicU64::new(1);

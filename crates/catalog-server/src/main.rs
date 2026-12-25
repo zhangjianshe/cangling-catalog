@@ -231,6 +231,14 @@ struct Cli {
     #[arg(long, env = "CATALOG_SECURE_COOKIES", default_value_t = false)]
     secure_cookies: bool,
 
+    /// 可选：外部解耦 GPU AI 责任格自动提取微服务地址（未启动或置空时自动回退至内置纯 Rust 多光谱/双时相提取引擎）
+    #[arg(
+        long,
+        env = "CATALOG_AI_EXTRACT_URL",
+        default_value = "http://127.0.0.1:7609"
+    )]
+    ai_extract_url: String,
+
     #[command(subcommand)]
     command: Option<Commands>,
 }
@@ -913,6 +921,8 @@ pub struct AppState {
     pub lease_signer: LeaseSigner,
     pub scan_allowed_roots: Arc<[PathBuf]>,
     pub system_params: Arc<std::sync::RwLock<SystemParamsStored>>,
+    pub ai_extract_url: Option<String>,
+    pub ai_http_client: reqwest::Client,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
 }
 
@@ -1331,6 +1341,19 @@ async fn async_main(cli: Cli) -> Result<()> {
     let oidc_runtime =
         OidcRuntimeHandle::new(initial_sys_params.oidc.clone(), cli.secure_cookies);
 
+    let ai_extract_url = {
+        let trimmed = cli.ai_extract_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") || trimmed == "off" {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    };
+    let ai_http_client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
     let state = AppState {
         repo,
         storage,
@@ -1351,6 +1374,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         lease_signer: LeaseSigner::new(cli.lease_secret),
         scan_allowed_roots: Arc::from(scan_allowed_roots),
         system_params: Arc::new(std::sync::RwLock::new(initial_sys_params)),
+        ai_extract_url,
+        ai_http_client,
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
 
@@ -1790,6 +1815,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/model/datasets/{code_or_id}/grid/cells",
             patch(api_update_dataset_grid_cells).delete(api_delete_dataset_grid_cells),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/grid/cells/{cell_id}/ai-extract",
+            post(api_ai_extract_dataset_grid_cell),
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/samples/{sample_id}",
@@ -11427,14 +11456,16 @@ async fn api_activate_dataset_grid(
         .into());
     }
 
-    // 若本次请求由具备样本审核/所有者权限的成员附带了责任格尺度/四叉树参数更新，则持久化至样本工程或数据集的 grid_config
+    // 若本次请求附带了责任格尺度/四叉树参数更新：
+    // - 点选加格 (mode == "point") 允许任何具备样本编辑权限的作业员按所选下拉尺寸即时生成该格；
+    // - 若调用者同时具备样本审核/所有者权限，则将最新规格同步持久化至样本工程或数据集的 grid_config。
     let mut cfg = if let Some(ref proj) = ctx.project {
         proj.grid_config.clone()
     } else {
         repo.get_dataset_work_grid_config(anchor_ds.dataset_id)
             .await?
     };
-    if grant.can_review_samples() {
+    if mode_norm == "point" || grant.can_review_samples() {
         let mut cfg_changed = false;
         if let Some(ref gm) = req.grid_mode
             && !gm.trim().eq_ignore_ascii_case(&cfg.grid_mode)
@@ -11454,7 +11485,7 @@ async fn api_activate_dataset_grid(
             cfg.target_objects_per_cell = tcnt;
             cfg_changed = true;
         }
-        if cfg_changed {
+        if cfg_changed && grant.can_review_samples() {
             if let Some(ref proj) = ctx.project {
                 let updated = repo
                     .update_sample_project(
@@ -11748,6 +11779,13 @@ async fn api_activate_dataset_grid(
         )
         .await?;
 
+    if mode_norm == "point" && saved.is_empty() {
+        return Err(CatalogError::Conflict(
+            "所点位置与已有不同规格的责任格发生空间重叠，请点击空白区域或调整责任格大小".into(),
+        )
+        .into());
+    }
+
     let mode_desc = if is_quadtree {
         format!(
             "四叉树自适应（目标 ~{} 地物/格）",
@@ -11897,6 +11935,644 @@ async fn api_update_dataset_grid_cells(
     Ok(Json(json!({
         "updatedCount": updated.len(),
         "cells": updated,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct AiExtractGridCellPayload {
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    class_id: Option<i32>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    sensitivity: Option<f64>,
+    #[serde(default)]
+    replace_existing: bool,
+    #[serde(default)]
+    decloud: Option<bool>,
+    #[serde(default)]
+    t1_stretch: Option<String>,
+    #[serde(default)]
+    t2_stretch: Option<String>,
+    #[serde(default)]
+    bands: Option<String>,
+}
+
+async fn api_ai_extract_dataset_grid_cell(
+    State(state): State<AppState>,
+    Path((code_or_id, cell_id)): Path<(String, Uuid)>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<AiExtractGridCellPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let t_start = std::time::Instant::now();
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    if !grant.can_edit_samples() {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程/数据集创建人、管理员或具备「样本编辑 (sample_edit)」权限的成员可执行 AI 自动提取".into(),
+        )
+        .into());
+    }
+
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    if ctx.is_frozen {
+        return Err(CatalogError::Conflict(
+            "当前样本工程或数据集已锁定版本，需先解锁后方可执行 AI 自动提取".into(),
+        )
+        .into());
+    }
+
+    let cell = ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        Some(cell_id),
+        &grant,
+    )
+    .await?
+    .ok_or_else(|| CatalogError::NotFound(format!("未找到目标责任格: {cell_id}")))?;
+
+    let effective_source_id = cell.source_id.or(ctx.source_id);
+    let matched_source = ctx.project.as_ref().and_then(|p| {
+        if let Some(sid) = effective_source_id {
+            p.sources.iter().find(|s| s.source_id == sid)
+        } else {
+            p.sources
+                .iter()
+                .find(|s| s.dataset_id == ctx.anchor_dataset.dataset_id)
+        }
+    });
+
+    let task_type = ctx
+        .project
+        .as_ref()
+        .map(|p| p.task_type.as_str())
+        .unwrap_or(ctx.anchor_dataset.task_type.as_str())
+        .trim()
+        .to_ascii_lowercase();
+
+    let t1_code = matched_source
+        .map(|s| s.dataset_code.clone())
+        .unwrap_or_else(|| ctx.anchor_dataset.code.clone());
+    let t2_code = matched_source
+        .and_then(|s| s.compare_dataset_code.clone())
+        .or_else(|| {
+            if ds.code != t1_code {
+                Some(ds.code.clone())
+            } else {
+                None
+            }
+        });
+
+    let active_cid = req
+        .class_id
+        .filter(|&id| (1..=254).contains(&id))
+        .unwrap_or_else(|| {
+            ctx.classes
+                .iter()
+                .find(|c| c.id > 0)
+                .map(|c| c.id)
+                .unwrap_or(1)
+        });
+    let active_cname = ctx
+        .classes
+        .iter()
+        .find(|c| c.id == active_cid)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| format!("类别 {active_cid}"));
+    let sensitivity = req.sensitivity.unwrap_or(0.5).clamp(0.05, 0.95);
+    let model_pref = req
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto")
+        .to_ascii_lowercase();
+
+    let [cw, cs, ce, cn] = cell.core_bbox;
+    if !(cw.is_finite() && cs.is_finite() && ce.is_finite() && cn.is_finite())
+        || cw >= ce
+        || cs >= cn
+    {
+        return Err(CatalogError::InvalidInput("责任格空间范围 core_bbox 非法".into()).into());
+    }
+    let mid_lat = 0.5 * (cs + cn);
+    let cell_width_m = (ce - cw).abs() * 111_320.0 * mid_lat.to_radians().cos().max(0.15);
+    let gsd_m = (cell_width_m / (cell.block_px.max(64) as f64)).clamp(0.1, 100.0);
+
+    let (_, hrefs_t1) = repo
+        .resolve_dataset_mosaic_window_sources(&t1_code, Some(cell.core_bbox))
+        .await?;
+    let mut paths_t1 = Vec::with_capacity(hrefs_t1.len());
+    for h in &hrefs_t1 {
+        if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
+            paths_t1.push(p);
+        }
+    }
+    if paths_t1.is_empty() {
+        return Err(CatalogError::NotFound(format!(
+            "责任格 {} 覆盖范围内未找到可用的本地归档 COG 影像（数据集 {}）",
+            cell.cell_code, t1_code
+        ))
+        .into());
+    }
+
+    let mut paths_t2 = Vec::new();
+    if task_type == "change_detection" {
+        let cmp_code = t2_code.as_deref().ok_or_else(|| {
+            CatalogError::InvalidInput(
+                "当前变化检测样本工程采区尚未配置后时相 (T2) 对比数据集".into(),
+            )
+        })?;
+        let (_, hrefs_t2) = repo
+            .resolve_dataset_mosaic_window_sources(cmp_code, Some(cell.core_bbox))
+            .await?;
+        for h in &hrefs_t2 {
+            if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
+                paths_t2.push(p);
+            }
+        }
+        if paths_t2.is_empty() {
+            return Err(CatalogError::NotFound(format!(
+                "责任格 {} 覆盖范围内未找到对比时相 (T2: {}) 的本地归档 COG 影像",
+                cell.cell_code, cmp_code
+            ))
+            .into());
+        }
+    }
+
+    let decloud_flag = if req.decloud.unwrap_or(true) {
+        "1"
+    } else {
+        "0"
+    };
+    let default_cd_stretch = if task_type == "change_detection" && gsd_m >= 5.0 {
+        Some("s2")
+    } else {
+        None
+    };
+    let style_t1 = RasterStyleSpec::parse_with_decloud(
+        req.bands.as_deref(),
+        req.t1_stretch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(default_cd_stretch),
+        Some(decloud_flag),
+    )?;
+    let style_t2 = RasterStyleSpec::parse_with_decloud(
+        req.bands.as_deref(),
+        req.t2_stretch
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(default_cd_stretch),
+        Some(decloud_flag),
+    )?;
+
+    let render_px = (cell.block_px.clamp(384, 768)) as u32;
+    let core_bbox = cell.core_bbox;
+    let p1_for_render = paths_t1.clone();
+    let p2_for_render = paths_t2.clone();
+    let need_t2 = task_type == "change_detection";
+    let (t1_png, t2_png) = tokio::task::spawn_blocking(
+        move || -> Result<(Vec<u8>, Option<Vec<u8>>), CatalogError> {
+            let png1 = render_mosaic_window_in_process(
+                &p1_for_render,
+                "EPSG:4326",
+                core_bbox,
+                render_px,
+                render_px,
+                OutputTileFormat::Png,
+                &style_t1,
+            )?;
+            let png2 = if need_t2 {
+                Some(render_mosaic_window_in_process(
+                    &p2_for_render,
+                    "EPSG:4326",
+                    core_bbox,
+                    render_px,
+                    render_px,
+                    OutputTileFormat::Png,
+                    &style_t2,
+                )?)
+            } else {
+                None
+            };
+            Ok((png1, png2))
+        },
+    )
+    .await
+    .map_err(|e| CatalogError::Internal(format!("渲染责任格影像窗口线程异常: {e}")))??;
+
+    let mut engine_used = String::new();
+    let mut model_used = String::new();
+    let mut inference_ms: f64 = 0.0;
+    let mut extracted_class_ids: Vec<i32> = Vec::new();
+    let mut extracted_features: Vec<Value> = Vec::new();
+    let mut sidecar_succeeded = false;
+
+    if model_pref != "builtin_rust"
+        && let Some(ref base_url) = state.ai_extract_url
+    {
+        let cog_t1_strs: Vec<String> = paths_t1
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let cog_t2_strs: Vec<String> = paths_t2
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let sidecar_body = json!({
+            "task_type": task_type,
+            "model": model_pref,
+            "bbox": core_bbox,
+            "gsd_m": gsd_m,
+            "sensitivity": sensitivity,
+            "active_class_id": active_cid,
+            "active_class_name": active_cname,
+            "label_classes": ctx.classes,
+            "t1_cog_paths": cog_t1_strs,
+            "t2_cog_paths": cog_t2_strs,
+            "image_t1_png_b64": BASE64.encode(&t1_png),
+            "image_t2_png_b64": t2_png.as_ref().map(|b| BASE64.encode(b)),
+        });
+        let endpoint = format!("{base_url}/v1/extract");
+        match state
+            .ai_http_client
+            .post(&endpoint)
+            .json(&sidecar_body)
+            .send()
+            .await
+        {
+            Ok(resp) if resp.status().is_success() => match resp.json::<Value>().await {
+                Ok(val) if val.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    engine_used = val
+                        .get("engine")
+                        .and_then(Value::as_str)
+                        .unwrap_or("gpu_sidecar")
+                        .to_string();
+                    model_used = val
+                        .get("model_used")
+                        .and_then(Value::as_str)
+                        .unwrap_or("AI-Sidecar")
+                        .to_string();
+                    inference_ms = val
+                        .get("inference_ms")
+                        .and_then(Value::as_f64)
+                        .unwrap_or_else(|| t_start.elapsed().as_secs_f64() * 1000.0);
+                    if let Some(arr) = val.get("class_ids").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(id) = item.as_i64()
+                                && (1..=254).contains(&id)
+                            {
+                                extracted_class_ids.push(id as i32);
+                            }
+                        }
+                    }
+                    if let Some(arr) = val.get("features").and_then(Value::as_array) {
+                        extracted_features = arr.clone();
+                    }
+                    sidecar_succeeded = true;
+                }
+                Ok(other) => {
+                    tracing::warn!(
+                        endpoint = %endpoint,
+                        body = %other,
+                        "外部 AI 提取服务返回非预期载荷，自动回退至内置纯 Rust 提取引擎"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        endpoint = %endpoint,
+                        error = %err,
+                        "解析外部 AI 提取服务响应失败，自动回退至内置纯 Rust 提取引擎"
+                    );
+                }
+            },
+            Ok(resp) => {
+                let status = resp.status();
+                let err_txt = resp.text().await.unwrap_or_default();
+                tracing::warn!(
+                    endpoint = %endpoint,
+                    status = %status,
+                    detail = %err_txt,
+                    "外部 AI 提取服务响应非 2xx，自动回退至内置纯 Rust 提取引擎"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    endpoint = %endpoint,
+                    error = %err,
+                    "外部 GPU AI 提取微服务未在线，自动回退至内置纯 Rust 提取引擎"
+                );
+            }
+        }
+    }
+
+    if !sidecar_succeeded {
+        let t0_fb = std::time::Instant::now();
+        let task_clone = task_type.clone();
+        let cname_clone = active_cname.clone();
+        let classes_clone = ctx.classes.clone();
+        let fb_res = tokio::task::spawn_blocking(move || {
+            catalog_tile::extract_cell_features_builtin_from_png(&catalog_tile::BuiltinExtractRequest {
+                task_type: &task_clone,
+                bbox: core_bbox,
+                gsd_m,
+                sensitivity,
+                active_class_id: active_cid,
+                active_class_name: &cname_clone,
+                label_classes: &classes_clone,
+                t1_png: &t1_png,
+                t2_png: t2_png.as_deref(),
+            })
+        })
+        .await
+        .map_err(|e| CatalogError::Internal(format!("内置 AI 提取线程异常: {e}")))??;
+
+        engine_used = fb_res.engine;
+        model_used = fb_res.model_used;
+        inference_ms = (t0_fb.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0;
+        extracted_class_ids = fb_res.class_ids;
+        extracted_features = fb_res.features;
+    }
+
+    if task_type == "classification" {
+        let mut merged_cids = if req.replace_existing {
+            Vec::new()
+        } else {
+            cell.class_ids.clone()
+        };
+        let next_ids = if extracted_class_ids.is_empty() {
+            vec![active_cid]
+        } else {
+            extracted_class_ids
+        };
+        for cid in next_ids {
+            if !merged_cids.contains(&cid) {
+                merged_cids.push(cid);
+            }
+        }
+        let next_status = if cell.status == "PENDING" {
+            Some("IN_PROGRESS")
+        } else {
+            None
+        };
+        let updated_cells = repo
+            .update_dataset_grid_cells_scoped(
+                ctx.anchor_dataset.dataset_id,
+                ctx.project_id,
+                &[cell.cell_id],
+                next_status,
+                None,
+                None,
+                Some(&merged_cids),
+                &grant.actor_username,
+                grant.can_review_samples(),
+            )
+            .await?;
+        let summary = format!(
+            "责任格 {} AI 场景自动分类 ({model_used}) 识别 {} 个标签",
+            cell.cell_code,
+            merged_cids.len()
+        );
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "UPDATE_GRID",
+                &grant.actor_username,
+                0,
+                &summary,
+                &json!({
+                    "cell_id": cell.cell_id,
+                    "cell_code": cell.cell_code,
+                    "engine": engine_used,
+                    "model_used": model_used,
+                    "class_ids": merged_cids,
+                }),
+            )
+            .await;
+        emit_system_log(
+            &state,
+            "sample",
+            "INFO",
+            "AI_EXTRACT_CELL",
+            &grant.actor_username,
+            Some(&cell.cell_code),
+            summary,
+            json!({
+                "dataset_code": ds.code,
+                "project_id": ctx.project_id,
+                "cell_id": cell.cell_id,
+                "task_type": task_type,
+                "engine": engine_used,
+                "model_used": model_used,
+                "inference_ms": inference_ms,
+                "class_ids": merged_cids,
+            }),
+        );
+        return Ok(Json(json!({
+            "ok": true,
+            "taskType": task_type,
+            "cellId": cell.cell_id,
+            "cellCode": cell.cell_code,
+            "engine": engine_used,
+            "modelUsed": model_used,
+            "inferenceMs": inference_ms,
+            "extractedCount": merged_cids.len(),
+            "clippedCount": 0,
+            "classIds": merged_cids,
+            "updatedCell": updated_cells.first(),
+            "samples": [],
+            "featureCollection": {
+                "type": "FeatureCollection",
+                "features": [],
+            }
+        })));
+    }
+
+    let mut replaced_before_samples = Vec::new();
+    let mut replaced_updated_samples = Vec::new();
+    let mut replaced_deleted_ids = Vec::new();
+    if req.replace_existing {
+        let cell_box_poly = json!({
+            "type": "Polygon",
+            "coordinates": [[[cw, cs], [ce, cs], [ce, cn], [cw, cn], [cw, cs]]],
+        });
+        let (before_s, updated_s, del_ids) = repo
+            .erase_dataset_samples_by_polygon_scoped(
+                ctx.anchor_dataset.dataset_id,
+                ctx.project_id,
+                &cell_box_poly,
+                None,
+            )
+            .await?;
+        replaced_before_samples = before_s;
+        replaced_updated_samples = updated_s;
+        replaced_deleted_ids = del_ids;
+    }
+
+    let mut batch: Vec<NewDatasetSampleInput> = Vec::with_capacity(extracted_features.len());
+    for feat in &extracted_features {
+        if let Some(mut item) = match_geojson_feature_to_sample_input(
+            feat,
+            &ctx.classes,
+            active_cid,
+            &cell.sample_split,
+            "ANNOTATION",
+        ) {
+            let mut props_map = match item.properties.take() {
+                Some(Value::Object(m)) => m,
+                _ => serde_json::Map::new(),
+            };
+            props_map.insert("ai_extracted".into(), json!(true));
+            props_map.insert("ai_model".into(), json!(&model_used));
+            props_map.insert("ai_engine".into(), json!(&engine_used));
+            props_map.insert("cell_code".into(), json!(&cell.cell_code));
+            item.properties = Some(Value::Object(props_map));
+            batch.push(item);
+        }
+    }
+
+    let (inserted, clipped_count) = if batch.is_empty() {
+        (Vec::new(), 0_usize)
+    } else {
+        match repo
+            .insert_dataset_samples_batch_scoped_full(
+                ctx.anchor_dataset.dataset_id,
+                ctx.project_id,
+                effective_source_id,
+                &ctx.classes,
+                &batch,
+                &grant.actor_username,
+                true,
+                false,
+            )
+            .await
+        {
+            Ok((ins, _rep, clipped)) => (ins, clipped),
+            Err(CatalogError::InvalidInput(msg))
+                if batch.len() == 1 && msg.contains("完全位于已有图斑内部") =>
+            {
+                (Vec::new(), 0_usize)
+            }
+            Err(err) => return Err(err.into()),
+        }
+    };
+
+    let mut updated_cell = None;
+    if !inserted.is_empty() && cell.status == "PENDING" {
+        if let Ok(mut cells) = repo
+            .update_dataset_grid_cells_scoped(
+                ctx.anchor_dataset.dataset_id,
+                ctx.project_id,
+                &[cell.cell_id],
+                Some("IN_PROGRESS"),
+                None,
+                None,
+                None,
+                &grant.actor_username,
+                grant.can_review_samples(),
+            )
+            .await
+        {
+            updated_cell = cells.pop();
+        }
+    }
+
+    let delta = (inserted.len() as i32) - (replaced_deleted_ids.len() as i32);
+    let summary = format!(
+        "责任格 {} AI 自动提取 ({model_used}) 新增 {} 个「{}」对象",
+        cell.cell_code,
+        inserted.len(),
+        active_cname
+    );
+    if !inserted.is_empty() || !replaced_deleted_ids.is_empty() {
+        let _ = repo
+            .append_dataset_activity_log(
+                ds.dataset_id,
+                "ADD_SAMPLES",
+                &grant.actor_username,
+                delta,
+                &summary,
+                &json!({
+                    "cell_id": cell.cell_id,
+                    "cell_code": cell.cell_code,
+                    "engine": engine_used,
+                    "model_used": model_used,
+                    "inference_ms": inference_ms,
+                    "added_count": inserted.len(),
+                    "clipped_count": clipped_count,
+                    "replaced_deleted_count": replaced_deleted_ids.len(),
+                }),
+            )
+            .await;
+    }
+    emit_system_log(
+        &state,
+        "sample",
+        "INFO",
+        "AI_EXTRACT_CELL",
+        &grant.actor_username,
+        Some(&cell.cell_code),
+        &summary,
+        json!({
+            "dataset_code": ds.code,
+            "project_id": ctx.project_id,
+            "cell_id": cell.cell_id,
+            "task_type": task_type,
+            "engine": engine_used,
+            "model_used": model_used,
+            "inference_ms": inference_ms,
+            "extracted_count": inserted.len(),
+            "clipped_count": clipped_count,
+        }),
+    );
+
+    let features: Vec<Value> = inserted.iter().map(sample_to_geojson_feature).collect();
+    Ok(Json(json!({
+        "ok": true,
+        "taskType": task_type,
+        "cellId": cell.cell_id,
+        "cellCode": cell.cell_code,
+        "engine": engine_used,
+        "modelUsed": model_used,
+        "inferenceMs": inference_ms,
+        "extractedCount": inserted.len(),
+        "clippedCount": clipped_count,
+        "replacedBeforeSamples": replaced_before_samples,
+        "replacedUpdatedSamples": replaced_updated_samples,
+        "replacedDeletedIds": replaced_deleted_ids,
+        "updatedCell": updated_cell,
+        "samples": inserted,
+        "featureCollection": {
+            "type": "FeatureCollection",
+            "features": features,
+        }
     })))
 }
 
@@ -14198,6 +14874,8 @@ mod tests {
             lease_signer: LeaseSigner::new("unit-test-lease-key"),
             scan_allowed_roots: Arc::from(Vec::new()),
             system_params: Arc::new(std::sync::RwLock::new(SystemParamsStored::default())),
+            ai_extract_url: None,
+            ai_http_client: reqwest::Client::new(),
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
         };
         (build_router(state), tmp)

@@ -624,6 +624,7 @@ dependencies = [
  "catalog-core",
  "catalog-geo",
  "gdal",
+ "image",
  "reqwest",
  "serde",
  "serde_json",

@@ -165,3 +165,36 @@ flowchart LR
 - `POST /api/v1/model/datasets/{code_or_id}/samples/merge`：将 `Shift + 点击` 多选的 $\ge 2$ 个多边形通过 PostGIS `ST_UnaryUnion` 合并为一个整体多边形（自动消融相邻共边，默认继承末选对象的类别与属性），支持 `Ctrl+Z` 一键撤销。
 - `POST /api/v1/model/datasets/{code_or_id}/samples/batch-class`：在多选多个样本对象后点击右侧「样本类型」栏，将所有已选样本统一批量设定为目标样本类型，并返回 `previousClasses` 支持 `Ctrl+Z` 精确恢复各自原类别。
 - **按选中责任格按需加载相交样本与编辑门控（`GET .../samples?cell_id=<uuid>`）**：进入样本工程时默认处于**全局责任格总览态**（仅请求 `GET .../grid` 展示责任网格线框，不拉取全量样本，矢量编辑工具置灰锁定）；当用户在地图或左侧任务列表点选某个责任格后，前端按该责任格 `patch_bbox`（`ST_Intersects` 命中 GiST 空间索引）**仅拉取并渲染与所选责任格相交的样本对象**，并校验该责任格归属与审核状态（未分配/指派给本人且非 `APPROVED` 时解锁编辑工具，指派他人或已 `APPROVED` 时只读预览；`一键去重叠` 同样自动限定在该责任格相交范围内）。
+
+
+---
+
+## 9. 责任格交互式 AI 自动提取架构（`POST .../grid/cells/{cell_id}/ai-extract`）
+
+为提升作业员在单个责任格（`cc_dataset_grid_cells`）内的几何勾绘效率，同时严格恪守 `AGENTS.md` §1 **编目底座与特定 AI 推理运行时解耦**的原则，采用「编目中心标准供数与拓扑入库 + 可插拔外部 GPU 推理微服务 + 内置纯 Rust 多光谱/双时相兜底提取」的双层架构：
+
+```mermaid
+flowchart LR
+  UI["样本浮动工具栏 AI 按钮"] -->|"POST .../grid/cells/{cell_id}/ai-extract"| CAT["cangling-catalog (Rust)"]
+  CAT -->|"1. 渲染 core_bbox 去云镶嵌切片 (T1 / T2)"| TILE["catalog-tile 内存窗口引擎"]
+  CAT -->|"2a. 优先调用 CATALOG_AI_EXTRACT_URL"| GPU["外部 GPU AI 微服务 (SAM 2.1 / FTW v3.1 / YOLO11-OBB / 双时相 CVA)"]
+  CAT -->|"2b. 未配置或离线时自动降级"| RUST["内置纯 Rust 多光谱/双时相矢量提取器"]
+  GPU -->|"返回 EPSG:4326 GeoJSON 图斑"| CAT
+  RUST -->|"返回 EPSG:4326 GeoJSON 图斑"| CAT
+  CAT -->|"3. PostGIS ST_MakeValid + 避让已有图斑 + 椭球面积入库"| PG[("PostGIS cc_dataset_samples")]
+  CAT -->|"4. 返回新增样本列表 (支持 Ctrl+Z 整批一键撤销)"| UI
+```
+
+### 9.1 四大任务范式适配矩阵
+
+| 样本工程范式 (`task_type`) | 外部 GPU 深度学习侧车 (`ai_extract_service.py`) | 内置纯 Rust 兜底提取器 (`catalog-tile`) | 产出几何与属性 |
+| :--- | :--- | :--- | :--- |
+| **`segmentation`**（地物分割） | 耕地类优选 `FTW v3.1`（4 波段 R+G+B+NIR）；通用地物采用 `SAM 2.1 Base` 零样本实例分割 | 类别语义自适应多光谱指数（NDVI / NDWI / 建筑亮度）+ 形态学连通域轮廓矢量化 | 互不重叠 `Polygon`，赋当前选中类别 ID |
+| **`detection`**（目标检测） | `YOLO11m-OBB`（DOTA-v1.0 15 类旋转框）+ `SAM 2.1` 最小外接旋转矩形 | 高对比度显著目标连通域 + PCA 主轴最小外接旋转四点框 | 旋转矩形 `Polygon` + `properties.obb` |
+| **`change_detection`**（变化检测） | 双时相辐射归一化 CVA（$\Delta\text{RGBN} + \Delta\text{NDVI} + \Delta\text{NDWI}$）引导 `SAM 2.1` 边界精化 | 双时相增益/偏置直方图配准差值 + 自适应阈值与形态学开闭滤波矢量化 | 变化图斑 `Polygon` |
+| **`classification`**（场景分类） | 多光谱/视觉特征显著地物占比判别 | 多光谱指数占比判别 | 自动更新责任格 `class_ids` |
+
+### 9.2 拓扑安全与可逆性约束
+
+1. **严格空間边界与无重叠入库**：所有 AI 提取几何统一裁剪至当前责任格 `core_bbox`（`EPSG:4326`），默认采用 `replace_existing = false`（通过 PostGIS `ST_Difference` 自动避让该责任格内人工已绘样本，绝不覆盖人工成果；亦可选 `replace_existing = true` 清空本格后重提）。
+2. **一步 `Ctrl+Z` 整批可逆**：接口返回本次新增的全部 `sample_id` 列表，前端将其作为单条批量新增记录压入 `dsSampleUndoStack`，按一次 `Ctrl+Z` 即可整批撤回。

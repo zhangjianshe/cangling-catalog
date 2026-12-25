@@ -1849,3 +1849,53 @@
      - 在 `10.0.0.150` 部署 `cangling-catalog-webhook.service`（监听宿主机 `9605` 端口，前置 Nginx 暴露 `https://catalog.cangling.cn/_deploy/webhook`），强制校验 `/etc/cangling-catalog-webhook/webhook.secret` 的 `X-Hub-Signature-256` 签名；
      - 接收 GitHub `release`（`published`/`released`）与 `push`（`refs/tags/vX.Y.Z`）事件，单线程队列串行执行防降级校验、Harbor 镜像拉取重试（最多等待 3 分钟兼容并发推送）、幂等 Digest 比对、原子更新 `/data/cangling-stack/.env`、滚动重建 `cangling-catalog` 与 `/health` 版本核验，并落盘部署审计日志 `/var/log/cangling-catalog-webhook/deployments.jsonl`；
      - 同步升级 [release.sh](file:///zjs/satway/dev/cangling-catalog/release.sh)，一键串联测试编译、Harbor 镜像推送、Git 打标推送与 GitHub Release 创建，闭环触发 `10.0.0.150` 自动升级。
+
+
+---
+
+## #178 卷帘滑块 `2/3` 位置与下方标签组、点选添加责任格尺寸下拉框、以及变化检测双时相 T1/T2 独立与同步色调调节
+
+- **时间**：2026-12-26
+- **议题**：
+  1. 垂直/水平卷帘对比时，将滑块放在竖线从上到下 `2/3` 处，影像 Tip 与切换按钮置于滑块正下方；
+  2. 「点选加格」前面增加责任格大小下拉框，按所选尺寸点击添加责任格；
+  3. 解决变化检测样本标注时仅能调整上层 T2 显示模式而无法调整下层 T1、跨期哨兵影像自适应分位数色调不一致难以判读的问题。
+- **核心结论与变更**：
+  1. **卷帘滑块 `2/3` 布局与滑块下方标签/切换聚合（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 左右水平拖动时，滑块定位在竖线 `top: 66.67%`（从上到下 `2/3` 处），将左右影像 Tip 与互换按钮紧凑排列于滑块正下方（`calc(66.67% + 24px)`），彻底避开顶部浮动样本工具栏；上下垂直拖动时同样将上下影像 Tip（`▲` / `▼`）与互换按钮置于滑块正下方（贴近画布底边时自动上翻防裁切）。
+  2. **点选加格前置尺寸下拉框（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 在「点选加格」按钮左侧新增 `#sel-sp-pick-grid-size`（`512 px` / `1024 px` / `2048 px` / `4096 px` / `8192 px` / `四叉树`），实时回显对应地面跨度，点击地图时直接按所选规格激活责任格；后端 `mode == "point"` 放开全体具备样本编辑权限成员按所选尺寸生成责任格，并在与异构规格责任格空间重叠时给出明确冲突提示。
+  3. **变化检测 T1/T2 同步与分层独立色彩/亮度调节（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 修复切换顶部「色彩模式」「亮度增强」「去云融合」时未联动刷新底层 `syncEarthBaseLayers()`（前期 T1）的缺陷；
+     - 顶部工具栏在变化检测模式下自动出现 **`[T1+T2] [上层 T2] [下层 T1]`** 分段目标选择器：既支持一键同步统一两期色彩/亮度，也支持分别单独微调上层 T2 或下层 T1（含新增固定色阶提亮 `+25%` / `+50%`、压暗去雾 `-20%` 等预设），并对跨期 Sentinel-2 变化检测默认锁定 `哨兵标准色阶 (s2)` 消除单景分位数自适应色偏。
+
+
+---
+
+## #179 全局下拉框左右对称 Padding 优化与样本工程采区改为带搜索分页的数据集选择对话框
+
+- **时间**：2026-12-26
+- **议题**：
+  1. 修复全局 `<select>` 下拉框右侧原生箭头过于贴边、左右 Padding 不对称的问题；
+  2. 样本工程挂载影像底图采区（单数据集及双时相 T1/T2 配对）在海量数据集场景下不宜使用 `<select>` 平铺，改为复用「打开数据集」那种带搜索、范围筛选与分页的对话框进行选择。
+- **核心结论与变更**：
+  1. **全局 `<select>` 双主题矢量箭头与对称边距（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：统一启用 `appearance: none` 与深/浅主题自适应 `--select-chevron`，标准下拉框左右边距严格对称（左侧 `10px`、右侧箭头距边框 `10px`），紧凑型工具栏下拉框统一 `7px~8px` 对称内边距。
+  2. **复用带搜索与分页的 `#modal-dataset-picker` 选择采区数据集（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 为 `#modal-dataset-picker` 扩展选择回调模式 `openDatasetPickerForSelection`（自动提升 `z-index: 76` 叠于样本工程弹窗之上，隐藏编辑/删除干扰按钮，高亮标记「当前已选」并支持名称/编码/用途/用户检索与分页）；
+     - 将样本工程采区行（`.sp-source-row`）中的 T1 / T2 `<select>` 替换为 `.sp-ds-picker-btn` 触发按钮，点击「+ 添加采区」时直接弹出搜索选择对话框（取消未选时自动清理空行）。
+
+
+---
+
+## #180 样本浮动工具栏新增「AI 自动提取」按钮（可插拔 GPU 模型侧车 + 纯 Rust 多光谱/双时相兜底）
+
+- **时间**：2026-12-26
+- **议题**：在样本工具栏添加 AI 按钮，对当前选中的责任格自动执行地物/目标/变化提取并返回结果直接落图编辑
+- **核心结论与变更**：
+  1. **解耦双层推理架构（[06-dataset-samples-and-inference-assets.md](file:///zjs/satway/dev/cangling-catalog/design/06-dataset-samples-and-inference-assets.md)、[ai_extract_service.py](file:///zjs/satway/dev/cangling-catalog/scripts/ai_model_demo/ai_extract_service.py)）**：
+     - 优先通过 `CATALOG_AI_EXTRACT_URL`（默认 `http://127.0.0.1:7609`）调用外部 Python/GPU 推理服务（常驻缓存 `SAM 2.1 Base`、`FTW v3.1` 4 波段耕地模型、`YOLO11m-OBB` 旋转框检测与双时相辐射归一化变化检测）；
+     - 当外部 GPU 服务未部署或离线时，自动无缝切换至 `catalog-tile` 内置纯 Rust 多光谱/双时相提取器（零 `unsafe` 连通域轮廓追踪 + Douglas-Peucker 抽稀 + PCA 旋转外接框），确保纯 Rust 容器环境（如 `10.0.0.150`）同样开箱可用。
+  2. **接口与拓扑安全（`POST /api/v1/model/datasets/{code_or_id}/grid/cells/{cell_id}/ai-extract`）**：
+     - 裁剪至所选责任格 `core_bbox`，默认通过 PostGIS `ST_Difference` 自动避让格内已有手工图斑并执行两两去重、`ST_MakeValid` 与 `::geography` 真实面积入库，写入 `properties.ai_extracted = true`。
+  3. **前端一键提取与右键参数配置（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 样本浮动工具栏新增 **`AI`** 星芒按钮（快捷键 `A`）：左键单击立即对当前选中责任格执行自动提取并赋予右侧当前选中的样本类别，提取期间按钮显示加载动画，结果实时渲染落图并压入单步 `Ctrl+Z` 批量撤销栈；右键点击（或点击 HUD `AI 设置`）可切换具体模型、灵敏度及追加/覆盖模式。
