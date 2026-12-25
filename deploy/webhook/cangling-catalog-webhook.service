@@ -1,0 +1,24 @@
+[Unit]
+Description=Cangling Catalog Auto-Deploy Webhook Receiver (HMAC-SHA256)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+WorkingDirectory=/data/cangling-stack
+Environment="CATALOG_STACK_DIR=/data/cangling-stack"
+Environment="CATALOG_WEBHOOK_SECRET_FILE=/etc/cangling-catalog-webhook/webhook.secret"
+Environment="CATALOG_WEBHOOK_LOG_DIR=/var/log/cangling-catalog-webhook"
+Environment="CATALOG_WEBHOOK_HOST=0.0.0.0"
+Environment="CATALOG_WEBHOOK_PORT=9605"
+Environment="CATALOG_LOCAL_HEALTH_URL=http://10.0.0.150:7600/health"
+ExecStart=/usr/bin/python3 /opt/cangling-catalog-webhook/catalog_deploy_webhook.py
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

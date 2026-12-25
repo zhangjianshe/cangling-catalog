@@ -123,16 +123,40 @@ fi
 echo "==> 当前版本: v${CURRENT_VERSION}"
 echo "==> 目标版本: ${TAG_NAME} (分支: ${BRANCH} -> 远端: ${REMOTE})"
 
-# 同步写入 VERSION、Cargo.toml [workspace.package] version 及前端初始版本号占位
+# 同步写入 VERSION、Cargo.toml、Dockerfile.ci、deploy 模板及前端初始版本号占位
 printf '%s\n' "$NEW_VERSION" > "$VERSION_FILE"
 if [[ -f "crates/catalog-server/web/index.html" ]]; then
   sed -i "s/<span id=\"app-ver\" class=\"app-ver\">v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*<\/span>/<span id=\"app-ver\" class=\"app-ver\">v${NEW_VERSION}<\/span>/" crates/catalog-server/web/index.html
 fi
+if [[ -f "Dockerfile.ci" ]]; then
+  sed -i "s/^ARG APP_VERSION=.*/ARG APP_VERSION=${NEW_VERSION}/" Dockerfile.ci
+fi
+if [[ -f "deploy/.env.example" ]]; then
+  sed -i "s/^CATALOG_IMAGE_TAG=.*/CATALOG_IMAGE_TAG=${NEW_VERSION}/" deploy/.env.example
+fi
+if [[ -f "deploy/docker-compose.yaml" ]]; then
+  sed -i "s/\${CATALOG_IMAGE_TAG:-[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*}/\${CATALOG_IMAGE_TAG:-${NEW_VERSION}}/g" deploy/docker-compose.yaml
+fi
+if [[ -f "deploy/README.md" ]]; then
+  sed -i "s/cangling\/cangling-catalog:[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*/cangling\/cangling-catalog:${NEW_VERSION}/g" deploy/README.md
+fi
 if [[ -f "Cargo.toml" ]]; then
   sed -i "0,/^version = \"[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\"/s//version = \"${NEW_VERSION}\"/" Cargo.toml
-  echo "==> 执行 Cargo 编译与单元测试预检..."
+  echo "==> 执行 Cargo 编译、单元测试与 Release 二进制构建..."
   cargo check --workspace
   cargo test --workspace --locked
+  cargo build --release -p catalog-server
+fi
+
+# 先构建并推送 Harbor 镜像，使后续 Git 标签推送触发 10.0.0.150 Webhook 时可立即拉取新版本镜像
+HARBOR_IMAGE="harbor.cangling.cn:22002/cangling/cangling-catalog"
+if command -v docker >/dev/null 2>&1 && [[ -f "Dockerfile.ci" ]]; then
+  echo "==> 构建并推送 Harbor 镜像: ${HARBOR_IMAGE}:${NEW_VERSION} ..."
+  docker build -f Dockerfile.ci --build-arg "APP_VERSION=${NEW_VERSION}" \
+    -t "${HARBOR_IMAGE}:${NEW_VERSION}" \
+    -t "${HARBOR_IMAGE}:latest" .
+  docker push "${HARBOR_IMAGE}:${NEW_VERSION}"
+  docker push "${HARBOR_IMAGE}:latest"
 fi
 
 # 暂存变更并生成发布提交
@@ -149,7 +173,11 @@ fi
 git commit -m "$COMMIT_MSG"
 git tag -a "$TAG_NAME" -m "$COMMIT_MSG"
 
-echo "==> 正在推送到远端 ${REMOTE}..."
+echo "==> 正在推送到远端 ${REMOTE}（将自动触发 10.0.0.150 Webhook 同步部署）..."
 git push "$REMOTE" "$BRANCH" "$TAG_NAME"
+
+if command -v gh >/dev/null 2>&1; then
+  gh release create "$TAG_NAME" --title "cangling-catalog ${TAG_NAME}" --generate-notes || true
+fi
 
 echo "==> 发布完成: ${TAG_NAME}"

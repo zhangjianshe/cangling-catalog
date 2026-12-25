@@ -1835,3 +1835,17 @@
   3. **前端管理员「系统日志」菜单与对话框（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
      - 在右上角设置菜单新增 `#btn-system-logs`（`系统日志`，与 `系统参数`、`用户管理` 同级，仅管理员登录后显示）；
      - 弹窗顶部提供模块切换标签栏（`全部` / `认证与账号` / `数据入库` / `影像数据集` / `样本工程` / `系统与运维`，附带数量角标）、级别筛选（`全部级别` / `信息` / `告警` / `错误`）与关键词搜索，中部表格展示时间、模块标签、级别、操作动作、执行人、重要摘要及可展开的 JSON 详情，底部提供标准分页导航。
+
+
+---
+
+## #177 部署 `v0.2.5` 至 `10.0.0.150` 并接入 GitHub HMAC-SHA256 Webhook 自动同步部署
+
+- **时间**：2026-12-25
+- **议题**：将 `cangling-catalog` `v0.2.5` 上线至 `10.0.0.150`（`https://catalog.cangling.cn`），并建设基于 `X-Hub-Signature-256` 验签的 Webhook 自动同步部署机制
+- **核心结论与变更**：
+  1. **`10.0.0.150` 上线 `v0.2.5`**：拉取 Harbor 镜像 `cangling-catalog:0.2.5`，自动完成 `0022`~`0031` 数据库迁移并校验公网 `https://catalog.cangling.cn/health` 健康就绪。
+  2. **新增 HMAC-SHA256 验签部署守护服务（[catalog_deploy_webhook.py](file:///zjs/satway/dev/cangling-catalog/deploy/webhook/catalog_deploy_webhook.py)、[cangling-catalog-webhook.service](file:///zjs/satway/dev/cangling-catalog/deploy/webhook/cangling-catalog-webhook.service)、[nginx.conf](file:///zjs/satway/dev/cangling-catalog/deploy/nginx.conf)）**：
+     - 在 `10.0.0.150` 部署 `cangling-catalog-webhook.service`（监听宿主机 `9605` 端口，前置 Nginx 暴露 `https://catalog.cangling.cn/_deploy/webhook`），强制校验 `/etc/cangling-catalog-webhook/webhook.secret` 的 `X-Hub-Signature-256` 签名；
+     - 接收 GitHub `release`（`published`/`released`）与 `push`（`refs/tags/vX.Y.Z`）事件，单线程队列串行执行防降级校验、Harbor 镜像拉取重试（最多等待 3 分钟兼容并发推送）、幂等 Digest 比对、原子更新 `/data/cangling-stack/.env`、滚动重建 `cangling-catalog` 与 `/health` 版本核验，并落盘部署审计日志 `/var/log/cangling-catalog-webhook/deployments.jsonl`；
+     - 同步升级 [release.sh](file:///zjs/satway/dev/cangling-catalog/release.sh)，一键串联测试编译、Harbor 镜像推送、Git 打标推送与 GitHub Release 创建，闭环触发 `10.0.0.150` 自动升级。

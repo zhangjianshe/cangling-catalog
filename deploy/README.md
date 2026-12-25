@@ -44,3 +44,7 @@
 4. **接入外层 Traefik TLS 网关**：
    - 将 `traefik-catalog.cangling.cn.yml` 放入 Traefik 动态配置目录（如 `/root/traefik/config/dynamic/catalog.cangling.cn.yml`）。
    - 在 DNS（如 Cloudflare）中将 `catalog.cangling.cn` 解析至网关公网 IP，Traefik 将自动签发 Let's Encrypt 证书并转发至 `http://10.0.0.150:7600`。
+
+5. **启用 Webhook 自动同步部署（`/_deploy/webhook`）**：
+   - 在部署主机（`10.0.0.150`）上执行 `sudo bash deploy/webhook/install.sh`，安装并启动 `cangling-catalog-webhook.service`（监听宿主机 `9605` 端口，由前置 Nginx `location = /_deploy/webhook` 反向代理，使用 `/etc/cangling-catalog-webhook/webhook.secret` 进行 `X-Hub-Signature-256` HMAC-SHA256 验签）。
+   - 在 GitHub 仓库 Settings -> Webhooks 中配置 Payload URL 为 `https://catalog.cangling.cn/_deploy/webhook`（Content type: `application/json`，Events: `Pushes` + `Releases`）。每次发布新版本标签 `vX.Y.Z` 或 GitHub Release 并推送 Harbor 镜像后，`10.0.0.150` 将自动拉取对应语义化版本镜像、滚动重建 `cangling-catalog` 并校验 `/health` 健康状态。

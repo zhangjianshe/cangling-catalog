@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 ARG GDAL_BASE_IMAGE=harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37
 FROM ${GDAL_BASE_IMAGE}
 
