@@ -119,6 +119,59 @@ function pruneIdbIfNeeded(db) {
   }
 }
 
+function xyzToBingQuadKey(x, y, z) {
+  let qk = "";
+  for (let i = z; i > 0; i--) {
+    let digit = 0;
+    const mask = 1 << (i - 1);
+    if ((x & mask) !== 0) digit += 1;
+    if ((y & mask) !== 0) digit += 2;
+    qk += String(digit);
+  }
+  return qk;
+}
+
+function normalizeUpstreamTileUrl(rawUrl) {
+  let url = rawUrl;
+  // Support Microsoft Bing VirtualEarth `{q}` / `{quadkey}` URLs bridged via `_qz={z}&_qx={x}&_qy={y}`
+  if (/(\{q\}|%7Bq%7D|\{quadkey\}|%7Bquadkey%7D)/i.test(url)) {
+    try {
+      const parsed = new URL(url, self.location?.origin || "https://localhost");
+      const qz = Number(parsed.searchParams.get("_qz"));
+      const qx = Number(parsed.searchParams.get("_qx"));
+      const qy = Number(parsed.searchParams.get("_qy"));
+      if (Number.isInteger(qz) && qz >= 0 && Number.isInteger(qx) && Number.isInteger(qy)) {
+        const qk = xyzToBingQuadKey(qx, qy, Math.min(23, qz));
+        parsed.searchParams.delete("_qz");
+        parsed.searchParams.delete("_qx");
+        parsed.searchParams.delete("_qy");
+        url = parsed
+          .toString()
+          .replace(/(\{q\}|%7Bq%7D|\{quadkey\}|%7Bquadkey%7D)/gi, qk);
+        if (url.includes("ecn.t0.tiles.virtualearth.net")) {
+          const sub = Math.abs(qx + qy) & 3;
+          url = url.replace("ecn.t0.tiles.virtualearth.net", `ecn.t${sub}.tiles.virtualearth.net`);
+        }
+      }
+    } catch {
+      // keep raw url on parse failure
+    }
+  } else if (url.startsWith("https://mt1.google.com/vt/")) {
+    const m = /[?&]x=(\d+)&y=(\d+)/.exec(url);
+    if (m) {
+      const sub = (Number(m[1]) + Number(m[2])) & 3;
+      url = url.replace("https://mt1.google.com/", `https://mt${sub}.google.com/`);
+    }
+  } else if (url.startsWith("https://t0.tianditu.gov.cn/")) {
+    const m = /TILECOL=(\d+)/i.exec(url) || /[?&]x=(\d+)/i.exec(url);
+    if (m) {
+      const sub = Number(m[1]) & 7;
+      url = url.replace("https://t0.tianditu.gov.cn/", `https://t${sub}.tianditu.gov.cn/`);
+    }
+  }
+  return url;
+}
+
 function canProxyViaCatalogServer(url) {
   return (
     url.startsWith("https://agri.cangling.cn:22002/") ||
@@ -166,7 +219,8 @@ async function putInCacheStorage(cache, request, arrayBuffer) {
   }
 }
 
-async function fetchBytes(url, cacheName) {
+async function fetchBytes(rawUrl, cacheName) {
+  const url = normalizeUpstreamTileUrl(rawUrl);
   // Dynamic COG / dataset mosaic XYZ overlay tiles use server-side `cangling-tile` as persistent L2 cache
   // and keep a session-scoped L1 RAM LRU here so re-imports / dataset edits never hit stale IndexedDB data.
   if (cacheName?.startsWith("cangling-overlay-")) {

@@ -1940,3 +1940,17 @@
      - 新增 `touch_dataset_grid_cell_updated_at` 并在 `ensure_grid_cell_editable_if_specified`（覆盖新增、修改顶点、删除、一刀切分、挖洞、Break、合并、批量改类及 AI 提取等全部写操作）通过校验后自动刷新 `cc_dataset_grid_cells.updated_at = NOW()`，确保即便删除格内最后一条样本也能准确记录最新操作时刻（纯点击切换浏览责任格不改写时间戳，避免列表浏览跳动）。
   2. **前端乐观时间戳同步与悬停提示（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
      - `renderDatasetGridPanel` 对筛选后的责任格按 `updated_at || created_at` 严格倒序排列（同时间戳按 `cell_code` 稳定兜底），并在本地增删改样本、拖拽修点、直角化及批量改类成功后即时刷新当前格 `updated_at` 并置顶展示，悬停提示同步显示最近操作时间。
+
+
+---
+
+## #184 三维地球底图新增微软必应地图、Google 地图与天地图公开瓦片一键配置预设
+
+- **时间**：2026-12-26
+- **议题**：在三维地球底图源配置面板中添加免费公开的微软地图（Bing Maps）、Google 地图与天地图（国家地理信息公共服务平台）瓦片链接预设与协议适配
+- **核心结论与变更**：
+  1. **支持微软必应 QuadKey（`{q}` / `{quadkey}`）及多子域并发分流（[data-worker.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/data-worker.js)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 针对微软必应 VirtualEarth 公开卫星/混合瓦片采用四叉树编码 `{q}` 的协议特性，`app.js` 在向地球 WASM 传递 `customUrl` 时自动桥接 `{z}/{x}/{y}` 坐标参数，由 `data-worker.js` 在请求前实时换算为标准 QuadKey 并自动轮询 `ecn.t0..t3.tiles.virtualearth.net` 子域（同时对 Google `mt0..mt3` 与天地图 `t0..t7` 自动多子域分流）。
+  2. **四类主流公开底图一键切换与天地图个人浏览器端 `tk` 本地持久化（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 底图弹出面板预设区扩充为分组标签芯片：**微软卫星 / 微软混合**、**Google 影像 / Google 混合 / Google 地形**、**天地图影像 / 天地图矢量 / 天地图地形**（统一采用无加密偏移的球面墨卡托 `_w` 坐标系以与卫星 COG 严格套合）以及 **ArcGIS 影像 / ArcGIS 地形**；
+     - 免 Key 预设点击即一键应用生效；遵循 `AGENTS.md` §4 不在代码仓库硬编码密钥的原则，天地图预设提供专属 `天地图 Key (tk)` 本地持久化输入框（一次粘贴保存至浏览器 `localStorage` 后即可在天地图影像/矢量/地形间一键切换）。

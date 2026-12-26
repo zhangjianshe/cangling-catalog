@@ -2,7 +2,7 @@
 export function startDataWorker() {
   if (window.canglingDataFetch) return;
   let worker;
-  try { worker = new Worker(new URL('./data-worker.js', import.meta.url), { type: 'module' }); }
+  try { worker = new Worker(new URL('./data-worker.js?v=3', import.meta.url), { type: 'module' }); }
   catch { return; } // Embedded hosts can use the browser's direct fetch path.
   const pending = new Map();
   let nextId = 1;

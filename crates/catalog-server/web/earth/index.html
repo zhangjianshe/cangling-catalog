@@ -173,7 +173,7 @@
       }
 
       try {
-        const { startDataWorker } = await import("./data-worker-client.js");
+        const { startDataWorker } = await import("./data-worker-client.js?v=3");
         startDataWorker();
         const { default: init, start } = await import("./pkg/cangling_desktop.js?v=8");
         await init({ module_or_path: "./pkg/cangling_desktop_bg.wasm?v=8" });

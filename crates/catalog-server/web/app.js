@@ -1,5 +1,6 @@
 const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
 const EARTH_CUSTOM_BASEMAP_STORAGE_KEY = "cangling_catalog_earth_custom_basemap_v1";
+const EARTH_TIANDITU_TK_STORAGE_KEY = "cangling_catalog_tianditu_tk_v1";
 const THEME_STORAGE_KEY = "cangling-catalog-theme";
 const AOI_HISTORY_STORAGE_KEY = "cangling_catalog_aoi_history_v1";
 const MAX_AOI_HISTORY = 5;
@@ -97,6 +98,7 @@ const state = {
     name: "自定义地图",
     maxLevel: 19,
   },
+  tiandituTk: "",
   overlaySwipeEnabled: false,
   overlaySwipeAxis: "x",
   overlaySwipeRatioX: null,
@@ -1730,6 +1732,10 @@ function syncEarthVectorScene() {
 
 function loadSavedCustomBasemap() {
   try {
+    const savedTk = localStorage.getItem(EARTH_TIANDITU_TK_STORAGE_KEY);
+    if (typeof savedTk === "string" && savedTk.trim()) {
+      state.tiandituTk = savedTk.trim();
+    }
     const raw = localStorage.getItem(EARTH_CUSTOM_BASEMAP_STORAGE_KEY);
     if (!raw) return;
     const parsed = JSON.parse(raw);
@@ -1741,16 +1747,54 @@ function loadSavedCustomBasemap() {
           : "自定义地图";
       const maxLevel = Math.min(22, Math.max(2, Number(parsed.maxLevel) || 19));
       state.earthCustomBasemap = { url, name, maxLevel };
+      if (!state.tiandituTk && url.includes("tianditu.gov.cn")) {
+        const m = /[?&]tk=([a-zA-Z0-9_-]{16,64})/.exec(url);
+        if (m) state.tiandituTk = m[1];
+      }
     }
   } catch {
     // ignore malformed localStorage
   }
 }
 
+function isTiandituBasemapUrl(url) {
+  const s = String(url || "").trim();
+  return s.includes("tianditu.gov.cn") || s.includes("{tk}");
+}
+
+function expandCustomBasemapUrlForEarth(rawUrl) {
+  let url = String(rawUrl || "").trim();
+  if (!url) return "";
+  if (url.includes("{tk}")) {
+    const tk = (state.tiandituTk || $("inp-tianditu-tk")?.value || "").trim();
+    url = url.replace(/\{tk\}/g, encodeURIComponent(tk));
+  }
+  // Microsoft Bing VirtualEarth uses `{q}` / `{quadkey}`; bridge `{z}/{x}/{y}` so WASM expands tile coords
+  // and `data-worker.js` converts `_qz/_qx/_qy` into the exact QuadKey before fetching.
+  if (
+    /(\{q\}|\{quadkey\})/i.test(url) &&
+    !url.includes("{z}") &&
+    !url.includes("{Z}") &&
+    !url.includes("_qz=")
+  ) {
+    url += `${url.includes("?") ? "&" : "?"}_qz={z}&_qx={x}&_qy={y}`;
+  }
+  return url;
+}
+
+function normalizeBasemapComparisonUrl(url) {
+  return String(url || "")
+    .trim()
+    .replace(/([?&]tk=)[^&]*/i, "$1{tk}")
+    .replace(/[?&]_qz=\{z\}&_qx=\{x\}&_qy=\{y\}/, "");
+}
+
 function updateCustomBasemapPopoverUi(errorMsg = "", { syncInputs = true } = {}) {
   const nameInp = $("inp-custom-basemap-name");
   const maxzInp = $("inp-custom-basemap-maxz");
   const urlInp = $("inp-custom-basemap-url");
+  const tkWrap = $("wrap-tianditu-tk");
+  const tkInp = $("inp-tianditu-tk");
   const statusEl = $("custom-basemap-status");
   const cfgBtn = $("btn-basemap-cfg");
   const custom = state.earthCustomBasemap || { url: "", name: "自定义地图", maxLevel: 19 };
@@ -1765,7 +1809,22 @@ function updateCustomBasemapPopoverUi(errorMsg = "", { syncInputs = true } = {})
     if (urlInp && document.activeElement !== urlInp) {
       urlInp.value = custom.url || "";
     }
+    if (tkInp && document.activeElement !== tkInp) {
+      tkInp.value = state.tiandituTk || "";
+    }
   }
+
+  const curDraftUrl = (urlInp ? urlInp.value : custom.url) || "";
+  if (tkWrap) {
+    tkWrap.classList.toggle("hidden", !isTiandituBasemapUrl(curDraftUrl) && !isTiandituBasemapUrl(custom.url));
+  }
+
+  const normActiveUrl =
+    state.earthBasemapSource === 2 ? normalizeBasemapComparisonUrl(custom.url) : "";
+  document.querySelectorAll(".link-preset-btn").forEach((btn) => {
+    const pUrl = normalizeBasemapComparisonUrl(btn.dataset.presetUrl || "");
+    btn.classList.toggle("is-active", Boolean(normActiveUrl && pUrl === normActiveUrl));
+  });
 
   document.querySelectorAll(".earth-basemap-opt").forEach((btn) => {
     const active = Number(btn.dataset.earthSource) === state.earthBasemapSource;
@@ -2281,7 +2340,7 @@ function syncEarthBaseLayers() {
     source: effectiveSource,
   };
   if (custom.url) {
-    payload.customUrl = custom.url;
+    payload.customUrl = expandCustomBasemapUrlForEarth(custom.url);
     payload.customLabel = custom.name || "自定义地图";
     payload.customMaxLevel = Math.min(22, Math.max(2, Number(custom.maxLevel) || 19));
   }
@@ -15497,17 +15556,30 @@ function bindEvents() {
     }
   });
 
-  const applyCustomBasemapFromInputs = () => {
-    const rawUrl = ($("inp-custom-basemap-url")?.value || "").trim();
+  const applyCustomBasemapFromInputs = ({ closePopover = true } = {}) => {
+    let rawUrl = ($("inp-custom-basemap-url")?.value || "").trim();
     const rawName = ($("inp-custom-basemap-name")?.value || "").trim() || "自定义地图";
     const maxLevel = Math.min(
       22,
       Math.max(2, Number($("inp-custom-basemap-maxz")?.value) || 19)
     );
+    const tkInputVal = ($("inp-tianditu-tk")?.value || "").trim();
+    if (tkInputVal) {
+      state.tiandituTk = tkInputVal;
+      localStorage.setItem(EARTH_TIANDITU_TK_STORAGE_KEY, tkInputVal);
+    } else if (rawUrl.includes("tianditu.gov.cn")) {
+      const m = /[?&]tk=([a-zA-Z0-9_-]{16,64})/.exec(rawUrl);
+      if (m && !m[1].includes("tk")) {
+        state.tiandituTk = m[1];
+        localStorage.setItem(EARTH_TIANDITU_TK_STORAGE_KEY, m[1]);
+        if ($("inp-tianditu-tk")) $("inp-tianditu-tk").value = m[1];
+      }
+    }
+
     if (!rawUrl) {
       updateCustomBasemapPopoverUi("请先填写瓦片 URL 模板", { syncInputs: false });
       $("inp-custom-basemap-url")?.focus();
-      return;
+      return false;
     }
     if (
       !(
@@ -15520,8 +15592,29 @@ function bindEvents() {
         syncInputs: false,
       });
       $("inp-custom-basemap-url")?.focus();
-      return;
+      return false;
     }
+    if (isTiandituBasemapUrl(rawUrl)) {
+      $("wrap-tianditu-tk")?.classList.remove("hidden");
+      const effectiveTk = (state.tiandituTk || tkInputVal || "").trim();
+      const hasEmbeddedRealTk =
+        /[?&]tk=([a-zA-Z0-9_-]{16,64})/.test(rawUrl) && !rawUrl.includes("{tk}");
+      if (!effectiveTk && !hasEmbeddedRealTk) {
+        updateCustomBasemapPopoverUi(
+          "天地图官方接口需填写免费申请的浏览器端 Key (tk)，填好后点「保存并应用」",
+          { syncInputs: false }
+        );
+        $("inp-tianditu-tk")?.focus();
+        return false;
+      }
+      if (effectiveTk && rawUrl.includes("{tk}")) {
+        rawUrl = rawUrl.replace(/\{tk\}/g, effectiveTk);
+        if ($("inp-custom-basemap-url")) {
+          $("inp-custom-basemap-url").value = rawUrl;
+        }
+      }
+    }
+
     state.earthCustomBasemap = { url: rawUrl, name: rawName, maxLevel };
     state.earthBasemapSource = 2;
     localStorage.setItem(
@@ -15530,33 +15623,59 @@ function bindEvents() {
     );
     localStorage.setItem(EARTH_SOURCE_STORAGE_KEY, "2");
     syncEarthBaseLayers();
-    $("basemap-popover").classList.add("hidden");
-    showToast(`已应用自定义底图：${rawName}`);
+    updateCustomBasemapPopoverUi("", { syncInputs: false });
+    if (closePopover) {
+      $("basemap-popover").classList.add("hidden");
+    }
+    showToast(`已切换地球底图：${rawName}`);
+    return true;
   };
 
-  $("btn-apply-custom-basemap")?.addEventListener("click", applyCustomBasemapFromInputs);
+  $("btn-apply-custom-basemap")?.addEventListener("click", () =>
+    applyCustomBasemapFromInputs({ closePopover: true })
+  );
   $("btn-close-basemap-popover")?.addEventListener("click", () => {
     $("basemap-popover")?.classList.add("hidden");
+  });
+  $("inp-custom-basemap-url")?.addEventListener("input", () => {
+    const cur = ($("inp-custom-basemap-url")?.value || "").trim();
+    $("wrap-tianditu-tk")?.classList.toggle("hidden", !isTiandituBasemapUrl(cur));
   });
   $("inp-custom-basemap-url")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter") {
       e.preventDefault();
-      applyCustomBasemapFromInputs();
+      applyCustomBasemapFromInputs({ closePopover: true });
+    }
+  });
+  $("inp-tianditu-tk")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      applyCustomBasemapFromInputs({ closePopover: true });
     }
   });
 
   document.querySelectorAll(".link-preset-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
+      const pName = btn.dataset.presetName || "自定义地图";
+      const pMaxz = btn.dataset.presetMaxz || "19";
+      let pUrl = btn.dataset.presetUrl || "";
+      const isTdt = btn.dataset.presetProvider === "tianditu" || isTiandituBasemapUrl(pUrl);
+      const savedTk = (($("inp-tianditu-tk")?.value || state.tiandituTk) || "").trim();
+      if (isTdt && savedTk && pUrl.includes("{tk}")) {
+        pUrl = pUrl.replace(/\{tk\}/g, savedTk);
+      }
       if ($("inp-custom-basemap-name")) {
-        $("inp-custom-basemap-name").value = btn.dataset.presetName || "自定义地图";
+        $("inp-custom-basemap-name").value = pName;
       }
       if ($("inp-custom-basemap-maxz")) {
-        $("inp-custom-basemap-maxz").value = btn.dataset.presetMaxz || "19";
+        $("inp-custom-basemap-maxz").value = pMaxz;
       }
       if ($("inp-custom-basemap-url")) {
-        $("inp-custom-basemap-url").value = btn.dataset.presetUrl || "";
+        $("inp-custom-basemap-url").value = pUrl;
       }
-      updateCustomBasemapPopoverUi("", { syncInputs: false });
+      $("wrap-tianditu-tk")?.classList.toggle("hidden", !isTdt);
+      // 免 Key 预设或已配置好天地图 tk 时，点击即一键实时切换底图（保持面板可连续对比不同底图）
+      applyCustomBasemapFromInputs({ closePopover: false });
     });
   });
 

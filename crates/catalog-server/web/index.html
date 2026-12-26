@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=192" />
+  <link rel="stylesheet" href="/ui/styles.css?v=193" />
 </head>
 <body>
   <div class="app">
@@ -801,7 +801,7 @@
         <!-- 三维地球画布与悬浮浮层容器 -->
         <div class="map-canvas-area">
           <div id="map" class="ol-map-canvas earth-stage-wrap">
-            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=9" title="苍灵三维地球"></iframe>
+            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=10" title="苍灵三维地球"></iframe>
             <div id="aoi-drag-glass" class="aoi-drag-glass hidden" aria-hidden="true">
               <div id="aoi-drag-rect" class="aoi-drag-rect hidden"></div>
             </div>
@@ -856,16 +856,28 @@
             </div>
             <div id="custom-basemap-box" class="custom-basemap-box">
               <div class="custom-basemap-head">
-                <span class="custom-basemap-title">自定义瓦片地图设置 (XYZ / TMS)</span>
-                <div class="custom-basemap-presets anat-btn-group" role="group" aria-label="底图预设">
-                  <button type="button" class="link-preset-btn" data-preset-name="ArcGIS 全球影像" data-preset-maxz="19" data-preset-url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}">ArcGIS影像</button>
-                  <button type="button" class="link-preset-btn" data-preset-name="ArcGIS 地形街道" data-preset-maxz="19" data-preset-url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}">ArcGIS地形</button>
-                </div>
+                <span class="custom-basemap-title">公开在线地图预设（点击一键应用 · 均无火星坐标偏移）</span>
               </div>
+              <div class="custom-basemap-preset-grid" role="group" aria-label="公开在线底图快捷预设">
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="微软必应卫星影像" data-preset-maxz="19" data-preset-url="https://ecn.t0.tiles.virtualearth.net/tiles/a{q}.jpeg?g=14279" title="Microsoft Bing Aerial 免费免 Key 全球高清卫星影像">微软影像</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="微软必应混合注记" data-preset-maxz="19" data-preset-url="https://ecn.t0.tiles.virtualearth.net/tiles/h{q}.jpeg?g=14279&amp;mkt=zh-CN" title="Microsoft Bing Hybrid 卫星影像叠加中文路网地名">微软混合</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 全球卫星影像" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=s&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 免费公开全球无偏移 WGS84 卫星影像 (lyrs=s)">Google影像</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 卫星混合注记" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=y&amp;hl=zh-CN&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 全球卫星影像叠加中文地名注记 (lyrs=y)">Google混合</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 地形街道" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=p&amp;hl=zh-CN&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 全球地形晕渲与街道图 (lyrs=p)">Google地形</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-provider="tianditu" data-preset-name="天地图卫星影像" data-preset-maxz="18" data-preset-url="https://t0.tianditu.gov.cn/img_w/wmts?SERVICE=WMTS&amp;REQUEST=GetTile&amp;VERSION=1.0.0&amp;LAYER=img&amp;STYLE=default&amp;TILEMATRIXSET=w&amp;FORMAT=tiles&amp;TILEMATRIX={z}&amp;TILEROW={y}&amp;TILECOL={x}&amp;tk={tk}" title="国家天地图 CGCS2000 球面墨卡托卫星影像底图 (img_w，需填写天地图免费 Key)">天地图影像</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-provider="tianditu" data-preset-name="天地图矢量底图" data-preset-maxz="18" data-preset-url="https://t0.tianditu.gov.cn/vec_w/wmts?SERVICE=WMTS&amp;REQUEST=GetTile&amp;VERSION=1.0.0&amp;LAYER=vec&amp;STYLE=default&amp;TILEMATRIXSET=w&amp;FORMAT=tiles&amp;TILEMATRIX={z}&amp;TILEROW={y}&amp;TILECOL={x}&amp;tk={tk}" title="国家天地图 CGCS2000 球面墨卡托矢量电子地图 (vec_w，需填写天地图免费 Key)">天地图矢量</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-provider="tianditu" data-preset-name="天地图地形晕渲" data-preset-maxz="14" data-preset-url="https://t0.tianditu.gov.cn/ter_w/wmts?SERVICE=WMTS&amp;REQUEST=GetTile&amp;VERSION=1.0.0&amp;LAYER=ter&amp;STYLE=default&amp;TILEMATRIXSET=w&amp;FORMAT=tiles&amp;TILEMATRIX={z}&amp;TILEROW={y}&amp;TILECOL={x}&amp;tk={tk}" title="国家天地图球面墨卡托地形晕渲图 (ter_w，需填写天地图免费 Key)">天地图地形</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="ArcGIS 全球影像" data-preset-maxz="19" data-preset-url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}" title="ESRI World Imagery 全球公开卫星影像">ArcGIS影像</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="ArcGIS 地形街道" data-preset-maxz="19" data-preset-url="https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}" title="ESRI World Topo Map 全球地形街道">ArcGIS地形</button>
+              </div>
+              <label id="wrap-tianditu-tk" class="custom-bm-field hidden">
+                <span>天地图 Key (<code>tk</code> · 可在 <code>console.tianditu.gov.cn</code> 免费注册“浏览器端”应用获取，仅保存在本机浏览器)</span>
+                <input id="inp-tianditu-tk" type="text" spellcheck="false" autocomplete="off" placeholder="粘贴 32 位天地图浏览器端 Key，保存后可一键切换天地图图层" />
+              </label>
               <div class="custom-basemap-row">
                 <label class="custom-bm-field flex-1">
                   <span>地图名称</span>
-                  <input id="inp-custom-basemap-name" type="text" placeholder="如：内网高清底图" />
+                  <input id="inp-custom-basemap-name" type="text" placeholder="如：微软必应卫星影像 / 内网高清底图" />
                 </label>
                 <label class="custom-bm-field custom-bm-maxz">
                   <span>最大级别</span>
@@ -873,7 +885,7 @@
                 </label>
               </div>
               <label class="custom-bm-field">
-                <span>瓦片 URL 模板（支持 <code>{z}</code> <code>{x}</code> <code>{y}</code> <code>{-y}</code> <code>{s}</code>，PNG / JPG / WebP）</span>
+                <span>瓦片 URL 模板（支持 <code>{z}</code> <code>{x}</code> <code>{y}</code> <code>{-y}</code> <code>{s}</code> <code>{q}</code> <code>{tk}</code>）</span>
                 <input id="inp-custom-basemap-url" type="url" spellcheck="false" placeholder="https://example.com/tiles/{z}/{x}/{y}.png" />
               </label>
               <div class="custom-basemap-actions">
@@ -3537,6 +3549,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=192"></script>
+  <script type="module" src="/ui/app.js?v=193"></script>
 </body>
 </html>
