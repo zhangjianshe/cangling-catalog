@@ -1954,3 +1954,90 @@
   2. **四类主流公开底图一键切换与天地图个人浏览器端 `tk` 本地持久化（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
      - 底图弹出面板预设区扩充为分组标签芯片：**微软卫星 / 微软混合**、**Google 影像 / Google 混合 / Google 地形**、**天地图影像 / 天地图矢量 / 天地图地形**（统一采用无加密偏移的球面墨卡托 `_w` 坐标系以与卫星 COG 严格套合）以及 **ArcGIS 影像 / ArcGIS 地形**；
      - 免 Key 预设点击即一键应用生效；遵循 `AGENTS.md` §4 不在代码仓库硬编码密钥的原则，天地图预设提供专属 `天地图 Key (tk)` 本地持久化输入框（一次粘贴保存至浏览器 `localStorage` 后即可在天地图影像/矢量/地形间一键切换）。
+
+
+---
+
+## #185 行政区划升级为 PostGIS 原生同库存储与 `ST_Subdivide` 空间切分检索加速
+
+- **时间**：2026-12-26
+- **议题**：对比 `admin.sqlite` 与 `PostGIS` 的检索及空间求交性能，推进将行政区划主引擎迁移至 PostGIS（`cc_admin_regions` + `cc_admin_region_subdivided`），提供多源导入能力并同步启用本地与线上环境
+- **核心结论与变更**：
+  1. **PostGIS 双表结构与双 GIN 倒排索引（[0032_postgis_admin_regions.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0032_postgis_admin_regions.sql)、[02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md)）**：
+     - 新增 `cc_admin_regions`（存储国/省/市/县/乡/村多级区划、`EPSG:4326` `MultiPolygon` 边界、`::geography` 椭球面积 `area_km2`、中文 1-gram/2-gram 词元数组 `search_grams` 与全文检索列 `search_text`）及 `cc_admin_region_subdivided`（存储 `ST_Subdivide(geom, 256)` 预切分的 `<=256` 顶点小多边形网格与 `GiST` 索引）；
+     - 结合 `GIN (search_grams)`、`GIN (search_text gin_trgm_ops)` 与“优先检索 `admin_level <= 8`、按需下探村社级”分级策略，将 52 万级中文区划模糊联想耗时压缩至毫秒级。
+  2. **同库零拷贝求交加速与多源导入工具（[admin_regions.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/admin_regions.rs)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `AdminRegionService` 升级为 `postgis` 优先 → `cangling-map` 次选 → `local-sqlite` 兜底；
+     - `CatalogSearchFilter` 新增 `admin_region_id`，`search_items` 与 `online-discover` 直接同库关联 `cc_admin_region_subdivided` 执行 `GiST` 空间过滤并按相交小切片汇总 `::geography` 椭球交集覆盖率，免去前后端传输与重复解析数 MB 省市大几何；
+     - 新增 `cangling-catalog import-admin-regions` CLI 子命令（支持 `--sqlite` 与 `--geojson`/`.jsonl` 多源权威矢量导入）及管理员远程批量同步接口（`/api/v1/admin/regions/import-batch`、`/rebuild-subdivided`），使容器化无状态生产环境（`catalog.cangling.cn`）无需挂载外部 SQLite 文件即可拥有完整五级行政区划检索能力。
+  3. **公开 SAR 卫星（Planetary Computer `sentinel-1-rtc` 与 Capella 亚米级 GEC）在线拉取与对数分贝量化适配（[remote_pull.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/remote_pull.rs)、[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)）**：
+     - 内置 Planetary Computer 公开数据源新增 `sentinel-1-rtc` 集合与 Azure Blob Storage 匿名 SAS 自动签名（`maybe_sign_planetary_computer_url`），并将远端 `Float32` 线性雷达后向散射系数 $\gamma^0$ 自动按 `[-35 dB, +5 dB] -> [1, 65535]` 对数分贝量化归档（`0` 为透明 NoData），同时补齐本地扫描/预处理流水线对 `SENTINEL-1`、`CAPELLA`、`ICEYE`、`PIESAT`、`GF03` 等 SAR 平台的传感器类型自动识别与云量置空。
+
+
+---
+
+## #186 数据入库「已入库」影像列表新增多选框与批量加入数据集功能
+
+- **时间**：2026-12-26
+- **议题**：为数据入库面板中「已入库」影像列表添加选择勾选框（Checkbox），对齐影像检索列表提供全选/取消全选及批量加入到数据集（追加至已有数据集或新建数据集）功能
+- **核心结论与变更**：
+  1. **前端「已入库」勾选框与批量操作栏（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在「数据入库 → 任务队列 → 已入库」列表上方新增 `#ingest-batch-bar` 批量操作栏（含已选/可选景数提示、**全选当前已入库影像**、**取消全选**及**加入数据集 (`N`)** 按钮），并在每条有效已入库记录右侧新增 `.chk-select-ingest-scene` 勾选框（独立点击不触发地图跳转定位，独立维护 `state.ingestSelectedIds` 避免与检索页历史勾选互相串扰）；
+     - 复用统一的 `modal-dataset` 对话框，支持将勾选的已入库高清影像一键**追加至已有个人/协作数据集**或**直接创建新数据集**，提交成功后自动清空入库页临时勾选并跳转激活目标数据集镶嵌视图。
+  2. **后端已入库任务关联有效性保护（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)）**：
+     - `list_recent_ingest_jobs_filtered` 通过 `EXISTS (SELECT 1 FROM cc_imagery_items ...)` 自动过滤对应编目影像已被删除的历史孤立 `COMPLETED` 任务记录，确保「已入库」列表展示与勾选加入数据集的所有影像 ID 均真实有效。
+
+
+---
+
+## #187 原生支持静态 STAC 目录（`catalog.json` / `collection.json`）并发同步与 Capella Open Data `GEO` 亚米级 SAR 批量接入
+
+- **时间**：2026-12-26
+- **议题**：支持在系统内直接检索与一键拉取 Capella Open Data 全球公开亚米级（`0.25m ~ 0.5m`）X 波段 SAR 影像
+- **核心结论与变更**：
+  1. **后端静态 STAC 目录并发抓取与 Capella 元数据归一化（[stac_sync.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/stac_sync.rs)）**：
+     - `sync_external_stac_search` 自动识别以 `/catalog.json` 或 `/collection.json` 结尾的 S3 静态 STAC 目录（通过 `collections` 关键字过滤子集合并并发抓取 Item JSON，全程经过 `validate_stac_search_url` SSRF 校验）；
+     - 针对 Capella Open Data 自动优选经地形与大地水准面精校正的 **`_GEO_`** 产品（过滤未做地形精校正的 `_GEC_` 与斜距复数 `_SLC_`），自动从 `sar:pixel_spacing_range` / `sar:pixel_spacing_azimuth` 提取亚米级真实分辨率（`0.25m ~ 0.5m`），收录大写 `HH` / `VV` 原图 GeoTIFF 与 `_thumb.png` 快视图链接并自动归一化至 `s3.us-west-2.amazonaws.com` 区域端点。
+  2. **前端「卫星目录同步」新增 Capella 快捷预设与批量入库（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在「数据入库 → 卫星目录同步」快捷数据源栏新增 **Capella Open Data（港口/城市/基建专题）** 与 **Capella Open Data（亚洲与全球城市）** 一键填入芯片，并将两批共约 200 景 `_GEO_` 亚米级 SAR 编目同步至本地库，支持在「影像检索」按地图框选、`CAPELLA` 星座过滤、浏览贴地快视图及一键窗口/整景拉取归档。
+
+
+---
+
+## #188 单波段 SAR 卫星影像专属对数分贝（Log-dB）动态范围拉伸与感知均匀伪彩色表渲染
+
+- **时间**：2026-12-27
+- **议题**：为单波段 SAR 影像（如 Capella 16-bit 线性振幅 `_GEO_` 与 Sentinel-1 16-bit 分贝量化 `RTC`）提供专属的非线性暗部增强拉伸与科学伪彩色表实时瓦片渲染
+- **核心结论与变更**：
+  1. **后端瓦片引擎 SAR 自适应对数拉伸与单波段伪彩色映射（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/lib.rs)）**：
+     - 在 `StretchMode` 中新增 `SarLogDb`（`stretch=sar`，陆地/建筑均衡对数拉伸）、`SarTarget`（`stretch=sar_target`，海面舰船/机场飞机强散射目标高反差抑制杂波）与 `SarWater`（`stretch=sar_water`，水体岸线/洪涝低回波增强）；
+     - 自动依据整景有效像元偏态比 `(P50 - P1) / (P99.5 - P1)` 识别**线性振幅/功率数据**（如 Capella 16-bit 偏态比 `< 0.25`，先执行自然对数/分贝空间映射再按分位数与伽马归一化，并在 `Default` 默认模式下对单波段重度右偏线性 SAR 自动启用对数自适应拉伸、跳过光学薄云高光截断）与**已分贝量化数据**（如 Sentinel-1 RTC），实现跨传感器零过曝、暗部道路岸线纹理清晰；
+     - 在 `BandSelection` 中新增 `SingleBandColormap`（`bands=sar_gray[:b] | sar_inferno[:b] | sar_cividis[:b] | sar_water[:b]`），内置 **雷达高对比灰度（S 曲线微反差）**、**`Inferno` 目标热力色带**、**`Cividis` 蓝黄感知均匀科学色带** 与 **水体青蓝反相色带**，无缝兼容单景瓦片、数据集镶嵌、双时相卷帘独立调色及 `cangling-tile` 样式签名缓存。
+  2. **地图顶部 HUD 色彩模式与亮度增强分组扩展（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在顶部工具栏「色彩模式」与「亮度增强」下拉框中采用光学多光谱 / SAR 雷达单波段分组呈现，一键切换 4 种 SAR 单波段色表与 3 种 SAR 专属动态范围增强模式。
+
+
+---
+
+## #189 倾斜轨道栅格入库自动剔除 `NoData` 透明空白三角区、提取紧致有效覆盖多边形与存量景框修复
+
+- **时间**：2026-12-27
+- **议题**：解决极轨卫星倾斜条带（如 Sentinel-1 RTC、Capella GEO、Landsat WRS-2、Sentinel-2 半幅切片）转码为正北 GeoTIFF/COG 后，景框（`footprint_geojson`）显示为包含四周 `NoData` 空白三角角的外围大矩形、与实际倾斜影像不贴合的问题
+- **核心结论与变更**：
+  1. **原生投影空间有效像元紧致凸包提取（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/lib.rs)、[gf_preproc.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-ingest/src/gf_preproc.rs)）**：
+     - 新增 `extract_valid_dataset_footprint`：在 `<= 512 × 512` 下采样网格上联合颜色波段 `NoData` / 零值填充（自动绕过 Sentinel-2 `SCL` 云权重通道，确保条带内厚云不被误判为空白区）及显式透明 `AlphaBand` 构建有效像元掩膜；
+     - 当有效像元占比 `< 98.5%` 时，提取每行首尾有效像元外角点，在原生投影像素空间执行 **Monotone-Chain 二维凸包 + 闭环道格拉斯-普克（Douglas-Peucker）折点化简 + 边线加密重投影至 `EPSG:4326`**，并通过 `NormalizedFootprint` 完成反子午线切分与椭球真实面积计算；
+     - 同时接入 `inspect_convert_cog_and_quicklook`（本地单文件/远程拉取直转管线）与 `finalize_gf_output_dir_to_bundle`（`cangling-data` `ortho_raster` 等预处理管线），在紧致边界收缩时同步按新 `bbox` 重新渲染 `quicklook.webp`。
+  2. **存量 `LOCAL_ARCHIVE` 景框批量自愈子命令（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - 新增 `cangling-catalog repair-footprints` 运维子命令与 `CatalogRepository::update_item_footprint_and_bbox` 接口，一键扫描并修复存量已归档倾斜条带影像的 `footprint`、`bbox`、`area_km2` 与 `quicklook.webp`。
+
+
+---
+
+## #190 地图顶部 HUD 四项图层叠加复选框收纳为紧凑多选下拉菜单
+
+- **时间**：2026-12-27
+- **议题**：将地图顶部工具栏平铺的「拍摄范围框」「缩略预览图」「高清原图」「去云融合」4 个复选框收缩收纳至一个多选下拉框中，节省工具栏横向空间
+- **核心结论与变更**：
+  1. **前端多选图层下拉菜单（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 新增 `#hud-layers-dropdown`（「图层显示 `4/4` ▾」按钮 + `#hud-layers-popover` 悬浮多选面板），保留原 4 个复选框 ID 与联动逻辑不变，动态更新已开启项数量角标与悬浮提示，并支持连续勾选、点击外部/三维地球画布或按 `Esc` 自动收起。

@@ -453,44 +453,98 @@ impl CatalogRepository {
             .collect()
     }
 
-    /// 核心时空与多模态属性组合检索（支持 AOI 真实椭球交集覆盖率计算）。
+    /// 核心时空与多模态属性组合检索（支持同库 `cc_admin_region_subdivided` 切分求交与 AOI 真实椭球交集覆盖率计算）。
     pub async fn search_items(
         &self,
         filter: &CatalogSearchFilter,
     ) -> Result<Vec<CatalogSearchHit>, CatalogError> {
-        // 将 bbox 或 intersects 归一化为合法 WGS84 GeoJSON 字符串（含跨反子午线切分保护）
-        let target_geojson: Option<String> = if let Some(geom) = &filter.intersects {
-            let norm = NormalizedFootprint::from_geojson(geom)?;
-            Some(norm.to_geojson().to_string())
-        } else if let Some([west, south, east, north]) = filter.bbox {
-            let ring = vec![
-                [west, south],
-                [east, south],
-                [east, north],
-                [west, north],
-                [west, south],
-            ];
-            let norm = NormalizedFootprint::from_exterior_ring(ring)?;
-            Some(norm.to_geojson().to_string())
-        } else {
-            None
-        };
+        enum SpatialMode {
+            None,
+            SubdividedRegion { region_id: i64, aoi_area_km2: f64 },
+            GeoJson(String),
+        }
+
+        let mut spatial_mode = SpatialMode::None;
+        if let Some(region_id) = filter.admin_region_id {
+            let reg_row = sqlx::query(
+                "SELECT has_boundary, area_km2, min_lon, min_lat, max_lon, max_lat
+                 FROM cc_admin_regions
+                 WHERE id = $1",
+            )
+            .bind(region_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("查询行政区划空间索引失败: {e}")))?;
+
+            if let Some(r) = reg_row {
+                let has_boundary: bool = r.get(0);
+                let area_km2: f64 = r.get(1);
+                if has_boundary {
+                    spatial_mode = SpatialMode::SubdividedRegion {
+                        region_id,
+                        aoi_area_km2: area_km2,
+                    };
+                } else {
+                    let mut west: f64 = r.get(2);
+                    let mut south: f64 = r.get(3);
+                    let mut east: f64 = r.get(4);
+                    let mut north: f64 = r.get(5);
+                    if (east - west).abs() < 1e-5 {
+                        let cx = (west + east) * 0.5;
+                        west = (cx - 0.005).clamp(-180.0, 180.0);
+                        east = (cx + 0.005).clamp(-180.0, 180.0);
+                    }
+                    if (north - south).abs() < 1e-5 {
+                        let cy = (south + north) * 0.5;
+                        south = (cy - 0.005).clamp(-90.0, 90.0);
+                        north = (cy + 0.005).clamp(-90.0, 90.0);
+                    }
+                    let ring = vec![
+                        [west, south],
+                        [east, south],
+                        [east, north],
+                        [west, north],
+                        [west, south],
+                    ];
+                    let norm = NormalizedFootprint::from_exterior_ring(ring)?;
+                    spatial_mode = SpatialMode::GeoJson(norm.to_geojson().to_string());
+                }
+            } else if filter.intersects.is_none() && filter.bbox.is_none() {
+                return Err(CatalogError::NotFound(format!(
+                    "未找到 PostGIS 行政区划记录 id={region_id}"
+                )));
+            }
+        }
+
+        if matches!(spatial_mode, SpatialMode::None) {
+            if let Some(geom) = &filter.intersects {
+                let norm = NormalizedFootprint::from_geojson(geom)?;
+                spatial_mode = SpatialMode::GeoJson(norm.to_geojson().to_string());
+            } else if let Some([west, south, east, north]) = filter.bbox {
+                let ring = vec![
+                    [west, south],
+                    [east, south],
+                    [east, north],
+                    [west, north],
+                    [west, south],
+                ];
+                let norm = NormalizedFootprint::from_exterior_ring(ring)?;
+                spatial_mode = SpatialMode::GeoJson(norm.to_geojson().to_string());
+            }
+        }
 
         let mut qb: QueryBuilder<Postgres> = QueryBuilder::new("");
-        if let Some(ref geojson) = target_geojson {
+        if let SpatialMode::GeoJson(ref geojson) = spatial_mode {
             qb.push(
-                "WITH target AS (
-                    SELECT
-                        ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(",
+                "WITH raw_target AS (
+                    SELECT ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(",
             );
             qb.push_bind(geojson.clone());
             qb.push(
-                "), 4326)) AS geom,
-                        ST_Area(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(",
-            );
-            qb.push_bind(geojson.clone());
-            qb.push(
-                "), 4326))::geography) / 1e6 AS aoi_area_km2
+                "), 4326)) AS geom
+                ), target AS (
+                    SELECT geom, ST_Area(geom::geography) / 1e6 AS aoi_area_km2
+                    FROM raw_target
                 ) ",
             );
         }
@@ -512,17 +566,47 @@ impl CatalogRepository {
                 i.created_at, i.updated_at",
         );
 
-        if target_geojson.is_some() {
-            qb.push(
-                ", ROUND((ST_Area(ST_Intersection(i.footprint, t.geom)::geography) / 1e6)::numeric, 2)::float8 AS overlap_area_km2,
-                   ROUND(((ST_Area(ST_Intersection(i.footprint, t.geom)::geography) / 1e6) / NULLIF(t.aoi_area_km2, 0) * 100.0)::numeric, 2)::float8 AS aoi_coverage_pct
-                 FROM cc_imagery_items i CROSS JOIN target t",
-            );
-        } else {
-            qb.push(
-                ", NULL::float8 AS overlap_area_km2, NULL::float8 AS aoi_coverage_pct
-                 FROM cc_imagery_items i",
-            );
+        match spatial_mode {
+            SpatialMode::SubdividedRegion {
+                region_id,
+                aoi_area_km2,
+            } => {
+                qb.push(
+                    ", ROUND(ov.raw_overlap_km2::numeric, 2)::float8 AS overlap_area_km2,
+                       LEAST(100.0, ROUND((ov.raw_overlap_km2 / NULLIF(",
+                );
+                qb.push_bind(aoi_area_km2);
+                qb.push(
+                    ", 0.0) * 100.0)::numeric, 2)::float8) AS aoi_coverage_pct
+                     FROM cc_imagery_items i
+                     CROSS JOIN LATERAL (
+                         SELECT COALESCE(SUM(ST_Area(ST_Intersection(i.footprint, s2.geom)::geography)) / 1e6, 0.0) AS raw_overlap_km2
+                         FROM cc_admin_region_subdivided s2
+                         WHERE s2.region_id = ",
+                );
+                qb.push_bind(region_id);
+                qb.push(
+                    " AND ST_Intersects(i.footprint, s2.geom)
+                     ) ov",
+                );
+            }
+            SpatialMode::GeoJson(_) => {
+                qb.push(
+                    ", ROUND(ov.raw_overlap_km2::numeric, 2)::float8 AS overlap_area_km2,
+                       LEAST(100.0, ROUND((ov.raw_overlap_km2 / NULLIF(t.aoi_area_km2, 0.0) * 100.0)::numeric, 2)::float8) AS aoi_coverage_pct
+                     FROM cc_imagery_items i
+                     CROSS JOIN target t
+                     CROSS JOIN LATERAL (
+                         SELECT ST_Area(ST_Intersection(i.footprint, t.geom)::geography) / 1e6 AS raw_overlap_km2
+                     ) ov",
+                );
+            }
+            SpatialMode::None => {
+                qb.push(
+                    ", NULL::float8 AS overlap_area_km2, NULL::float8 AS aoi_coverage_pct
+                     FROM cc_imagery_items i",
+                );
+            }
         }
 
         qb.push(" WHERE i.is_visible = TRUE");
@@ -560,12 +644,26 @@ impl CatalogRepository {
             qb.push(" AND i.availability_status = ");
             qb.push_bind(status.as_db_str());
         }
-        if target_geojson.is_some() {
-            // 严禁对 i.footprint 包裹转换函数，确保直接命中 GiST 空间索引
-            qb.push(" AND ST_Intersects(i.footprint, t.geom)");
-            qb.push(" ORDER BY aoi_coverage_pct DESC NULLS LAST, i.acquisition_time DESC");
-        } else {
-            qb.push(" ORDER BY i.acquisition_time DESC");
+        match spatial_mode {
+            SpatialMode::SubdividedRegion { region_id, .. } => {
+                // 严禁对 i.footprint 包裹转换函数，利用 ST_Subdivide 小切片直接命中 idx_cc_items_footprint_gist
+                qb.push(
+                    " AND EXISTS (
+                        SELECT 1
+                        FROM cc_admin_region_subdivided s
+                        WHERE s.region_id = ",
+                );
+                qb.push_bind(region_id);
+                qb.push(" AND ST_Intersects(i.footprint, s.geom))");
+                qb.push(" ORDER BY aoi_coverage_pct DESC NULLS LAST, i.acquisition_time DESC");
+            }
+            SpatialMode::GeoJson(_) => {
+                qb.push(" AND ST_Intersects(i.footprint, t.geom)");
+                qb.push(" ORDER BY aoi_coverage_pct DESC NULLS LAST, i.acquisition_time DESC");
+            }
+            SpatialMode::None => {
+                qb.push(" ORDER BY i.acquisition_time DESC");
+            }
         }
 
         qb.push(" LIMIT ");
@@ -1141,6 +1239,77 @@ impl CatalogRepository {
             .await
             .map_err(|e| CatalogError::Internal(format!("提交远程归档升级事务失败: {e}")))?;
         Ok(())
+    }
+
+    /// 列出所有可见 `LOCAL_ARCHIVE` 影像及其主 COG 资产路径（优先 `analytic_cog`，回退 `visual_cog`），用于紧致有效景框自愈。
+    pub async fn list_local_archive_items_with_primary_cog(
+        &self,
+    ) -> Result<Vec<(Uuid, DateTime<Utc>, String, f64, String)>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT i.id,
+                    i.acquisition_time,
+                    i.stac_id,
+                    i.area_km2::float8 AS area_km2,
+                    a.href AS cog_href
+             FROM cc_imagery_items i
+             CROSS JOIN LATERAL (
+                 SELECT href
+                 FROM cc_imagery_assets
+                 WHERE item_id = i.id
+                   AND item_acq_time = i.acquisition_time
+                   AND asset_key IN ('analytic_cog', 'visual_cog')
+                 ORDER BY CASE WHEN asset_key = 'analytic_cog' THEN 0 ELSE 1 END
+                 LIMIT 1
+             ) a
+             WHERE i.is_visible = TRUE
+               AND i.availability_status = 'LOCAL_ARCHIVE'
+             ORDER BY i.acquisition_time DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询 LOCAL_ARCHIVE 景框待检列表失败: {e}")))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            out.push((
+                r.get("id"),
+                r.get("acquisition_time"),
+                r.get("stac_id"),
+                r.get("area_km2"),
+                r.get("cog_href"),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// 更新指定影像的紧致有效覆盖多边形 `footprint`、`bbox` 与真实椭球平方公里面积 `area_km2`。
+    pub async fn update_item_footprint_and_bbox(
+        &self,
+        item_id: Uuid,
+        acq_time: DateTime<Utc>,
+        footprint_geojson: &Value,
+        bbox: [f64; 4],
+    ) -> Result<f64, CatalogError> {
+        let geojson_str = footprint_geojson.to_string();
+        let row = sqlx::query(
+            "UPDATE cc_imagery_items
+             SET footprint = ST_Multi(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326))),
+                 bbox = $4,
+                 area_km2 = ROUND((ST_Area(ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($3), 4326))::geography) / 1e6)::numeric, 2),
+                 updated_at = NOW()
+             WHERE id = $1 AND acquisition_time = $2
+             RETURNING area_km2::float8 AS area_km2",
+        )
+        .bind(item_id)
+        .bind(acq_time)
+        .bind(&geojson_str)
+        .bind(bbox.as_slice())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("更新影像紧致有效景框失败: {e}")))?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像记录: {item_id}")))?;
+
+        Ok(row.get("area_km2"))
     }
 
     /// 为外部编目条目幂等缓存本地透明 WebP 快视图资产，并置 `has_quicklook = TRUE`。
@@ -1858,42 +2027,60 @@ impl CatalogRepository {
     ) -> Result<Vec<IngestJob>, CatalogError> {
         let clamped = i64::from(limit.clamp(1, 200));
         let mut qb: QueryBuilder<'_, Postgres> = QueryBuilder::new(
-            "SELECT job_id, source_kind, source_ref, file_name, expected_bytes,
-                    received_bytes, expected_sha256, staging_path, status,
-                    target_item_id, error_message, review_context, lease_expires_at,
-                    created_at, updated_at
-             FROM cc_ingest_jobs",
+            "SELECT j.job_id, j.source_kind, j.source_ref, j.file_name, j.expected_bytes,
+                    j.received_bytes, j.expected_sha256, j.staging_path, j.status,
+                    CASE
+                      WHEN j.target_item_id IS NOT NULL
+                       AND EXISTS (
+                           SELECT 1 FROM cc_imagery_items it
+                           WHERE it.id = j.target_item_id AND it.is_visible = TRUE
+                       )
+                      THEN j.target_item_id
+                      ELSE NULL
+                    END AS target_item_id,
+                    j.error_message, j.review_context, j.lease_expires_at,
+                    j.created_at, j.updated_at
+             FROM cc_ingest_jobs j",
         );
 
         match status_group.map(|s| s.trim().to_ascii_uppercase()) {
             Some(ref g) if g == "NEEDS_REVIEW" => {
-                qb.push(" WHERE status = 'NEEDS_REVIEW'");
+                qb.push(" WHERE j.status = 'NEEDS_REVIEW'");
             }
             Some(ref g) if g == "RECEIVING" || g == "UPLOADING" => {
-                qb.push(" WHERE status IN ('UPLOADING', 'VERIFYING')");
+                qb.push(" WHERE j.status IN ('UPLOADING', 'VERIFYING')");
             }
             Some(ref g) if g == "QUEUED" => {
-                qb.push(" WHERE status = 'PENDING'");
+                qb.push(" WHERE j.status = 'PENDING'");
             }
             Some(ref g) if g == "ACTIVE" => {
-                qb.push(" WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')");
+                qb.push(" WHERE j.status IN ('PENDING', 'UPLOADING', 'VERIFYING', 'NORMALIZING')");
             }
             Some(ref g) if g == "PENDING" => {
-                qb.push(" WHERE status IN ('PENDING', 'UPLOADING', 'VERIFYING')");
+                qb.push(" WHERE j.status IN ('PENDING', 'UPLOADING', 'VERIFYING')");
             }
             Some(ref g) if g == "NORMALIZING" || g == "PROCESSING" => {
-                qb.push(" WHERE status = 'NORMALIZING'");
+                qb.push(" WHERE j.status = 'NORMALIZING'");
             }
             Some(ref g) if g == "COMPLETED" => {
-                qb.push(" WHERE status = 'COMPLETED'");
+                qb.push(
+                    " WHERE j.status = 'COMPLETED'
+                      AND (
+                          j.target_item_id IS NULL
+                          OR EXISTS (
+                              SELECT 1 FROM cc_imagery_items it
+                              WHERE it.id = j.target_item_id AND it.is_visible = TRUE
+                          )
+                      )",
+                );
             }
             Some(ref g) if g == "FAILED" => {
-                qb.push(" WHERE status IN ('FAILED', 'REJECTED')");
+                qb.push(" WHERE j.status IN ('FAILED', 'REJECTED')");
             }
             _ => {}
         }
 
-        qb.push(" ORDER BY CASE WHEN status = 'NEEDS_REVIEW' THEN 0 WHEN status IN ('NORMALIZING', 'VERIFYING', 'UPLOADING', 'PENDING') THEN 1 ELSE 2 END, created_at DESC LIMIT ");
+        qb.push(" ORDER BY CASE WHEN j.status = 'NEEDS_REVIEW' THEN 0 WHEN j.status IN ('NORMALIZING', 'VERIFYING', 'UPLOADING', 'PENDING') THEN 1 ELSE 2 END, j.created_at DESC LIMIT ");
         qb.push_bind(clamped);
 
         let rows = qb

@@ -5,7 +5,7 @@
 //! 2. 所有时间字段归一化为 `UTC TIMESTAMPTZ`；
 //! 3. 计算 `canonical_hash` 实现跨渠道同景归并（不降级已有 `LOCAL_ARCHIVE`），并幂等维护 `imagery_offerings (vendor_code, vendor_scene_id)`。
 
-use std::{net::IpAddr, time::Duration};
+use std::{collections::HashSet, net::IpAddr, time::Duration};
 
 use catalog_core::{
     AvailabilityStatus, CatalogError, GeometryGranularity, ImageryAsset, ImageryItem,
@@ -270,101 +270,122 @@ async fn sync_external_stac_search_inner(
 ) -> Result<StacSyncReport, CatalogError> {
     let url = validate_stac_search_url(&req.search_url)?;
     let vendor_code = normalize_vendor_code(&req.vendor_code);
-    let clamped_limit = req.limit.clamp(1, 200);
+    let is_static_stac = {
+        let p = url.path().to_ascii_lowercase();
+        p.ends_with("/catalog.json") || p.ends_with("/collection.json")
+    };
+    let clamped_limit = if is_static_stac {
+        req.limit.clamp(1, 500)
+    } else {
+        req.limit.clamp(1, 200)
+    };
 
-    let mut body = serde_json::Map::new();
-    body.insert("limit".into(), json!(clamped_limit));
     let collections: Vec<String> = req
         .collections
         .iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if !collections.is_empty() {
-        body.insert("collections".into(), json!(collections));
-    }
-    if let Some(bbox) = req.bbox {
-        body.insert("bbox".into(), json!(bbox));
-    }
-    if let Some(ref dt) = req.datetime
-        && !dt.trim().is_empty()
-    {
-        body.insert("datetime".into(), json!(dt.trim()));
-    }
-    let only_sar = !collections.is_empty()
-        && collections
-            .iter()
-            .all(|c| c.to_ascii_lowercase().contains("sentinel-1"));
-    let pushed_cloud_query = if let Some(max_cc) = req.max_cloud_cover
-        && (0.0..=100.0).contains(&max_cc)
-        && !only_sar
-    {
-        body.insert(
-            "query".into(),
-            json!({
-                "eo:cloud_cover": { "lte": max_cc }
-            }),
-        );
-        true
-    } else {
-        false
-    };
 
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(3))
+        .timeout(Duration::from_secs(25))
+        .redirect(reqwest::redirect::Policy::limited(4))
         .user_agent(concat!("cangling-catalog/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| CatalogError::Internal(format!("初始化 STAC HTTP 客户端失败: {e}")))?;
 
-    let mut resp = client
-        .post(url.clone())
-        .json(&Value::Object(body.clone()))
-        .send()
-        .await
-        .map_err(|e| CatalogError::Internal(format!("请求外部 STAC Search 端点失败: {e}")))?;
+    let (features_vec, total_wire_bytes) = if is_static_stac {
+        fetch_static_stac_features(&client, &url, &collections, req.bbox, clamped_limit as usize)
+            .await?
+    } else {
+        let mut body = serde_json::Map::new();
+        body.insert("limit".into(), json!(clamped_limit));
+        if !collections.is_empty() {
+            body.insert("collections".into(), json!(collections));
+        }
+        if let Some(bbox) = req.bbox {
+            body.insert("bbox".into(), json!(bbox));
+        }
+        if let Some(ref dt) = req.datetime
+            && !dt.trim().is_empty()
+        {
+            body.insert("datetime".into(), json!(dt.trim()));
+        }
+        let only_sar = !collections.is_empty()
+            && collections
+                .iter()
+                .all(|c| c.to_ascii_lowercase().contains("sentinel-1"));
+        let pushed_cloud_query = if let Some(max_cc) = req.max_cloud_cover
+            && (0.0..=100.0).contains(&max_cc)
+            && !only_sar
+        {
+            body.insert(
+                "query".into(),
+                json!({
+                    "eo:cloud_cover": { "lte": max_cc }
+                }),
+            );
+            true
+        } else {
+            false
+        };
 
-    // 兼容未实现 STAC Query Extension 的极简外部端点：若带 query 返回 400 则自动去除 query 重试一次
-    if resp.status() == reqwest::StatusCode::BAD_REQUEST && pushed_cloud_query {
-        body.remove("query");
-        resp = client
+        let mut resp = client
             .post(url.clone())
-            .json(&Value::Object(body))
+            .json(&Value::Object(body.clone()))
             .send()
             .await
-            .map_err(|e| CatalogError::Internal(format!("重试外部 STAC Search 端点失败: {e}")))?;
-    }
+            .map_err(|e| CatalogError::Internal(format!("请求外部 STAC Search 端点失败: {e}")))?;
 
-    if !resp.status().is_success() {
-        return Err(CatalogError::InvalidInput(format!(
-            "外部 STAC 服务返回 HTTP {}",
-            resp.status()
-        )));
-    }
-
-    let mut raw_bytes = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| CatalogError::Internal(format!("读取外部 STAC 响应流失败: {e}")))?
-    {
-        if raw_bytes.len() + chunk.len() > MAX_STAC_RESPONSE_BYTES {
-            return Err(CatalogError::InvalidInput(
-                "外部 STAC 单页响应超过 8 MiB 安全上限，请调小 limit".into(),
-            ));
+        // 兼容未实现 STAC Query Extension 的极简外部端点：若带 query 返回 400 则自动去除 query 重试一次
+        if resp.status() == reqwest::StatusCode::BAD_REQUEST && pushed_cloud_query {
+            body.remove("query");
+            resp = client
+                .post(url.clone())
+                .json(&Value::Object(body))
+                .send()
+                .await
+                .map_err(|e| {
+                    CatalogError::Internal(format!("重试外部 STAC Search 端点失败: {e}"))
+                })?;
         }
-        raw_bytes.extend_from_slice(&chunk);
-    }
 
-    let payload: Value = serde_json::from_slice(&raw_bytes)
-        .map_err(|e| CatalogError::InvalidInput(format!("解析外部 STAC JSON 失败: {e}")))?;
+        if !resp.status().is_success() {
+            return Err(CatalogError::InvalidInput(format!(
+                "外部 STAC 服务返回 HTTP {}",
+                resp.status()
+            )));
+        }
 
-    let features = payload
-        .get("features")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            CatalogError::InvalidInput("外部 STAC 响应缺少 FeatureCollection.features 数组".into())
-        })?;
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| CatalogError::Internal(format!("读取外部 STAC 响应流失败: {e}")))?
+        {
+            if raw_bytes.len() + chunk.len() > MAX_STAC_RESPONSE_BYTES {
+                return Err(CatalogError::InvalidInput(
+                    "外部 STAC 单页响应超过 8 MiB 安全上限，请调小 limit".into(),
+                ));
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+
+        let payload: Value = serde_json::from_slice(&raw_bytes)
+            .map_err(|e| CatalogError::InvalidInput(format!("解析外部 STAC JSON 失败: {e}")))?;
+
+        let arr = payload
+            .get("features")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                CatalogError::InvalidInput(
+                    "外部 STAC 响应缺少 FeatureCollection.features 数组".into(),
+                )
+            })?
+            .clone();
+        (arr, raw_bytes.len())
+    };
+    let features = &features_vec;
 
     let job_id = if record_ingest_job {
         let jid = Uuid::new_v4();
@@ -374,8 +395,8 @@ async fn sync_external_stac_search_inner(
             source_kind: "VENDOR_HARVEST".into(),
             source_ref: Some(url.to_string()),
             file_name: format!("{vendor_code}:{}", collections.join(",")),
-            expected_bytes: Some(raw_bytes.len() as i64),
-            received_bytes: raw_bytes.len() as i64,
+            expected_bytes: Some(total_wire_bytes as i64),
+            received_bytes: total_wire_bytes as i64,
             expected_sha256: None,
             staging_path: None,
             status: IngestJobStatus::Normalizing,
@@ -466,6 +487,218 @@ async fn sync_external_stac_search_inner(
         items,
         errors,
     })
+}
+
+async fn fetch_bounded_json(
+    client: &reqwest::Client,
+    url: &reqwest::Url,
+) -> Result<(Value, usize), CatalogError> {
+    let mut resp = client
+        .get(url.clone())
+        .send()
+        .await
+        .map_err(|e| CatalogError::Internal(format!("请求静态 STAC JSON ({url}) 失败: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(CatalogError::InvalidInput(format!(
+            "静态 STAC JSON ({url}) 返回 HTTP {}",
+            resp.status()
+        )));
+    }
+    let mut raw = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| CatalogError::Internal(format!("读取静态 STAC 响应流失败: {e}")))?
+    {
+        if raw.len() + chunk.len() > MAX_STAC_RESPONSE_BYTES {
+            return Err(CatalogError::InvalidInput(
+                "单个静态 STAC JSON 超过 8 MiB 安全上限".into(),
+            ));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let val: Value = serde_json::from_slice(&raw)
+        .map_err(|e| CatalogError::InvalidInput(format!("解析静态 STAC JSON 失败: {e}")))?;
+    Ok((val, raw.len()))
+}
+
+fn feature_intersects_bbox(feat: &Value, filter_bbox: [f64; 4]) -> bool {
+    let Some(arr) = feat.get("bbox").and_then(Value::as_array) else {
+        return true;
+    };
+    if arr.len() < 4 {
+        return true;
+    }
+    let (Some(w), Some(s), Some(e), Some(n)) = (
+        arr[0].as_f64(),
+        arr[1].as_f64(),
+        arr[if arr.len() >= 6 { 3 } else { 2 }].as_f64(),
+        arr[if arr.len() >= 6 { 4 } else { 3 }].as_f64(),
+    ) else {
+        return true;
+    };
+    !(e < filter_bbox[0] || w > filter_bbox[2] || n < filter_bbox[1] || s > filter_bbox[3])
+}
+
+/// 并发抓取托管于对象存储的静态 STAC `catalog.json` / `collection.json`（如 Capella Open Data / Umbra Open Data）。
+async fn fetch_static_stac_features(
+    client: &reqwest::Client,
+    root_url: &reqwest::Url,
+    collections: &[String],
+    bbox_filter: Option<[f64; 4]>,
+    limit: usize,
+) -> Result<(Vec<Value>, usize), CatalogError> {
+    let (root_json, mut total_bytes) = fetch_bounded_json(client, root_url).await?;
+    let links = root_json
+        .get("links")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let kw_filters: Vec<String> = collections
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let is_capella = root_url
+        .as_str()
+        .to_ascii_lowercase()
+        .contains("capella-open-data");
+    let explicit_non_geo = kw_filters
+        .iter()
+        .any(|k| k == "gec" || k == "slc" || k == "sicd" || k == "cphd");
+
+    let mut item_urls: Vec<reqwest::Url> = Vec::new();
+    let mut seen_items = HashSet::new();
+
+    fn push_item_href(
+        item_urls: &mut Vec<reqwest::Url>,
+        seen_items: &mut HashSet<String>,
+        is_capella: bool,
+        explicit_non_geo: bool,
+        base: &reqwest::Url,
+        href: &str,
+    ) {
+        if is_capella && !explicit_non_geo && !href.contains("_GEO_") {
+            return;
+        }
+        if let Ok(joined) = base.join(href)
+            && let Ok(valid) = validate_stac_search_url(joined.as_str())
+            && seen_items.insert(valid.as_str().to_string())
+        {
+            item_urls.push(valid);
+        }
+    }
+
+    for lk in &links {
+        if lk.get("rel").and_then(Value::as_str) == Some("item")
+            && let Some(href) = lk.get("href").and_then(Value::as_str)
+        {
+            push_item_href(
+                &mut item_urls,
+                &mut seen_items,
+                is_capella,
+                explicit_non_geo,
+                root_url,
+                href,
+            );
+        }
+    }
+
+    if item_urls.is_empty() {
+        let mut child_urls = Vec::new();
+        for lk in &links {
+            if lk.get("rel").and_then(Value::as_str) != Some("child") {
+                continue;
+            }
+            let Some(href) = lk.get("href").and_then(Value::as_str) else {
+                continue;
+            };
+            let title = lk.get("title").and_then(Value::as_str).unwrap_or("");
+            if !kw_filters.is_empty() {
+                let hay = format!("{} {}", href.to_ascii_lowercase(), title.to_ascii_lowercase());
+                if !kw_filters.iter().any(|kw| hay.contains(kw)) {
+                    continue;
+                }
+            }
+            if let Ok(joined) = root_url.join(href)
+                && let Ok(valid) = validate_stac_search_url(joined.as_str())
+            {
+                child_urls.push(valid);
+                if child_urls.len() >= 30 {
+                    break;
+                }
+            }
+        }
+
+        let mut child_set = tokio::task::JoinSet::new();
+        for cu in child_urls {
+            let cli = client.clone();
+            child_set.spawn(async move {
+                let res = fetch_bounded_json(&cli, &cu).await;
+                (cu, res)
+            });
+        }
+        while let Some(Ok((cu, Ok((cjson, cbytes))))) = child_set.join_next().await {
+            total_bytes += cbytes;
+            if let Some(clinks) = cjson.get("links").and_then(Value::as_array) {
+                for lk in clinks {
+                    if lk.get("rel").and_then(Value::as_str) == Some("item")
+                        && let Some(href) = lk.get("href").and_then(Value::as_str)
+                    {
+                        push_item_href(
+                            &mut item_urls,
+                            &mut seen_items,
+                            is_capella,
+                            explicit_non_geo,
+                            &cu,
+                            href,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let max_candidates = if bbox_filter.is_some() {
+        limit.saturating_mul(8).clamp(limit, 800)
+    } else {
+        limit
+    };
+    if item_urls.len() > max_candidates {
+        item_urls.truncate(max_candidates);
+    }
+
+    let mut features = Vec::with_capacity(limit.min(item_urls.len()));
+    for wave in item_urls.chunks(16) {
+        if features.len() >= limit {
+            break;
+        }
+        let mut set = tokio::task::JoinSet::new();
+        for iu in wave.iter().cloned() {
+            let cli = client.clone();
+            set.spawn(async move { fetch_bounded_json(&cli, &iu).await });
+        }
+        while let Some(joined) = set.join_next().await {
+            if let Ok(Ok((feat, fbytes))) = joined {
+                total_bytes += fbytes;
+                if feat.get("type").and_then(Value::as_str) == Some("Feature") {
+                    if let Some(bb) = bbox_filter
+                        && !feature_intersects_bbox(&feat, bb)
+                    {
+                        continue;
+                    }
+                    features.push(feat);
+                    if features.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((features, total_bytes))
 }
 
 fn normalize_vendor_code(raw: &str) -> String {
@@ -605,6 +838,40 @@ pub(crate) fn classify_platform(
         );
     }
 
+    if joined.contains("capella") {
+        let sat = if !platform_prop.trim().is_empty() {
+            platform_prop.trim().to_ascii_uppercase()
+        } else {
+            default_satellite
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("CAPELLA-14")
+                .trim()
+                .to_ascii_uppercase()
+        };
+        return (
+            "CAPELLA".into(),
+            sat.chars().take(32).collect(),
+            SensorType::Sar,
+            0.5,
+            true,
+        );
+    }
+
+    if joined.contains("iceye") {
+        let sat = if !platform_prop.trim().is_empty() {
+            platform_prop.trim().to_ascii_uppercase()
+        } else {
+            "ICEYE-X2".into()
+        };
+        return (
+            "ICEYE".into(),
+            sat.chars().take(32).collect(),
+            SensorType::Sar,
+            0.5,
+            true,
+        );
+    }
+
     let sensor = if has_sar_ext
         || joined.contains("capella")
         || joined.contains("iceye")
@@ -649,6 +916,20 @@ fn extract_positive_gsd(
         .filter(|v| *v > 0.0)
     {
         return Some(g);
+    }
+    let sar_range = props
+        .get("sar:pixel_spacing_range")
+        .and_then(Value::as_f64)
+        .filter(|v| *v > 0.0);
+    let sar_az = props
+        .get("sar:pixel_spacing_azimuth")
+        .and_then(Value::as_f64)
+        .filter(|v| *v > 0.0);
+    match (sar_range, sar_az) {
+        (Some(r), Some(a)) => return Some(r.min(a)),
+        (Some(r), None) => return Some(r),
+        (None, Some(a)) => return Some(a),
+        (None, None) => {}
     }
     if let Some(bands) = props.get("eo:bands").and_then(Value::as_array) {
         let min_band_gsd = bands
@@ -697,6 +978,16 @@ fn extract_remote_stac_assets(
         "B08",
         "vv",
         "vh",
+        "hh",
+        "hv",
+        "VV",
+        "VH",
+        "HH",
+        "HV",
+        "GEO",
+        "GEC",
+        "analytic",
+        "data",
         "scl",
         "granule_metadata",
     ];
@@ -709,15 +1000,25 @@ fn extract_remote_stac_assets(
         let Some(obj) = map.get(key).and_then(Value::as_object) else {
             continue;
         };
-        let Some(href) = obj.get("href").and_then(Value::as_str).map(str::trim) else {
+        let Some(raw_href) = obj.get("href").and_then(Value::as_str).map(str::trim) else {
             continue;
         };
-        if !href.starts_with("https://")
-            && !href.starts_with("http://")
-            && !href.starts_with("s3://")
+        if !raw_href.starts_with("https://")
+            && !raw_href.starts_with("http://")
+            && !raw_href.starts_with("s3://")
         {
             continue;
         }
+        let normalized_href = if let Some(rest) =
+            raw_href.strip_prefix("https://capella-open-data.s3.amazonaws.com/")
+        {
+            format!("https://capella-open-data.s3.us-west-2.amazonaws.com/{rest}")
+        } else if let Some(rest) = raw_href.strip_prefix("s3://capella-open-data/") {
+            format!("https://capella-open-data.s3.us-west-2.amazonaws.com/{rest}")
+        } else {
+            raw_href.to_string()
+        };
+        let href = normalized_href.as_str();
         let mime_type = obj
             .get("type")
             .and_then(Value::as_str)

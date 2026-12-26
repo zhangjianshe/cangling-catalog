@@ -50,6 +50,8 @@ const state = {
   hasActiveSearchFilter: false,
   searchSeq: 0,
   selectedIds: new Set(),
+  ingestSelectedIds: new Set(),
+  dsModalSource: "search",
   activeItemId: null,
   activeItemHasLocalCog: false,
   activeItemHasQuicklook: false,
@@ -815,11 +817,13 @@ function renderMetaPanel() {
       ? `S3 对象存储 (${h.s3_bucket || "cangling-imagery"})`
       : "本地文件目录";
   const adminRegionDesc = h.admin_regions_available
-    ? h.admin_regions_source === "cangling-map+local-sqlite"
-      ? "cangling-map + 本地库兜底"
-      : h.admin_regions_source === "cangling-map"
-        ? "cangling-map 服务"
-        : "本地行政区划库"
+    ? h.admin_regions_source === "postgis"
+      ? "PostGIS 同库空间加速"
+      : h.admin_regions_source === "cangling-map+local-sqlite"
+        ? "cangling-map + 本地库兜底"
+        : h.admin_regions_source === "cangling-map"
+          ? "cangling-map 服务"
+          : "本地行政区划库"
     : "未挂载";
   const deployOnlineAllowed = h.online_search_deployment_allowed !== false;
   const onlineEnabled = Boolean(h.online_search_enabled);
@@ -2556,12 +2560,45 @@ function handleEarthGroundClick(pt) {
   }
 }
 
+function closeHudLayersPopover() {
+  const pop = $("hud-layers-popover");
+  const btn = $("btn-hud-layers-toggle");
+  if (pop) pop.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function updateHudLayersSummary() {
+  const items = [
+    ["chk-layer-mvt", "拍摄范围框"],
+    ["chk-layer-quicklook", "缩略预览图"],
+    ["chk-layer-cog", "高清原图"],
+    ["chk-layer-decloud", "去云融合"],
+  ];
+  const activeNames = [];
+  for (const [id, label] of items) {
+    if ($(id)?.checked) activeNames.push(label);
+  }
+  const badge = $("hud-layers-count");
+  if (badge) {
+    badge.textContent = `${activeNames.length}/${items.length}`;
+    badge.classList.toggle("is-none", activeNames.length === 0);
+  }
+  const btn = $("btn-hud-layers-toggle");
+  if (btn) {
+    btn.title =
+      activeNames.length > 0
+        ? `当前已开启 (${activeNames.length}/${items.length})：${activeNames.join("、")}`
+        : "地图叠加图层均已关闭（点击展开勾选开启）";
+  }
+}
+
 function closeFloatingPopoversOnEarthClick() {
   setUserMenuOpen(false);
   setMetaPanelOpen(false);
   closeZhDateTimePicker();
   closeRegionSuggestPopover();
   closeMapGotoHistoryPopover();
+  closeHudLayersPopover();
   $("basemap-popover")?.classList.add("hidden");
 }
 
@@ -5652,7 +5689,9 @@ async function queryRegionSuggestions(keyword) {
       pop.hidden = false;
       return;
     }
-    const list = Array.isArray(data.regions) ? data.regions : [];
+    const list = Array.isArray(data.regions)
+      ? data.regions.map((it) => ({ ...it, source: data.source || null }))
+      : [];
     regionSuggest.items = list;
     regionSuggest.activeIndex = list.length > 0 ? 0 : -1;
 
@@ -5718,6 +5757,7 @@ async function resolveAdminRegionSelection(summaryItem, { fitView = true } = {})
   let geometry = null;
   let bbox = summaryItem.bbox;
   let areaKm2 = null;
+  let resolvedSource = summaryItem.source || null;
 
   if (summaryItem.has_boundary) {
     try {
@@ -5734,6 +5774,7 @@ async function resolveAdminRegionSelection(summaryItem, { fitView = true } = {})
           bbox = bData.bbox;
         }
         areaKm2 = bData.area_km2 ?? null;
+        if (bData.source) resolvedSource = bData.source;
       }
     } catch {
       geometry = null;
@@ -5742,6 +5783,7 @@ async function resolveAdminRegionSelection(summaryItem, { fitView = true } = {})
 
   state.selectedRegion = {
     id: summaryItem.id,
+    source: resolvedSource,
     name: summaryItem.name,
     display_name: summaryItem.display_name || summaryItem.name,
     level_label: summaryItem.level_label,
@@ -5904,7 +5946,9 @@ async function runSearch(opts = {}) {
     scopeLabel = vp.label;
     onlineScopeEligible = vp.onlineEligible;
   } else if (state.selectedRegion && rawAoi === state.selectedRegion.inputLabel) {
-    if (state.selectedRegion.geometry) {
+    if (state.selectedRegion.source === "postgis" && state.selectedRegion.id != null) {
+      payload.admin_region_id = state.selectedRegion.id;
+    } else if (state.selectedRegion.geometry) {
       payload.intersects = state.selectedRegion.geometry;
     } else if (state.selectedRegion.bbox) {
       payload.bbox = state.selectedRegion.bbox;
@@ -5933,7 +5977,9 @@ async function runSearch(opts = {}) {
         `/api/v1/admin/regions/search?q=${encodeURIComponent(rawAoi)}&limit=1`
       );
       const rData = rResp.ok ? await rResp.json() : null;
-      const top = rData?.regions?.[0];
+      const top = rData?.regions?.[0]
+        ? { ...rData.regions[0], source: rData.source || null }
+        : null;
       if (!top) {
         const msg = `未找到匹配的行政区划“${rawAoi}”，也可输入 西,南,东,北 经纬度`;
         showToast(msg);
@@ -5941,7 +5987,9 @@ async function runSearch(opts = {}) {
         return;
       }
       await resolveAdminRegionSelection(top, { fitView: true });
-      if (state.selectedRegion.geometry) {
+      if (state.selectedRegion.source === "postgis" && state.selectedRegion.id != null) {
+        payload.admin_region_id = state.selectedRegion.id;
+      } else if (state.selectedRegion.geometry) {
         payload.intersects = state.selectedRegion.geometry;
       } else if (state.selectedRegion.bbox) {
         payload.bbox = state.selectedRegion.bbox;
@@ -6003,7 +6051,8 @@ async function runSearch(opts = {}) {
     state.searchHits = Array.isArray(data) ? data : [];
     state.matchedHitIds = new Set(state.searchHits.map((h) => h.item.id));
     state.hasActiveSearchFilter = Boolean(
-      payload.intersects ||
+      payload.admin_region_id != null ||
+        payload.intersects ||
         payload.bbox ||
         payload.start_datetime ||
         payload.end_datetime ||
@@ -6038,7 +6087,10 @@ async function runSearch(opts = {}) {
       Boolean($("f-auto-online")?.checked);
 
     if (userWantsOnline) {
-      if (!onlineScopeEligible || (!payload.intersects && !payload.bbox)) {
+      if (
+        !onlineScopeEligible ||
+        (payload.admin_region_id == null && !payload.intersects && !payload.bbox)
+      ) {
         return;
       }
 
@@ -6649,6 +6701,7 @@ async function activateDatasetMosaic(
     // 确保“高清原图”图层勾选开启，避免用户之前手动取消勾选导致看不见原图
     if ($("chk-layer-cog") && !$("chk-layer-cog").checked) {
       $("chk-layer-cog").checked = true;
+      updateHudLayersSummary();
     }
 
     const scenes = Array.isArray(info.scenes) ? info.scenes : [];
@@ -8345,6 +8398,61 @@ function updateSelectionToolbar() {
   }
 }
 
+function getSelectableIngestItemIds() {
+  const ids = [];
+  const seen = new Set();
+  for (const j of state.ingestJobsCache || []) {
+    const srcKind = String(j.source_kind || "").toUpperCase();
+    if (
+      String(j.status || "").toUpperCase() === "COMPLETED" &&
+      j.target_item_id &&
+      srcKind !== "VENDOR_HARVEST"
+    ) {
+      const idStr = String(j.target_item_id);
+      if (!seen.has(idStr)) {
+        seen.add(idStr);
+        ids.push(idStr);
+      }
+    }
+  }
+  return ids;
+}
+
+function updateIngestSelectionToolbar() {
+  const bar = $("ingest-batch-bar");
+  if (!bar) return;
+  const count = state.ingestSelectedIds.size;
+  const showBar = state.ingestJobFilter === "COMPLETED" || count > 0;
+  bar.classList.toggle("hidden", !showBar);
+
+  const countEl = $("ingest-selected-count");
+  if (countEl) countEl.textContent = String(count);
+
+  const addBtn = $("btn-ingest-add-ds");
+  if (addBtn) addBtn.disabled = count === 0;
+
+  const selectableIds = getSelectableIngestItemIds();
+  const hasSelectable = selectableIds.length > 0;
+  const allSelected =
+    hasSelectable && selectableIds.every((id) => state.ingestSelectedIds.has(id));
+
+  const selAllBtn = $("btn-ingest-select-all");
+  if (selAllBtn) selAllBtn.disabled = !hasSelectable || allSelected;
+
+  const unselBtn = $("btn-ingest-unselect-all");
+  if (unselBtn) unselBtn.disabled = count === 0;
+
+  const sumEl = $("ingest-batch-summary");
+  if (sumEl) {
+    sumEl.textContent =
+      count > 0
+        ? `已勾选 ${count} 景影像`
+        : hasSelectable
+          ? `共 ${selectableIds.length} 景可选`
+          : "勾选后可加入数据集";
+  }
+}
+
 async function selectAndInspectScene(
   itemId,
   { flyTo = true, preserveDatasetMosaic = false } = {}
@@ -8555,6 +8663,10 @@ function renderInspectorDrawer(item, assets, offerings, hasLocalCog) {
         }
         if (state.selectedIds && typeof state.selectedIds.delete === "function") {
           state.selectedIds.delete(item.id);
+        }
+        if (state.ingestSelectedIds && typeof state.ingestSelectedIds.delete === "function") {
+          state.ingestSelectedIds.delete(String(item.id));
+          updateIngestSelectionToolbar();
         }
         applyActiveRasterLayers();
         if (typeof syncEarthVectorOverlays === "function") {
@@ -9384,6 +9496,7 @@ function setJobFilterAndReload(filterVal) {
         (state.ingestJobFilter === "QUEUED" || state.ingestJobFilter === "RECEIVING"));
     card.classList.toggle("active-filter", Boolean(state.ingestJobFilter) && kpiActive);
   });
+  updateIngestSelectionToolbar();
   loadIngestJobs();
 }
 
@@ -10818,6 +10931,7 @@ async function loadIngestJobs({ silent = false } = {}) {
     }
     if (countLbl) countLbl.textContent = "";
     pagWrap?.classList.add("hidden");
+    updateIngestSelectionToolbar();
     stopJobsPolling();
     return;
   }
@@ -10899,6 +11013,7 @@ async function loadIngestJobs({ silent = false } = {}) {
         emptyByFilter[state.ingestJobFilter] || "当前筛选条件下暂无任务记录。"
       }</div>`;
       pagWrap?.classList.add("hidden");
+      updateIngestSelectionToolbar();
       syncIngestPollingMode();
       return;
     }
@@ -11051,11 +11166,36 @@ function bindJobsListDelegationOnce(wrap) {
       return;
     }
 
+    if (e.target.closest(".job-check-wrap") || e.target.closest(".chk-select-ingest-scene")) {
+      e.stopPropagation();
+      return;
+    }
+
     if (e.target.closest("button")) return;
     const jumpRow = e.target.closest(".job-row[data-jump-id]");
     if (jumpRow && wrap.contains(jumpRow)) {
       selectAndInspectScene(jumpRow.dataset.jumpId, { flyTo: true });
     }
+  });
+
+  wrap.addEventListener("change", (e) => {
+    const chk = e.target.closest(".chk-select-ingest-scene");
+    if (!chk || !wrap.contains(chk)) return;
+    const itemId = chk.dataset.itemId;
+    if (!itemId) return;
+    if (chk.checked) {
+      state.ingestSelectedIds.add(itemId);
+    } else {
+      state.ingestSelectedIds.delete(itemId);
+    }
+    wrap.querySelectorAll(".chk-select-ingest-scene").forEach((el) => {
+      if (el.dataset.itemId === itemId) {
+        el.checked = chk.checked;
+        el.closest(".job-row")?.classList.toggle("is-selected", chk.checked);
+      }
+    });
+    wrap._lastJobsHtml = null;
+    updateIngestSelectionToolbar();
   });
 }
 
@@ -11100,8 +11240,10 @@ function renderIngestJobsListAndPagination() {
               : "";
       const prog = computeJobProgressTelemetry(j);
       const sizeLabel = prog.sizeText;
-      const canLocate = Boolean(ok && j.target_item_id);
       const srcKindUpper = String(j.source_kind || "").toUpperCase();
+      const canLocate = Boolean(ok && j.target_item_id && srcKindUpper !== "VENDOR_HARVEST");
+      const itemIdStr = canLocate ? String(j.target_item_id) : "";
+      const isItemChecked = canLocate && state.ingestSelectedIds.has(itemIdStr);
       const canReimport =
         isAdminUser() &&
         (ok || failed) &&
@@ -11116,9 +11258,9 @@ function renderIngestJobsListAndPagination() {
       const timeStr = formatJobCompactTime(j.updated_at);
 
       return `
-        <div class="job-row${canLocate ? " is-clickable" : ""}" ${
+        <div class="job-row${canLocate ? " is-clickable" : ""}${isItemChecked ? " is-selected" : ""}" ${
           canLocate
-            ? `data-jump-id="${escapeHtml(j.target_item_id)}" title="点击在三维地球上定位查看"`
+            ? `data-jump-id="${escapeHtml(itemIdStr)}" title="点击在三维地球上定位查看"`
             : ""
         }>
           <div class="job-row-head">
@@ -11139,6 +11281,17 @@ function renderIngestJobsListAndPagination() {
                     )}" data-file-name="${escapeHtml(
                       j.file_name
                     )}" title="强制重新导入（从 processed 目录找回原包并原地更新编目记录）" aria-label="强制重新导入"><svg viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M1.705 8.005a.75.75 0 0 1 .834.656 5.5 5.5 0 0 0 9.592 2.97l-1.204-1.204a.25.25 0 0 1 .177-.427h3.646a.25.25 0 0 1 .25.25v3.646a.25.25 0 0 1-.427.177l-1.38-1.38A7.002 7.002 0 0 1 1.05 8.84a.75.75 0 0 1 .656-.834ZM8 2.5a5.487 5.487 0 0 0-4.131 1.869l1.204 1.204A.25.25 0 0 1 4.896 6H1.25A.25.25 0 0 1 1 5.75V2.104a.25.25 0 0 1 .427-.177l1.38 1.38A7.002 7.002 0 0 1 14.95 7.16a.75.75 0 0 1-1.49.178A5.5 5.5 0 0 0 8 2.5Z"/></svg></button>`
+                  : ""
+              }
+              ${
+                canLocate
+                  ? `<label class="scene-check-wrap job-check-wrap" title="勾选加入数据集">
+                       <input type="checkbox" class="chk-select-ingest-scene" data-item-id="${escapeHtml(
+                         itemIdStr
+                       )}" ${isItemChecked ? "checked" : ""} aria-label="勾选已入库影像 ${escapeHtml(
+                         j.file_name
+                       )}" />
+                     </label>`
                   : ""
               }
             </div>
@@ -11185,6 +11338,7 @@ function renderIngestJobsListAndPagination() {
     wrap._lastJobsHtml = nextJobsHtml;
     wrap.innerHTML = nextJobsHtml;
   }
+  updateIngestSelectionToolbar();
 
   if (!pagWrap || !pageInfoEl || !pageCtrlEl) return;
   if (totalPages <= 1) {
@@ -12039,26 +12193,33 @@ async function fetchAppendableDatasetsFromServer(queryText = "") {
   }
 }
 
-async function openAddToDatasetModal() {
+async function openAddToDatasetModal({ source = "search" } = {}) {
   if (!state.authenticated) {
     openModal("modal-login");
     return;
   }
   state.dsModalStandaloneCreate = false;
+  state.dsModalSource = source === "ingest" ? "ingest" : "search";
+  const activeSelectedSet =
+    state.dsModalSource === "ingest" ? state.ingestSelectedIds : state.selectedIds;
   if ($("modal-dataset-title")) $("modal-dataset-title").textContent = "加入数据集";
   $("ds-mode-seg")?.classList.remove("hidden");
   $("ds-create-error")?.classList.add("hidden");
   let remoteSelectedCount = 0;
-  for (const sid of state.selectedIds) {
-    const hit = (state.searchHits || []).find((h) => String(h.item?.id) === String(sid));
-    if (hit && hit.item?.availability_status !== "LOCAL_ARCHIVE") {
-      remoteSelectedCount += 1;
+  if (state.dsModalSource === "search") {
+    for (const sid of activeSelectedSet) {
+      const hit = (state.searchHits || []).find((h) => String(h.item?.id) === String(sid));
+      if (hit && hit.item?.availability_status !== "LOCAL_ARCHIVE") {
+        remoteSelectedCount += 1;
+      }
     }
   }
   $("ds-selected-preview").textContent =
     remoteSelectedCount > 0
-      ? `已勾选 ${state.selectedIds.size} 景空间影像（含 ${remoteSelectedCount} 景外部目录影像，确认加入后将自动在后台拉取整景原图）`
-      : `已勾选 ${state.selectedIds.size} 景空间影像`;
+      ? `已勾选 ${activeSelectedSet.size} 景空间影像（含 ${remoteSelectedCount} 景外部目录影像，确认加入后将自动在后台拉取整景原图）`
+      : state.dsModalSource === "ingest"
+        ? `已勾选 ${activeSelectedSet.size} 景已入库高清影像`
+        : `已勾选 ${activeSelectedSet.size} 景空间影像`;
   if (!$("ds-code").value) {
     const baseCode = `dataset-${new Date().toISOString().slice(0, 10)}`;
     const existingCodes = new Set((state.datasetsAll || []).map((d) => d.code));
@@ -12157,7 +12318,9 @@ async function handleCreateDatasetSubmit(evt) {
     return;
   }
 
-  const item_ids = state.dsModalStandaloneCreate ? [] : Array.from(state.selectedIds);
+  const activeSelectedSet =
+    state.dsModalSource === "ingest" ? state.ingestSelectedIds : state.selectedIds;
+  const item_ids = state.dsModalStandaloneCreate ? [] : Array.from(activeSelectedSet);
 
   if (state.dsAddMode === "append") {
     const targetCode = state.appendSelectedCode;
@@ -12186,6 +12349,10 @@ async function handleCreateDatasetSubmit(evt) {
         return;
       }
       closeModal("modal-dataset");
+      if (!state.dsModalStandaloneCreate && state.dsModalSource === "ingest") {
+        state.ingestSelectedIds.clear();
+        updateIngestSelectionToolbar();
+      }
       const pullHint = formatDatasetAutoPullToastSuffix(data);
       showToast(
         `已将所选影像加入数据集「${data.name || data.code}」（当前共 ${data.item_count} 景${pullHint}）`
@@ -12245,6 +12412,10 @@ async function handleCreateDatasetSubmit(evt) {
     if ($("ds-desc")) $("ds-desc").value = "";
     if ($("ds-public")) $("ds-public").checked = false;
     state.dsModalStandaloneCreate = false;
+    if (state.dsModalSource === "ingest") {
+      state.ingestSelectedIds.clear();
+      updateIngestSelectionToolbar();
+    }
     setCreateDatasetPickedRegion(null);
     closeModal("modal-dataset");
     const covToast =
@@ -12432,7 +12603,9 @@ function bindDatasetRegionAutocomplete({
         if (mySeq !== seq || !resp.ok) return;
         const data = await resp.json();
         if (mySeq !== seq) return;
-        const list = Array.isArray(data.regions) ? data.regions : [];
+        const list = Array.isArray(data.regions)
+      ? data.regions.map((it) => ({ ...it, source: data.source || null }))
+      : [];
         if (!list.length) {
           pop.innerHTML = `<div class="region-suggest-empty">未找到匹配“${escapeHtml(
             kw
@@ -13240,7 +13413,35 @@ async function loadPublicSourcesSettings() {
 function renderStacSyncSourcePresets() {
   const bar = $("stac-sync-source-presets");
   if (!bar) return;
-  const sources = Array.isArray(state.onlineSettings?.sources) ? state.onlineSettings.sources : [];
+  const dynamicSources = Array.isArray(state.onlineSettings?.sources)
+    ? state.onlineSettings.sources
+    : [];
+  const staticCatalogPresets = [
+    {
+      id: "capella-static-usecase",
+      name: "Capella Open Data (亚米级正射 SAR · 港口/城市/基建专题)",
+      vendor_code: "CAPELLA_OPEN_DATA",
+      search_url:
+        "https://capella-open-data.s3.us-west-2.amazonaws.com/stac/capella-open-data-by-use-case/catalog.json",
+      collections: [
+        "maritime",
+        "urban-development",
+        "public-infrastructure",
+        "defense",
+        "world-renowned",
+        "oil-&-gas",
+      ],
+    },
+    {
+      id: "capella-static-capitals",
+      name: "Capella Open Data (亚米级正射 SAR · 亚洲与全球城市)",
+      vendor_code: "CAPELLA_OPEN_DATA",
+      search_url:
+        "https://capella-open-data.s3.us-west-2.amazonaws.com/stac/capella-open-data-by-capital/catalog.json",
+      collections: ["taipei", "tokyo", "bangkok", "hanoi", "manila", "jakarta", "amsterdam", "oslo"],
+    },
+  ];
+  const sources = [...dynamicSources, ...staticCatalogPresets];
   if (!sources.length) {
     bar.classList.add("hidden");
     bar.innerHTML = "";
@@ -14925,6 +15126,10 @@ function bindEvents() {
     ) {
       bmPop.classList.add("hidden");
     }
+    const layersWrap = $("hud-layers-dropdown");
+    if (layersWrap && !layersWrap.contains(e.target)) {
+      closeHudLayersPopover();
+    }
   });
 
   document.addEventListener("keydown", (e) => {
@@ -14945,6 +15150,7 @@ function bindEvents() {
       closeZhDateTimePicker();
       closeRegionSuggestPopover();
       closeMapGotoHistoryPopover();
+      closeHudLayersPopover();
       $("basemap-popover")?.classList.add("hidden");
       if (!$("modal-sample-custom-class")?.classList.contains("hidden")) {
         closeModal("modal-sample-custom-class");
@@ -15073,7 +15279,23 @@ function bindEvents() {
 
   $("ds-append-relock")?.addEventListener("change", syncAppendRelockText);
   $("btn-open-create-ds").addEventListener("click", () => {
-    openAddToDatasetModal();
+    openAddToDatasetModal({ source: "search" });
+  });
+  $("btn-ingest-select-all")?.addEventListener("click", () => {
+    const ids = getSelectableIngestItemIds();
+    if (!ids.length) return;
+    ids.forEach((id) => state.ingestSelectedIds.add(id));
+    if ($("jobs-list")) $("jobs-list")._lastJobsHtml = null;
+    renderIngestJobsListAndPagination();
+  });
+  $("btn-ingest-unselect-all")?.addEventListener("click", () => {
+    if (!state.ingestSelectedIds.size) return;
+    state.ingestSelectedIds.clear();
+    if ($("jobs-list")) $("jobs-list")._lastJobsHtml = null;
+    renderIngestJobsListAndPagination();
+  });
+  $("btn-ingest-add-ds")?.addEventListener("click", () => {
+    openAddToDatasetModal({ source: "ingest" });
   });
   document.querySelectorAll("[data-ds-add-mode]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -15487,15 +15709,35 @@ function bindEvents() {
     }
   });
 
-  $("chk-layer-mvt").addEventListener("change", () => syncEarthVectorScene());
-  $("chk-layer-quicklook").addEventListener("change", () => applyActiveRasterLayers());
-  $("chk-layer-cog").addEventListener("change", () => applyActiveRasterLayers());
+  $("btn-hud-layers-toggle")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("hud-layers-popover");
+    const btn = $("btn-hud-layers-toggle");
+    if (!pop) return;
+    const willOpen = pop.classList.contains("hidden");
+    pop.classList.toggle("hidden", !willOpen);
+    btn?.setAttribute("aria-expanded", willOpen ? "true" : "false");
+  });
+  $("chk-layer-mvt").addEventListener("change", () => {
+    updateHudLayersSummary();
+    syncEarthVectorScene();
+  });
+  $("chk-layer-quicklook").addEventListener("change", () => {
+    updateHudLayersSummary();
+    applyActiveRasterLayers();
+  });
+  $("chk-layer-cog").addEventListener("change", () => {
+    updateHudLayersSummary();
+    applyActiveRasterLayers();
+  });
   $("chk-layer-decloud")?.addEventListener("change", () => {
+    updateHudLayersSummary();
     if (getActiveChangeDetectionPair()) {
       syncEarthBaseLayers();
     }
     applyActiveRasterLayers();
   });
+  updateHudLayersSummary();
   $("btn-layer-boundaries")?.addEventListener("click", () => {
     setHudIconTogglePressed("btn-layer-boundaries", !isHudIconTogglePressed("btn-layer-boundaries"));
     syncEarthBaseLayers();
@@ -15539,8 +15781,20 @@ function bindEvents() {
   });
 
   $("sel-band-preset").addEventListener("change", (e) => {
-    const isCustom = e.target.value === "custom";
+    const val = e.target.value;
+    const isCustom = val === "custom";
     $("inp-custom-bands").classList.toggle("hidden", !isCustom);
+    const stretchSel = $("sel-stretch-preset");
+    if (stretchSel) {
+      const curStretch = stretchSel.value;
+      if (val.startsWith("sar_")) {
+        if (curStretch === "s2" || curStretch.startsWith("minmax:")) {
+          stretchSel.value = val === "sar_water" ? "sar_water" : "sar";
+        }
+      } else if (curStretch.startsWith("sar")) {
+        stretchSel.value = "";
+      }
+    }
     if (!isCustom) applyHudRasterStyleChange();
   });
   $("inp-custom-bands").addEventListener("change", () => applyHudRasterStyleChange());

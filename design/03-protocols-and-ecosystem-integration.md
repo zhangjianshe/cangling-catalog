@@ -33,7 +33,7 @@ cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.gi
 | :--- | :--- | :--- | :--- |
 | `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 原生带透明边界，16-bit 影像自动按整景 2%–98% 分位数拉伸 |
 | `GET /api/v1/items/{id}/earth-overlay.png` | Keeper 三维地球北向上贴图 | `image/png` | 由 GDAL 重投影至 `EPSG:4326` 北向上透明 PNG（边长 `<= 2048px`） |
-| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持 `bands=1,2,3\|4,1,2\|4\|ndvi:4,1\|ndwi:2,4` 与 `stretch=auto\|s2\|minmax:min,max[,gamma]\|none` |
+| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持 `bands=1,2,3\|4,1,2\|4\|ndvi:4,1\|ndwi:2,4\|sar_gray[:b]\|sar_inferno[:b]\|sar_cividis[:b]\|sar_water[:b]` 与 `stretch=auto\|s2\|sar\|sar_target\|sar_water\|minmax:min,max[,gamma]\|none` |
 | `GET /tiles/dataset/{code_or_id}/{z}/{x}/{y}.{ext}` | 版本化数据集动态镶嵌瓦片 | `webp` (默认推荐) / `png` / `jpg` | PostGIS 空间裁剪命中景并按“最低云量优先 + 最新采集时间”像素级透明合成镶嵌，支持相同 `bands` / `stretch` 参数 |
 | `GET /tiles/footprints/{z}/{x}/{y}.pbf` | 全球/区域景框覆盖网 | `application/vnd.mapbox-vector-tile` | PostGIS `ST_AsMVT` 直出，支撑百万级景边界实时预览 |
 
@@ -151,23 +151,28 @@ sequenceDiagram
 
 ---
 
-## 6. 行政区划检索与 `cangling-map` 协同接口
+## 6. 行政区划检索、PostGIS 原生空间加速与多源接入接口
 
-> **边界原则**：瓦片渲染层仍保持独立，但在**行政区划空间条件输入**场景下，`cangling-catalog` 可选联动 `cangling-map` 的行政区划元数据与矢量边界能力，同时支持直接挂载只读 `admin.sqlite` 作为离线/单机兜底，做到零外部依赖开箱即用。
+> **边界原则**：`cangling-catalog` 以同库 **PostGIS 原生表（`cc_admin_regions` + `cc_admin_region_subdivided`）** 作为首选高性能行政区划引擎，同时向下兼容 `cangling-map` 远端服务与本地只读 `admin.sqlite` 单文件兜底。
 
-### 6.1 双源解析策略
-1. **远端 `cangling-map` 优先（配置 `CANGLING_MAP_URL` 时）**：
-   - 联想检索：调用 `POST {CANGLING_MAP_URL}/mcp`（Streamable HTTP JSON-RPC 2.0，`MCP-Protocol-Version: 2025-06-18`，工具 `search_administrative_regions`）。
-   - 精确边界获取：调用 `GET {CANGLING_MAP_URL}/api/admin/regions/{revision}/{id}/boundary.geojson` 拉取未裁切的 `EPSG:4326` 原始区划多边形。
-2. **本地只读 `admin.sqlite` 直读兜底（`CATALOG_ADMIN_SQLITE` 或自动发现 `../cangling-map/data/admin.sqlite` / `/data/admin.sqlite`）**：
-   - 当未配置 `CANGLING_MAP_URL` 或远端暂时不可达时，直接通过只读 SQLite 连接查询同源 `admin_units` 表，并基于 6 位行政代码自动补齐上级省/地市归属名称（如 `江苏省 · 南京市 · 鼓楼区` vs `河南省 · 开封市 · 鼓楼区`），消除同名区县歧义。
+### 6.1 三级数据源解析优先级
+1. **同库 PostGIS 原生引擎优先（`source = "postgis"`，`cc_admin_regions` 非空时自动激活）**：
+   - 联想检索：通过 `GIN (search_grams)`（中文 1-gram/2-gram + 行政代码前缀）与 `GIN (search_text gin_trgm_ops)` 毫秒级检索省/市/县/乡/村五级区划。
+   - 影像空间求交加速：前端或调用方在 `POST /api/v1/search` 与 `POST /api/v1/items/online-discover` 中直接携带 `admin_region_id`，服务端同库关联 `cc_admin_region_subdivided`（`ST_Subdivide(geom, 256)` 预切分网格）直接探测 `cc_imagery_items` 的 `GiST` 索引，免去数 MB 级复杂省市 GeoJSON 的跨网传输与实时解析。
+2. **远端 `cangling-map` 次级联动（配置 `CANGLING_MAP_URL` 且 PostGIS 区划表为空时）**：
+   - 联想检索调用 `POST {CANGLING_MAP_URL}/mcp`（工具 `search_administrative_regions`），边界拉取调用 `GET {CANGLING_MAP_URL}/api/admin/regions/{revision}/{id}/boundary.geojson`。
+3. **本地只读 `admin.sqlite` 离线兜底（`CATALOG_ADMIN_SQLITE` 或自动探测 `/data/admin.sqlite` / `../cangling-map/data/admin.sqlite`）**：
+   - 当 PostGIS 尚未导入区划且未配置 `CANGLING_MAP_URL` 时，只读查询 `admin_units` 表。
 
-### 6.2 对外 REST 端点契约
+### 6.2 对外 REST 端点与多源导入工具契约
 - `GET /api/v1/admin/regions/search?q=<keyword>&level=<optional>&limit=<1..30>`：
   - 按中文名称、行政区划代码（如 `410100`）或多词层级组合（如 `河南 鼓楼`）检索候选区划列表，返回 `id`、`region_id`、`name`、`admin_level`、`level_label`、`adcode`、`parent_label`、`bbox` (`[west, south, east, north]`) 及 `has_boundary`。
 - `GET /api/v1/admin/regions/{id}/boundary?revision=<optional>`：
-  - 返回该行政区的 `EPSG:4326` GeoJSON `Polygon` / `MultiPolygon` 几何对象及包络框 `bbox`。
-- **空间检索联动**：前端选中区划后，在地图上高亮渲染真实行政边界轮廓并平滑缩放定位，向 `POST /api/v1/search` 提交 `intersects` 精确多边形过滤（命中 `imagery_items` PostGIS GiST 空间索引并计算椭球精确覆盖率；若该记录无矢量边界则自动降级使用 `bbox` 矩形框）。
+  - 返回该行政区的 `EPSG:4326` GeoJSON `MultiPolygon` 几何对象、真实椭球面积 `area_km2` 及包络框 `bbox`。
+- `GET /api/v1/admin/regions/stats` / `POST /api/v1/admin/regions/import-batch` / `POST /api/v1/admin/regions/rebuild-subdivided`（管理员会话或机器 Bearer Token）：
+  - 支持查看 PostGIS 各层级行政区划与切分网格统计、远程批量幂等 Upsert 区划记录及在线重建 `ST_Subdivide` 空间切分索引表。
+- **CLI 多源导入子命令（`cangling-catalog import-admin-regions`）**：
+  - 支持 `--sqlite <admin.sqlite>` 一键全量导入既有五级行政区划库，或 `--geojson <file.geojson|file.jsonl>`（可由 Shapefile / GeoPackage / FileGDB 经 `ogr2ogr -t_srs EPSG:4326` 转换）自定义字段映射导入权威政区矢量，并在数据库侧自动完成 `ST_MakeValid`、`::geography` 椭球面积归算与 `ST_Subdivide(geom, 256)` 切片构建。
 
 
 ### 6.3 本地未命中自动联网发现（Plan A）与全局联网策略控制

@@ -367,6 +367,9 @@ pub struct ImageryOffering {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogSearchFilter {
+    /// 可选：同库 PostGIS `cc_admin_regions.id`，命中 `cc_admin_region_subdivided` 执行零拷贝空间切分求交
+    #[serde(default)]
+    pub admin_region_id: Option<i64>,
     /// [west, south, east, north] in EPSG:4326
     pub bbox: Option<[f64; 4]>,
     /// GeoJSON Polygon or MultiPolygon in EPSG:4326

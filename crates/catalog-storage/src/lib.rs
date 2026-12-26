@@ -4,7 +4,9 @@ pub mod posix;
 pub mod s3;
 
 pub use admin_regions::{
-    AdminRegionBoundaryResponse, AdminRegionSearchResponse, AdminRegionService, AdminRegionSummary,
+    AdminRegionBoundaryResponse, AdminRegionImportItem, AdminRegionImportReport,
+    AdminRegionLevelCount, AdminRegionSearchResponse, AdminRegionService, AdminRegionStatsResponse,
+    AdminRegionSummary, GeojsonImportOptions,
 };
 pub use pg::CatalogRepository;
 pub use posix::PosixStorage;

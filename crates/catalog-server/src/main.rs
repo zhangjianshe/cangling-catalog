@@ -37,18 +37,22 @@ use catalog_ingest::{
     ManualReviewApproveRequest, RemotePullRequest, compute_gf_input_sha256, configure_gdal_vsis3,
     fetch_and_cache_remote_quicklook_webp, finalize_gf_output_dir_to_bundle,
     move_completed_watch_entry, normalize_scene_to_item, prepare_local_raster_archive,
-    probe_raster_review_requirement, resolve_review_job_and_ingest,
-    run_local_gf_preproc_with_overrides, scan_shared_directory_and_ingest,
-    scan_shared_directory_and_ingest_with_reimport, should_route_to_gf_preproc,
-    start_remote_pull_job, sync_external_stac_search, sync_external_stac_search_quiet,
-    translate_gf_stage_cn, upsert_item_assets_and_gc_storage, validate_stac_search_url,
+    probe_raster_review_requirement, repair_local_archive_footprints,
+    resolve_review_job_and_ingest, run_local_gf_preproc_with_overrides,
+    scan_shared_directory_and_ingest, scan_shared_directory_and_ingest_with_reimport,
+    should_route_to_gf_preproc, start_remote_pull_job, sync_external_stac_search,
+    sync_external_stac_search_quiet, translate_gf_stage_cn, upsert_item_assets_and_gc_storage,
+    validate_stac_search_url,
 };
 use catalog_mcp::{
     DEFAULT_PROTOCOL_VERSION, McpConfig, check_origin_allowed, check_protocol_version_header,
     handle_mcp_request,
 };
 use catalog_model::{ModelPatchQuery, export_daemon_raster_source, extract_model_patch};
-use catalog_storage::{AdminRegionService, CatalogRepository, PosixStorage, S3Config, S3Storage};
+use catalog_storage::{
+    AdminRegionImportItem, AdminRegionService, CatalogRepository, GeojsonImportOptions,
+    PosixStorage, S3Config, S3Storage,
+};
 use catalog_tile::{
     CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, RasterStyleSpec, XyzTileCoord,
     estimate_mosaic_texture_density_points, probe_raster_mask_metadata,
@@ -286,6 +290,35 @@ enum Commands {
         #[arg(long, default_value_t = 25)]
         limit: u32,
     },
+    /// 将本地 admin.sqlite 或权威 GeoJSON / GeoJSONSeq (.jsonl) 行政区划导入同库 PostGIS 并构建 ST_Subdivide 切分索引
+    ImportAdminRegions {
+        /// 从既有 admin.sqlite 导入全量多级行政区划
+        #[arg(long)]
+        sqlite: Option<PathBuf>,
+        /// 从标准 GeoJSON 或 GeoJSONSeq (.jsonl/.geojsonl，可由 Shapefile/GeoPackage 经 ogr2ogr -t_srs EPSG:4326 转换) 导入
+        #[arg(long)]
+        geojson: Option<PathBuf>,
+        /// GeoJSON 属性中的区划名称字段名（留空自动识别 name_zh/name/NAME/XZQMC/mc）
+        #[arg(long)]
+        name_field: Option<String>,
+        /// GeoJSON 属性中的行政区划代码字段名（留空自动识别 adcode/ADCODE/PAC/GB/XZQDM）
+        #[arg(long)]
+        adcode_field: Option<String>,
+        /// GeoJSON 属性中的层级字段名（留空自动识别或按行政代码位数推导 2/4/5/6/8/10）
+        #[arg(long)]
+        level_field: Option<String>,
+        /// GeoJSON 未能识别层级时的默认行政层级（如 4=省级, 5=地市, 6=区县, 8=乡镇, 10=村社）
+        #[arg(long)]
+        default_level: Option<i64>,
+        /// GeoJSON 导入记录的 source_id 前缀
+        #[arg(long, default_value = "custom")]
+        source_prefix: String,
+        /// 导入前先清空现有 cc_admin_regions 与 cc_admin_region_subdivided 表
+        #[arg(long, default_value_t = false)]
+        truncate: bool,
+    },
+    /// 扫描并修复存量 LOCAL_ARCHIVE 倾斜条带影像的外框（剔除四周 NoData 空白三角区并重算真实面积与快视图）
+    RepairFootprints,
 }
 
 #[derive(Debug, Clone)]
@@ -352,10 +385,14 @@ fn default_public_stac_sources(
     {
         list.push(PublicStacSource {
             id: "planetary-computer".to_string(),
-            name: "Microsoft Planetary Computer (全球公开遥感源)".to_string(),
+            name: "Microsoft Planetary Computer (全球公开光学与 Sentinel-1 SAR 源)".to_string(),
             vendor_code: "PLANETARY_COMPUTER".to_string(),
             search_url: "https://planetarycomputer.microsoft.com/api/stac/v1/search".to_string(),
-            collections: vec!["sentinel-2-l2a".to_string(), "landsat-c2-l2".to_string()],
+            collections: vec![
+                "sentinel-2-l2a".to_string(),
+                "landsat-c2-l2".to_string(),
+                "sentinel-1-rtc".to_string(),
+            ],
             enabled: false,
         });
     }
@@ -1055,6 +1092,55 @@ async fn async_main(cli: Cli) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(Commands::RepairFootprints) = cli.command {
+        let repo = repo.ok_or_else(|| {
+            anyhow::anyhow!("执行 repair-footprints 子命令必须配置 DATABASE_URL")
+        })?;
+        let report = repair_local_archive_footprints(&repo, &storage)
+            .await
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    if let Some(Commands::ImportAdminRegions {
+        sqlite,
+        geojson,
+        name_field,
+        adcode_field,
+        level_field,
+        default_level,
+        source_prefix,
+        truncate,
+    }) = cli.command
+    {
+        let repo = repo.ok_or_else(|| {
+            anyhow::anyhow!("执行 import-admin-regions 子命令必须配置 DATABASE_URL")
+        })?;
+        let svc = AdminRegionService::init(Some(repo.pool().clone()), None, None).await;
+        let report = if let Some(ref sqlite_path) = sqlite {
+            svc.import_sqlite_to_postgis(sqlite_path, truncate)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        } else if let Some(ref geojson_path) = geojson {
+            let opts = GeojsonImportOptions {
+                name_field,
+                adcode_field,
+                level_field,
+                default_level,
+                source_prefix,
+                truncate_first: truncate,
+            };
+            svc.import_geojson_to_postgis(geojson_path, &opts)
+                .await
+                .map_err(|e| anyhow::anyhow!(e.to_string()))?
+        } else {
+            bail!("请通过 --sqlite <admin.sqlite> 或 --geojson <file.geojson|file.jsonl> 指定导入源");
+        };
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
     if let Some(Commands::SyncStac {
         url,
         vendor_code,
@@ -1131,6 +1217,7 @@ async fn async_main(cli: Cli) -> Result<()> {
     .map_err(|e| anyhow::anyhow!(e.to_string()))?;
 
     let admin_regions = AdminRegionService::init(
+        repo.as_ref().map(|r| r.pool().clone()),
         cli.cangling_map_url.as_deref(),
         cli.admin_sqlite_path.as_deref(),
     )
@@ -1555,6 +1642,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/admin/regions/search",
             get(api_search_admin_regions),
+        )
+        .route(
+            "/api/v1/admin/regions/stats",
+            get(api_get_admin_region_stats),
+        )
+        .route(
+            "/api/v1/admin/regions/import-batch",
+            post(api_import_admin_regions_batch).layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/admin/regions/rebuild-subdivided",
+            post(api_rebuild_admin_regions_subdivided),
         )
         .route(
             "/api/v1/admin/regions/{id}/boundary",
@@ -3561,6 +3660,55 @@ async fn api_get_admin_region_boundary(
     Ok(Json(resp))
 }
 
+#[derive(Debug, Deserialize)]
+struct ImportAdminRegionsBatchRequest {
+    #[serde(default)]
+    truncate_first: bool,
+    #[serde(default)]
+    rebuild_subdivided: bool,
+    revision: Option<String>,
+    items: Vec<AdminRegionImportItem>,
+}
+
+async fn api_get_admin_region_stats(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    Ok(Json(state.admin_regions.stats().await?))
+}
+
+async fn api_import_admin_regions_batch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportAdminRegionsBatchRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let report = state
+        .admin_regions
+        .import_batch_to_postgis(
+            &req.items,
+            req.revision.as_deref(),
+            req.truncate_first,
+            req.rebuild_subdivided,
+        )
+        .await?;
+    Ok(Json(report))
+}
+
+async fn api_rebuild_admin_regions_subdivided(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let subdivided_tiles = state.admin_regions.rebuild_postgis_subdivided().await?;
+    Ok(Json(json!({
+        "status": "ok",
+        "subdivided_tiles": subdivided_tiles,
+        "active_source": state.admin_regions.active_source_label(),
+    })))
+}
+
 async fn list_constellations(State(state): State<AppState>) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
     Ok(Json(repo.list_constellations().await?))
@@ -4010,6 +4158,16 @@ fn select_source_stac_collections(
     source: &PublicStacSource,
     filter: &CatalogSearchFilter,
 ) -> Vec<String> {
+    let is_planetary = source
+        .search_url
+        .to_ascii_lowercase()
+        .contains("planetarycomputer.microsoft.com");
+    let default_s1_col = if is_planetary {
+        "sentinel-1-rtc"
+    } else {
+        "sentinel-1-grd"
+    };
+
     if let Some(ref c) = filter.constellation {
         let up = c.trim().to_ascii_uppercase();
         let keyword = if up.contains("SENTINEL-2") {
@@ -4017,7 +4175,7 @@ fn select_source_stac_collections(
         } else if up.contains("LANDSAT") {
             Some(("landsat", "landsat-c2-l2"))
         } else if up.contains("SENTINEL-1") {
-            Some(("sentinel-1", "sentinel-1-grd"))
+            Some(("sentinel-1", default_s1_col))
         } else {
             None
         };
@@ -4041,14 +4199,31 @@ fn select_source_stac_collections(
             .iter()
             .filter(|col| {
                 let lc = col.to_ascii_lowercase();
-                lc.contains("sentinel-1") || lc.contains("sar")
+                lc.contains("sentinel-1") || lc.contains("sar") || lc.contains("palsar")
             })
             .cloned()
             .collect();
         if !sar_cols.is_empty() {
             return sar_cols;
         }
-        return vec!["sentinel-1-grd".into()];
+        if is_planetary {
+            return vec!["sentinel-1-rtc".into()];
+        }
+        return Vec::new();
+    }
+    if filter.sensor_type == Some(SensorType::Optical) {
+        let opt_cols: Vec<String> = source
+            .collections
+            .iter()
+            .filter(|col| {
+                let lc = col.to_ascii_lowercase();
+                !lc.contains("sentinel-1") && !lc.contains("sar") && !lc.contains("palsar")
+            })
+            .cloned()
+            .collect();
+        if !opt_cols.is_empty() {
+            return opt_cols;
+        }
     }
     source.collections.clone()
 }
@@ -4073,7 +4248,11 @@ async fn api_online_discover_items(
         })));
     }
 
-    let query_bbox = if let Some(ref geom) = filter.intersects {
+    let query_bbox = if let Some(region_id) = filter.admin_region_id
+        && let Some(b) = state.admin_regions.get_region_bbox(region_id).await?
+    {
+        b
+    } else if let Some(ref geom) = filter.intersects {
         NormalizedFootprint::from_geojson(geom)?.bbox
     } else if let Some(b) = filter.bbox {
         b

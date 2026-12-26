@@ -418,7 +418,24 @@ pub fn has_rpc_camera_model(raster_path: &Path) -> bool {
         && let Some(rpc_dom) = ds.metadata_domain("RPC")
         && !rpc_dom.is_empty()
     {
-        return true;
+        // 若单文件 GeoTIFF 已具备投影坐标系（如 UTM / 高斯投影，常见于 Capella GEO/GEC 或商业正射产品附带参考 RPC 标签）
+        // 且拥有合法非单位矩阵 GeoTransform，绝不可误判为未正射 L1A 景二次跑常高程 RPC 重投影（否则会引入数十米侧视高程视差偏移）。
+        let already_projected_ortho = ds
+            .spatial_ref()
+            .ok()
+            .is_some_and(|srs| srs.is_projected())
+            && ds.geo_transform().ok().is_some_and(|gt| {
+                let is_identity = gt[0].abs() < 1e-9
+                    && (gt[1] - 1.0).abs() < 1e-9
+                    && gt[2].abs() < 1e-9
+                    && gt[3].abs() < 1e-9
+                    && gt[4].abs() < 1e-9
+                    && (gt[5].abs() - 1.0).abs() < 1e-9;
+                !is_identity && gt[1].abs() > 0.0 && gt[5].abs() > 0.0
+            });
+        if !already_projected_ortho {
+            return true;
+        }
     }
     false
 }
@@ -798,7 +815,7 @@ where
     let geom_val = stac_val
         .get("geometry")
         .ok_or_else(|| CatalogError::InvalidInput("stac_item.json 缺少 geometry".into()))?;
-    let norm_fp = NormalizedFootprint::from_geojson(geom_val)?;
+    let stac_fp = NormalizedFootprint::from_geojson(geom_val)?;
 
     let stac_props = stac_val
         .get("properties")
@@ -831,14 +848,22 @@ where
     let item_id = opts.target_item_id.unwrap_or_else(Uuid::new_v4);
     let date_prefix = acq_time.format("%Y/%m").to_string();
 
-    // 读取生成的 COG 栅格真实 RasterMeta (支持 analytic_cog + 可选 visual_cog，或 8-bit DOM 的仅 visual_cog)
+    // 读取生成的 COG 栅格真实 RasterMeta，并对包含四周 NoData 空白三角角的正北 COG 提取紧致倾斜有效景边界
     let analytic_for_meta = has_analytic.then(|| analytic_path.clone());
     let visual_for_meta = has_visual.then(|| visual_path.clone());
-    let (analytic_probe_opt, visual_probe_opt) = tokio::task::spawn_blocking(
+    let primary_for_fp = if has_analytic {
+        analytic_path.clone()
+    } else {
+        visual_path.clone()
+    };
+    let ql_for_refine = quicklook_path.clone();
+    let stac_area_km2 = stac_fp.area_km2;
+    let (analytic_probe_opt, visual_probe_opt, refined_fp_opt) = tokio::task::spawn_blocking(
         move || -> Result<
             (
                 Option<(RasterMeta, String, Vec<Value>, Option<Value>)>,
                 Option<(RasterMeta, String, Vec<Value>, Option<Value>)>,
+                Option<NormalizedFootprint>,
             ),
             CatalogError,
         > {
@@ -850,11 +875,29 @@ where
                 Some(vp) => Some(crate::probe_raster_file_cangling_meta(&vp)?),
                 None => None,
             };
-            Ok((a_probe, v_probe))
+            let tight_opt = crate::extract_valid_raster_path_footprint(&primary_for_fp)
+                .ok()
+                .flatten()
+                .filter(|fp| stac_area_km2 <= 0.0 || fp.area_km2 < stac_area_km2 * 0.965);
+            if let Some(ref tight_fp) = tight_opt {
+                let (ql_w, ql_h) = crate::compute_quicklook_dimensions(tight_fp.bbox, 512);
+                if let Ok(ql_webp) = catalog_tile::render_window_in_process(
+                    primary_for_fp,
+                    "EPSG:4326",
+                    tight_fp.bbox,
+                    ql_w,
+                    ql_h,
+                    catalog_tile::OutputTileFormat::Webp,
+                ) {
+                    let _ = std::fs::write(&ql_for_refine, ql_webp);
+                }
+            }
+            Ok((a_probe, v_probe, tight_opt))
         },
     )
     .await
     .map_err(|e| CatalogError::Internal(format!("读取 COG 元数据线程失败: {e}")))??;
+    let norm_fp = refined_fp_opt.unwrap_or(stac_fp);
 
     let (visual_meta_opt, visual_dtype_opt, visual_bands_opt, visual_cangling_opt) =
         match visual_probe_opt {
@@ -1203,6 +1246,15 @@ where
         })
         .or_else(|| Some("L2A_ORTHO_COG".into()));
 
+    let resolved_sensor = opts
+        .sensor_type
+        .unwrap_or_else(|| crate::infer_sensor_type_from_platform(&constellation, &satellite_id, file_name));
+    let resolved_cloud_cover = if resolved_sensor == SensorType::Sar {
+        None
+    } else {
+        cloud_cover
+    };
+
     let now = Utc::now();
     let item = ImageryItem {
         id: item_id,
@@ -1210,7 +1262,7 @@ where
         canonical_hash: Some(canonical_hash),
         satellite_id,
         constellation,
-        sensor_type: opts.sensor_type.unwrap_or(SensorType::Optical),
+        sensor_type: resolved_sensor,
         parent_strip_id: None,
         geometry_granularity: GeometryGranularity::Scene,
         product_level: resolved_product_level,
@@ -1221,7 +1273,7 @@ where
         bbox: norm_fp.bbox,
         area_km2: norm_fp.area_km2,
         gsd,
-        cloud_cover,
+        cloud_cover: resolved_cloud_cover,
         off_nadir,
         sun_elevation,
         incidence_angle: None,
@@ -1473,6 +1525,12 @@ fn infer_constellation_for_satellite(sat: &str) -> String {
         "SENTINEL-2".into()
     } else if up.starts_with("S1") || up.starts_with("SENTINEL-1") {
         "SENTINEL-1".into()
+    } else if up.starts_with("CAPELLA") {
+        "CAPELLA".into()
+    } else if up.starts_with("ICEYE") {
+        "ICEYE".into()
+    } else if up.starts_with("PIESAT") || up.starts_with("HT1") {
+        "PIESAT".into()
     } else if up.starts_with("LC0") || up.starts_with("LO0") || up.starts_with("LANDSAT") {
         "LANDSAT".into()
     } else if up == "DOM" || up == "ORTHO" {

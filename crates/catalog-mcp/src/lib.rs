@@ -605,6 +605,10 @@ fn parse_mcp_search_args(args: &Value) -> Result<CatalogSearchFilter, CatalogErr
         .map(|v| (v as u32).clamp(1, 50));
 
     Ok(CatalogSearchFilter {
+        admin_region_id: args
+            .get("adminRegionId")
+            .or_else(|| args.get("admin_region_id"))
+            .and_then(Value::as_i64),
         bbox,
         intersects: args.get("aoiGeojson").cloned(),
         start_datetime,

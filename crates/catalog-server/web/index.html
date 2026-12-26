@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=193" />
+  <link rel="stylesheet" href="/ui/styles.css?v=196" />
 </head>
 <body>
   <div class="app">
@@ -342,6 +342,31 @@
                 <button type="button" class="job-filter-pill" role="tab" aria-selected="false" data-job-filter="FAILED" title="处理失败或人工驳回的任务">失败</button>
               </div>
               <span id="jobs-queue-count-label" class="job-queue-count"></span>
+            </div>
+            <div id="ingest-batch-bar" class="batch-bar ingest-batch-bar hidden">
+              <div class="batch-head-left">
+                <span class="batch-title">已入库影像</span>
+                <span id="ingest-batch-summary" class="batch-summary">勾选后可加入数据集</span>
+              </div>
+              <div class="batch-actions anat-btn-group" role="group" aria-label="已入库影像批量操作">
+                <button id="btn-ingest-select-all" type="button" class="batch-icon-btn" title="全选当前已入库影像" aria-label="全选当前已入库影像">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="1.8" y="3.6" width="10.4" height="10.4" rx="1.8" />
+                    <path d="M5 1.8h7.4A1.8 1.8 0 0 1 14.2 3.6V11" />
+                    <path d="m4.5 8.9 2 2 3.5-3.8" />
+                  </svg>
+                </button>
+                <button id="btn-ingest-unselect-all" type="button" class="batch-icon-btn" title="取消全选" aria-label="取消全选" disabled>
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="1.8" y="3.6" width="10.4" height="10.4" rx="1.8" />
+                    <path d="M5 1.8h7.4A1.8 1.8 0 0 1 14.2 3.6V11" />
+                    <path d="m4.9 6.7 4.2 4.2M9.1 6.7l-4.2 4.2" />
+                  </svg>
+                </button>
+                <button id="btn-ingest-add-ds" type="button" class="btn btn-xs batch-ds-btn" disabled>
+                  加入数据集 (<span id="ingest-selected-count">0</span>)
+                </button>
+              </div>
             </div>
             <div id="jobs-list" class="jobs-list ingest-jobs-panel-list">
               <div class="empty-hint">登录后可查看与审核入库任务明细。</div>
@@ -684,51 +709,89 @@
             </button>
           </div>
           <span id="hud-datasets-div" class="hud-divider hidden" aria-hidden="true"></span>
-          <label class="hud-toggle" title="在三维地球上显示卫星影像的拍摄边界线框">
-            <input id="chk-layer-mvt" type="checkbox" checked />
-            <span>拍摄范围框</span>
-          </label>
-          <label class="hud-toggle" title="在三维地球地形上贴合显示当前选中影像的快速缩略预览图">
-            <input id="chk-layer-quicklook" type="checkbox" checked />
-            <span>缩略预览图</span>
-          </label>
-          <label class="hud-toggle" title="在三维地球地形上叠加本地高清原图多光谱渲染与样本集多景拼接画面">
-            <input id="chk-layer-cog" type="checkbox" checked />
-            <span>高清原图</span>
-          </label>
-          <label class="hud-toggle" title="数据集多景镶嵌时自动识别并穿透顶层云团与云阴影，利用下层无云历史影像软羽化无缝补洞">
-            <input id="chk-layer-decloud" type="checkbox" checked />
-            <span>去云融合</span>
-          </label>
+          <div id="hud-layers-dropdown" class="hud-layers-dropdown">
+            <button
+              id="btn-hud-layers-toggle"
+              type="button"
+              class="hud-layers-trigger"
+              aria-haspopup="true"
+              aria-expanded="false"
+              title="控制地图图层叠加项（拍摄范围框 / 缩略预览图 / 高清原图 / 去云融合）"
+            >
+              <svg class="hud-layers-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polygon points="8 2.1 14.2 5.4 8 8.7 1.8 5.4 8 2.1" />
+                <polyline points="1.8 8.3 8 11.6 14.2 8.3" />
+                <polyline points="1.8 11.1 8 14.4 14.2 11.1" />
+              </svg>
+              <span class="hud-layers-label">图层显示</span>
+              <span id="hud-layers-count" class="hud-layers-count">4/4</span>
+              <svg class="hud-layers-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 4.5 6 8l3.5-3.5" />
+              </svg>
+            </button>
+            <div id="hud-layers-popover" class="hud-layers-popover hidden" role="group" aria-label="地图图层叠加项">
+              <label class="hud-layer-menu-item" title="在三维地球上显示卫星影像的拍摄边界线框">
+                <input id="chk-layer-mvt" type="checkbox" checked />
+                <span>拍摄范围框</span>
+              </label>
+              <label class="hud-layer-menu-item" title="在三维地球地形上贴合显示当前选中影像的快速缩略预览图">
+                <input id="chk-layer-quicklook" type="checkbox" checked />
+                <span>缩略预览图</span>
+              </label>
+              <label class="hud-layer-menu-item" title="在三维地球地形上叠加本地高清原图多光谱渲染与样本集多景拼接画面">
+                <input id="chk-layer-cog" type="checkbox" checked />
+                <span>高清原图</span>
+              </label>
+              <label class="hud-layer-menu-item" title="数据集多景镶嵌时自动识别并穿透顶层云团与云阴影，利用下层无云历史影像软羽化无缝补洞">
+                <input id="chk-layer-decloud" type="checkbox" checked />
+                <span>去云融合</span>
+              </label>
+            </div>
+          </div>
           <span class="hud-divider" aria-hidden="true"></span>
           <div id="cd-raster-target-group" class="cd-raster-target-group hidden" role="group" aria-label="双时相影像显示调节目标">
             <button type="button" class="cd-target-pill active" data-cd-style-target="both" title="同步调节前期 T1（下层）与后期 T2（上层）的色彩模式和亮度增强">T1+T2</button>
             <button type="button" class="cd-target-pill" data-cd-style-target="t2" title="单独调节上面影像（后期 T2）的色彩模式与亮度增强">上层 T2</button>
             <button type="button" class="cd-target-pill" data-cd-style-target="t1" title="单独调节底下影像（前期 T1）的色彩模式与亮度增强">下层 T1</button>
           </div>
-          <label class="hud-select" title="切换多光谱波段组合，突出植被或水体特征">
+          <label class="hud-select" title="切换光学多光谱波段组合或 SAR 雷达单波段感知伪彩色表">
             <span>色彩模式</span>
             <select id="sel-band-preset">
-              <option value="">自然真彩色</option>
-              <option value="4,1,2">植被增强假彩色</option>
-              <option value="ndvi:4,1">植被长势分析</option>
-              <option value="ndwi:2,4">水体河道提取</option>
-              <option value="4">近红外黑白图</option>
-              <option value="custom">自定义波段号...</option>
+              <option value="">自然真彩色 / 默认灰度</option>
+              <optgroup label="SAR 雷达单波段">
+                <option value="sar_gray">SAR 雷达高对比灰度</option>
+                <option value="sar_inferno">SAR 目标热力 (Inferno 舰船/飞机)</option>
+                <option value="sar_cividis">SAR 蓝黄科学色 (Cividis 水陆/农林)</option>
+                <option value="sar_water">SAR 水体青蓝反相 (洪涝/水网)</option>
+              </optgroup>
+              <optgroup label="光学多光谱">
+                <option value="4,1,2">植被增强假彩色</option>
+                <option value="ndvi:4,1">植被长势分析 (NDVI)</option>
+                <option value="ndwi:2,4">水体河道提取 (NDWI)</option>
+                <option value="4">近红外黑白图</option>
+                <option value="custom">自定义波段号...</option>
+              </optgroup>
             </select>
           </label>
           <input id="inp-custom-bands" type="text" class="hud-mini-input hidden" placeholder="如 3,2,1" />
-          <label class="hud-select" title="将 16 位深色原始卫星数据提亮或统一固定物理色阶（变化检测跨期比对推荐选固定色阶或单独微调上/下层）">
+          <label class="hud-select" title="调节 16 位卫星影像动态范围（SAR 支持对数分贝均衡与强散射目标/水体增强；光学支持反射率固定色阶）">
             <span>亮度增强</span>
             <select id="sel-stretch-preset">
-              <option value="">自动均衡亮度</option>
-              <option value="s2">哨兵标准色阶 (跨期同尺度)</option>
-              <option value="minmax:80,2200,1.25">固定色阶 · 提亮 (+25%)</option>
-              <option value="minmax:60,1700,1.32">固定色阶 · 强提亮 (+50%)</option>
-              <option value="minmax:160,3800,1.08">固定色阶 · 压暗去雾 (-20%)</option>
-              <option value="minmax:150,2400,1.2">高对比度增强</option>
-              <option value="auto">整图重新均衡</option>
-              <option value="none">原始亮度 (不调亮)</option>
+              <option value="">自动均衡亮度 (智能识别光学/SAR)</option>
+              <optgroup label="SAR 雷达动态范围">
+                <option value="sar">SAR 对数均衡 (陆地/建筑/道路)</option>
+                <option value="sar_target">SAR 强目标增强 (压杂波·凸显舰船/飞机)</option>
+                <option value="sar_water">SAR 水体岸线增强 (洪涝/养殖边界)</option>
+              </optgroup>
+              <optgroup label="光学多光谱色阶">
+                <option value="s2">哨兵标准色阶 (跨期同尺度)</option>
+                <option value="minmax:80,2200,1.25">固定色阶 · 提亮 (+25%)</option>
+                <option value="minmax:60,1700,1.32">固定色阶 · 强提亮 (+50%)</option>
+                <option value="minmax:160,3800,1.08">固定色阶 · 压暗去雾 (-20%)</option>
+                <option value="minmax:150,2400,1.2">高对比度增强</option>
+                <option value="auto">整图分位数均衡 (2%–98%)</option>
+                <option value="none">原始亮度 (不调亮)</option>
+              </optgroup>
             </select>
           </label>
           <span class="hud-divider" aria-hidden="true"></span>
@@ -856,14 +919,14 @@
             </div>
             <div id="custom-basemap-box" class="custom-basemap-box">
               <div class="custom-basemap-head">
-                <span class="custom-basemap-title">公开在线地图预设（点击一键应用 · 均无火星坐标偏移）</span>
+                <span class="custom-basemap-title">公开在线地图预设（卫星底图与天地图均为无偏移 WGS84/CGCS2000）</span>
               </div>
               <div class="custom-basemap-preset-grid" role="group" aria-label="公开在线底图快捷预设">
-                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="微软必应卫星影像" data-preset-maxz="19" data-preset-url="https://ecn.t0.tiles.virtualearth.net/tiles/a{q}.jpeg?g=14279" title="Microsoft Bing Aerial 免费免 Key 全球高清卫星影像">微软影像</button>
-                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="微软必应混合注记" data-preset-maxz="19" data-preset-url="https://ecn.t0.tiles.virtualearth.net/tiles/h{q}.jpeg?g=14279&amp;mkt=zh-CN" title="Microsoft Bing Hybrid 卫星影像叠加中文路网地名">微软混合</button>
-                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 全球卫星影像" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=s&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 免费公开全球无偏移 WGS84 卫星影像 (lyrs=s)">Google影像</button>
-                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 卫星混合注记" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=y&amp;hl=zh-CN&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 全球卫星影像叠加中文地名注记 (lyrs=y)">Google混合</button>
-                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 地形街道" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=p&amp;hl=zh-CN&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 全球地形晕渲与街道图 (lyrs=p)">Google地形</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="微软必应卫星影像" data-preset-maxz="19" data-preset-url="https://ecn.t0.tiles.virtualearth.net/tiles/a{q}.jpeg?g=14279" title="Microsoft Bing Aerial 免费免 Key 全球无偏移 WGS84 高清卫星影像">微软影像</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="微软必应混合注记" data-preset-maxz="19" data-preset-url="https://ecn.t0.tiles.virtualearth.net/tiles/h{q}.jpeg?g=14279&amp;mkt=zh-CN" title="Microsoft Bing Hybrid（注：中国大陆境内叠加路网注记含 GCJ-02 偏移，核对影像配准请用纯卫星影像）">微软混合</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 全球卫星影像" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=s&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 免费公开全球无偏移 WGS84 纯卫星影像 (lyrs=s)">Google影像</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 卫星混合注记" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=y&amp;hl=zh-CN&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 卫星混合注记 (lyrs=y · 注：中国大陆境内叠加路网注记含约 500m GCJ-02 火星坐标偏移)">Google混合</button>
+                <button type="button" class="bm-preset-chip link-preset-btn" data-preset-name="Google 地形街道" data-preset-maxz="20" data-preset-url="https://mt1.google.com/vt/lyrs=p&amp;hl=zh-CN&amp;x={x}&amp;y={y}&amp;z={z}" title="Google Maps 全球地形晕渲与街道图 (lyrs=p · 注：中国大陆境内含 GCJ-02 火星坐标偏移)">Google地形</button>
                 <button type="button" class="bm-preset-chip link-preset-btn" data-preset-provider="tianditu" data-preset-name="天地图卫星影像" data-preset-maxz="18" data-preset-url="https://t0.tianditu.gov.cn/img_w/wmts?SERVICE=WMTS&amp;REQUEST=GetTile&amp;VERSION=1.0.0&amp;LAYER=img&amp;STYLE=default&amp;TILEMATRIXSET=w&amp;FORMAT=tiles&amp;TILEMATRIX={z}&amp;TILEROW={y}&amp;TILECOL={x}&amp;tk={tk}" title="国家天地图 CGCS2000 球面墨卡托卫星影像底图 (img_w，需填写天地图免费 Key)">天地图影像</button>
                 <button type="button" class="bm-preset-chip link-preset-btn" data-preset-provider="tianditu" data-preset-name="天地图矢量底图" data-preset-maxz="18" data-preset-url="https://t0.tianditu.gov.cn/vec_w/wmts?SERVICE=WMTS&amp;REQUEST=GetTile&amp;VERSION=1.0.0&amp;LAYER=vec&amp;STYLE=default&amp;TILEMATRIXSET=w&amp;FORMAT=tiles&amp;TILEMATRIX={z}&amp;TILEROW={y}&amp;TILECOL={x}&amp;tk={tk}" title="国家天地图 CGCS2000 球面墨卡托矢量电子地图 (vec_w，需填写天地图免费 Key)">天地图矢量</button>
                 <button type="button" class="bm-preset-chip link-preset-btn" data-preset-provider="tianditu" data-preset-name="天地图地形晕渲" data-preset-maxz="14" data-preset-url="https://t0.tianditu.gov.cn/ter_w/wmts?SERVICE=WMTS&amp;REQUEST=GetTile&amp;VERSION=1.0.0&amp;LAYER=ter&amp;STYLE=default&amp;TILEMATRIXSET=w&amp;FORMAT=tiles&amp;TILEMATRIX={z}&amp;TILEROW={y}&amp;TILECOL={x}&amp;tk={tk}" title="国家天地图球面墨卡托地形晕渲图 (ter_w，需填写天地图免费 Key)">天地图地形</button>
@@ -3549,6 +3612,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=193"></script>
+  <script type="module" src="/ui/app.js?v=198"></script>
 </body>
 </html>

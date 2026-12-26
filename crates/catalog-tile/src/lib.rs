@@ -38,8 +38,30 @@ pub use builtin_extract::{
 };
 
 type PercentileMap = HashMap<(PathBuf, usize), [f32; 2]>;
+type SarStatsMap = HashMap<(PathBuf, usize), SarBandStats>;
 static NEXT_VSI_SEQ: AtomicU64 = AtomicU64::new(1);
 static BAND_PERCENTILE_CACHE: OnceLock<RwLock<PercentileMap>> = OnceLock::new();
+static SAR_STATS_CACHE: OnceLock<RwLock<SarStatsMap>> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy)]
+struct SarBandStats {
+    is_linear_skewed: bool,
+    p003: f32,
+    p008: f32,
+    p015: f32,
+    p250: f32,
+    p920: f32,
+    p996: f32,
+    p999: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BandStretchSpec {
+    range: [f32; 2],
+    gamma: f32,
+    log_domain: bool,
+    is_uint8_identity: bool,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct XyzTileCoord {
@@ -97,6 +119,18 @@ pub enum SpectralIndexKind {
     Ndwi,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SingleBandColormap {
+    /// 雷达高对比灰度（微 S 曲线增强建筑边缘、跑道与岸线层次）
+    RadarGray,
+    /// `Inferno` 目标热力色带（黑紫 -> 洋红 -> 橙黄 -> 亮白，凸显舰船/飞机/储罐强散射目标）
+    Inferno,
+    /// `Cividis` 蓝黄感知均匀科学色带（深蓝 -> 灰青 -> 暖黄，色盲友好且适合水陆/农林分割）
+    Cividis,
+    /// 水体青蓝反相色带（低回波镜面水面呈亮青蓝色，高回波陆地/桥梁/舰船呈深灰至银白）
+    WaterCyan,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BandSelection {
     /// 自动选取默认可视波段（>=3 波段取 `1,2,3`，单波段灰度扩展）
@@ -110,17 +144,28 @@ pub enum BandSelection {
         pos_band: usize,
         neg_band: usize,
     },
+    /// 单波段（特别是 SAR 雷达影像）感知均匀伪彩色 / 高对比灰度映射
+    SingleBandColormap {
+        cmap: SingleBandColormap,
+        band: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum StretchMode {
-    /// 智能默认：8-bit `UInt8` 保持原值直出；16-bit / Float 自动启用整景 2%–98% 分位数无缝拉伸
+    /// 智能默认：8-bit `UInt8` 保持原值直出；单波段重度右偏 16-bit/Float SAR 自动启用对数分贝均衡，多波段启用 2%–98% 分位数无缝拉伸
     #[default]
     Default,
     /// 强制整景 2%–98% 分位数线性+微伽马拉伸（跨相邻瓦片零接缝）
     AutoPercentile,
     /// Sentinel-2 L2A 地表反射率物理量拉伸 (`100..3000`, `gamma=1.18`，跨不同景镶嵌色彩完全一致)
     Sentinel2Reflectance,
+    /// SAR 对数分贝均衡拉伸（自动识别线性振幅/功率与分贝量化数据，兼顾暗部道路岸线与强散射高光）
+    SarLogDb,
+    /// SAR 强散射目标高反差拉伸（压制海杂波/低回波背景，凸显舰船、飞机、储罐与车辆）
+    SarTarget,
+    /// SAR 水体与岸线增强拉伸（聚焦中低回波动态范围，突出内陆水网、洪涝淹没边界与养殖区）
+    SarWater,
     /// 自定义线性区间与伽马拉伸 `minmax:min,max[,gamma]`
     MinMax { min: f32, max: f32, gamma: f32 },
     /// 不做拉伸，直接按 `0..255` 截断
@@ -188,11 +233,23 @@ impl RasterStyleSpec {
                 };
                 format!("{k}:{pos_band},{neg_band}")
             }
+            BandSelection::SingleBandColormap { cmap, band } => {
+                let k = match cmap {
+                    SingleBandColormap::RadarGray => "sar_gray",
+                    SingleBandColormap::Inferno => "sar_inferno",
+                    SingleBandColormap::Cividis => "sar_cividis",
+                    SingleBandColormap::WaterCyan => "sar_water",
+                };
+                format!("{k}:{band}")
+            }
         };
         let s_part = match self.stretch {
             StretchMode::Default => "default".to_string(),
             StretchMode::AutoPercentile => "auto".to_string(),
             StretchMode::Sentinel2Reflectance => "s2".to_string(),
+            StretchMode::SarLogDb => "sar".to_string(),
+            StretchMode::SarTarget => "sar_target".to_string(),
+            StretchMode::SarWater => "sar_water".to_string(),
             StretchMode::MinMax { min, max, gamma } => {
                 format!("minmax:{min:.2},{max:.2},{gamma:.2}")
             }
@@ -226,6 +283,23 @@ fn parse_band_selection(raw: &str) -> Result<BandSelection, CatalogError> {
             pos_band: pos,
             neg_band: neg,
         });
+    }
+    for (prefix, cmap) in [
+        ("sar_gray", SingleBandColormap::RadarGray),
+        ("radar_gray", SingleBandColormap::RadarGray),
+        ("sar_inferno", SingleBandColormap::Inferno),
+        ("inferno", SingleBandColormap::Inferno),
+        ("sar_cividis", SingleBandColormap::Cividis),
+        ("cividis", SingleBandColormap::Cividis),
+        ("sar_water", SingleBandColormap::WaterCyan),
+        ("water_cyan", SingleBandColormap::WaterCyan),
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(':'))
+        {
+            let band = parse_optional_single_band(rest, 1)?;
+            return Ok(BandSelection::SingleBandColormap { cmap, band });
+        }
     }
 
     let nums: Vec<usize> = raw
@@ -285,12 +359,30 @@ fn parse_index_pair(
     Ok((pos, neg))
 }
 
+fn parse_optional_single_band(rest: &str, default_band: usize) -> Result<usize, CatalogError> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Ok(default_band);
+    }
+    let body = trimmed.strip_prefix(':').ok_or_else(|| {
+        CatalogError::InvalidInput("单波段色表格式应为 'sar_inferno' 或 'sar_inferno:1'".into())
+    })?;
+    body.trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|v| *v >= 1 && *v <= 64)
+        .ok_or_else(|| CatalogError::InvalidInput(format!("单波段色表波段号非法: '{body}'")))
+}
+
 fn parse_stretch_mode(raw: &str) -> Result<StretchMode, CatalogError> {
     let lower = raw.to_ascii_lowercase();
     match lower.as_str() {
         "default" => Ok(StretchMode::Default),
         "auto" | "percentile" => Ok(StretchMode::AutoPercentile),
         "s2" | "sentinel2" => Ok(StretchMode::Sentinel2Reflectance),
+        "sar" | "sar_db" | "sar_log" => Ok(StretchMode::SarLogDb),
+        "sar_target" | "sar_ship" => Ok(StretchMode::SarTarget),
+        "sar_water" | "sar_flood" => Ok(StretchMode::SarWater),
         "none" | "raw" => Ok(StretchMode::None),
         _ => {
             if let Some(body) = lower.strip_prefix("minmax:") {
@@ -325,7 +417,7 @@ fn parse_stretch_mode(raw: &str) -> Result<StretchMode, CatalogError> {
                 }
             } else {
                 Err(CatalogError::InvalidInput(format!(
-                    "不支持的 stretch 模式 '{raw}'（可选: auto | s2 | minmax:min,max | none）"
+                    "不支持的 stretch 模式 '{raw}'（可选: auto | s2 | sar | sar_target | sar_water | minmax:min,max | none）"
                 )))
             }
         }
@@ -922,8 +1014,7 @@ struct LoadedBandWindow {
     buf: Vec<f32>,
     nodata: Option<f64>,
     is_uint8: bool,
-    stretch_range: [f32; 2],
-    gamma: f32,
+    stretch_spec: BandStretchSpec,
 }
 
 fn composite_single_scene_onto_canvas(
@@ -1127,16 +1218,22 @@ fn composite_single_scene_onto_canvas(
             .1
         };
 
-        let (stretch_range, gamma) =
-            resolve_band_stretch(&ds, path, b_idx, is_uint8, style.stretch)?;
+        let stretch_spec = resolve_band_stretch(
+            &ds,
+            path,
+            b_idx,
+            usable_color_bands,
+            is_uint8,
+            &style.bands,
+            style.stretch,
+        )?;
         loaded_map.insert(
             b_idx,
             LoadedBandWindow {
                 buf,
                 nodata,
                 is_uint8,
-                stretch_range,
-                gamma,
+                stretch_spec,
             },
         );
     }
@@ -1279,12 +1376,9 @@ fn composite_single_scene_onto_canvas(
 
                     let lw_g = loaded_map.get(&b_g).unwrap();
                     let lw_b = loaded_map.get(&b_b).unwrap();
-                    rgba_canvas[dst_off] =
-                        apply_stretch(v_r, lw_r.stretch_range, lw_r.gamma, lw_r.is_uint8);
-                    rgba_canvas[dst_off + 1] =
-                        apply_stretch(v_g, lw_g.stretch_range, lw_g.gamma, lw_g.is_uint8);
-                    rgba_canvas[dst_off + 2] =
-                        apply_stretch(v_b, lw_b.stretch_range, lw_b.gamma, lw_b.is_uint8);
+                    rgba_canvas[dst_off] = apply_stretch(v_r, lw_r.stretch_spec);
+                    rgba_canvas[dst_off + 1] = apply_stretch(v_g, lw_g.stretch_spec);
+                    rgba_canvas[dst_off + 2] = apply_stretch(v_b, lw_b.stretch_spec);
                     rgba_canvas[dst_off + 3] = 255;
                     newly_filled += 1;
                 }
@@ -1315,6 +1409,22 @@ fn composite_single_scene_onto_canvas(
                         SpectralIndexKind::Ndvi => colormap_ndvi(idx_val),
                         SpectralIndexKind::Ndwi => colormap_ndwi(idx_val),
                     };
+                    rgba_canvas[dst_off] = r;
+                    rgba_canvas[dst_off + 1] = g;
+                    rgba_canvas[dst_off + 2] = b;
+                    rgba_canvas[dst_off + 3] = 255;
+                    newly_filled += 1;
+                }
+                ResolvedBandPlan::Colormap { cmap, band } => {
+                    let lw = loaded_map.get(&band).unwrap();
+                    let Some(val) = sample_window_valid(lw, win_w, win_h, local_x, local_y) else {
+                        continue;
+                    };
+                    if !lw.is_uint8 && val == 0.0 {
+                        continue;
+                    }
+                    let norm = normalize_band_value(val, lw.stretch_spec);
+                    let [r, g, b] = colormap_single_band(cmap, norm);
                     rgba_canvas[dst_off] = r;
                     rgba_canvas[dst_off + 1] = g;
                     rgba_canvas[dst_off + 2] = b;
@@ -1561,16 +1671,22 @@ fn composite_single_scene_decloud(
             .1
         };
 
-        let (stretch_range, gamma) =
-            resolve_band_stretch(&ds, path, b_idx, is_uint8, style.stretch)?;
+        let stretch_spec = resolve_band_stretch(
+            &ds,
+            path,
+            b_idx,
+            usable_color_bands,
+            is_uint8,
+            &style.bands,
+            style.stretch,
+        )?;
         loaded_map.insert(
             b_idx,
             LoadedBandWindow {
                 buf,
                 nodata,
                 is_uint8,
-                stretch_range,
-                gamma,
+                stretch_spec,
             },
         );
     }
@@ -1720,9 +1836,9 @@ fn composite_single_scene_decloud(
                     let lw_g = loaded_map.get(&b_g)?;
                     let lw_b = loaded_map.get(&b_b)?;
                     Some([
-                        apply_stretch(v_r, lw_r.stretch_range, lw_r.gamma, lw_r.is_uint8),
-                        apply_stretch(v_g, lw_g.stretch_range, lw_g.gamma, lw_g.is_uint8),
-                        apply_stretch(v_b, lw_b.stretch_range, lw_b.gamma, lw_b.is_uint8),
+                        apply_stretch(v_r, lw_r.stretch_spec),
+                        apply_stretch(v_g, lw_g.stretch_spec),
+                        apply_stretch(v_b, lw_b.stretch_spec),
                     ])
                 })(),
                 ResolvedBandPlan::Index {
@@ -1746,6 +1862,15 @@ fn composite_single_scene_decloud(
                         SpectralIndexKind::Ndvi => colormap_ndvi(idx_val),
                         SpectralIndexKind::Ndwi => colormap_ndwi(idx_val),
                     })
+                })(),
+                ResolvedBandPlan::Colormap { cmap, band } => (|| {
+                    let lw = loaded_map.get(&band)?;
+                    let val = sample_window_valid(lw, win_w, win_h, local_x, local_y)?;
+                    if !lw.is_uint8 && val == 0.0 {
+                        return None;
+                    }
+                    let norm = normalize_band_value(val, lw.stretch_spec);
+                    Some(colormap_single_band(cmap, norm))
                 })(),
             };
 
@@ -1797,6 +1922,10 @@ enum ResolvedBandPlan {
         pos_band: usize,
         neg_band: usize,
     },
+    Colormap {
+        cmap: SingleBandColormap,
+        band: usize,
+    },
 }
 
 impl ResolvedBandPlan {
@@ -1817,6 +1946,9 @@ impl ResolvedBandPlan {
                 if neg_band != pos_band {
                     out.push(neg_band);
                 }
+            }
+            Self::Colormap { band, .. } => {
+                out.push(band);
             }
         }
         out
@@ -1869,6 +2001,13 @@ fn resolve_band_plan(
                 neg_band,
             })
         }
+        BandSelection::SingleBandColormap { cmap, band } => {
+            let clamped_band = band.clamp(1, usable_color_bands.max(1));
+            Ok(ResolvedBandPlan::Colormap {
+                cmap,
+                band: clamped_band,
+            })
+        }
     }
 }
 
@@ -1876,20 +2015,229 @@ fn resolve_band_stretch(
     ds: &Dataset,
     path: &Path,
     band_idx: usize,
+    usable_color_bands: usize,
     is_uint8: bool,
+    bands_sel: &BandSelection,
     mode: StretchMode,
-) -> Result<([f32; 2], f32), CatalogError> {
+) -> Result<BandStretchSpec, CatalogError> {
+    let is_sar_cmap = matches!(bands_sel, BandSelection::SingleBandColormap { .. });
     match mode {
-        StretchMode::None => Ok(([0.0, 255.0], 1.0)),
-        StretchMode::Default if is_uint8 => Ok(([0.0, 255.0], 1.0)),
+        StretchMode::None => Ok(BandStretchSpec {
+            range: [0.0, 255.0],
+            gamma: 1.0,
+            log_domain: false,
+            is_uint8_identity: is_uint8,
+        }),
+        StretchMode::Default if is_uint8 && !is_sar_cmap => Ok(BandStretchSpec {
+            range: [0.0, 255.0],
+            gamma: 1.0,
+            log_domain: false,
+            is_uint8_identity: true,
+        }),
+        StretchMode::SarLogDb => {
+            let st = get_or_compute_sar_band_stats(ds, path, band_idx, is_uint8)?;
+            if st.is_linear_skewed {
+                Ok(BandStretchSpec {
+                    range: [st.p008, st.p996],
+                    gamma: 1.62,
+                    log_domain: true,
+                    is_uint8_identity: false,
+                })
+            } else {
+                Ok(BandStretchSpec {
+                    range: [st.p015, st.p996],
+                    gamma: 1.15,
+                    log_domain: false,
+                    is_uint8_identity: false,
+                })
+            }
+        }
+        StretchMode::SarTarget => {
+            let st = get_or_compute_sar_band_stats(ds, path, band_idx, is_uint8)?;
+            Ok(BandStretchSpec {
+                range: [st.p250, st.p999],
+                gamma: 0.90,
+                log_domain: st.is_linear_skewed,
+                is_uint8_identity: false,
+            })
+        }
+        StretchMode::SarWater => {
+            let st = get_or_compute_sar_band_stats(ds, path, band_idx, is_uint8)?;
+            Ok(BandStretchSpec {
+                range: [st.p003, st.p920],
+                gamma: 1.28,
+                log_domain: st.is_linear_skewed,
+                is_uint8_identity: false,
+            })
+        }
+        StretchMode::Default if is_sar_cmap || (usable_color_bands == 1 && !is_uint8) => {
+            let st = get_or_compute_sar_band_stats(ds, path, band_idx, is_uint8)?;
+            if st.is_linear_skewed {
+                Ok(BandStretchSpec {
+                    range: [st.p008, st.p996],
+                    gamma: 1.62,
+                    log_domain: true,
+                    is_uint8_identity: false,
+                })
+            } else if is_sar_cmap {
+                Ok(BandStretchSpec {
+                    range: [st.p015, st.p996],
+                    gamma: 1.15,
+                    log_domain: false,
+                    is_uint8_identity: false,
+                })
+            } else {
+                let range = get_or_compute_scene_percentiles(ds, path, band_idx, is_uint8)?;
+                Ok(BandStretchSpec {
+                    range,
+                    gamma: 1.12,
+                    log_domain: false,
+                    is_uint8_identity: false,
+                })
+            }
+        }
         StretchMode::Default | StretchMode::AutoPercentile => {
             let range = get_or_compute_scene_percentiles(ds, path, band_idx, is_uint8)?;
             let gamma = if is_uint8 { 1.0 } else { 1.12 };
-            Ok((range, gamma))
+            Ok(BandStretchSpec {
+                range,
+                gamma,
+                log_domain: false,
+                is_uint8_identity: false,
+            })
         }
-        StretchMode::Sentinel2Reflectance => Ok(([100.0, 3000.0], 1.18)),
-        StretchMode::MinMax { min, max, gamma } => Ok(([min, max], gamma)),
+        StretchMode::Sentinel2Reflectance => Ok(BandStretchSpec {
+            range: [100.0, 3000.0],
+            gamma: 1.18,
+            log_domain: false,
+            is_uint8_identity: false,
+        }),
+        StretchMode::MinMax { min, max, gamma } => Ok(BandStretchSpec {
+            range: [min, max],
+            gamma,
+            log_domain: false,
+            is_uint8_identity: false,
+        }),
     }
+}
+
+/// 统计单波段 SAR 的线性偏态与分贝工作域分位数并缓存（自动区分线性振幅/功率如 Capella `UInt16` 与已分贝量化数据如 Sentinel-1 RTC）。
+fn get_or_compute_sar_band_stats(
+    ds: &Dataset,
+    path: &Path,
+    band_idx: usize,
+    is_uint8: bool,
+) -> Result<SarBandStats, CatalogError> {
+    let cache = SAR_STATS_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+    let key = (path.to_path_buf(), band_idx);
+    if let Ok(guard) = cache.read()
+        && let Some(&cached) = guard.get(&key)
+    {
+        return Ok(cached);
+    }
+
+    let rb = ds.rasterband(band_idx).map_err(|e| {
+        CatalogError::Internal(format!("统计 SAR 分位数时读取波段 {band_idx} 失败: {e}"))
+    })?;
+    let nodata = rb.no_data_value();
+    let ov_count = rb.overview_count().unwrap_or(0).max(0) as usize;
+    let samples: Vec<f32> = if ov_count > 0
+        && let Ok(coarsest) = rb.overview(ov_count - 1)
+    {
+        let (ow, oh) = coarsest.size();
+        let sw = ow.clamp(1, 256);
+        let sh = oh.clamp(1, 256);
+        coarsest
+            .read_as::<f32>((0, 0), (ow, oh), (sw, sh), None)
+            .map_err(|e| CatalogError::Internal(format!("读取 SAR 概览图样本失败: {e}")))?
+            .into_shape_and_vec()
+            .1
+    } else {
+        let (bw, bh) = rb.size();
+        let sw = bw.clamp(1, 256);
+        let sh = bh.clamp(1, 256);
+        rb.read_as::<f32>((0, 0), (bw, bh), (sw, sh), None)
+            .map_err(|e| CatalogError::Internal(format!("采样 SAR 波段分位数失败: {e}")))?
+            .into_shape_and_vec()
+            .1
+    };
+
+    let mut valid: Vec<f32> = samples
+        .into_iter()
+        .filter(|&v| {
+            if !v.is_finite() {
+                return false;
+            }
+            if let Some(nd) = nodata
+                && ((v as f64) - nd).abs() < 1e-5
+            {
+                return false;
+            }
+            if is_uint8 { v > 0.0 } else { v > 1e-7 }
+        })
+        .collect();
+
+    let stats = if valid.is_empty() {
+        let hi = if is_uint8 { 255.0 } else { 3000.0 };
+        SarBandStats {
+            is_linear_skewed: false,
+            p003: 1.0,
+            p008: 1.0,
+            p015: 1.0,
+            p250: hi * 0.25,
+            p920: hi * 0.90,
+            p996: hi,
+            p999: hi,
+        }
+    } else {
+        valid.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = valid.len();
+        let pick = |permille: usize| -> f32 {
+            let idx = ((n.saturating_sub(1)) * permille) / 1000;
+            valid[idx.min(n - 1)]
+        };
+        let raw_p010 = pick(10);
+        let raw_p500 = pick(500);
+        let raw_p995 = pick(995);
+        let span = (raw_p995 - raw_p010).max(1e-6);
+        let skew_ratio = (raw_p500 - raw_p010) / span;
+        let is_linear_skewed = !is_uint8 && raw_p010 > 0.0 && skew_ratio < 0.25;
+        let xform = |v: f32| -> f32 {
+            if is_linear_skewed {
+                v.max(1e-7).ln()
+            } else {
+                v
+            }
+        };
+        let ensure_hi = |lo: f32, hi: f32| -> f32 {
+            if hi > lo + 1e-4 { hi } else { lo + 1e-2 }
+        };
+        let p003 = xform(pick(3));
+        let p008 = xform(pick(8));
+        let p015 = xform(pick(15));
+        let p250 = xform(pick(250));
+        let p920 = ensure_hi(p003, xform(pick(920)));
+        let p996 = ensure_hi(p015, xform(pick(998)));
+        let p999 = ensure_hi(p250, xform(pick(999)));
+        SarBandStats {
+            is_linear_skewed,
+            p003,
+            p008,
+            p015,
+            p250,
+            p920,
+            p996,
+            p999,
+        }
+    };
+
+    if let Ok(mut guard) = cache.write() {
+        if guard.len() >= 4096 {
+            guard.clear();
+        }
+        guard.insert(key, stats);
+    }
+    Ok(stats)
 }
 
 /// 从 COG 最顶层概览图（Overview）快速统计并缓存整景晴空地表 2%–98% 分位数区间，
@@ -2190,16 +2538,77 @@ fn sample_window_valid(
 }
 
 #[inline]
-fn apply_stretch(val: f32, range: [f32; 2], gamma: f32, is_uint8_identity: bool) -> u8 {
-    if is_uint8_identity && (range[0] - 0.0).abs() < 1e-4 && (range[1] - 255.0).abs() < 1e-4 {
+fn normalize_band_value(val: f32, spec: BandStretchSpec) -> f32 {
+    if spec.is_uint8_identity {
+        return (val / 255.0).clamp(0.0, 1.0);
+    }
+    let v = if spec.log_domain {
+        val.max(1e-7).ln()
+    } else {
+        val
+    };
+    let span = (spec.range[1] - spec.range[0]).max(1e-5);
+    let mut norm = ((v - spec.range[0]) / span).clamp(0.0, 1.0);
+    if (spec.gamma - 1.0).abs() > 1e-3 {
+        norm = norm.powf(1.0 / spec.gamma);
+    }
+    norm
+}
+
+#[inline]
+fn apply_stretch(val: f32, spec: BandStretchSpec) -> u8 {
+    if spec.is_uint8_identity {
         return val.round().clamp(0.0, 255.0) as u8;
     }
-    let span = (range[1] - range[0]).max(1e-5);
-    let mut norm = ((val - range[0]) / span).clamp(0.0, 1.0);
-    if (gamma - 1.0).abs() > 1e-3 {
-        norm = norm.powf(1.0 / gamma);
-    }
+    let norm = normalize_band_value(val, spec);
     (norm * 254.0 + 1.0).round().clamp(1.0, 255.0) as u8
+}
+
+/// 单波段 SAR 感知均匀伪彩色 / 高对比雷达灰度色表映射（输入 `t` 已归一化至 `0.0..=1.0`）
+fn colormap_single_band(cmap: SingleBandColormap, t: f32) -> [u8; 3] {
+    let tc = t.clamp(0.0, 1.0);
+    match cmap {
+        SingleBandColormap::RadarGray => {
+            let s_curve = tc * tc * (3.0 - 2.0 * tc);
+            let mixed = (0.62 * tc + 0.38 * s_curve).clamp(0.0, 1.0);
+            let g = (mixed * 254.0 + 1.0).round().clamp(1.0, 255.0) as u8;
+            [g, g, g]
+        }
+        SingleBandColormap::Inferno => {
+            const STOPS: &[(f32, [f32; 3])] = &[
+                (0.00, [4.0, 3.0, 20.0]),
+                (0.16, [44.0, 10.0, 92.0]),
+                (0.33, [106.0, 23.0, 110.0]),
+                (0.50, [168.0, 46.0, 95.0]),
+                (0.68, [223.0, 83.0, 55.0]),
+                (0.85, [248.0, 155.0, 24.0]),
+                (1.00, [252.0, 255.0, 164.0]),
+            ];
+            interpolate_stops(tc, STOPS)
+        }
+        SingleBandColormap::Cividis => {
+            const STOPS: &[(f32, [f32; 3])] = &[
+                (0.00, [0.0, 32.0, 77.0]),
+                (0.20, [43.0, 68.0, 110.0]),
+                (0.40, [87.0, 105.0, 119.0]),
+                (0.60, [132.0, 143.0, 120.0]),
+                (0.80, [188.0, 168.0, 103.0]),
+                (1.00, [255.0, 234.0, 70.0]),
+            ];
+            interpolate_stops(tc, STOPS)
+        }
+        SingleBandColormap::WaterCyan => {
+            const STOPS: &[(f32, [f32; 3])] = &[
+                (0.00, [18.0, 222.0, 254.0]),
+                (0.18, [14.0, 134.0, 224.0]),
+                (0.34, [34.0, 52.0, 74.0]),
+                (0.58, [88.0, 96.0, 104.0]),
+                (0.82, [168.0, 176.0, 184.0]),
+                (1.00, [246.0, 249.0, 252.0]),
+            ];
+            interpolate_stops(tc, STOPS)
+        }
+    }
 }
 
 /// 标准植被指数色带：水体深蓝 -> 裸土浅褐 -> 草地嫩绿 -> 茂密农作物/森林深翠绿
@@ -3157,6 +3566,112 @@ mod tests {
 
         let ndvi = RasterStyleSpec::parse(Some("ndvi:4,1"), None).unwrap();
         assert_eq!(ndvi.canonical_signature(), "bands=ndvi:4,1&stretch=default");
+
+        let sar_inf = RasterStyleSpec::parse(Some("sar_inferno"), Some("sar")).unwrap();
+        assert_eq!(
+            sar_inf.canonical_signature(),
+            "bands=sar_inferno:1&stretch=sar"
+        );
+        let sar_wat = RasterStyleSpec::parse(Some("sar_water:1"), Some("sar_water")).unwrap();
+        assert_eq!(
+            sar_wat.canonical_signature(),
+            "bands=sar_water:1&stretch=sar_water"
+        );
+    }
+
+    #[test]
+    fn renders_16bit_skewed_sar_log_db_and_perceptual_colormaps() {
+        let tmp = tempfile::tempdir().unwrap();
+        let gtiff = DriverManager::get_driver_by_name("GTiff").unwrap();
+        let sar_path = tmp.path().join("capella_skewed_16bit.tif");
+        let mut ds = gtiff
+            .create_with_band_type::<u16, _>(&sar_path, 64, 64, 1)
+            .unwrap();
+        ds.set_geo_transform(&[120.50, 0.001, 0.0, 31.30, 0.0, -0.001])
+            .unwrap();
+        let srs = SpatialRef::from_epsg(4326).unwrap();
+        ds.set_spatial_ref(&srs).unwrap();
+
+        // Simulate Capella linear amplitude skewness:
+        // Left quarter = specular water (165), middle half = dark land/roads (220..280),
+        // right strip = urban buildings (900), plus 8 extreme ship corner reflectors (8500).
+        let mut pixels = vec![225_u16; 64 * 64];
+        for r in 0..64 {
+            for c in 0..64 {
+                let idx = r * 64 + c;
+                if c < 16 {
+                    pixels[idx] = 165;
+                } else if c < 52 {
+                    pixels[idx] = 220 + ((r % 30) as u16) * 2;
+                } else {
+                    pixels[idx] = 880;
+                }
+            }
+        }
+        for k in 0..32 {
+            pixels[(k % 64) * 64 + 60 + (k / 16)] = 1800 + (k as u16) * 210;
+        }
+        let mut b1 = ds.rasterband(1).unwrap();
+        let _ = b1.set_no_data_value(Some(0.0));
+        let mut buf = gdal::raster::Buffer::new((64, 64), pixels);
+        b1.write((0, 0), (64, 64), &mut buf).unwrap();
+        drop(b1);
+        ds.flush_cache().unwrap();
+        drop(ds);
+
+        let bbox = [120.50, 31.236, 120.564, 31.30];
+
+        // 1) Default mode auto-detects skewed 1-band 16-bit SAR and preserves both mid-land & highlight gradation
+        let def_png = render_mosaic_window_in_process(
+            std::slice::from_ref(&sar_path),
+            "EPSG:4326",
+            bbox,
+            64,
+            64,
+            OutputTileFormat::Png,
+            &RasterStyleSpec::default(),
+        )
+        .unwrap();
+        let def_out = tmp.path().join("sar_def.png");
+        std::fs::write(&def_out, &def_png).unwrap();
+        let def_ds = Dataset::open(&def_out).unwrap();
+        let gray = def_ds
+            .rasterband(1)
+            .unwrap()
+            .read_as::<u8>((0, 0), (64, 64), (64, 64), None)
+            .unwrap()
+            .into_shape_and_vec()
+            .1;
+        let water_g = gray[32 * 64 + 6];
+        let land_g = gray[32 * 64 + 32];
+        let urban_g = gray[32 * 64 + 56];
+        let corner_g = gray[31 * 64 + 61];
+        assert!(
+            water_g < 25 && land_g >= 50 && urban_g > land_g + 40 && urban_g < 245 && corner_g >= 250,
+            "unexpected SAR log-dB gradation: water={water_g}, land={land_g}, urban={urban_g}, corner={corner_g}"
+        );
+
+        // 2) WaterCyan colormap highlights low-return water in bright cyan (B > R + 120)
+        let wat_style = RasterStyleSpec::parse(Some("sar_water"), Some("sar_water")).unwrap();
+        let wat_png = render_mosaic_window_in_process(
+            std::slice::from_ref(&sar_path),
+            "EPSG:4326",
+            bbox,
+            64,
+            64,
+            OutputTileFormat::Png,
+            &wat_style,
+        )
+        .unwrap();
+        let wat_out = tmp.path().join("sar_wat.png");
+        std::fs::write(&wat_out, &wat_png).unwrap();
+        let wat_ds = Dataset::open(&wat_out).unwrap();
+        let wr = wat_ds.rasterband(1).unwrap().read_as::<u8>((0, 0), (64, 64), (64, 64), None).unwrap().into_shape_and_vec().1;
+        let wb = wat_ds.rasterband(3).unwrap().read_as::<u8>((0, 0), (64, 64), (64, 64), None).unwrap().into_shape_and_vec().1;
+        assert!(
+            wb[32 * 64 + 6] > wr[32 * 64 + 6] + 120,
+            "water should render bright cyan-blue in sar_water mode"
+        );
     }
 
     #[test]

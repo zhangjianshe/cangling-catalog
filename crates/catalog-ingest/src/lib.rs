@@ -917,12 +917,49 @@ fn infer_constellation_from_sat_code(sat: &str) -> &'static str {
         "SENTINEL-2"
     } else if u.starts_with("S1") || u.starts_with("SENTINEL-1") || u.starts_with("SENTINEL1") {
         "SENTINEL-1"
+    } else if u.starts_with("CAPELLA") {
+        "CAPELLA"
+    } else if u.starts_with("ICEYE") {
+        "ICEYE"
+    } else if u.starts_with("PIESAT") || u.starts_with("HT1") {
+        "PIESAT"
     } else if u.starts_with("LC0") || u.starts_with("LE0") || u.starts_with("LANDSAT") {
         "LANDSAT"
     } else if u.starts_with("ZY") {
         "ZIYUAN"
     } else {
         "JILIN-1"
+    }
+}
+
+pub(crate) fn infer_sensor_type_from_platform(
+    constellation: &str,
+    satellite_id: &str,
+    file_name: &str,
+) -> SensorType {
+    let c = constellation.trim().to_ascii_uppercase();
+    let s = satellite_id.trim().to_ascii_uppercase();
+    let f = file_name.trim().to_ascii_uppercase();
+    if matches!(
+        c.as_str(),
+        "SENTINEL-1" | "CAPELLA" | "ICEYE" | "PIESAT" | "TERRASAR-X" | "RADARSAT"
+    ) || s.starts_with("S1")
+        || s.starts_with("GF03")
+        || s.starts_with("GF3")
+        || s.starts_with("CAPELLA")
+        || s.starts_with("ICEYE")
+        || s.starts_with("PIESAT")
+        || f.starts_with("S1A_")
+        || f.starts_with("S1B_")
+        || f.starts_with("S1C_")
+        || f.starts_with("S1D_")
+        || f.starts_with("CAPELLA_")
+        || f.starts_with("ICEYE_")
+        || f.starts_with("GF3_")
+    {
+        SensorType::Sar
+    } else {
+        SensorType::Optical
     }
 }
 
@@ -992,7 +1029,6 @@ pub async fn prepare_local_raster_archive_with_source(
         .write_managed_bytes(&ql_rel, &norm_out.quicklook_webp)
         .await?;
 
-    let sensor_type = opts.sensor_type.unwrap_or(SensorType::Optical);
     let emb_sat = emb_props
         .and_then(|m| m.get("platform"))
         .and_then(Value::as_str)
@@ -1013,12 +1049,15 @@ pub async fn prepare_local_raster_archive_with_source(
         .filter(|s| !s.is_empty())
         .map(str::to_ascii_uppercase)
         .unwrap_or_else(|| {
-            if emb_sat.is_some() {
+            if emb_sat.is_some() || opts.satellite_id.is_some() {
                 infer_constellation_from_sat_code(&satellite_id).to_string()
             } else {
                 "JILIN-1".to_string()
             }
         });
+    let sensor_type = opts
+        .sensor_type
+        .unwrap_or_else(|| infer_sensor_type_from_platform(&constellation, &satellite_id, file_name));
 
     let stem = Path::new(file_name)
         .file_stem()
@@ -1301,7 +1340,8 @@ fn inspect_convert_cog_and_quicklook(
     let rect_footprint = NormalizedFootprint::from_exterior_ring(ring)?;
 
     let (raw_cangling_tags, embedded_cangling_payload) = probe_cangling_dataset_tags(&src_ds);
-    // 若单文件 GeoTIFF 内嵌了 `cangling.cog.v1` 精确四角有效 `footprint_epsg4326` 且外包框未发生二次空间裁剪，优先采用真实有效景边界
+    // 若单文件 GeoTIFF 内嵌了 `cangling.cog.v1` 精确四角有效 `footprint_epsg4326` 且外包框未发生二次空间裁剪，优先采用真实有效景边界；
+    // 否则自动从非 NoData 有效像元提取紧致倾斜条带多边形，剔除正北栅格四周透明空白三角区。
     let footprint = if let Some(ref payload) = embedded_cangling_payload
         && let Some(emb_fp_val) = payload.get("footprint_epsg4326")
         && let Ok(emb_norm_fp) = NormalizedFootprint::from_geojson(emb_fp_val)
@@ -1313,10 +1353,16 @@ fn inspect_convert_cog_and_quicklook(
         if within_canvas {
             emb_norm_fp
         } else {
-            rect_footprint
+            extract_valid_dataset_footprint(&src_ds)
+                .ok()
+                .flatten()
+                .unwrap_or(rect_footprint)
         }
     } else {
-        rect_footprint
+        extract_valid_dataset_footprint(&src_ds)
+            .ok()
+            .flatten()
+            .unwrap_or(rect_footprint)
     };
 
     let c0 = [xs[perim_count], ys[perim_count]];
@@ -1423,7 +1469,425 @@ fn inspect_convert_cog_and_quicklook(
     })
 }
 
-fn compute_quicklook_dimensions(wgs84_bbox: [f64; 4], max_side_px: u32) -> (u32, u32) {
+pub(crate) fn extract_valid_raster_path_footprint(
+    path: &Path,
+) -> Result<Option<NormalizedFootprint>, CatalogError> {
+    let ds = Dataset::open(path)
+        .map_err(|e| CatalogError::InvalidInput(format!("打开栅格提取有效边界失败: {e}")))?;
+    extract_valid_dataset_footprint(&ds)
+}
+
+/// 从栅格非 `NoData` 有效像元掩膜提取紧致凸包边界（剔除倾斜轨道条带转正北 GeoTIFF 后的四周空白三角区）。
+/// 若有效像元铺满整幅矩阵（`>= 98.5%`），返回 `Ok(None)` 以保持标准外框路径。
+pub fn extract_valid_dataset_footprint(
+    ds: &Dataset,
+) -> Result<Option<NormalizedFootprint>, CatalogError> {
+    use gdal::raster::ColorInterpretation;
+
+    let (width, height) = ds.raster_size();
+    let bands = ds.raster_count();
+    if width < 4 || height < 4 || bands == 0 {
+        return Ok(None);
+    }
+
+    let gt = ds
+        .geo_transform()
+        .map_err(|e| CatalogError::InvalidInput(format!("读取 GeoTransform 失败: {e}")))?;
+    let mut src_srs = ds
+        .spatial_ref()
+        .map_err(|e| CatalogError::InvalidInput(format!("读取 CRS 失败: {e}")))?;
+    src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+
+    let mut wgs84_srs = SpatialRef::from_epsg(4326)
+        .map_err(|e| CatalogError::Internal(format!("初始化 EPSG:4326 失败: {e}")))?;
+    wgs84_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+    let ct = CoordTransform::new(&src_srs, &wgs84_srs)
+        .map_err(|e| CatalogError::InvalidInput(format!("初始化 WGS84 坐标转换失败: {e}")))?;
+
+    let mut chosen_ov: Option<(usize, usize, usize)> = None;
+    let (gw, gh) = if width <= 4096 && height <= 4096 {
+        (width, height)
+    } else {
+        if let Ok(b1) = ds.rasterband(1) {
+            let ov_count = b1.overview_count().unwrap_or(0).max(0) as usize;
+            for idx in 0..ov_count {
+                if let Ok(ov) = b1.overview(idx) {
+                    let (ow, oh) = ov.size();
+                    if ow <= 4096 && oh <= 4096 && ow >= 1024 && oh >= 1024 {
+                        chosen_ov = Some((idx, ow, oh));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((_, ow, oh)) = chosen_ov {
+            (ow, oh)
+        } else {
+            (width.clamp(1, 2048), height.clamp(1, 2048))
+        }
+    };
+    let total = gw * gh;
+
+    let read_downsampled_f32 = |b_idx: usize| -> Result<(Vec<f32>, Option<f64>, bool), CatalogError> {
+        let rb = ds
+            .rasterband(b_idx)
+            .map_err(|e| CatalogError::Internal(format!("读取波段 {b_idx} 失败: {e}")))?;
+        let is_u8 = rb.band_type() == GdalDataType::UInt8;
+        let nd = rb.no_data_value();
+        let vec = if let Some((ov_idx, ow, oh)) = chosen_ov
+            && let Ok(ov) = rb.overview(ov_idx)
+            && ov.size() == (ow, oh)
+        {
+            ov.read_as::<f32>((0, 0), (ow, oh), (gw, gh), Some(gdal::raster::ResampleAlg::NearestNeighbour))
+                .map_err(|e| CatalogError::Internal(format!("读取高清概览图有效掩膜失败: {e}")))?
+                .into_shape_and_vec()
+                .1
+        } else {
+            rb.read_as::<f32>((0, 0), (width, height), (gw, gh), Some(gdal::raster::ResampleAlg::NearestNeighbour))
+                .map_err(|e| CatalogError::Internal(format!("读取波段有效掩膜失败: {e}")))?
+                .into_shape_and_vec()
+                .1
+        };
+        Ok((vec, nd, is_u8))
+    };
+
+    let last_band = ds.rasterband(bands).ok();
+    let has_trailing_alpha = last_band
+        .as_ref()
+        .is_some_and(|rb| rb.color_interpretation() == ColorInterpretation::AlphaBand);
+    let is_pure_rgba_alpha = has_trailing_alpha
+        && (bands == 2 || bands == 4)
+        && last_band.as_ref().is_some_and(|rb| {
+            rb.band_type() == GdalDataType::UInt8 && {
+                let d = rb.description().unwrap_or_default().to_ascii_lowercase();
+                !d.contains("scl") && !d.contains("cloud")
+            }
+        });
+
+    let mut valid = vec![false; total];
+    if is_pure_rgba_alpha {
+        let (abuf, _, _) = read_downsampled_f32(bands)?;
+        for (i, &a) in abuf.iter().enumerate() {
+            if a.is_finite() && a > 0.5 {
+                valid[i] = true;
+            }
+        }
+    } else {
+        let usable_color = if has_trailing_alpha {
+            bands.saturating_sub(1).max(1)
+        } else {
+            bands
+        };
+        let check_count = usable_color.min(3);
+        let mut band_vecs = Vec::with_capacity(check_count);
+        let mut nodatas = Vec::with_capacity(check_count);
+        let mut is_uint8 = false;
+        for b in 1..=check_count {
+            let (v, nd, u8_flag) = read_downsampled_f32(b)?;
+            if b == 1 {
+                is_uint8 = u8_flag;
+            }
+            band_vecs.push(v);
+            nodatas.push(nd);
+        }
+
+        let corners = [0, gw - 1, (gh - 1) * gw, total - 1];
+        let zero_padded_corners = corners.iter().any(|&ci| {
+            (0..check_count).all(|bi| band_vecs[bi][ci].abs() <= 1e-7)
+        });
+
+        for i in 0..total {
+            let mut px_ok = false;
+            for bi in 0..check_count {
+                let v = band_vecs[bi][i];
+                if !v.is_finite() {
+                    continue;
+                }
+                if let Some(nd) = nodatas[bi]
+                    && ((v as f64) - nd).abs() <= 1e-5
+                {
+                    continue;
+                }
+                if (!is_uint8 || zero_padded_corners) && v.abs() <= 1e-7 {
+                    continue;
+                }
+                px_ok = true;
+                break;
+            }
+            valid[i] = px_ok;
+        }
+    }
+
+    let valid_count = valid.iter().filter(|&&f| f).count();
+    if valid_count < 4 || (valid_count as f64) >= (total as f64) * 0.985 {
+        return Ok(None);
+    }
+
+    let sx = (width as f64) / (gw as f64);
+    let sy = (height as f64) / (gh as f64);
+    let mut boundary_pts: Vec<[f64; 2]> = Vec::with_capacity(gh * 2);
+    for ry in 0..gh {
+        let row_off = ry * gw;
+        let mut first_x: Option<usize> = None;
+        let mut last_x: usize = 0;
+        for rx in 0..gw {
+            if valid[row_off + rx] {
+                if first_x.is_none() {
+                    first_x = Some(rx);
+                }
+                last_x = rx;
+            }
+        }
+        if let Some(fx) = first_x {
+            let yc = ((ry as f64) + 0.5) * sy;
+            boundary_pts.push([((fx as f64) + 0.5) * sx, yc]);
+            if last_x != fx {
+                boundary_pts.push([((last_x as f64) + 0.5) * sx, yc]);
+            }
+        }
+    }
+
+    let hull = convex_hull_2d(boundary_pts);
+    if hull.len() < 3 {
+        return Ok(None);
+    }
+
+    let tol = (width.max(height) as f64) * 0.0035;
+    let corners = simplify_closed_hull(&hull, tol);
+    if corners.len() < 3 {
+        return Ok(None);
+    }
+
+    // 每条直边加密为 8 段再重投影至 WGS84，保持大跨度 UTM 边线在经纬度下的测地曲率精度
+    let segs_per_edge = 8_usize;
+    let n_corners = corners.len();
+    let mut xs = Vec::with_capacity(n_corners * segs_per_edge);
+    let mut ys = Vec::with_capacity(n_corners * segs_per_edge);
+    for i in 0..n_corners {
+        let p0 = corners[i];
+        let p1 = corners[(i + 1) % n_corners];
+        for s in 0..segs_per_edge {
+            let t = (s as f64) / (segs_per_edge as f64);
+            let col = p0[0] + (p1[0] - p0[0]) * t;
+            let row = p0[1] + (p1[1] - p0[1]) * t;
+            let (gx, gy) = gt.apply(col, row);
+            xs.push(gx);
+            ys.push(gy);
+        }
+    }
+    let mut zs = vec![0.0_f64; xs.len()];
+    ct.transform_coords(&mut xs, &mut ys, &mut zs)
+        .map_err(|e| CatalogError::InvalidInput(format!("重投影有效条带边界失败: {e}")))?;
+
+    let ring: Vec<[f64; 2]> = xs.into_iter().zip(ys).map(|(x, y)| [x, y]).collect();
+    let norm_fp = NormalizedFootprint::from_exterior_ring(ring)?;
+    Ok(Some(norm_fp))
+}
+
+fn cross_2d(o: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+}
+
+fn convex_hull_2d(mut pts: Vec<[f64; 2]>) -> Vec<[f64; 2]> {
+    pts.sort_by(|a, b| {
+        a[0].partial_cmp(&b[0])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a[1].partial_cmp(&b[1]).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    pts.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6);
+    if pts.len() <= 2 {
+        return pts;
+    }
+    let mut lower: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &p in &pts {
+        while lower.len() >= 2
+            && cross_2d(lower[lower.len() - 2], lower[lower.len() - 1], p) <= 0.0
+        {
+            lower.pop();
+        }
+        lower.push(p);
+    }
+    let mut upper: Vec<[f64; 2]> = Vec::with_capacity(pts.len());
+    for &p in pts.iter().rev() {
+        while upper.len() >= 2
+            && cross_2d(upper[upper.len() - 2], upper[upper.len() - 1], p) <= 0.0
+        {
+            upper.pop();
+        }
+        upper.push(p);
+    }
+    lower.pop();
+    upper.pop();
+    lower.extend(upper);
+    lower
+}
+
+fn point_segment_dist(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
+    let dx = b[0] - a[0];
+    let dy = b[1] - a[1];
+    let len2 = dx * dx + dy * dy;
+    if len2 <= 1e-12 {
+        return ((p[0] - a[0]).powi(2) + (p[1] - a[1]).powi(2)).sqrt();
+    }
+    let t = (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2).clamp(0.0, 1.0);
+    let proj_x = a[0] + t * dx;
+    let proj_y = a[1] + t * dy;
+    ((p[0] - proj_x).powi(2) + (p[1] - proj_y).powi(2)).sqrt()
+}
+
+fn rdp_open_chain(chain: &[[f64; 2]], tol: f64, out: &mut Vec<[f64; 2]>) {
+    if chain.len() <= 2 {
+        if let Some(&first) = chain.first() {
+            out.push(first);
+        }
+        return;
+    }
+    let a = chain[0];
+    let b = chain[chain.len() - 1];
+    let mut max_d = -1.0_f64;
+    let mut max_idx = 0_usize;
+    for (idx, &p) in chain.iter().enumerate().take(chain.len() - 1).skip(1) {
+        let d = point_segment_dist(p, a, b);
+        if d > max_d {
+            max_d = d;
+            max_idx = idx;
+        }
+    }
+    if max_d > tol && max_idx > 0 {
+        rdp_open_chain(&chain[..=max_idx], tol, out);
+        rdp_open_chain(&chain[max_idx..], tol, out);
+    } else {
+        out.push(a);
+    }
+}
+
+fn simplify_closed_hull(hull: &[[f64; 2]], tol: f64) -> Vec<[f64; 2]> {
+    let n = hull.len();
+    if n <= 4 {
+        return hull.to_vec();
+    }
+    let mut ia = 0_usize;
+    let mut ib = n / 2;
+    let mut best_d2 = -1.0_f64;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let d2 = (hull[i][0] - hull[j][0]).powi(2) + (hull[i][1] - hull[j][1]).powi(2);
+            if d2 > best_d2 {
+                best_d2 = d2;
+                ia = i;
+                ib = j;
+            }
+        }
+    }
+    let chain1: Vec<[f64; 2]> = hull[ia..=ib].to_vec();
+    let mut chain2: Vec<[f64; 2]> = Vec::with_capacity(n - (ib - ia) + 1);
+    chain2.extend_from_slice(&hull[ib..]);
+    chain2.extend_from_slice(&hull[..=ia]);
+
+    let mut out = Vec::with_capacity(16);
+    rdp_open_chain(&chain1, tol, &mut out);
+    rdp_open_chain(&chain2, tol, &mut out);
+    if out.len() < 3 {
+        hull.to_vec()
+    } else {
+        out
+    }
+}
+
+/// 扫描并修复存量 `LOCAL_ARCHIVE` 影像中因正北 GeoTIFF 四周 `NoData` 空白三角区导致的外框过大问题。
+pub async fn repair_local_archive_footprints(
+    repo: &CatalogRepository,
+    storage: &PosixStorage,
+) -> Result<Value, CatalogError> {
+    let candidates = repo.list_local_archive_items_with_primary_cog().await?;
+    let total_checked = candidates.len();
+    let mut repaired_items = Vec::new();
+    let mut skipped_missing = 0_usize;
+
+    for (item_id, acq_time, stac_id, old_area_km2, cog_href) in candidates {
+        let Ok(gdal_path) = storage.resolve_gdal_dataset_path(&cog_href) else {
+            skipped_missing += 1;
+            continue;
+        };
+        let path_for_probe = gdal_path.clone();
+        let tight_opt = tokio::task::spawn_blocking(move || -> Option<NormalizedFootprint> {
+            extract_valid_raster_path_footprint(&path_for_probe)
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let Some(tight_fp) = tight_opt else {
+            continue;
+        };
+        if old_area_km2 > 0.0 && (tight_fp.area_km2 - old_area_km2).abs() <= old_area_km2 * 0.002 {
+            continue;
+        }
+
+        let new_area_km2 = repo
+            .update_item_footprint_and_bbox(item_id, acq_time, &tight_fp.to_geojson(), tight_fp.bbox)
+            .await?;
+
+        // 同步按紧致 bbox 重刷透明 WebP 快视图，确保仅开启快视图贴图时四角也严丝合缝
+        let (ql_w, ql_h) = compute_quicklook_dimensions(tight_fp.bbox, 512);
+        let bbox_for_ql = tight_fp.bbox;
+        if let Ok(Ok(ql_bytes)) = tokio::task::spawn_blocking(move || {
+            render_window_in_process(
+                gdal_path,
+                "EPSG:4326",
+                bbox_for_ql,
+                ql_w,
+                ql_h,
+                OutputTileFormat::Webp,
+            )
+        })
+        .await
+        {
+            let date_prefix = acq_time.format("%Y/%m").to_string();
+            let ql_rel = format!("quicklooks/{date_prefix}/{item_id}.webp");
+            if let Ok((ql_href, ql_size, ql_sha)) =
+                storage.write_managed_bytes(&ql_rel, &ql_bytes).await
+            {
+                let ql_asset = ImageryAsset {
+                    asset_id: Uuid::new_v4(),
+                    item_id,
+                    item_acq_time: acq_time,
+                    asset_key: "quicklook".into(),
+                    asset_role: "overview".into(),
+                    storage_backend: storage.active_backend_kind(),
+                    href: ql_href,
+                    mime_type: "image/webp".into(),
+                    file_size_bytes: Some(ql_size as i64),
+                    checksum_sha256: Some(ql_sha),
+                    raster_meta: None,
+                    extra_metadata: json!({"bbox": tight_fp.bbox, "stretch_version": 3}),
+                };
+                let _ = repo
+                    .save_cached_quicklook_asset(item_id, acq_time, &ql_asset)
+                    .await;
+            }
+        }
+
+        repaired_items.push(json!({
+            "item_id": item_id,
+            "stac_id": stac_id,
+            "old_area_km2": old_area_km2,
+            "new_area_km2": new_area_km2,
+            "bbox": tight_fp.bbox,
+        }));
+    }
+
+    Ok(json!({
+        "total_checked": total_checked,
+        "repaired_count": repaired_items.len(),
+        "skipped_missing_files": skipped_missing,
+        "repaired": repaired_items,
+    }))
+}
+
+pub(crate) fn compute_quicklook_dimensions(wgs84_bbox: [f64; 4], max_side_px: u32) -> (u32, u32) {
     let span_x = (wgs84_bbox[2] - wgs84_bbox[0]).abs().max(1e-6);
     let span_y = (wgs84_bbox[3] - wgs84_bbox[1]).abs().max(1e-6);
     let max_side = max_side_px.clamp(128, 2048);
@@ -3978,6 +4442,64 @@ mod tests {
         assert_eq!(
             cog_asset.extra_metadata["bands"][0]["wavelength_nm"],
             json!(485)
+        );
+    }
+
+    #[tokio::test]
+    async fn extracts_tilted_swath_tight_footprint_ignoring_nodata_corners() {
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = PosixStorage::init(tmp.path()).await.unwrap();
+
+        let src_tif = tmp.path().join("S1D_TILTED_SWATH_TEST.tif");
+        {
+            let gtiff = DriverManager::get_driver_by_name("GTiff").unwrap();
+            let mut ds = gtiff
+                .create_with_band_type::<u16, _>(&src_tif, 200, 200, 1)
+                .unwrap();
+            // 1.0° x 1.0° north-up canvas ([119.0..120.0, 29.0..30.0]), but valid swath is a rotated diamond
+            // occupying exactly 50% of the canvas area (|x - 100| + |y - 100| <= 95).
+            ds.set_geo_transform(&[119.0, 0.005, 0.0, 30.0, 0.0, -0.005])
+                .unwrap();
+            let srs = SpatialRef::from_epsg(4326).unwrap();
+            ds.set_spatial_ref(&srs).unwrap();
+
+            let mut px = vec![0_u16; 200 * 200];
+            for r in 0..200_isize {
+                for c in 0..200_isize {
+                    if (c - 100).abs() + (r - 100).abs() <= 95 {
+                        px[(r as usize) * 200 + (c as usize)] = 32000;
+                    }
+                }
+            }
+            let mut b1 = ds.rasterband(1).unwrap();
+            b1.set_no_data_value(Some(0.0)).unwrap();
+            let mut buf = gdal::raster::Buffer::new((200, 200), px);
+            b1.write((0, 0), (200, 200), &mut buf).unwrap();
+            drop(b1);
+            ds.flush_cache().unwrap();
+        }
+
+        let (raw_href, raw_bytes, sha) = storage
+            .copy_external_file_to_managed(&src_tif, "raw/2026/12/s1_tilted.tif")
+            .await
+            .unwrap();
+        let bundle = prepare_local_raster_archive(
+            &storage,
+            &raw_href,
+            raw_bytes,
+            &sha,
+            "S1D_TILTED_SWATH_TEST.tif",
+            LocalRasterIngestOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Full 1°x1° square at 29.5°N is ~10,750 km²; the 50% rotated diamond must be ~4,800..5,400 km²!
+        assert_eq!(bundle.item.sensor_type, SensorType::Sar);
+        assert!(
+            bundle.item.area_km2 > 4200.0 && bundle.item.area_km2 < 5800.0,
+            "expected tight diamond area ~4900 km², got {} km²",
+            bundle.item.area_km2
         );
     }
 }

@@ -235,6 +235,12 @@ pub fn normalize_and_validate_remote_asset_url(
         format!("https://sentinel-cogs.s3.us-west-2.amazonaws.com/{rest}")
     } else if let Some(rest) = trimmed.strip_prefix("s3://usgs-landsat/") {
         format!("https://landsatlook.usgs.gov/data/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("s3://capella-open-data/") {
+        format!("https://capella-open-data.s3.us-west-2.amazonaws.com/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("https://capella-open-data.s3.amazonaws.com/") {
+        format!("https://capella-open-data.s3.us-west-2.amazonaws.com/{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("s3://umbra-open-data-catalog/") {
+        format!("https://umbra-open-data-catalog.s3.us-west-2.amazonaws.com/{rest}")
     } else {
         trimmed.to_string()
     };
@@ -292,8 +298,20 @@ pub fn build_remote_pull_plan(
         return Ok(RemotePullPlan::Multispectral(bands));
     }
 
-    // 回退查找单文件 GeoTIFF / COG（如 visual / true_color / SAR vv / vh）
-    let single_priority = ["visual", "true_color", "vv", "vh", "red", "B04"];
+    // 回退查找单文件 GeoTIFF / COG（如 visual / true_color / SAR vv / hh / vh / Capella GEC）
+    let single_priority = [
+        "visual",
+        "true_color",
+        "vv",
+        "hh",
+        "vh",
+        "hv",
+        "GEC",
+        "analytic",
+        "data",
+        "red",
+        "B04",
+    ];
     for key in single_priority {
         if let Some(src) = find_band(&[key], key) {
             return Ok(RemotePullPlan::SingleAsset(src));
@@ -691,10 +709,12 @@ async fn run_remote_pull_pipeline(
 
     let mut route_map = HashMap::new();
     for (idx, src) in sources.iter().enumerate() {
-        route_map.insert(format!("/b{idx}.tif"), src.https_url.clone());
+        let signed = maybe_sign_planetary_computer_url(&src.https_url).await;
+        route_map.insert(format!("/b{idx}.tif"), signed);
     }
     if let Some(ref scl) = scl_source {
-        route_map.insert("/scl.tif".into(), scl.https_url.clone());
+        let signed_scl = maybe_sign_planetary_computer_url(&scl.https_url).await;
+        route_map.insert("/scl.tif".into(), signed_scl);
     }
     let total_route_files = route_map.len().max(1);
 
@@ -1420,7 +1440,13 @@ fn pull_remote_bands_to_scene_dir(
                 let sb = first_ds
                     .rasterband(b_idx)
                     .map_err(|e| CatalogError::Internal(format!("读取源波段失败: {e}")))?;
-                let nodata = sb.no_data_value().or(Some(0.0));
+                let is_float_band =
+                    matches!(sb.band_type(), GdalDataType::Float32 | GdalDataType::Float64);
+                let nodata = if is_float_band {
+                    Some(0.0)
+                } else {
+                    sb.no_data_value().or(Some(0.0))
+                };
                 let mut ob = out_ds
                     .rasterband(b_idx)
                     .map_err(|e| CatalogError::Internal(format!("获取输出波段失败: {e}")))?;
@@ -1575,18 +1601,22 @@ fn copy_band_window_u16(
         band_cap,
         stage_msg.to_string(),
     );
+    let is_float_band = matches!(sb.band_type(), GdalDataType::Float32 | GdalDataType::Float64);
+    let src_nodata = sb.no_data_value();
+
     if native_1to1 {
         let mut strip_y = 0usize;
         while strip_y < out_h {
             let cur_h = (out_h - strip_y).min(strip_rows);
-            let mut buf = sb
-                .read_as::<u16>(
-                    (xoff, yoff + strip_y as isize),
-                    (win_w, cur_h),
-                    (out_w, cur_h),
-                    None,
-                )
-                .map_err(|e| CatalogError::Internal(format!("拉取远端 16-bit 波段数据块失败: {e}")))?;
+            let mut buf = read_band_window_as_u16(
+                sb,
+                is_float_band,
+                src_nodata,
+                (xoff, yoff + strip_y as isize),
+                (win_w, cur_h),
+                (out_w, cur_h),
+                None,
+            )?;
             ob.write((0, strip_y as isize), (out_w, cur_h), &mut buf)
                 .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
             strip_y += cur_h;
@@ -1603,14 +1633,15 @@ fn copy_band_window_u16(
             );
         }
     } else {
-        let mut buf = sb
-            .read_as::<u16>(
-                (xoff, yoff),
-                (win_w, win_h),
-                (out_w, out_h),
-                Some(ResampleAlg::Bilinear),
-            )
-            .map_err(|e| CatalogError::Internal(format!("拉取远端 16-bit 波段数据块失败: {e}")))?;
+        let mut buf = read_band_window_as_u16(
+            sb,
+            is_float_band,
+            src_nodata,
+            (xoff, yoff),
+            (win_w, win_h),
+            (out_w, out_h),
+            Some(ResampleAlg::Bilinear),
+        )?;
         ob.write((0, 0), (out_w, out_h), &mut buf)
             .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
         tracker.dl_work_ppm.store(
@@ -1620,6 +1651,95 @@ fn copy_band_window_u16(
         tracker.set_stage(band_cap, band_cap, stage_msg.to_string());
     }
     Ok(())
+}
+
+/// 读取远端波段窗口并归一化为 `u16` Buffer：
+/// - 原生整型波段（如 Sentinel-2 反射率、Capella GEC SAR 振幅）直接按 `u16` 读取；
+/// - 浮点型波段（如 Sentinel-1 RTC 线性后向散射系数 $\gamma^0 \in (0, 10]$）自动转换为 `[-35 dB, +5 dB] -> [1, 65535]` 对数分贝量化（`0` 为透明 NoData），避免浮点小值截断全黑。
+fn read_band_window_as_u16(
+    sb: &gdal::raster::RasterBand<'_>,
+    is_float_band: bool,
+    src_nodata: Option<f64>,
+    window_offset: (isize, isize),
+    window_size: (usize, usize),
+    out_size: (usize, usize),
+    resample: Option<ResampleAlg>,
+) -> Result<gdal::raster::Buffer<u16>, CatalogError> {
+    if !is_float_band {
+        return sb
+            .read_as::<u16>(window_offset, window_size, out_size, resample)
+            .map_err(|e| CatalogError::Internal(format!("拉取远端 16-bit 波段数据块失败: {e}")));
+    }
+
+    let fbuf = sb
+        .read_as::<f32>(window_offset, window_size, out_size, resample)
+        .map_err(|e| CatalogError::Internal(format!("拉取远端 Float32 SAR/栅格数据块失败: {e}")))?;
+
+    let shape = fbuf.shape();
+    let data: Vec<u16> = fbuf
+        .data()
+        .iter()
+        .map(|&v| {
+            if !v.is_finite()
+                || v <= 0.0
+                || src_nodata.is_some_and(|nd| ((v as f64) - nd).abs() < 1e-6)
+            {
+                0_u16
+            } else if v <= 100.0 {
+                let db = 10.0 * (v as f64).log10();
+                let norm = ((db - (-35.0)) / 40.0).clamp(0.0, 1.0);
+                1_u16 + (norm * 65534.0).round() as u16
+            } else {
+                v.round().clamp(1.0, 65535.0) as u16
+            }
+        })
+        .collect();
+    Ok(gdal::raster::Buffer::new(shape, data))
+}
+
+/// 针对 Microsoft Planetary Computer 托管于 Azure Blob Storage (`*.blob.core.windows.net`) 的公开 COG（如 `sentinel-1-rtc`），
+/// 若 URL 尚未携带 SAS `sig=` 令牌，自动请求官方匿名签名端点补齐短期只读 SAS。
+async fn maybe_sign_planetary_computer_url(raw_url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(raw_url) else {
+        return raw_url.to_string();
+    };
+    let Some(host) = parsed.host_str() else {
+        return raw_url.to_string();
+    };
+    if !host.to_ascii_lowercase().ends_with(".blob.core.windows.net") {
+        return raw_url.to_string();
+    }
+    if parsed
+        .query()
+        .is_some_and(|q| q.contains("sig=") || q.contains("sv="))
+    {
+        return raw_url.to_string();
+    }
+
+    let Ok(client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .connect_timeout(Duration::from_secs(4))
+        .build()
+    else {
+        return raw_url.to_string();
+    };
+    let Ok(mut sign_ep) = reqwest::Url::parse("https://planetarycomputer.microsoft.com/api/sas/v1/sign") else {
+        return raw_url.to_string();
+    };
+    sign_ep.query_pairs_mut().append_pair("href", raw_url);
+
+    match client.get(sign_ep).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            if let Ok(val) = resp.json::<serde_json::Value>().await
+                && let Some(signed) = val.get("href").and_then(serde_json::Value::as_str)
+                && !signed.trim().is_empty()
+            {
+                return signed.to_string();
+            }
+            raw_url.to_string()
+        }
+        _ => raw_url.to_string(),
+    }
 }
 
 fn download_scl_raw_u8_to_tif(
@@ -1997,7 +2117,14 @@ fn pull_and_assemble_via_gdal(
             let sb = src_ds
                 .rasterband(src_band_no)
                 .map_err(|e| CatalogError::Internal(format!("读取源波段失败: {e}")))?;
-            let nodata = sb.no_data_value().or(Some(0.0));
+            let is_float_band =
+                matches!(sb.band_type(), GdalDataType::Float32 | GdalDataType::Float64);
+            let src_nodata = sb.no_data_value();
+            let nodata = if is_float_band {
+                Some(0.0)
+            } else {
+                src_nodata.or(Some(0.0))
+            };
             let mut ob = out_ds
                 .rasterband(b_idx)
                 .map_err(|e| CatalogError::Internal(format!("获取输出波段失败: {e}")))?;
@@ -2008,16 +2135,15 @@ fn pull_and_assemble_via_gdal(
                 let mut strip_y = 0usize;
                 while strip_y < out_h {
                     let cur_h = (out_h - strip_y).min(STRIP_ROWS);
-                    let mut buf = sb
-                        .read_as::<u16>(
-                            (xoff, yoff + strip_y as isize),
-                            (win_w, cur_h),
-                            (out_w, cur_h),
-                            None,
-                        )
-                        .map_err(|e| {
-                            CatalogError::Internal(format!("拉取远端 16-bit 波段数据块失败: {e}"))
-                        })?;
+                    let mut buf = read_band_window_as_u16(
+                        &sb,
+                        is_float_band,
+                        src_nodata,
+                        (xoff, yoff + strip_y as isize),
+                        (win_w, cur_h),
+                        (out_w, cur_h),
+                        None,
+                    )?;
                     ob.write((0, strip_y as isize), (out_w, cur_h), &mut buf)
                         .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
                     strip_y += cur_h;
@@ -2034,16 +2160,15 @@ fn pull_and_assemble_via_gdal(
                     );
                 }
             } else {
-                let mut buf = sb
-                    .read_as::<u16>(
-                        (xoff, yoff),
-                        (win_w, win_h),
-                        (out_w, out_h),
-                        Some(ResampleAlg::Bilinear),
-                    )
-                    .map_err(|e| {
-                        CatalogError::Internal(format!("拉取远端 16-bit 波段数据块失败: {e}"))
-                    })?;
+                let mut buf = read_band_window_as_u16(
+                    &sb,
+                    is_float_band,
+                    src_nodata,
+                    (xoff, yoff),
+                    (win_w, win_h),
+                    (out_w, out_h),
+                    Some(ResampleAlg::Bilinear),
+                )?;
                 ob.write((0, 0), (out_w, out_h), &mut buf)
                     .map_err(|e| CatalogError::Internal(format!("写入输出波段失败: {e}")))?;
                 tracker.dl_work_ppm.store(
@@ -2649,8 +2774,9 @@ pub async fn fetch_and_cache_remote_quicklook_webp(
     };
 
     let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(12))
+        .read_timeout(Duration::from_secs(25))
+        .timeout(Duration::from_secs(90))
         .user_agent("cangling-catalog-quicklook-cache/0.1")
         .build()
         .map_err(|e| CatalogError::Internal(format!("初始化快视图 HTTP 客户端失败: {e}")))?;
@@ -2697,6 +2823,13 @@ pub async fn fetch_and_cache_remote_quicklook_webp(
         .properties
         .get("proj:epsg")
         .and_then(|v| v.as_i64())
+        .or_else(|| {
+            item.properties
+                .get("proj:code")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.trim().strip_prefix("EPSG:").or_else(|| s.trim().strip_prefix("epsg:")))
+                .and_then(|num| num.parse::<i64>().ok())
+        })
         .filter(|&code| code > 0 && code <= 65535)
         .map(|code| code as u32);
 
@@ -2811,6 +2944,19 @@ fn georef_and_warp_thumbnail_to_webp(
             })
             .collect();
         (r, g, b, alpha)
+    } else if bands == 2 {
+        let gray = read_u8(1)?;
+        let raw_a = read_u8(2)?;
+        let alpha: Vec<u8> = (0..gray.len())
+            .map(|i| {
+                if raw_a[i] == 0 || gray[i] == 0 {
+                    0
+                } else {
+                    raw_a[i]
+                }
+            })
+            .collect();
+        (gray.clone(), gray.clone(), gray, alpha)
     } else {
         let gray = read_u8(1)?;
         let alpha: Vec<u8> = gray.iter().map(|&v| if v == 0 { 0 } else { 255 }).collect();
