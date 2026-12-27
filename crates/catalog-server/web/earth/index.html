@@ -4,14 +4,50 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>ImageBot 三维地球 · ImageBot Earth</title>
+    <script>
+      (function () {
+        try {
+          var saved =
+            localStorage.getItem("cangling-catalog-theme") ||
+            localStorage.getItem("cangling-update-theme");
+          var theme =
+            saved === "light" || saved === "dark"
+              ? saved
+              : window.matchMedia("(prefers-color-scheme: light)").matches
+                ? "light"
+                : "dark";
+          document.documentElement.setAttribute("data-theme", theme);
+        } catch (_) {}
+      })();
+    </script>
     <style>
+      :root {
+        --loader-stage-bg: #081924;
+        --loader-card-bg: rgba(16, 22, 30, 0.88);
+        --loader-border: rgba(255, 255, 255, 0.16);
+        --loader-text: #e6edf3;
+        --loader-muted: #8b949e;
+        --loader-track: rgba(255, 255, 255, 0.12);
+        --loader-fill: #3b72e6;
+        --loader-accent: #38c080;
+      }
+      :root[data-theme="light"] {
+        --loader-stage-bg: #dce6f2;
+        --loader-card-bg: rgba(255, 255, 255, 0.92);
+        --loader-border: rgba(24, 24, 26, 0.16);
+        --loader-text: #18181a;
+        --loader-muted: #5e636e;
+        --loader-track: rgba(24, 24, 26, 0.1);
+        --loader-fill: #3e63dd;
+        --loader-accent: #299764;
+      }
       html,
       body {
         margin: 0;
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #090e14;
+        background: var(--loader-stage-bg);
       }
       canvas:not(#resize-curtain) {
         display: block;
@@ -31,18 +67,83 @@
         opacity: 0;
         visibility: hidden;
       }
-      #status {
+      #earth-loader {
         position: fixed;
         inset: 0;
+        z-index: 12;
         display: grid;
         place-items: center;
-        padding: 2rem;
-        color: #8b949e;
-        background: #090e14;
-        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
-        text-align: center;
-        white-space: pre-wrap;
+        padding: 24px;
+        background: var(--loader-stage-bg);
         pointer-events: none;
+        transition: opacity 0.16s ease;
+      }
+      #earth-loader.is-done {
+        opacity: 0;
+      }
+      .earth-loader-card {
+        width: min(376px, calc(100vw - 40px));
+        padding: 16px 18px 15px;
+        background: var(--loader-card-bg);
+        border: 1px solid var(--loader-border);
+        backdrop-filter: blur(6px);
+        -webkit-backdrop-filter: blur(6px);
+        box-sizing: border-box;
+        font: 12.5px/1.45 ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        color: var(--loader-text);
+      }
+      .earth-loader-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin-bottom: 10px;
+      }
+      .earth-loader-brand {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 13px;
+        font-weight: 700;
+        letter-spacing: 0.01em;
+      }
+      .earth-loader-pct {
+        font-size: 12.5px;
+        font-weight: 700;
+        font-variant-numeric: tabular-nums;
+        color: var(--loader-fill);
+      }
+      .earth-loader-bar-track {
+        width: 100%;
+        height: 4px;
+        background: var(--loader-track);
+        overflow: hidden;
+        margin-bottom: 9px;
+      }
+      .earth-loader-bar-fill {
+        height: 100%;
+        width: 4%;
+        background: linear-gradient(90deg, var(--loader-fill), var(--loader-accent));
+        transition: width 0.08s linear;
+      }
+      .earth-loader-meta {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        font-size: 11.5px;
+        color: var(--loader-muted);
+      }
+      #status {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        flex: 1 1 auto;
+      }
+      #earth-loader-bytes {
+        flex-shrink: 0;
+        font-variant-numeric: tabular-nums;
+        white-space: nowrap;
       }
       #runtime-error {
         position: fixed;
@@ -52,7 +153,6 @@
         right: 16px;
         max-width: 520px;
         padding: 10px 14px;
-        border-radius: 4px;
         border: 1px solid rgba(248, 81, 73, 0.45);
         color: #ffdcd7;
         background: rgba(68, 19, 19, 0.92);
@@ -120,9 +220,33 @@
     </style>
   </head>
   <body>
-    <div id="status" role="status">正在加载 ImageBot 三维地球 (WASM)…</div>
+    <div id="earth-loader" role="status" aria-live="polite">
+      <div class="earth-loader-card">
+        <div class="earth-loader-head">
+          <span class="earth-loader-brand">
+            <svg viewBox="0 0 64 64" width="18" height="18" aria-hidden="true">
+              <path d="M 54.55 40.21 A 24 24 0 1 1 48.06 14.16" fill="none" stroke="currentColor" stroke-width="4.5" stroke-linecap="round" />
+              <path d="M 30.8 15.9 L 38.1 23.2 L 30.8 30.5 L 23.5 23.2 Z" fill="currentColor" />
+              <path d="M 22 24.7 L 29.3 32 L 22 39.3 L 14.7 32 Z" fill="currentColor" />
+              <path d="M 30.8 33.5 L 38.1 40.8 L 30.8 48.1 L 23.5 40.8 Z" fill="currentColor" />
+              <path d="M 40.4 24.7 L 47.7 32 L 40.4 39.3 L 33.1 32 Z" fill="var(--loader-accent)" />
+              <path d="M 55.29 22.09 L 59.39 26.19 L 55.29 30.29 L 51.19 26.19 Z" fill="var(--loader-accent)" />
+            </svg>
+            <span>ImageBot 三维地球引擎</span>
+          </span>
+          <span id="earth-loader-pct" class="earth-loader-pct" translate="no">4%</span>
+        </div>
+        <div class="earth-loader-bar-track">
+          <div id="earth-loader-fill" class="earth-loader-bar-fill"></div>
+        </div>
+        <div class="earth-loader-meta">
+          <div id="status">正在加载引擎脚本…</div>
+          <span id="earth-loader-bytes" translate="no">0.0 / 12.7 MB</span>
+        </div>
+      </div>
+    </div>
     <script type="module" src="./navigation-mode.js"></script>
-    <script type="module" src="./catalog-bridge.js?v=11"></script>
+    <script type="module" src="./catalog-bridge.js?v=12"></script>
     <script type="module">
       window.addEventListener(
         "keydown",
@@ -131,8 +255,28 @@
         },
         { capture: true }
       );
+
+      const EXPECTED_WASM_BYTES = 13351363;
+      const pctEl = document.getElementById("earth-loader-pct");
+      const fillEl = document.getElementById("earth-loader-fill");
+      const stageEl = document.getElementById("status");
+      const bytesEl = document.getElementById("earth-loader-bytes");
+
+      function formatMb(bytes) {
+        return `${(Math.max(0, Number(bytes) || 0) / (1024 * 1024)).toFixed(2)} MB`;
+      }
+
+      function setLoaderUi(pct, stageText, bytesText) {
+        const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+        if (pctEl) pctEl.textContent = `${clamped}%`;
+        if (fillEl) fillEl.style.width = `${clamped}%`;
+        if (stageText && stageEl) stageEl.textContent = stageText;
+        if (bytesText != null && bytesEl) bytesEl.textContent = bytesText;
+      }
+
       let backend = "webgl2";
       const showError = (message) => {
+        document.getElementById("earth-loader")?.remove();
         const element =
           document.getElementById("runtime-error") || document.createElement("div");
         element.id = "runtime-error";
@@ -172,11 +316,87 @@
         }
       }
 
+      async function fetchWasmWithProgress(url) {
+        const t0 = performance.now();
+        const resp = await fetch(url, { credentials: "same-origin" });
+        if (!resp.ok) {
+          throw new Error(`加载 WASM 失败: HTTP ${resp.status}`);
+        }
+        const totalBytes =
+          Number(resp.headers.get("x-uncompressed-length")) ||
+          Number(resp.headers.get("content-length")) ||
+          EXPECTED_WASM_BYTES;
+
+        if (!resp.body || typeof ReadableStream !== "function") {
+          setLoaderUi(88, "正在编译三维地球引擎 (WASM)…", formatMb(totalBytes));
+          return resp;
+        }
+
+        const reader = resp.body.getReader();
+        let loadedBytes = 0;
+        let lastUiPaintTs = 0;
+
+        const stream = new ReadableStream({
+          async pull(controller) {
+            const { done, value } = await reader.read();
+            if (done) {
+              const elapsedSec = Math.max(0.001, (performance.now() - t0) / 1000);
+              const finalTotal = Math.max(totalBytes, loadedBytes);
+              const stageMsg =
+                elapsedSec < 0.18
+                  ? "已命中本地缓存 · 正在编译引擎…"
+                  : "下载完成 · 正在编译 WebAssembly…";
+              setLoaderUi(92, stageMsg, `${formatMb(finalTotal)} / ${formatMb(finalTotal)}`);
+              controller.close();
+              return;
+            }
+            loadedBytes += value.byteLength;
+            const now = performance.now();
+            if (now - lastUiPaintTs >= 32) {
+              lastUiPaintTs = now;
+              const effTotal = Math.max(totalBytes, loadedBytes);
+              const ratio = Math.min(1, loadedBytes / Math.max(1, effTotal));
+              const pct = 6 + ratio * 84;
+              const elapsedSec = (now - t0) / 1000;
+              const speedMb =
+                elapsedSec >= 0.25 ? loadedBytes / (1024 * 1024) / elapsedSec : 0;
+              const speedSuffix = speedMb >= 0.1 ? ` (${speedMb.toFixed(1)} MB/s)` : "";
+              setLoaderUi(
+                pct,
+                `正在加载三维地球核心引擎${speedSuffix}…`,
+                `${formatMb(loadedBytes)} / ${formatMb(effTotal)}`
+              );
+            }
+            controller.enqueue(value);
+          },
+          cancel(reason) {
+            return reader.cancel(reason);
+          },
+        });
+
+        return new Response(stream, {
+          status: resp.status,
+          statusText: resp.statusText,
+          headers: { "Content-Type": "application/wasm" },
+        });
+      }
+
       try {
-        const { startDataWorker } = await import("./data-worker-client.js?v=3");
+        setLoaderUi(5, "正在初始化数据线程与绑定脚本…", `0.00 / ${formatMb(EXPECTED_WASM_BYTES)}`);
+        const [{ startDataWorker }, { default: init, start }] = await Promise.all([
+          import("./data-worker-client.js?v=3"),
+          import("./pkg/cangling_desktop.js?v=10"),
+        ]);
         startDataWorker();
-        const { default: init, start } = await import("./pkg/cangling_desktop.js?v=10");
-        await init({ module_or_path: "./pkg/cangling_desktop_bg.wasm?v=10" });
+
+        const wasmResponse = await fetchWasmWithProgress("./pkg/cangling_desktop_bg.wasm?v=10");
+        await init({ module_or_path: wasmResponse });
+
+        setLoaderUi(
+          96,
+          "正在初始化 WebGL2 图形管线与全球地形…",
+          `${formatMb(EXPECTED_WASM_BYTES)} / ${formatMb(EXPECTED_WASM_BYTES)}`
+        );
         const requested = new URL(document.baseURI).searchParams.get("backend");
         if (requested === "webgpu" && navigator.gpu) {
           const adapter = await navigator.gpu.requestAdapter({
@@ -189,7 +409,12 @@
         }
         const gpuName = backend === "webgl2" ? detectWebGl2RendererName() : "WebGPU";
         window.catalogEarth?.setBackendName?.(backend, gpuName);
-        console.info(`[CanglingEarth] backend=${backend}, renderer=${gpuName}`);
+        console.info(`[ImageBotEarth] backend=${backend}, renderer=${gpuName}`);
+        setLoaderUi(
+          100,
+          "三维地球就绪",
+          `${formatMb(EXPECTED_WASM_BYTES)} / ${formatMb(EXPECTED_WASM_BYTES)}`
+        );
         start(backend);
       } catch (error) {
         showError(`三维地球启动失败：${error}`);

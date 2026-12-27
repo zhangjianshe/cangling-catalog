@@ -2454,39 +2454,10 @@ function restoreActiveDatasetInspector() {
   return true;
 }
 
-function handleEarthScenePickByItemId(itemId) {
-  if (!itemId || state.drawAoiActive) return;
+function handleEarthScenePickByItemId(_itemId) {
+  if (state.drawAoiActive) return;
+  // 地球缺省浏览模式下，左键点击仅用于球面交互与收起浮层菜单，不触发单景影像查询或弹出右侧影像详情面板
   closeFloatingPopoversOnEarthClick();
-  // 样本工程作业模式下，点击地图任何位置均不弹出单景影像详情面板
-  if (state.workspaceCardMode === "sample-project") {
-    if (state.activeItemId) {
-      restoreActiveDatasetInspector();
-    }
-    return;
-  }
-  if (state.activeMosaicDatasetCode) {
-    const mosaicHit = (state.activeMosaicScenes || []).find((s) => s && s.id === itemId);
-    const candHit =
-      state.dsAddLocalOpen &&
-      (state.dsAddLocalCandidates || []).find((h) => h?.item && h.item.id === itemId);
-    if (mosaicHit || candHit) {
-      selectAndInspectScene(itemId, { flyTo: false, preserveDatasetMosaic: true });
-      if (candHit) {
-        renderDatasetLocalCandidatesList();
-      }
-    } else {
-      restoreActiveDatasetInspector();
-    }
-    return;
-  }
-  if (
-    state.searchCompleted &&
-    (state.searchHits.length === 0 ||
-      (state.hasActiveSearchFilter && !state.matchedHitIds.has(itemId)))
-  ) {
-    return;
-  }
-  selectAndInspectScene(itemId, { flyTo: false });
 }
 
 function handleEarthGroundClick(pt) {
@@ -2504,11 +2475,6 @@ function handleEarthGroundClick(pt) {
     handleMapTransectClickAt(lon, lat);
     return;
   }
-
-  const showAnyScene =
-    Boolean($("chk-layer-mvt")?.checked) ||
-    Boolean($("chk-layer-quicklook")?.checked) ||
-    Boolean($("chk-layer-cog")?.checked);
 
   if (state.activeMosaicDatasetCode) {
     if (
@@ -2548,76 +2514,8 @@ function handleEarthGroundClick(pt) {
       }
       return;
     }
-    if (showAnyScene && state.activeMosaicScenes.length > 0) {
-      let bestMosaic = null;
-      let bestMosaicScore = Infinity;
-      for (const sc of state.activeMosaicScenes) {
-        if (!sc) continue;
-        const [w, s, e, n] = sc.bbox || [];
-        if (
-          Array.isArray(sc.bbox) &&
-          e - w <= 180 &&
-          (lon < w - 0.02 || lon > e + 0.02 || lat < s - 0.02 || lat > n + 0.02)
-        ) {
-          continue;
-        }
-        const inside =
-          sc.footprint_geojson && sc.footprint_geojson.type
-            ? pointInGeojsonGeometry(lon, lat, sc.footprint_geojson)
-            : Array.isArray(sc.bbox) && lon >= w && lon <= e && lat >= s && lat <= n;
-        if (!inside) continue;
-        const localBonus = sc.has_local_cog ? 0.5 : 1.0;
-        const approxArea =
-          Array.isArray(sc.bbox) && sc.bbox.length === 4
-            ? Math.max(1e-6, Math.abs((e - w) * (n - s)))
-            : 100;
-        const score = approxArea * localBonus;
-        if (score < bestMosaicScore) {
-          bestMosaicScore = score;
-          bestMosaic = sc;
-        }
-      }
-      if (bestMosaic) {
-        selectAndInspectScene(bestMosaic.id, { flyTo: false, preserveDatasetMosaic: true });
-        return;
-      }
-    }
-    restoreActiveDatasetInspector();
+    // 数据集视图缺省浏览模式下，点击球面不查询单景详情或弹出单景信息面板（仅在侧栏影像列表或底部时间轴节点点选时预览单景）
     return;
-  }
-
-  if (!state.searchHits.length || !showAnyScene) return;
-
-  let bestHit = null;
-  let bestScore = Infinity;
-  for (const hit of state.searchHits) {
-    const it = hit?.item;
-    if (!it) continue;
-    const [w, s, e, n] = it.bbox || [];
-    if (
-      Array.isArray(it.bbox) &&
-      e - w <= 180 &&
-      (lon < w - 0.02 || lon > e + 0.02 || lat < s - 0.02 || lat > n + 0.02)
-    ) {
-      continue;
-    }
-    const inside =
-      it.footprint_geojson && it.footprint_geojson.type
-        ? pointInGeojsonGeometry(lon, lat, it.footprint_geojson)
-        : Array.isArray(it.bbox) && lon >= w && lon <= e && lat >= s && lat <= n;
-    if (!inside) continue;
-
-    // 优先命中本地有原图且面积更精细的景
-    const localBonus = it.availability_status === "LOCAL_ARCHIVE" ? 0.5 : 1.0;
-    const score = (Number(it.area_km2) || 10_000) * localBonus;
-    if (score < bestScore) {
-      bestScore = score;
-      bestHit = it;
-    }
-  }
-
-  if (bestHit) {
-    selectAndInspectScene(bestHit.id, { flyTo: false });
   }
 }
 
@@ -3176,15 +3074,6 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
     syncEarthVectorScene();
     applyActiveRasterLayers();
     syncOverlaySwipeState();
-    if (
-      !state.initialEarthViewportSearchDone &&
-      document.querySelector(".tab.active")?.dataset.tab === "search" &&
-      !$("f-bbox")?.value.trim() &&
-      Number(cam?.height) < 12_500_000
-    ) {
-      state.initialEarthViewportSearchDone = true;
-      runSearch({ isInitialLoad: true });
-    }
   });
 
   bridge.on("camera", (cam) => {
@@ -3256,7 +3145,6 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
   bridge.on("emptyClick", () => {
     if (state.drawAoiActive) return;
     closeFloatingPopoversOnEarthClick();
-    restoreActiveDatasetInspector();
   });
 }
 
@@ -6338,6 +6226,13 @@ function getCurrentMapViewportSpatialScope() {
     onlineEligible: e - w <= 25 && n - s <= 25,
     label: "当前地图范围",
   };
+}
+
+function refreshSearchIfActive(opts = {}) {
+  if (state.searchCompleted && Boolean($("tab-search")?.classList.contains("active"))) {
+    return runSearch(opts);
+  }
+  return Promise.resolve();
 }
 
 async function runSearch(opts = {}) {
@@ -9435,7 +9330,7 @@ function renderInspectorDrawer(item, assets, offerings, hasLocalCog) {
         if (typeof syncEarthVectorOverlays === "function") {
           syncEarthVectorOverlays();
         }
-        await runSearch({ preserveCamera: true });
+        await refreshSearchIfActive({ preserveCamera: true });
         if (state.activeMosaicDatasetCode) {
           await activateDatasetMosaic(state.activeMosaicDatasetCode, {
             preserveCamera: true,
@@ -9899,7 +9794,7 @@ async function syncUploadedTasksWithPipelineJobs() {
   }
   if (newlyCompleted) {
     refreshMvtTiles();
-    runSearch();
+    refreshSearchIfActive();
   }
 }
 
@@ -10172,7 +10067,7 @@ async function processSingleUploadTask(task) {
       : "已完成标准化 COG 转码与编目入库";
     showToast(`${task.fileName} 已完成入库`);
     refreshMvtTiles();
-    runSearch();
+    refreshSearchIfActive();
   } else {
     task.phase = "pipeline";
     task.detail = completeData.message || "上传完成，已进入自动标准化入库流水线";
@@ -10764,7 +10659,7 @@ async function triggerStacSync() {
       showToast(`STAC 同步完成：入库/归并 ${data.synced_count} 景远端编目`);
       refreshMvtTiles();
       loadIngestJobs();
-      runSearch();
+      refreshSearchIfActive();
     }
   } catch (err) {
     box.textContent = `STAC 同步异常: ${err}`;
@@ -12205,7 +12100,7 @@ async function handleRunAutoWatchNow() {
         `自动盯盘巡检完成：入库 ${rep.ingested_count || 0} 景，转待人工审核 ${rep.needs_review_count || 0} 景${skipTail}`
       );
       refreshMvtTiles();
-      runSearch();
+      refreshSearchIfActive();
     } else if (skippedInflight > 0) {
       showToast(
         `检测到 ${skippedInflight} 个文件正在拷贝写入中，已自动暂缓等待传输完成后下一轮入库`
@@ -12613,7 +12508,7 @@ async function loadIngestJobs({ silent = false } = {}) {
                 state.activePullJobs.delete(itemId);
                 showToast("外部原图拉取与切片转码完成！已自动升级为“本地有原图”");
                 refreshMvtTiles();
-                runSearch();
+                refreshSearchIfActive();
                 if (state.activeItemId === itemId) {
                   selectAndInspectScene(itemId, { flyTo: true });
                 }
@@ -12676,7 +12571,7 @@ async function loadIngestJobs({ silent = false } = {}) {
             state.activePullJobs.delete(j.target_item_id);
             showToast("外部原图拉取与切片转码完成！已自动升级为“本地有原图”");
             refreshMvtTiles();
-            runSearch();
+            refreshSearchIfActive();
             if (state.activeItemId === j.target_item_id) {
               selectAndInspectScene(j.target_item_id, { flyTo: true });
             }
@@ -13166,7 +13061,7 @@ async function handleReviewJobApproveSubmit(evt) {
     showToast(`人工审核补全成功！已生成标准 COG 与透明快视图并入库 (${data.stacId})`);
     refreshMvtTiles();
     await refreshIngestDashboard();
-    await runSearch();
+    await refreshSearchIfActive();
     if (data.itemId) {
       selectAndInspectScene(data.itemId, { flyTo: true });
     }
@@ -17744,7 +17639,9 @@ function bindEvents() {
     if (restoreActiveDatasetInspector()) {
       return;
     }
-    $("inspector-card").classList.add("hidden");
+    clearActiveSceneInspection();
+    applyActiveRasterLayers();
+    document.querySelectorAll(".scene-card.selected").forEach((el) => el.classList.remove("selected"));
   });
   document.querySelectorAll("[data-ds-insp-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -29418,4 +29315,3 @@ renderLiveIngestPipelineTopology(null);
 refreshHealthAndAuth();
 loadDictionary();
 syncIngestPollingMode();
-runSearch({ isInitialLoad: true });

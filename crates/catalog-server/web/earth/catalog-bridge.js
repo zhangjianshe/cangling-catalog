@@ -617,9 +617,14 @@ window.imageBotEarth = catalogEarth;
 
 // IMPORTANT: cangling-earth-ready and cangling-earth-frame fire while Rust holds a RefCell borrow.
 // Always defer keeper_command calls via setTimeout(..., 0) to prevent re-entrant RefCell panics.
-window.addEventListener("cangling-earth-ready", () => {
+  window.addEventListener("cangling-earth-ready", () => {
+  const loaderEl = document.getElementById("earth-loader");
+  if (loaderEl) {
+    loaderEl.classList.add("is-done");
+    setTimeout(() => loaderEl.remove(), 180);
+  }
   const statusEl = document.getElementById("status");
-  if (statusEl) {
+  if (statusEl && (!loaderEl || !loaderEl.contains(statusEl))) {
     statusEl.remove();
   }
   setTimeout(() => {

@@ -2139,3 +2139,18 @@
   2. **数据集视图地图底部透明影像时间轴（`#dataset-timeline-bar`）**：
      - 在数据集视图下，于地图底部「左下角经纬度定位框右侧 ↔ 右下角三维地球比例尺左侧」区间渲染轻量高通透毛玻璃时间轴（通过 `ResizeObserver` 与三维球 `NavLayout` 比例尺公式自适应对齐，并将左侧 `#dataset-inspector-card` 底边抬高至 `bottom: 76px` 留出空间）；
      - 自动提取并展示当前数据集起止采集时间、时间跨度、景数统计、比例刻度与各景时间节点（同刻多景自动聚合轮换），支持悬停查看单景元数据及点击定位预览单景。
+
+
+---
+
+## #198 移除地球缺省模式点击自动查景弹窗并新增 ImageBot Earth WASM 流式体积与进度指示
+
+- **时间**：2026-12-27
+- **议题**：修复三维地球在缺省浏览模式下点击球面会触发单景影像查询并弹出右侧影像详情面板的问题；为首次加载 `12.73 MB` `ImageBot Earth` WebAssembly 核心引擎提供实时字节进度条与文件大小/网速指示
+- **核心结论与变更**：
+  1. **三维地球缺省模式无干扰交互收敛（`app.js`）**：
+     - 移除页面启动时在「数据入库」默认页签静默执行的 `runSearch({ isInitialLoad: true })` 全视野预检索，并将后台入库/拉取完成的 `refreshSearchIfActive()` 约束为仅在「影像检索」激活且已执行过检索时刷新；
+     - 在缺省地球浏览模式（未开启像元探针、空间剖面线、区域框选或样本工具）下，点击地球仅收起浮层下拉菜单，不再自动请求 `/api/v1/items/{id}` 或弹出 `#inspector-card`（单景信息面板仅在点击左侧检索结果、任务行、数据集影像项或底部时间轴节点时显式打开，关闭面板时同步清理球面单景叠加层）。
+  2. **ImageBot Earth WASM 流式加载进度条与体积/网速指示（`earth/index.html`、`catalog-bridge.js`、`main.rs`、`deploy/nginx.conf`）**：
+     - 基于 `ReadableStream` 包装 `Response` 直通 `WebAssembly.instantiateStreaming`（零额外内存拷贝、边下载边流式编译），在同步深/浅主题底色的加载卡片中实时显示进度条、百分比、已下载/总大小（`xx.xx / 12.73 MB`）、传输速率（`MB/s`）与本地缓存命中状态；
+     - 服务端静态资源响应新增 `X-Uncompressed-Length` 标头，并在 `deploy/nginx.conf` 中开启 `application/wasm` Gzip 压缩（公网首次传输由 `12.73 MB` 降至约 `4.2 MB`，且流式进度条在反代分块压缩下仍能精确显示 `100%` 字节进度）。

@@ -2052,12 +2052,17 @@ fn serve_embedded_file(path: &str, req_headers: &HeaderMap) -> Response {
                     .as_ref()
                     .to_string()
             };
+            let raw_len_str = file.data.len().to_string();
             (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, content_type),
                     (header::ETAG, etag),
                     (header::CACHE_CONTROL, cache_control.to_string()),
+                    (
+                        axum::http::HeaderName::from_static("x-uncompressed-length"),
+                        raw_len_str,
+                    ),
                 ],
                 file.data.into_owned(),
             )
