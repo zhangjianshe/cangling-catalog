@@ -1,4 +1,11 @@
-import { keeper_command, keeper_image } from "./pkg/cangling_desktop.js?v=8";
+import {
+  keeper_command,
+  keeper_image,
+  set_logo_visible,
+  is_logo_visible,
+  set_atmosphere_visible,
+  is_atmosphere_visible,
+} from "./pkg/cangling_desktop.js?v=10";
 
 let ready = false;
 let activeBackend = "webgl2";
@@ -161,7 +168,15 @@ function schedulePersistCameraView(view) {
 let pendingVectorScene = null;
 let pendingOverlayTileLayers = [];
 let pendingOverlaySplit = { enabled: false, axis: "x", ratio: 0.5, flipped: false };
-let pendingLayersConfig = { boundaries: false, graticule: false, source: 0 };
+let pendingLogoVisible = true;
+let pendingAtmosphereVisible = true;
+let pendingLayersConfig = {
+  boundaries: false,
+  graticule: false,
+  logo: true,
+  atmosphere: true,
+  source: 0,
+};
 let pendingBackground = "#090e14";
 let pendingInitialCamera = loadSavedInitialCamera();
 
@@ -435,12 +450,81 @@ const catalogEarth = {
     return catalogEarth.pickNormalized(clientX / window.innerWidth, clientY / window.innerHeight);
   },
   setLayers(patch = {}) {
-    pendingLayersConfig = { ...pendingLayersConfig, ...patch };
+    if (typeof patch?.logo === "boolean") {
+      pendingLogoVisible = patch.logo;
+    } else if (typeof patch?.logoVisible === "boolean") {
+      pendingLogoVisible = patch.logoVisible;
+    }
+    if (typeof patch?.atmosphere === "boolean") {
+      pendingAtmosphereVisible = patch.atmosphere;
+    } else if (typeof patch?.clouds === "boolean") {
+      pendingAtmosphereVisible = patch.clouds;
+    }
+    pendingLayersConfig = {
+      ...pendingLayersConfig,
+      ...patch,
+      logo: pendingLogoVisible,
+      atmosphere: pendingAtmosphereVisible,
+    };
     if (!ready) return pendingLayersConfig;
     return callNative("layers", pendingLayersConfig);
   },
   getLayers() {
-    return { ...pendingLayersConfig };
+    return {
+      ...pendingLayersConfig,
+      logo: pendingLogoVisible,
+      atmosphere: pendingAtmosphereVisible,
+    };
+  },
+  setAtmosphereVisible(visible = true) {
+    const next = Boolean(visible);
+    pendingAtmosphereVisible = next;
+    pendingLayersConfig = { ...pendingLayersConfig, atmosphere: next };
+    if (!ready) return next;
+    try {
+      return Boolean(set_atmosphere_visible(next));
+    } catch {
+      const res = callNative("set_atmosphere_visible", { visible: next });
+      return Boolean(res?.visible ?? next);
+    }
+  },
+  isAtmosphereVisible() {
+    if (!ready) return pendingAtmosphereVisible;
+    try {
+      return Boolean(is_atmosphere_visible());
+    } catch {
+      try {
+        const res = callNative("get_atmosphere_visible", {});
+        return Boolean(res?.visible ?? pendingAtmosphereVisible);
+      } catch {
+        return pendingAtmosphereVisible;
+      }
+    }
+  },
+  setLogoVisible(visible = true) {
+    const next = Boolean(visible);
+    pendingLogoVisible = next;
+    pendingLayersConfig = { ...pendingLayersConfig, logo: next };
+    if (!ready) return next;
+    try {
+      return Boolean(set_logo_visible(next));
+    } catch {
+      const res = callNative("set_logo_visible", { visible: next });
+      return Boolean(res?.visible ?? next);
+    }
+  },
+  isLogoVisible() {
+    if (!ready) return pendingLogoVisible;
+    try {
+      return Boolean(is_logo_visible());
+    } catch {
+      try {
+        const res = callNative("get_logo_visible", {});
+        return Boolean(res?.visible ?? pendingLogoVisible);
+      } catch {
+        return pendingLogoVisible;
+      }
+    }
   },
   setBackground(color = "#090e14") {
     pendingBackground = color;
@@ -529,6 +613,7 @@ const catalogEarth = {
 };
 
 window.catalogEarth = catalogEarth;
+window.imageBotEarth = catalogEarth;
 
 // IMPORTANT: cangling-earth-ready and cangling-earth-frame fire while Rust holds a RefCell borrow.
 // Always defer keeper_command calls via setTimeout(..., 0) to prevent re-entrant RefCell panics.
@@ -540,6 +625,8 @@ window.addEventListener("cangling-earth-ready", () => {
   setTimeout(() => {
     try {
       callNative("set_background", { color: pendingBackground });
+      callNative("set_logo_visible", { visible: pendingLogoVisible });
+      callNative("set_atmosphere_visible", { visible: pendingAtmosphereVisible });
       callNative("layers", pendingLayersConfig);
       const view = callNative("set_view", pendingInitialCamera);
       if (pendingVectorScene) {

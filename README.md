@@ -33,6 +33,7 @@
 - [01. 全局数据管理中心总体架构设计](./design/01-system-architecture.md)
 - [02. 全球卫星影像元数据模型与数据库设计](./design/02-metadata-schema-and-storage.md)
 - [03. 跨系统协议契约与 ImageBot 生态集成规范](./design/03-protocols-and-ecosystem-integration.md)
+- [07. WebUI 视觉体系与空间交互设计规范](./design/07-ui-design-guidelines.md)
 - [架构讨论与决策记录](./design/talks.md)
 
 ---

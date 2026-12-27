@@ -242,13 +242,13 @@ fn convert_value_to_sar_db(
         SarCalibrationHint::PreQuantizedDb { min_db, max_db } => {
             let t = ((raw_val - 1.0) / 65534.0).clamp(0.0, 1.0);
             let db = min_db + t * (max_db - min_db);
-            Some((((db * 100.0).round()) / 100.0, "dB (γ⁰)"))
+            Some((((db * 100.0).round()) / 100.0, "γ⁰ dB"))
         }
         SarCalibrationHint::LinearAmplitude { scale_factor } => {
             if let Some(sf) = scale_factor.or(embedded_scale) {
                 let amp = (raw_val * sf).max(1e-12);
                 let db = 20.0 * amp.log10();
-                Some((((db * 100.0).round()) / 100.0, "dB (σ⁰)"))
+                Some((((db * 100.0).round()) / 100.0, "σ⁰ dB"))
             } else {
                 // 未嵌入定标系数的 16-bit 振幅图：给出相对于满量程 65535 的相对分贝读数 dBFS 与对数振幅
                 let db = 20.0 * (raw_val / 65535.0).max(1e-12).log10();

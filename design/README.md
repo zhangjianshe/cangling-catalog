@@ -29,7 +29,11 @@
 6. [06-dataset-samples-and-inference-assets.md](./06-dataset-samples-and-inference-assets.md) — **数据集交互样本标绘与多版本解译结果资产架构规范**
    - `cc_dataset_samples` PostGIS 交互样本要素表（含类别字典与 `ROI_BOX` 完备负样本采样区）
    - `cc_dataset_assets` 受管多版本解译结果（矢量 GeoJSON/FGB 与无损分类掩膜 COG/PNG）、卷帘对比与一键回流样本数据飞轮
-7. [talks.md](./talks.md) — **讨论与决策记录**
+7. [07-ui-design-guidelines.md](./07-ui-design-guidelines.md) — **WebUI 视觉体系与空间交互设计规范（AI 协同前端准则）**
+   - ImageBot 双主题直角几何风格、统一 `1px solid var(--line)` 结构分割线与确定性 `z-index` 防遮挡层级栈
+   - 同行控件等高、下拉框对称内边距、贴边零外边距弹出菜单、系统参数集中收口与弹性容器防溢出规范
+   - 三维地球亚米级自适应标绘、数据集/样本工程解耦架构及责任格驱动的交互标注工作流规范
+8. [talks.md](./talks.md) — **讨论与决策记录**
    - 按顺序编号精简记录每次架构、需求与工程讨论的核心结论
 
 ## 演进路线规划（Roadmap）

@@ -22,6 +22,28 @@ use uuid::Uuid;
 
 use crate::{LocalRasterIngestOptions, PreparedArchiveBundle};
 
+/// 修复 `cangling-data` 生成的 `accuracy_report.html` 中 `.ql-mid` Flex 容器未约束子图 `min-width: 0` 导致快视图向右溢出遮挡经度标签的排版缺陷，并统一品牌抬头为 `ImageBot Spatial Data Engine`。
+pub fn normalize_accuracy_report_html_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    let Ok(mut html) = String::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    const PATCH_MARKER: &str = "/* cc-ql-layout-fix */";
+    const CSS_FIX: &str = "\n    /* cc-ql-layout-fix */\n    .ql-frame { overflow: hidden; min-width: 0; box-sizing: border-box; }\n    .ql-mid { display: grid !important; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; width: 100%; min-width: 0; }\n    .ql-img { width: 100% !important; max-width: 100% !important; max-height: 240px; height: auto; min-width: 0; object-fit: contain; display: block; margin: 0 auto; }\n    .ql-compass { white-space: nowrap; }\n";
+
+    if !html.contains(PATCH_MARKER) {
+        if let Some(idx) = html.find("</style>") {
+            html.insert_str(idx, CSS_FIX);
+        } else if let Some(idx) = html.find("</head>") {
+            let block = format!("  <style>{CSS_FIX}  </style>\n");
+            html.insert_str(idx, &block);
+        }
+    }
+    if html.contains("Cangling Spatial Data Engine") {
+        html = html.replace("Cangling Spatial Data Engine", "ImageBot Spatial Data Engine");
+    }
+    html.into_bytes()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum GfDispatchMode {
@@ -1079,9 +1101,11 @@ where
     let (ql_href, ql_size, ql_sha) = storage.write_managed_bytes(&ql_rel, &ql_bytes).await?;
 
     let acc_html_archived = if accuracy_html_path.is_file() {
-        let bytes = tokio::fs::read(&accuracy_html_path)
+        let raw_bytes = tokio::fs::read(&accuracy_html_path)
             .await
             .map_err(|e| CatalogError::Internal(format!("读取 accuracy_report.html 失败: {e}")))?;
+        let patched = normalize_accuracy_report_html_bytes(raw_bytes.clone());
+        let bytes = if patched.is_empty() { raw_bytes } else { patched };
         let rel = format!("reports/{date_prefix}/{item_id}_accuracy_report.html");
         Some(storage.write_managed_bytes(&rel, &bytes).await?)
     } else {
@@ -1114,39 +1138,53 @@ where
         (None, report_val.get("accuracy_report").cloned())
     };
 
-    let detected_sat = stac_props
+    let detected_sat_opt = stac_props
         .get("platform")
         .and_then(Value::as_str)
-        .unwrap_or("GF2")
-        .trim()
-        .to_ascii_uppercase();
-    let satellite_id = opts
-        .satellite_id
-        .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase())
-        .unwrap_or(detected_sat);
+        .filter(|s| !s.is_empty());
+    let primary_band_count = analytic_probe_opt
+        .as_ref()
+        .map(|(m, _, _, _)| m.bands)
+        .or_else(|| visual_meta_opt.as_ref().map(|m| m.bands))
+        .unwrap_or(3);
+    let primary_band_items: &[Value] = analytic_probe_opt
+        .as_ref()
+        .map(|(_, _, b, _)| b.as_slice())
+        .or(visual_bands_opt.as_deref())
+        .unwrap_or(&[]);
+    let (satellite_id, constellation, resolved_sensor) =
+        crate::resolve_default_platform_and_sensor(
+            file_name,
+            detected_sat_opt,
+            primary_band_count,
+            primary_band_items,
+            &opts,
+        );
 
-    let constellation = opts
-        .constellation
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_uppercase())
-        .unwrap_or_else(|| infer_constellation_for_satellite(&satellite_id));
-
-    let raw_stac_id = stac_val
+    let raw_stac_id_orig = stac_val
         .get("id")
         .and_then(Value::as_str)
         .unwrap_or("GF_SCENE");
+    let clean_stac_base = ["gf_in_", "zip_primary_"]
+        .into_iter()
+        .find_map(|pfx| {
+            raw_stac_id_orig.strip_prefix(pfx).and_then(|rest| {
+                if rest.len() > 37 && rest.as_bytes()[36] == b'_' {
+                    Some(&rest[37..])
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or(raw_stac_id_orig);
     let stac_id = opts
         .stac_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
-        .unwrap_or_else(|| format!("{}_{}", raw_stac_id, &item_id.simple().to_string()[..8]));
+        .unwrap_or_else(|| format!("{}_{}", clean_stac_base, &item_id.simple().to_string()[..8]));
 
     let gsd = stac_props
         .get("gsd")
@@ -1246,9 +1284,6 @@ where
         })
         .or_else(|| Some("L2A_ORTHO_COG".into()));
 
-    let resolved_sensor = opts
-        .sensor_type
-        .unwrap_or_else(|| crate::infer_sensor_type_from_platform(&constellation, &satellite_id, file_name));
     let resolved_cloud_cover = if resolved_sensor == SensorType::Sar {
         None
     } else {
@@ -1509,37 +1544,6 @@ fn read_cog_raster_meta(path: &Path) -> Result<RasterMeta, CatalogError> {
     })
 }
 
-fn infer_constellation_for_satellite(sat: &str) -> String {
-    let up = sat.to_ascii_uppercase();
-    if up.starts_with("GF") {
-        "GAOFEN".into()
-    } else if up.starts_with("JL1") {
-        "JILIN-1".into()
-    } else if up.starts_with("ZY") {
-        "ZIYUAN".into()
-    } else if up.starts_with("SV") {
-        "SUPERVIEW".into()
-    } else if up.starts_with("BJ") {
-        "BEIJING".into()
-    } else if up.starts_with("S2") || up.starts_with("SENTINEL-2") {
-        "SENTINEL-2".into()
-    } else if up.starts_with("S1") || up.starts_with("SENTINEL-1") {
-        "SENTINEL-1".into()
-    } else if up.starts_with("CAPELLA") {
-        "CAPELLA".into()
-    } else if up.starts_with("ICEYE") {
-        "ICEYE".into()
-    } else if up.starts_with("PIESAT") || up.starts_with("HT1") {
-        "PIESAT".into()
-    } else if up.starts_with("LC0") || up.starts_with("LO0") || up.starts_with("LANDSAT") {
-        "LANDSAT".into()
-    } else if up == "DOM" || up == "ORTHO" {
-        "DOM".into()
-    } else {
-        "CUSTOM".into()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1707,6 +1711,9 @@ mod tests {
         .expect("run cangling-data OrthoRaster 8-bit DOM roundtrip");
 
         assert!(dom_bundle.item.area_km2 > 0.0);
+        assert_eq!(dom_bundle.item.constellation, "IMAGEBOT");
+        assert_eq!(dom_bundle.item.satellite_id, "IB-ORTHO");
+        assert_eq!(dom_bundle.item.sensor_type, SensorType::Optical);
         assert_eq!(dom_bundle.item.footprint_geojson["type"], "MultiPolygon");
         assert_eq!(
             dom_bundle.item.properties["cangling:pipeline_kind"],

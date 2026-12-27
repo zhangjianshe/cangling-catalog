@@ -955,3 +955,23 @@ CREATE INDEX IF NOT EXISTS idx_cc_admin_region_subdivided_geom_gist
 - **同库零拷贝求交与 `ST_Subdivide(geom, 256)` 空间切分**：
   - 所有具有矢量边界的区划入库时统一经 `NormalizedFootprint` / `ST_MakeValid` 清洗为 `EPSG:4326` `MultiPolygon`、按 `::geography` 计算真实椭球面积 `area_km2`，并通过 `(ST_Dump(ST_Subdivide(geom, 256))).geom` 拆解为最多 `256` 顶点的互不重叠小多边形写入 `cc_admin_region_subdivided`；
   - 检索影像（`POST /api/v1/search` / `POST /api/v1/items/online-discover`）传入 `admin_region_id` 时，无需前后端往返传输数 MB 的省市级复杂 GeoJSON，`WHERE` 子句直接以 `EXISTS (SELECT 1 FROM cc_admin_region_subdivided s WHERE s.region_id = :id AND ST_Intersects(i.footprint, s.geom))` 命中 `idx_cc_items_footprint_gist`，`SELECT` 投影阶段仅对相交小切片汇总 `::geography` 椭球交集面积，大幅降低复杂省市边界的几何求交开销。
+
+### 3.24 平台自有校准影像缺省星座字典项（迁移 `0033`）
+
+```sql
+INSERT INTO cc_constellations (code, name, operator, is_commercial, description)
+VALUES (
+    'IMAGEBOT',
+    'ImageBot 自有校准影像',
+    'ImageBot Platform',
+    FALSE,
+    '用户上传或第三方已几何校准的标准正射 GeoTIFF、无人机航飞与多源融合栅格影像'
+)
+ON CONFLICT (code) DO UPDATE SET
+    name = EXCLUDED.name,
+    operator = EXCLUDED.operator,
+    is_commercial = EXCLUDED.is_commercial,
+    description = EXCLUDED.description;
+```
+
+- **设计约束**：用户通过 WebUI 分片上传或盯盘投递已具备合法空间参考（CRS + GeoTransform）但无伴随 XML/STAC 元数据且文件名无已知商业/开源卫星前缀的校准 GeoTIFF 时，入库引擎统一将其归入 `constellation = 'IMAGEBOT'`，并依据栅格波段特征自动赋予缺省卫星与载荷类型（光学正射 `IB-ORTHO / OPTICAL`、雷达后向散射 `IB-SAR / SAR`、16 波段以上高光谱 `IB-HSI / HYPERSPECTRAL`）直通入库；同时**不写入** `cc_satellites` 轨道表（无 NORAD 编号），保证「卫星轨道」页签仅展示真实在轨卫星。

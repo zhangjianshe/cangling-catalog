@@ -9,9 +9,10 @@ pub use gf_preproc::{
     GfCliProgressLine, GfDispatchMode, GfPreprocSettings, compute_gf_input_sha256,
     current_gf_base_data_config, finalize_gf_output_dir_to_bundle, has_rpc_camera_model,
     is_gf_archive_name, is_tar_archive_name, is_unpacked_gf_scene_dir, is_zip_archive_name,
-    normalize_gf_target_crs, run_local_gf_preproc_and_archive, run_local_gf_preproc_with_overrides,
-    safe_unpack_zip_to_dir, should_route_to_gf_preproc, translate_gf_stage_cn,
-    update_gf_base_data_overrides, update_gf_runtime_overrides, zip_contains_rpc_sidecar,
+    normalize_accuracy_report_html_bytes, normalize_gf_target_crs,
+    run_local_gf_preproc_and_archive, run_local_gf_preproc_with_overrides, safe_unpack_zip_to_dir,
+    should_route_to_gf_preproc, translate_gf_stage_cn, update_gf_base_data_overrides,
+    update_gf_runtime_overrides, zip_contains_rpc_sidecar,
 };
 pub use multiband_scene::{
     DiscoveredMultibandScene, compute_multiband_scene_sha256, detect_multiband_scene_dir,
@@ -909,10 +910,92 @@ pub async fn prepare_local_raster_archive(
     .await
 }
 
-fn infer_constellation_from_sat_code(sat: &str) -> &'static str {
+/// 平台自有缺省星座编码（对应 `cc_constellations.code = 'IMAGEBOT'`，名称「ImageBot 自有校准影像」）。
+pub const DEFAULT_CUSTOM_CONSTELLATION: &str = "IMAGEBOT";
+/// 已几何校准、无伴随元数据的光学/正射 GeoTIFF 缺省卫星代号。
+pub const DEFAULT_CUSTOM_OPTICAL_SATELLITE: &str = "IB-ORTHO";
+/// 已几何校准、无伴随元数据的 SAR 雷达 GeoTIFF 缺省卫星代号。
+pub const DEFAULT_CUSTOM_SAR_SATELLITE: &str = "IB-SAR";
+/// 已几何校准、无伴随元数据的高光谱 GeoTIFF 缺省卫星代号。
+pub const DEFAULT_CUSTOM_HSI_SATELLITE: &str = "IB-HSI";
+
+fn is_generic_placeholder_platform(code: &str) -> bool {
+    matches!(
+        code.trim().to_ascii_uppercase().as_str(),
+        "" | "ORTHO" | "DOM" | "CUSTOM" | "GENERIC" | "UNKNOWN" | "LOCAL" | "GEOTIFF" | "TIFF"
+    )
+}
+
+/// 从文件名推断已知真实卫星代号（如 `GF2_...`、`S2A_...`、`S1A_...`、`CAPELLA_...`、`LC08_...`）；
+/// 若文件名无明确卫星前缀，返回 `None` 以便回退至 `IMAGEBOT` 自有缺省平台。
+pub fn infer_known_satellite_from_filename(file_name: &str) -> Option<&'static str> {
+    let f = Path::new(file_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name)
+        .trim()
+        .to_ascii_uppercase();
+    for (prefix, sat) in [
+        ("GF01", "GF1"),
+        ("GF1", "GF1"),
+        ("GF02", "GF2"),
+        ("GF2", "GF2"),
+        ("GF03", "GF03"),
+        ("GF3", "GF03"),
+        ("GF06", "GF6"),
+        ("GF6", "GF6"),
+        ("GF07", "GF7"),
+        ("GF7", "GF7"),
+        ("JL1KF01A", "JL1KF01A"),
+        ("JL1GF02A", "JL1GF02A"),
+        ("JL1", "JL1GF02A"),
+        ("SVNEO", "SVNEO-1"),
+        ("BJ3", "BJ3N"),
+        ("PIESAT", "PIESAT-1A"),
+        ("HT1", "PIESAT-1A"),
+        ("WV03", "WV03"),
+        ("WV02", "WV02"),
+        ("PHR1", "PHR1A"),
+        ("PNEO", "PNEO3"),
+        ("CAPELLA", "CAPELLA-SAR"),
+        ("ICEYE", "ICEYE-X2"),
+        ("S1A_", "S1A"),
+        ("S1B_", "S1B"),
+        ("S1C_", "S1C"),
+        ("S1D_", "S1D"),
+        ("SENTINEL-1", "S1A"),
+        ("S2A_", "S2A"),
+        ("S2B_", "S2B"),
+        ("S2C_", "S2C"),
+        ("SENTINEL-2", "S2A"),
+        ("LC08_", "LC08"),
+        ("LC09_", "LC09"),
+    ] {
+        if f.starts_with(prefix) {
+            return Some(sat);
+        }
+    }
+    None
+}
+
+pub fn infer_constellation_from_sat_code(sat: &str) -> &'static str {
     let u = sat.trim().to_ascii_uppercase();
-    if u.starts_with("GF") {
+    if u.starts_with("IB-") || u == "IMAGEBOT" || is_generic_placeholder_platform(&u) {
+        DEFAULT_CUSTOM_CONSTELLATION
+    } else if u.starts_with("GF") {
         "GAOFEN"
+    } else if u.starts_with("JL1") {
+        "JILIN-1"
+    } else if u.starts_with("SV") {
+        "SUPERVIEW"
+    } else if u.starts_with("BJ") {
+        "BEIJING"
+    } else if u.starts_with("WV") {
+        "WORLDVIEW"
+    } else if u.starts_with("PHR") || u.starts_with("PNEO") {
+        "PLEIADES"
+    } else if u.starts_with("PSSCENE") || u.starts_with("SKYSAT") {
+        "PLANET"
     } else if u.starts_with("S2") || u.starts_with("SENTINEL-2") || u.starts_with("SENTINEL2") {
         "SENTINEL-2"
     } else if u.starts_with("S1") || u.starts_with("SENTINEL-1") || u.starts_with("SENTINEL1") {
@@ -928,7 +1011,7 @@ fn infer_constellation_from_sat_code(sat: &str) -> &'static str {
     } else if u.starts_with("ZY") {
         "ZIYUAN"
     } else {
-        "JILIN-1"
+        DEFAULT_CUSTOM_CONSTELLATION
     }
 }
 
@@ -943,7 +1026,8 @@ pub(crate) fn infer_sensor_type_from_platform(
     if matches!(
         c.as_str(),
         "SENTINEL-1" | "CAPELLA" | "ICEYE" | "PIESAT" | "TERRASAR-X" | "RADARSAT"
-    ) || s.starts_with("S1")
+    ) || s == "IB-SAR"
+        || s.starts_with("S1")
         || s.starts_with("GF03")
         || s.starts_with("GF3")
         || s.starts_with("CAPELLA")
@@ -956,11 +1040,159 @@ pub(crate) fn infer_sensor_type_from_platform(
         || f.starts_with("CAPELLA_")
         || f.starts_with("ICEYE_")
         || f.starts_with("GF3_")
+        || f.contains("_SAR_")
+        || f.contains("_GRDH_")
+        || f.ends_with("_RTC.TIF")
+        || f.ends_with("_SAR.TIF")
     {
         SensorType::Sar
+    } else if s == "IB-HSI" {
+        SensorType::Hyperspectral
     } else {
         SensorType::Optical
     }
+}
+
+fn has_sar_band_semantics(bands: &[Value]) -> bool {
+    bands.iter().any(|b| {
+        let cn = b
+            .get("common_name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let desc = b
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(cn.as_str(), "vv" | "vh" | "hh" | "hv")
+            || desc.contains("sigma0")
+            || desc.contains("gamma0")
+            || desc.contains("backscatter")
+    })
+}
+
+/// 统一解析单文件校准 GeoTIFF 或预处理产物的 `(satellite_id, constellation, sensor_type)`：
+/// 1. 优先采用调用方显式指定的 `opts`；
+/// 2. 其次采用内嵌非通用卫星名（排除 `ORTHO` / `DOM` / `CUSTOM` 占位符）或文件名已知卫星前缀；
+/// 3. 若均为无伴随元数据的普通校准 GeoTIFF，自动按波段与特征归入平台自有的 `IMAGEBOT` 系列（`IB-ORTHO` / `IB-SAR` / `IB-HSI`）。
+pub fn resolve_default_platform_and_sensor(
+    file_name: &str,
+    detected_platform: Option<&str>,
+    band_count: u32,
+    band_items: &[Value],
+    opts: &LocalRasterIngestOptions,
+) -> (String, String, SensorType) {
+    let explicit_sat = opts
+        .satellite_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let explicit_const = opts
+        .constellation
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_uppercase);
+    let real_detected_sat = detected_platform
+        .map(str::trim)
+        .filter(|s| !is_generic_placeholder_platform(s))
+        .map(str::to_ascii_uppercase)
+        .or_else(|| infer_known_satellite_from_filename(file_name).map(str::to_string));
+
+    let inferred_sensor = opts.sensor_type.unwrap_or_else(|| {
+        if has_sar_band_semantics(band_items) {
+            SensorType::Sar
+        } else if let Some(ref sat) = explicit_sat.as_ref().or(real_detected_sat.as_ref()) {
+            let c_hint = explicit_const
+                .as_deref()
+                .unwrap_or_else(|| infer_constellation_from_sat_code(sat));
+            infer_sensor_type_from_platform(c_hint, sat, file_name)
+        } else {
+            let by_name = infer_sensor_type_from_platform(
+                explicit_const.as_deref().unwrap_or(""),
+                "",
+                file_name,
+            );
+            if by_name == SensorType::Sar {
+                SensorType::Sar
+            } else if band_count >= 16 {
+                SensorType::Hyperspectral
+            } else {
+                SensorType::Optical
+            }
+        }
+    });
+
+    let satellite_id = explicit_sat.or(real_detected_sat).unwrap_or_else(|| {
+        match inferred_sensor {
+            SensorType::Sar => DEFAULT_CUSTOM_SAR_SATELLITE.to_string(),
+            SensorType::Hyperspectral => DEFAULT_CUSTOM_HSI_SATELLITE.to_string(),
+            _ => DEFAULT_CUSTOM_OPTICAL_SATELLITE.to_string(),
+        }
+    });
+
+    let constellation = explicit_const
+        .unwrap_or_else(|| infer_constellation_from_sat_code(&satellite_id).to_string());
+
+    (satellite_id, constellation, inferred_sensor)
+}
+
+/// 尝试从文件名中提取 `YYYYMMDD`（可选 `THHMMSS`）或 `YYYY-MM-DD` 拍摄日期（UTC），无匹配时返回 `None`。
+pub fn infer_acquisition_time_from_filename(file_name: &str) -> Option<DateTime<Utc>> {
+    use chrono::{NaiveDate, NaiveDateTime, TimeZone};
+    let stem = Path::new(file_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let bytes = stem.as_bytes();
+    for i in 0..bytes.len() {
+        // Match YYYY-MM-DD
+        if i + 10 <= bytes.len()
+            && bytes[i + 4] == b'-'
+            && bytes[i + 7] == b'-'
+            && bytes[i..i + 4].iter().all(u8::is_ascii_digit)
+            && bytes[i + 5..i + 7].iter().all(u8::is_ascii_digit)
+            && bytes[i + 8..i + 10].iter().all(u8::is_ascii_digit)
+            && let Ok(d_str) = std::str::from_utf8(&bytes[i..i + 10])
+            && let Ok(date) = NaiveDate::parse_from_str(d_str, "%Y-%m-%d")
+            && (1972..=2100).contains(&date.format("%Y").to_string().parse::<i32>().unwrap_or(0))
+            && let Some(ndt) = date.and_hms_opt(0, 0, 0)
+        {
+            return Some(Utc.from_utc_datetime(&ndt));
+        }
+        // Match YYYYMMDD[THHMMSS]
+        if i + 8 <= bytes.len()
+            && (i == 0 || !bytes[i - 1].is_ascii_digit())
+            && bytes[i..i + 8].iter().all(u8::is_ascii_digit)
+        {
+            if i + 15 <= bytes.len()
+                && (bytes[i + 8] == b'T' || bytes[i + 8] == b'_')
+                && bytes[i + 9..i + 15].iter().all(u8::is_ascii_digit)
+                && (i + 15 == bytes.len() || !bytes[i + 15].is_ascii_digit())
+                && let Ok(dt_str) = std::str::from_utf8(&bytes[i..i + 15])
+            {
+                let norm = dt_str.replace('_', "T");
+                if let Ok(ndt) = NaiveDateTime::parse_from_str(&norm, "%Y%m%dT%H%M%S")
+                    && (1972..=2100)
+                        .contains(&ndt.format("%Y").to_string().parse::<i32>().unwrap_or(0))
+                {
+                    return Some(Utc.from_utc_datetime(&ndt));
+                }
+            }
+            if (i + 8 == bytes.len() || !bytes[i + 8].is_ascii_digit())
+                && let Ok(d_str) = std::str::from_utf8(&bytes[i..i + 8])
+                && let Ok(date) = NaiveDate::parse_from_str(d_str, "%Y%m%d")
+                && (1972..=2100)
+                    .contains(&date.format("%Y").to_string().parse::<i32>().unwrap_or(0))
+                && let Some(ndt) = date.and_hms_opt(0, 0, 0)
+            {
+                return Some(Utc.from_utc_datetime(&ndt));
+            }
+        }
+    }
+    None
 }
 
 /// 支持可选传入本地磁盘临时源路径 `local_source_hint`（避免 S3 模式下转码前重复回读刚上传的 `raw/` 对象），
@@ -1008,6 +1240,7 @@ pub async fn prepare_local_raster_archive_with_source(
     let acq_time = opts
         .acquisition_time
         .or_else(|| parse_dt("datetime"))
+        .or_else(|| infer_acquisition_time_from_filename(file_name))
         .unwrap_or_else(Utc::now);
     let start_datetime = parse_dt("start_datetime");
     let end_datetime = parse_dt("end_datetime");
@@ -1034,30 +1267,13 @@ pub async fn prepare_local_raster_archive_with_source(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let satellite_id = opts
-        .satellite_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(emb_sat)
-        .unwrap_or("JL1GF02A")
-        .to_ascii_uppercase();
-    let constellation = opts
-        .constellation
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_ascii_uppercase)
-        .unwrap_or_else(|| {
-            if emb_sat.is_some() || opts.satellite_id.is_some() {
-                infer_constellation_from_sat_code(&satellite_id).to_string()
-            } else {
-                "JILIN-1".to_string()
-            }
-        });
-    let sensor_type = opts
-        .sensor_type
-        .unwrap_or_else(|| infer_sensor_type_from_platform(&constellation, &satellite_id, file_name));
+    let (satellite_id, constellation, sensor_type) = resolve_default_platform_and_sensor(
+        file_name,
+        emb_sat,
+        norm_out.raster_meta.bands,
+        &norm_out.cog_bands,
+        &opts,
+    );
 
     let stem = Path::new(file_name)
         .file_stem()
@@ -3630,7 +3846,7 @@ pub fn validate_scan_directory(
     Ok(canonical_target)
 }
 
-fn unwrap_single_subdir_chain(root: &Path) -> PathBuf {
+pub fn unwrap_single_subdir_chain(root: &Path) -> PathBuf {
     let mut cur = root.to_path_buf();
     for _ in 0..3 {
         let Ok(entries) = std::fs::read_dir(&cur) else {
@@ -3662,7 +3878,7 @@ fn unwrap_single_subdir_chain(root: &Path) -> PathBuf {
     cur
 }
 
-fn find_primary_raster_in_unpacked_dir(root: &Path) -> Option<PathBuf> {
+pub fn find_primary_raster_in_unpacked_dir(root: &Path) -> Option<PathBuf> {
     fn walk(dir: &Path, out: &mut Vec<(u64, PathBuf)>) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;

@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=203" />
+  <link rel="stylesheet" href="/ui/styles.css?v=210" />
 </head>
 <body>
   <div class="app">
@@ -31,7 +31,7 @@
           </svg>
           <div class="brand-copy">
             <h1>数据资产</h1>
-            <span id="app-ver" class="app-ver">v0.2.10</span>
+            <span id="app-ver" class="app-ver">v0.2.11</span>
           </div>
         </a>
 
@@ -103,7 +103,7 @@
               </svg>
               <span>系统信息</span>
             </button>
-            <button type="button" class="btn" id="btn-menu-label-catalog" title="查看与管理全局 1~254 遥感样本预定义分类库与 Nerd Fonts 图标">
+            <button type="button" class="btn" id="btn-menu-label-catalog" hidden title="查看与管理全局 1~254 遥感样本预定义分类库与 Nerd Fonts 图标">
               <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
                 <circle cx="7" cy="7" r="1.5" />
@@ -132,12 +132,6 @@
               </svg>
               <span>系统日志</span>
             </button>
-            <a class="btn menu-link" href="/health" target="_blank" rel="noopener">
-              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 12h4l2.5-6 5 12 2.5-6H21" />
-              </svg>
-              <span>服务健康状态</span>
-            </a>
             <button type="button" class="btn" id="theme-toggle" aria-label="切换深色或浅色主题">
               <svg id="theme-icon-sun" class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4" />
@@ -170,16 +164,16 @@
     </header>
 
     <div id="app-shell" class="shell workspace mode-ingest">
-      <!-- 数据入库专属上部横排三列总览区（1. 处理信息 | 2. 自动流水线图 | 3. 按天任务统计） -->
+      <!-- 数据入库专属上部横排三列总览区（1. 概况 | 2. 自动流水线图 | 3. 按天任务统计） -->
       <section id="ingest-top-band" class="ingest-top-band" aria-label="数据入库全局总览">
-        <!-- 第 1 列：处理信息（Anatomy 制图板风格：四象限指标） -->
+        <!-- 第 1 列：概况（Anatomy 制图板风格：四象限指标） -->
         <div class="ingest-top-card ingest-info-card anatomy-plate-panel">
           <div class="anat-plate-bar anat-plate-top">
             <div class="anat-corner anat-corner-fig">
-              <h3 class="anat-fig-name">处理信息</h3>
+              <h3 class="anat-fig-name">概况</h3>
             </div>
             <div class="anat-corner anat-corner-ctrl">
-              <div class="anat-btn-group" role="group" aria-label="处理信息操作">
+              <div class="anat-btn-group" role="group" aria-label="概况操作">
                 <button id="btn-refresh-jobs" type="button" class="anat-btn">刷新</button>
               </div>
             </div>
@@ -304,20 +298,21 @@
 
       <!-- 左侧多标签业务工作面板 -->
       <aside class="sidebar">
-        <!-- Tab 1: 数据入库（下部左侧双标签面板：1. 任务队列 | 2. 手动扫描） -->
+        <!-- Tab 1: 数据入库（下部左侧双标签面板：1. 任务队列 | 2. 影像上传） -->
         <section id="tab-ingest" class="tab-pane active">
           <div class="ingest-subtabs" role="tablist" aria-label="数据入库操作与队列切换">
             <button type="button" class="ingest-subtab active" data-ingest-subtab="queue" role="tab" aria-selected="true">
               <span>任务队列</span>
               <span id="subtab-review-pill" class="subtab-pill hidden">0</span>
             </button>
-            <button type="button" class="ingest-subtab" data-ingest-subtab="scan" role="tab" aria-selected="false">
-              <span>手动扫描</span>
+            <button type="button" class="ingest-subtab" data-ingest-subtab="upload" role="tab" aria-selected="false">
+              <span>影像上传</span>
+              <span id="subtab-upload-pill" class="subtab-pill hidden">0</span>
             </button>
           </div>
 
           <div id="ingest-auth-notice" class="notice-banner">
-            <span id="ingest-auth-notice-text">控制自动盯盘、人工审核补全与扫描目录需登录管理员账号。</span>
+            <span id="ingest-auth-notice-text">控制自动盯盘、人工审核补全与影像上传入库需登录管理员账号。</span>
             <button id="btn-ingest-login" type="button" class="btn btn-xs primary">账号登录</button>
           </div>
 
@@ -368,42 +363,69 @@
             </div>
           </div>
 
-          <!-- 子标签 2：手动扫描 -->
-          <div id="ingest-subpane-scan" class="ingest-subpane">
-            <div class="ingest-subpane-pad">
-              <p class="subcard-desc">一次性递归读取指定服务器文件夹内的存量卫星原图，已入库文件按 SHA-256 自动幂等跳过，缺坐标与范围信息的文件自动转入“待人工审核”队列。</p>
-              <label class="field">
-                <span>服务器文件夹路径</span>
-                <input id="scan-dir" type="text" placeholder="如: /zjs/satway/dev/cangling-catalog/test" />
-              </label>
-              <div class="field-grid-3">
-                <label class="field">
-                  <span>默认卫星系列</span>
-                  <input id="scan-constellation" type="text" placeholder="如 SENTINEL-2" />
-                </label>
-                <label class="field">
-                  <span>默认卫星编号</span>
-                  <input id="scan-satellite" type="text" placeholder="如 S2A" />
-                </label>
-                <label class="field">
-                  <span>最多处理张数</span>
-                  <input id="scan-max-files" type="number" min="1" max="5000" value="200" />
-                </label>
+          <!-- 子标签 2：影像与压缩包分片上传 -->
+          <div id="ingest-subpane-upload" class="ingest-subpane">
+            <div class="ingest-subpane-pad ingest-upload-pane">
+              <div
+                id="ingest-upload-dropzone"
+                class="ingest-upload-dropzone"
+                role="button"
+                tabindex="0"
+                aria-label="拖拽或点击选择卫星影像或压缩包上传入库"
+              >
+                <input
+                  id="inp-ingest-upload-files"
+                  type="file"
+                  class="hidden"
+                  multiple
+                  accept=".tif,.tiff,.jp2,.img,.zip,.tar,.gz,.tgz,image/tiff,application/zip,application/gzip,application/x-tar"
+                />
+                <svg class="upload-dz-icon" viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                  <polyline points="17 8 12 3 7 8" />
+                  <line x1="12" y1="3" x2="12" y2="15" />
+                </svg>
+                <div class="upload-dz-title">拖拽影像或压缩包至此，或点击选择文件</div>
+                <div class="upload-dz-hint">支持 GeoTIFF (<code>.tif</code> / <code>.tiff</code> / <code>.jp2</code>) 与整景压缩包 (<code>.tar.gz</code> / <code>.tgz</code> / <code>.zip</code>) · 大文件自动分片流式上传</div>
               </div>
-              <div class="btn-row">
-                <button id="btn-trigger-scan" type="button" class="btn primary">开始扫描文件夹</button>
+
+              <div class="upload-meta-defaults">
+                <div class="field-grid-2">
+                  <label class="field">
+                    <span>卫星系列归属</span>
+                    <select id="upl-constellation">
+                      <option value="">自动识别 (缺省: ImageBot 自有校准影像)</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>传感器类型</span>
+                    <select id="upl-sensor-type">
+                      <option value="">自动识别 (缺省: 光学 / SAR 智能判别)</option>
+                      <option value="OPTICAL">光学 (OPTICAL)</option>
+                      <option value="SAR">合成孔径雷达 (SAR)</option>
+                      <option value="HYPERSPECTRAL">高光谱 (HYPERSPECTRAL)</option>
+                      <option value="THERMAL">热红外 (THERMAL)</option>
+                    </select>
+                  </label>
+                </div>
+                <p class="upload-meta-note">已几何校准但无伴随元数据的 GeoTIFF 将自动归入 <strong>ImageBot 自有校准影像 (IB-ORTHO / IB-SAR)</strong> 并进入流水线直通入库；缺失空间坐标的文件自动转入「待审核」。</p>
               </div>
-              <pre id="scan-result-box" class="code-box compact hidden"></pre>
+
+              <div id="ingest-upload-queue-head" class="ingest-upload-queue-head hidden">
+                <span id="ingest-upload-queue-summary" class="upload-queue-summary">上传队列 (0)</span>
+                <div class="upload-queue-actions">
+                  <button id="btn-upload-clear-done" type="button" class="btn btn-xs">清理已结束</button>
+                  <button id="btn-upload-goto-queue" type="button" class="btn btn-xs">查看任务队列</button>
+                </div>
+              </div>
+
+              <div id="ingest-upload-queue-list" class="ingest-upload-queue-list"></div>
             </div>
           </div>
         </section>
 
         <!-- Tab 2: 影像检索 -->
         <section id="tab-search" class="tab-pane">
-          <div class="pane-head">
-            <h2>卫星影像检索</h2>
-          </div>
-
           <div class="filter-box">
             <div class="field-row">
               <div class="field flex-1">
@@ -609,7 +631,7 @@
               class="hud-layers-trigger"
               aria-haspopup="true"
               aria-expanded="false"
-              title="控制地图图层叠加项（拍摄范围框 / 缩略预览图 / 高清原图 / 去云融合）"
+              title="控制地图图层叠加项（拍摄范围框 / 缩略预览图 / 高清原图 / 去云融合 / 行政疆界 / 经纬网格）"
             >
               <svg class="hud-layers-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <polygon points="8 2.1 14.2 5.4 8 8.7 1.8 5.4 8 2.1" />
@@ -617,7 +639,7 @@
                 <polyline points="1.8 11.1 8 14.4 14.2 11.1" />
               </svg>
               <span class="hud-layers-label">图层显示</span>
-              <span id="hud-layers-count" class="hud-layers-count">4/4</span>
+              <span id="hud-layers-count" class="hud-layers-count">6/8</span>
               <svg class="hud-layers-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2.5 4.5 6 8l3.5-3.5" />
               </svg>
@@ -638,6 +660,23 @@
               <label class="hud-layer-menu-item" title="数据集多景镶嵌时自动识别并穿透顶层云团与云阴影，利用下层无云历史影像软羽化无缝补洞">
                 <input id="chk-layer-decloud" type="checkbox" checked />
                 <span>去云融合</span>
+              </label>
+              <div class="hud-layer-menu-sep" role="separator"></div>
+              <label class="hud-layer-menu-item" title="在三维地球上显示全国省市县多级行政边界线">
+                <input id="chk-layer-boundaries" type="checkbox" />
+                <span>行政疆界</span>
+              </label>
+              <label class="hud-layer-menu-item" title="在三维地球上显示经纬度参考网格线">
+                <input id="chk-layer-graticule" type="checkbox" />
+                <span>经纬网格</span>
+              </label>
+              <label class="hud-layer-menu-item" title="整球远景视角下在地球周边显示仿 Google Earth 大气散射光晕与高层云带（拉近看图时自动平滑淡出）">
+                <input id="chk-layer-atmosphere" type="checkbox" checked />
+                <span>大气云层</span>
+              </label>
+              <label class="hud-layer-menu-item" title="显示或隐藏三维地球左上角 ImageBot 品牌水印">
+                <input id="chk-layer-logo" type="checkbox" checked />
+                <span>品牌水印</span>
               </label>
             </div>
           </div>
@@ -689,34 +728,7 @@
             </select>
           </label>
           <span class="hud-divider" aria-hidden="true"></span>
-          <div class="hud-icon-toggles" role="group" aria-label="地球参考图层开关">
-            <button
-              id="btn-layer-boundaries"
-              type="button"
-              class="btn btn-icon hud-icon-toggle"
-              aria-pressed="false"
-              aria-label="行政疆界"
-              title="行政疆界（未按下 · 点击显示全国省市县多级行政边界线）"
-            >
-              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2.2 4.1 6 2.3l4 1.9 3.8-1.6v9.3L10 13.7l-4-1.9-3.8 1.6V4.1Z" />
-                <path d="M6 2.3v9.5M10 4.2v9.5" stroke-dasharray="1.6 1.5" />
-              </svg>
-            </button>
-            <button
-              id="btn-layer-graticule"
-              type="button"
-              class="btn btn-icon hud-icon-toggle"
-              aria-pressed="false"
-              aria-label="经纬网格"
-              title="经纬网格（未按下 · 点击显示三维地球经纬度参考网格线）"
-            >
-              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="8" cy="8" r="6" />
-                <ellipse cx="8" cy="8" rx="2.7" ry="6" />
-                <path d="M2.3 6.1h11.4M2.3 9.9h11.4" />
-              </svg>
-            </button>
+          <div class="hud-icon-toggles" role="group" aria-label="影像比对与定量探查工具">
             <button
               id="btn-layer-swipe"
               type="button"
@@ -785,7 +797,7 @@
         <!-- 三维地球画布与悬浮浮层容器 -->
         <div class="map-canvas-area">
           <div id="map" class="ol-map-canvas earth-stage-wrap">
-            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=11" title="ImageBot 三维地球"></iframe>
+            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=13" title="ImageBot 三维地球"></iframe>
             <div id="aoi-drag-glass" class="aoi-drag-glass hidden" aria-hidden="true">
               <div id="aoi-drag-rect" class="aoi-drag-rect hidden"></div>
             </div>
@@ -3887,6 +3899,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=205"></script>
+  <script type="module" src="/ui/app.js?v=211"></script>
 </body>
 </html>

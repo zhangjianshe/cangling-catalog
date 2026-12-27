@@ -1551,7 +1551,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/v1/ingest/sessions", post(create_upload_session))
         .route(
             "/api/v1/ingest/sessions/{job_id}",
-            get(get_upload_session).patch(upload_session_chunk),
+            get(get_upload_session)
+                .patch(upload_session_chunk)
+                .delete(cancel_upload_session),
         )
         .route(
             "/api/v1/ingest/sessions/{job_id}/complete",
@@ -5051,9 +5053,57 @@ async fn upload_session_chunk(
         .into_response())
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct CompleteUploadQuery {
+    #[serde(rename = "async", default)]
+    async_mode: Option<String>,
+}
+
+async fn cancel_upload_session(
+    State(state): State<AppState>,
+    Path(job_id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let lease_ok = headers
+        .get("x-upload-lease")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|lease| {
+            state
+                .lease_signer
+                .verify(lease, job_id, "upload", Utc::now().timestamp())
+                .is_ok()
+        });
+    if !lease_ok {
+        verify_machine_or_admin(&headers, &state).await?;
+    }
+
+    let _ = tokio::fs::remove_file(state.storage.staging_path(job_id)).await;
+    if let Some(ref repo) = state.repo {
+        if let Some(job) = repo.get_ingest_job(job_id).await?
+            && matches!(
+                job.status,
+                IngestJobStatus::Uploading | IngestJobStatus::Verifying
+            )
+        {
+            repo.update_ingest_job_status(
+                job_id,
+                IngestJobStatus::Rejected,
+                None,
+                Some("客户端已取消上传"),
+            )
+            .await?;
+        }
+    } else {
+        state.upload_sessions.write().await.remove(&job_id);
+    }
+
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 async fn complete_upload_session(
     State(state): State<AppState>,
     Path(job_id): Path<Uuid>,
+    Query(query): Query<CompleteUploadQuery>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
@@ -5064,6 +5114,13 @@ async fn complete_upload_session(
     state
         .lease_signer
         .verify(lease, job_id, "upload", Utc::now().timestamp())?;
+
+    let async_pipeline = query.async_mode.as_deref().is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    });
 
     let opts: LocalRasterIngestOptions = if body.iter().all(|b| b.is_ascii_whitespace()) {
         LocalRasterIngestOptions::default()
@@ -5097,12 +5154,100 @@ async fn complete_upload_session(
         repo.update_ingest_job_status(job_id, IngestJobStatus::Verifying, None, None)
             .await?;
 
+        let gf_settings = GfPreprocSettings::from_env();
         let staging_file = state.storage.staging_path(job_id);
-        let is_gf_pkg = should_route_to_gf_preproc(&staging_file, &job.file_name);
+        let mut is_gf_pkg = should_route_to_gf_preproc(&staging_file, &job.file_name);
+        let mut extracted_zip_raster_tmp: Option<(PathBuf, String)> = None;
+        let mut extracted_multiband_zip = false;
 
-        // 对非高分原始包执行非破坏性 GDAL 空间信息预检（< 1ms）
         let staging_probe_res = if is_gf_pkg {
             Ok(None)
+        } else if catalog_ingest::is_zip_archive_name(&job.file_name) {
+            let zip_for_unpack = staging_file.clone();
+            let staging_root = state.storage.root().join("staging");
+            let file_name_for_err = job.file_name.clone();
+            let inspect_zip = tokio::task::spawn_blocking(
+                move || -> Result<
+                    (
+                        bool,
+                        bool,
+                        Option<(PathBuf, String)>,
+                        Option<catalog_ingest::RasterReviewRequirement>,
+                    ),
+                    CatalogError,
+                > {
+                    let temp_dir = staging_root.join(format!("zip_unpack_{job_id}"));
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    std::fs::create_dir_all(&temp_dir).map_err(|e| {
+                        CatalogError::Internal(format!("创建上传 ZIP 解包临时目录失败: {e}"))
+                    })?;
+                    let unpack_res = (|| -> Result<
+                        (
+                            bool,
+                            bool,
+                            Option<(PathBuf, String)>,
+                            Option<catalog_ingest::RasterReviewRequirement>,
+                        ),
+                        CatalogError,
+                    > {
+                        catalog_ingest::safe_unpack_zip_to_dir(&zip_for_unpack, &temp_dir)?;
+                        let unpacked_root = catalog_ingest::unwrap_single_subdir_chain(&temp_dir);
+                        if catalog_ingest::detect_multiband_scene_dir(&unpacked_root).is_some() {
+                            return Ok((false, true, None, None));
+                        }
+                        if catalog_ingest::is_unpacked_gf_scene_dir(&unpacked_root) {
+                            return Ok((true, false, None, None));
+                        }
+                        let Some(primary) =
+                            catalog_ingest::find_primary_raster_in_unpacked_dir(&unpacked_root)
+                        else {
+                            return Err(CatalogError::InvalidInput(format!(
+                                "ZIP 压缩包 {file_name_for_err} 内未找到有效的 GeoTIFF / JP2 影像文件"
+                            )));
+                        };
+                        if catalog_ingest::has_rpc_camera_model(&primary) {
+                            return Ok((true, false, None, None));
+                        }
+                        let inner_name = primary
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("scene.tif")
+                            .to_string();
+                        let extracted_copy =
+                            staging_root.join(format!("zip_primary_{job_id}_{inner_name}"));
+                        std::fs::copy(&primary, &extracted_copy).map_err(|e| {
+                            CatalogError::Internal(format!("暂存 ZIP 内主影像文件失败: {e}"))
+                        })?;
+                        Ok((false, false, Some((extracted_copy, inner_name)), None))
+                    })();
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    unpack_res
+                },
+            )
+            .await
+            .map_err(|e| CatalogError::Internal(format!("ZIP 预检线程异常退出: {e}")))?;
+
+            match inspect_zip {
+                Ok((rpc_pkg, mb_pkg, single_opt, _)) => {
+                    if rpc_pkg {
+                        is_gf_pkg = true;
+                        Ok(None)
+                    } else if mb_pkg {
+                        extracted_multiband_zip = true;
+                        if gf_settings.bin_path.is_file() {
+                            is_gf_pkg = true;
+                        }
+                        Ok(None)
+                    } else if let Some((ext_path, inner_name)) = single_opt {
+                        let probe = probe_raster_review_requirement(ext_path.clone()).await;
+                        extracted_zip_raster_tmp = Some((ext_path, inner_name));
+                        probe
+                    } else {
+                        Ok(None)
+                    }
+                }
+                Err(err) => Err(err),
+            }
         } else {
             probe_raster_review_requirement(staging_file).await
         };
@@ -5116,6 +5261,9 @@ async fn complete_upload_session(
         {
             Ok(v) => v,
             Err(err) => {
+                if let Some((ref p, _)) = extracted_zip_raster_tmp {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
                 let msg = err.to_string();
                 let _ = repo
                     .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
@@ -5124,11 +5272,66 @@ async fn complete_upload_session(
             }
         };
 
-        if !is_gf_pkg {
+        // 服务端流式落盘后二次 SHA-256 幂等去重（免浏览器预算超大文件哈希）
+        if job.expected_sha256.is_none()
+            && let Some(existing_item_id) = repo.find_item_by_asset_sha256(&raw_sha256).await?
+            && repo.get_item(&existing_item_id.to_string()).await?.is_some()
+        {
+            if let Some((ref p, _)) = extracted_zip_raster_tmp {
+                let _ = tokio::fs::remove_file(p).await;
+            }
+            let _ = state.storage.delete_managed_href(&raw_href).await;
+            let _ = repo
+                .update_ingest_job_progress(
+                    job_id,
+                    raw_size as i64,
+                    Some(raw_size as i64),
+                    &json!({
+                        "deduplicated": true,
+                        "progress_pct": 100,
+                        "progress_stage": "SHA-256 校验命中已归档影像，自动幂等跳过",
+                    }),
+                )
+                .await;
+            repo.update_ingest_job_status(
+                job_id,
+                IngestJobStatus::Completed,
+                Some(existing_item_id),
+                None,
+            )
+            .await?;
+            return Ok((
+                StatusCode::OK,
+                Json(json!({
+                    "jobId": job_id,
+                    "status": "COMPLETED",
+                    "deduplicated": true,
+                    "itemId": existing_item_id,
+                })),
+            )
+                .into_response());
+        }
+
+        if !is_gf_pkg && !extracted_multiband_zip {
             match staging_probe_res {
                 Ok(Some(review_req)) => {
+                    let review_raw_href = if let Some((ref ext_p, ref inner_name)) =
+                        extracted_zip_raster_tmp
+                    {
+                        let ext_rel = format!("raw/{date_prefix}/{job_id}_{inner_name}");
+                        let promoted = state
+                            .storage
+                            .copy_external_file_to_managed(ext_p, &ext_rel)
+                            .await
+                            .ok()
+                            .map(|(h, _, _)| h);
+                        let _ = tokio::fs::remove_file(ext_p).await;
+                        promoted.unwrap_or_else(|| raw_href.clone())
+                    } else {
+                        raw_href.clone()
+                    };
                     let review_ctx = json!({
-                        "raw_href": raw_href,
+                        "raw_href": review_raw_href,
                         "raw_size_bytes": raw_size,
                         "raw_sha256": raw_sha256,
                         "missing_fields": review_req.missing_fields,
@@ -5155,6 +5358,9 @@ async fn complete_upload_session(
                 }
                 Ok(None) => {}
                 Err(corrupt_err) => {
+                    if let Some((ref p, _)) = extracted_zip_raster_tmp {
+                        let _ = tokio::fs::remove_file(p).await;
+                    }
                     let msg = corrupt_err.to_string();
                     let _ = repo
                         .update_ingest_job_status(job_id, IngestJobStatus::Failed, None, Some(&msg))
@@ -5164,24 +5370,30 @@ async fn complete_upload_session(
             }
         }
 
-        let gf_settings = GfPreprocSettings::from_env();
         if is_gf_pkg || gf_settings.bin_path.is_file() {
-            let local_raw_path = match state.storage.resolve_gdal_dataset_path(&raw_href) {
-                Ok(p) if p.exists() => p,
-                _ => {
-                    // S3 归档模式下将原包临时落盘供 cangling-data 读取
-                    let tmp_in = state
-                        .storage
-                        .root()
-                        .join("staging")
-                        .join(format!("gf_in_{job_id}_{}", job.file_name));
-                    let bytes = state.storage.read_all(&raw_href).await?;
-                    tokio::fs::write(&tmp_in, &bytes).await.map_err(|e| {
-                        CatalogError::Internal(format!("写入 cangling-data 预处理临时原包失败: {e}"))
-                    })?;
-                    tmp_in
-                }
-            };
+            let (local_raw_path, effective_name, cleanup_tmp) =
+                if let Some((ext_p, inner_name)) = extracted_zip_raster_tmp.take() {
+                    (ext_p.clone(), inner_name, Some(ext_p))
+                } else {
+                    match state.storage.resolve_gdal_dataset_path(&raw_href) {
+                        Ok(p) if p.exists() => (p, job.file_name.clone(), None),
+                        _ => {
+                            // S3 归档模式下将原包临时落盘供 cangling-data 读取
+                            let tmp_in = state
+                                .storage
+                                .root()
+                                .join("staging")
+                                .join(format!("gf_in_{job_id}_{}", job.file_name));
+                            let bytes = state.storage.read_all(&raw_href).await?;
+                            tokio::fs::write(&tmp_in, &bytes).await.map_err(|e| {
+                                CatalogError::Internal(format!(
+                                    "写入 cangling-data 预处理临时原包失败: {e}"
+                                ))
+                            })?;
+                            (tmp_in.clone(), job.file_name.clone(), Some(tmp_in))
+                        }
+                    }
+                };
 
             if gf_settings.mode == GfDispatchMode::Worker
                 || state.gf_workers.external_online_count() > 0
@@ -5226,6 +5438,112 @@ async fn complete_upload_session(
 
             repo.update_ingest_job_status(job_id, IngestJobStatus::Normalizing, None, None)
                 .await?;
+            let _ = repo
+                .update_ingest_job_progress(
+                    job_id,
+                    raw_size as i64,
+                    Some(raw_size as i64),
+                    &json!({
+                        "progress_pct": 2,
+                        "progress_stage": "上传完毕，已进入自动标准化入库流水线",
+                        "gf_engine": "local-subprocess"
+                    }),
+                )
+                .await;
+
+            if async_pipeline {
+                let state_bg = state.clone();
+                let repo_bg = repo.clone();
+                let job_file_name = job.file_name.clone();
+                tokio::spawn(async move {
+                    let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
+                    state_bg.gf_workers.record_heartbeat(
+                        "local-auto-proc",
+                        &host,
+                        &["本机按需预处理进程".into()],
+                        Some((job_id, job_file_name)),
+                        true,
+                    );
+                    let gf_reg = state_bg.gf_workers.clone();
+                    let bundle_res = run_local_gf_preproc_with_overrides(
+                        Some(&repo_bg),
+                        &state_bg.storage,
+                        Some(job_id),
+                        &local_raw_path,
+                        None,
+                        None,
+                        &raw_href,
+                        raw_size,
+                        &raw_sha256,
+                        &effective_name,
+                        opts,
+                        |pct, stage| {
+                            gf_reg.record_progress("local-auto-proc", job_id, pct, stage);
+                        },
+                    )
+                    .await;
+                    state_bg.gf_workers.remove_worker("local-auto-proc");
+                    if let Some(tmp_p) = cleanup_tmp {
+                        let _ = tokio::fs::remove_file(tmp_p).await;
+                    }
+                    match bundle_res {
+                        Ok(bundle) => {
+                            match upsert_item_assets_and_gc_storage(
+                                &repo_bg,
+                                &state_bg.storage,
+                                &bundle.item,
+                                &bundle.assets,
+                            )
+                            .await
+                            {
+                                Ok(final_item_id) => {
+                                    let _ = repo_bg
+                                        .update_ingest_job_status(
+                                            job_id,
+                                            IngestJobStatus::Completed,
+                                            Some(final_item_id),
+                                            None,
+                                        )
+                                        .await;
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    let _ = repo_bg
+                                        .update_ingest_job_status(
+                                            job_id,
+                                            IngestJobStatus::Failed,
+                                            None,
+                                            Some(&msg),
+                                        )
+                                        .await;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = repo_bg
+                                .update_ingest_job_status(
+                                    job_id,
+                                    IngestJobStatus::Failed,
+                                    None,
+                                    Some(&msg),
+                                )
+                                .await;
+                        }
+                    }
+                });
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    Json(json!({
+                        "jobId": job_id,
+                        "status": "NORMALIZING",
+                        "mode": "async-local",
+                        "message": "上传完毕，已进入自动标准化入库流水线",
+                    })),
+                )
+                    .into_response());
+            }
+
             let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".into());
             state.gf_workers.record_heartbeat(
                 "local-auto-proc",
@@ -5245,7 +5563,7 @@ async fn complete_upload_session(
                 &raw_href,
                 raw_size,
                 &raw_sha256,
-                &job.file_name,
+                &effective_name,
                 opts,
                 |pct, stage| {
                     gf_reg.record_progress("local-auto-proc", job_id, pct, stage);
@@ -5253,6 +5571,9 @@ async fn complete_upload_session(
             )
             .await;
             state.gf_workers.remove_worker("local-auto-proc");
+            if let Some(tmp_p) = cleanup_tmp {
+                let _ = tokio::fs::remove_file(tmp_p).await;
+            }
 
             let bundle = match bundle_res {
                 Ok(b) => b,
@@ -5301,16 +5622,174 @@ async fn complete_upload_session(
         repo.update_ingest_job_status(job_id, IngestJobStatus::Normalizing, None, None)
             .await?;
 
-        let bundle = match prepare_local_raster_archive(
-            &state.storage,
-            &raw_href,
-            raw_size,
-            &raw_sha256,
-            &job.file_name,
-            opts,
-        )
-        .await
-        {
+        if async_pipeline {
+            let state_bg = state.clone();
+            let repo_bg = repo.clone();
+            let job_file_name = job.file_name.clone();
+            tokio::spawn(async move {
+                let bundle_res = if let Some((ref ext_p, ref inner_name)) = extracted_zip_raster_tmp
+                {
+                    catalog_ingest::prepare_local_raster_archive_with_source(
+                        &state_bg.storage,
+                        &raw_href,
+                        Some(ext_p),
+                        raw_size,
+                        &raw_sha256,
+                        inner_name,
+                        opts,
+                    )
+                    .await
+                } else if extracted_multiband_zip {
+                    match state_bg.storage.resolve_gdal_dataset_path(&raw_href) {
+                        Ok(zip_p) if zip_p.exists() => {
+                            let temp_dir = state_bg
+                                .storage
+                                .root()
+                                .join("staging")
+                                .join(format!("zip_mb_{job_id}"));
+                            let temp_for_unpack = temp_dir.clone();
+                            let unpack_res = tokio::task::spawn_blocking(
+                                move || -> Result<catalog_ingest::DiscoveredMultibandScene, CatalogError> {
+                                    let _ = std::fs::remove_dir_all(&temp_for_unpack);
+                                    std::fs::create_dir_all(&temp_for_unpack).map_err(|e| {
+                                        CatalogError::Internal(format!("创建临时目录失败: {e}"))
+                                    })?;
+                                    catalog_ingest::safe_unpack_zip_to_dir(&zip_p, &temp_for_unpack)?;
+                                    let root =
+                                        catalog_ingest::unwrap_single_subdir_chain(&temp_for_unpack);
+                                    catalog_ingest::detect_multiband_scene_dir(&root).ok_or_else(
+                                        || {
+                                            CatalogError::InvalidInput(
+                                                "未检测到有效多波段目录结构".into(),
+                                            )
+                                        },
+                                    )
+                                },
+                            )
+                            .await
+                            .map_err(|e| CatalogError::Internal(format!("解包线程异常: {e}")))
+                            .and_then(|r| r);
+                            let res = match unpack_res {
+                                Ok(mb_scene) => {
+                                    catalog_ingest::ingest_multiband_scene_dir(
+                                        Some(&repo_bg),
+                                        &state_bg.storage,
+                                        Some(job_id),
+                                        &mb_scene,
+                                        raw_size,
+                                        &raw_sha256,
+                                        opts,
+                                    )
+                                    .await
+                                }
+                                Err(e) => Err(e),
+                            };
+                            let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+                            res
+                        }
+                        _ => Err(CatalogError::Internal(
+                            "读取归档多波段 ZIP 本地路径失败".into(),
+                        )),
+                    }
+                } else {
+                    prepare_local_raster_archive(
+                        &state_bg.storage,
+                        &raw_href,
+                        raw_size,
+                        &raw_sha256,
+                        &job_file_name,
+                        opts,
+                    )
+                    .await
+                };
+                if let Some((ref p, _)) = extracted_zip_raster_tmp {
+                    let _ = tokio::fs::remove_file(p).await;
+                }
+                match bundle_res {
+                    Ok(bundle) => {
+                        match upsert_item_assets_and_gc_storage(
+                            &repo_bg,
+                            &state_bg.storage,
+                            &bundle.item,
+                            &bundle.assets,
+                        )
+                        .await
+                        {
+                            Ok(final_item_id) => {
+                                let _ = repo_bg
+                                    .update_ingest_job_status(
+                                        job_id,
+                                        IngestJobStatus::Completed,
+                                        Some(final_item_id),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let _ = repo_bg
+                                    .update_ingest_job_status(
+                                        job_id,
+                                        IngestJobStatus::Failed,
+                                        None,
+                                        Some(&msg),
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        let _ = repo_bg
+                            .update_ingest_job_status(
+                                job_id,
+                                IngestJobStatus::Failed,
+                                None,
+                                Some(&msg),
+                            )
+                            .await;
+                    }
+                }
+            });
+            return Ok((
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "jobId": job_id,
+                    "status": "NORMALIZING",
+                    "mode": "async-gdal",
+                    "message": "上传完毕，已进入自动标准化入库流水线",
+                })),
+            )
+                .into_response());
+        }
+
+        let sync_res = if let Some((ref ext_p, ref inner_name)) = extracted_zip_raster_tmp {
+            catalog_ingest::prepare_local_raster_archive_with_source(
+                &state.storage,
+                &raw_href,
+                Some(ext_p),
+                raw_size,
+                &raw_sha256,
+                inner_name,
+                opts,
+            )
+            .await
+        } else {
+            prepare_local_raster_archive(
+                &state.storage,
+                &raw_href,
+                raw_size,
+                &raw_sha256,
+                &job.file_name,
+                opts,
+            )
+            .await
+        };
+        if let Some((ref p, _)) = extracted_zip_raster_tmp {
+            let _ = tokio::fs::remove_file(p).await;
+        }
+
+        let bundle = match sync_res {
             Ok(b) => b,
             Err(err) => {
                 let msg = err.to_string();
@@ -7437,6 +7916,32 @@ async fn api_download_item_asset(
         .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"));
     let is_html_report = asset.mime_type.trim().starts_with("text/html");
     let html_csp = "sandbox allow-scripts allow-downloads allow-modals; default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'";
+
+    if is_html_report {
+        let raw_bytes = state.storage.read_all(&asset.href).await?;
+        let patched = if raw_bytes.is_empty() {
+            raw_bytes
+        } else {
+            let norm = catalog_ingest::normalize_accuracy_report_html_bytes(raw_bytes.clone());
+            if norm.is_empty() { raw_bytes } else { norm }
+        };
+        return Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, ct),
+                (
+                    header::CONTENT_DISPOSITION,
+                    HeaderValue::from_static("inline; filename=\"accuracy_report.html\""),
+                ),
+                (
+                    header::CONTENT_SECURITY_POLICY,
+                    HeaderValue::from_static(html_csp),
+                ),
+            ],
+            patched,
+        )
+            .into_response());
+    }
 
     if asset.href.trim().starts_with("s3://") {
         let s3 = state.storage.s3().ok_or_else(|| {

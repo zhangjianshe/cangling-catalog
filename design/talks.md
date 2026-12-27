@@ -2073,3 +2073,54 @@
   2. **卫星目录同步与联网查询配置统一收口至系统参数（`index.html`、`app.js`）**：将原「数据入库 -> 卫星目录同步」子标签与「卫星与接口 -> 公开数据源」子标签合并迁移至「系统参数 -> 目录同步与查询」面板；「系统信息」浮窗中的全局联网状态提供「去配置」一键直达入口。
   3. **系统参数左栏列表与顶部弹出菜单样式对齐（`styles.css`）**：统一使用零左右外间距（`padding: 6px 0`、项宽贴边通栏、`15×15` 描边图标 + 标题）与悬浮菜单层级修复（`header z-index: 46`），同时在 `/health` 与「系统信息」中展示空间数据库实例名称及 `PostgreSQL / PostGIS` 版本号。
   4. **对外服务协议与接口文档集中收口至系统参数（`index.html`、`styles.css`、`app.js`）**：在「系统参数」新增「对外服务与接口」面板，统一汇总鉴权约定、标准 STAC API v1.0 端点、MCP 智能体 Streamable HTTP 配置与 6 项内置 Tools、XYZ/镶嵌/MVT 动态瓦片模板及 AI 模型供数/定量分析 REST 接口文档，并将原顶栏「卫星与接口」精简为专注实时轨道预报的「卫星轨道」页签；同步完成全仓品牌文案向 `ImageBot` 的统一升级。
+
+
+---
+
+## #193 修复几何精度报告快视图溢出、统一侧栏分割线色阶并沉淀项目 AI UI 设计规范
+
+- **时间**：2026-12-27
+- **议题**：修复单页 HTML 几何精度报告中快视图溢出边框问题，对齐左侧工作栏右边框与顶栏下边框色阶，并将持续打磨沉淀的 UI/UX 规范正式写入项目 AI 协作准则
+- **核心结论与变更**：
+  1. **修复单页 HTML 几何精度报告预览框溢出（`gf_preproc.rs`、`main.rs`）**：新增 `normalize_accuracy_report_html_bytes`，将报告内 `.ql-mid` 升级为 `grid-template-columns: auto minmax(0, 1fr) auto` 并为 `.ql-frame` / `.ql-img` 补齐 `min-width: 0; overflow: hidden; width: 100%; object-fit: contain`，同时在归档入库与 `/api/v1/items/{id}/assets/accuracy_report_html` 在线读取两端生效（存量已归档报告无需重跑即可直接修复展示，并同步抬头为 `ImageBot Spatial Data Engine`）。
+  2. **统一主结构边框色阶与界面细节收敛（`styles.css`、`index.html`、`app.js`）**：将 `aside.sidebar` 右边框由偏深的 `var(--line-hover)` 统一为与顶栏 `header` / `.map-hud-top` 一致的 `1px solid var(--line)`；移除检索面板冗余顶部标题与设置菜单「服务健康状态」项，「全局样本分类库」设为仅登录态可见，「行政疆界 / 经纬网格」并入「图层显示 (`4/6`)」下拉框，空间剖面线指标下拉框与按钮统一 `26px` 等高。
+  3. **沉淀 AI 可继承的前端与空间交互设计规范（`design/07-ui-design-guidelines.md`、`AGENTS.md`）**：新建完整《WebUI 视觉体系与空间交互设计规范》并在 `AGENTS.md` 第 5 节写入强制前端设计红线，供后续任意 AI 模型无缝接力演进。
+
+
+---
+
+## #194 三维地球 HUD 品牌水印升级为 `ImageBot` 并输出多层 Logo 显隐控制 API
+
+- **时间**：2026-12-27
+- **议题**：将 `cangling-desktop` 三维球左上角 `CANGLING EARTH` 水印替换为 `ImageBot`，并输出 API 允许运行时显示或隐藏该 Logo，同步更新至 `cangling-catalog`
+- **核心结论与变更**：
+  1. **`cangling-desktop` 原生与 WASM 渲染层改造（`src/hud.rs`、`src/keeper_renderer.rs`、`src/keeper_bridge.rs`）**：将左上角 GPU 矢量字形水印由 `CANGLING EARTH` 更换为 `ImageBot`（及按键说明标题 `ImageBot · 按键说明`），新增 `Hud::set_logo_visible(bool)` / `Hud::is_logo_visible()`，在 `keeper_command` 中输出 `"set_logo_visible"` / `"get_logo_visible"` 及 `"layers"` 的 `logo` 字段，并通过 `#[wasm_bindgen]` 直接导出 `set_logo_visible(visible)` 与 `is_logo_visible()`。
+  2. **`cangling-catalog` 桥接与 UI 图层开关同步（`web/earth/pkg/*`、`catalog-bridge.js`、`web/index.html`、`web/app.js`）**：同步最新编译的 `cangling_desktop_bg.wasm`，在 `catalogEarth`（别名 `imageBotEarth`）暴露 `setLogoVisible(visible)` / `isLogoVisible()` 并在顶层暴露 `window.imageBotSetEarthLogoVisible(visible)`，同时在顶栏「图层显示 (`5/7`)」下拉菜单新增「品牌水印」即时开关。
+
+
+---
+
+## #195 三维地球整球远景下新增仿 Google Earth 边缘大气散射光晕与随球自转周边高亮云图层
+
+- **时间**：2026-12-27
+- **议题**：在三维地球远景（能看到整个地球弧度时）添加仿 Google Earth 的地球周边高亮大气散射光晕与高层云带图层，同时保证拉近浏览卫星影像时不遮挡中心区域
+- **核心结论与变更**：
+  1. **WGS84 椭球解析大气边缘与高层云着色器（[atmosphere.rs](file:///zjs/satway/dev/cangling-desktop/src/atmosphere.rs)、[atmosphere.wgsl](file:///zjs/satway/dev/cangling-desktop/src/atmosphere.wgsl)）**：
+     - 基于无精度抵消的单位椭球射线最近逼近向量 $\mathbf{o}_\perp = \mathbf{o} - (\mathbf{o}\cdot\hat{\mathbf{d}})\hat{\mathbf{d}}$，在球体外侧（$r_{\min} \ge 1$）绘制向太空深黑背景平滑指数衰减的冰蓝白—瑞利钴蓝大气日冕层，在球体周边内侧（$0.54 \le r_{\min} < 1$）叠加瑞利空气透视蓝雾与基于地球固连 ECEF 三维域扭曲 FBM（含赤道辐合带与中纬西风气旋切变）的高亮云带，并在 $r_{\min} = 1$ 地平线处实现 $C^\infty$ 连续无缝衔接，顺带彻底消除低层级瓦片网格边缘折线锯齿；
+     - **中心留白与高度自适应淡出**：球面中心（$r_{\min} < 0.54$）直接 `discard` 保持卫片清晰通透；随相机高度自动平滑过渡（`> 2,100 km` 整球视角完全显现，`320 km ~ 2,100 km` 平滑渐隐，`< 320 km` 完全关闭且跳过 Draw Call 零 GPU 开销），并自动适配 sRGB 与 WebGL2 线性帧缓冲色阶。
+  2. **显隐 API 与顶栏「图层显示 → 大气云层」开关（`keeper_renderer.rs`、`keeper_bridge.rs`、`catalog-bridge.js`、`index.html`、`app.js`）**：输出 WASM `set_atmosphere_visible(bool)` / `catalogEarth.setAtmosphereVisible(bool)`，并在顶栏「图层显示 (`6/8`) ▾」下拉菜单新增默认勾选的「大气云层」开关。
+
+
+---
+
+## #196 移除服务端目录手动扫描，替换为带实时分片进度的影像/压缩包上传面板，并新增 `IMAGEBOT` 自有校准影像缺省平台与传感器归类
+
+- **时间**：2026-12-27
+- **议题**：移除数据入库面板中的服务端路径「手动扫描」，提供支持大文件分片进度提示的浏览器影像与整景压缩包上传功能（上传完毕后直通入库流水线）；为无伴随元数据的已几何校准 GeoTIFF 定义平台自有缺省卫星与传感器类型直通入库
+- **核心结论与变更**：
+  1. **平台自有缺省星座字典与智能载荷判别（`migrations/0033_seed_imagebot_custom_constellation.sql`、`crates/catalog-ingest/src/lib.rs`、`gf_preproc.rs`）**：
+     - 新增迁移 `0033` 在 `cc_constellations` 中注册 `IMAGEBOT`（「ImageBot 自有校准影像」），不写入 `cc_satellites` 以保持实时轨道列表纯净；
+     - 新增 `resolve_default_platform_and_sensor` 与文件名日期提取：当上传的 GeoTIFF 具备合法 CRS + GeoTransform 但无伴随元数据且不匹配已知卫星前缀时，自动按波段语义归类为 `IMAGEBOT` 系列下的 **`IB-ORTHO`（`OPTICAL`）**、**`IB-SAR`（`SAR`）** 或 **`IB-HSI`（`HYPERSPECTRAL`）**，免人工审核直通 COG 标准化入库。
+  2. **分片流式上传接口增强与前端「影像上传」页签（`crates/catalog-server/src/main.rs`、`index.html`、`styles.css`、`app.js`）**：
+     - `/api/v1/ingest/sessions/{job_id}` 新增 `DELETE` 取消清理、`?async=1` 上传完成即异步移交后台流水线（`< 50ms` 返回 `202 ACCEPTED`）、服务端落盘 SHA-256 二次幂等去重，以及通用 `.zip`（含多波段 `.SAFE.zip`、RPC 景与单景校准 GeoTIFF `.zip`）自动解包预检；
+     - 前端移除「手动扫描」，新增「影像上传」子页签：支持拖拽/多选 `.tif/.tiff/.jp2/.tar.gz/.tgz/.zip`、`8 MiB` 分片 XHR 实时字节速率与剩余时间进度条、中途取消、上传完成自动进入流水线并联动追踪入库进度与一键「定位查看」。

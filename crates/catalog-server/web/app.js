@@ -2351,8 +2351,10 @@ function syncEarthBaseLayers() {
   updateCustomBasemapPopoverUi();
   const earth = getEarth();
   if (!earth) return;
-  const boundaries = isHudIconTogglePressed("btn-layer-boundaries");
-  const graticule = isHudIconTogglePressed("btn-layer-graticule");
+  const boundaries = Boolean($("chk-layer-boundaries")?.checked);
+  const graticule = Boolean($("chk-layer-graticule")?.checked);
+  const logo = $("chk-layer-logo") ? Boolean($("chk-layer-logo").checked) : true;
+  const atmosphere = $("chk-layer-atmosphere") ? Boolean($("chk-layer-atmosphere").checked) : true;
   const cdPair = getActiveChangeDetectionPair();
   syncCdRasterTargetUi();
   if (cdPair) {
@@ -2367,6 +2369,8 @@ function syncEarthBaseLayers() {
       earth.setLayers({
         boundaries,
         graticule,
+        logo,
+        atmosphere,
         source: 2,
         customUrl: t1Url,
         customLabel: `前期 T1 · ${cdPair.t1Name}`,
@@ -2386,6 +2390,8 @@ function syncEarthBaseLayers() {
   const payload = {
     boundaries,
     graticule,
+    logo,
+    atmosphere,
     source: effectiveSource,
   };
   if (custom.url) {
@@ -2627,6 +2633,10 @@ function updateHudLayersSummary() {
     ["chk-layer-quicklook", "缩略预览图"],
     ["chk-layer-cog", "高清原图"],
     ["chk-layer-decloud", "去云融合"],
+    ["chk-layer-boundaries", "行政疆界"],
+    ["chk-layer-graticule", "经纬网格"],
+    ["chk-layer-atmosphere", "大气云层"],
+    ["chk-layer-logo", "品牌水印"],
   ];
   const activeNames = [];
   for (const [id, label] of items) {
@@ -3490,6 +3500,7 @@ function applyAuthState(auth) {
   const usersMgmtBtn = $("btn-users-mgmt");
   const sysParamsBtn = $("btn-system-params");
   const sysLogsBtn = $("btn-system-logs");
+  const labelCatalogBtn = $("btn-menu-label-catalog");
   const whoBox = $("user-menu-who-box");
   const whoEl = $("who");
   const notice = $("ingest-auth-notice");
@@ -3519,6 +3530,7 @@ function applyAuthState(auth) {
     if (userProfileBtn) userProfileBtn.hidden = false;
     if (passBtn) passBtn.hidden = false;
     if (myTokensBtn) myTokensBtn.hidden = false;
+    if (labelCatalogBtn) labelCatalogBtn.hidden = false;
     if (usersMgmtBtn) usersMgmtBtn.hidden = !isAdminUser();
     if (sysParamsBtn) sysParamsBtn.hidden = !isAdminUser();
     if (sysLogsBtn) sysLogsBtn.hidden = !isAdminUser();
@@ -3552,6 +3564,7 @@ function applyAuthState(auth) {
     if (userProfileBtn) userProfileBtn.hidden = true;
     if (passBtn) passBtn.hidden = true;
     if (myTokensBtn) myTokensBtn.hidden = true;
+    if (labelCatalogBtn) labelCatalogBtn.hidden = true;
     if (usersMgmtBtn) usersMgmtBtn.hidden = true;
     if (sysParamsBtn) sysParamsBtn.hidden = true;
     if (sysLogsBtn) sysLogsBtn.hidden = true;
@@ -9268,63 +9281,581 @@ function buildAssetTiffBandSummary(asset) {
   }
 }
 
-// ---------------- 入库与目录扫描 ----------------
+// ---------------- 影像与整景压缩包分片流式上传 ----------------
 
-async function triggerDirectoryScan() {
+const UPLOAD_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MiB per PATCH chunk (Nginx/Ingress safe)
+const UPLOAD_PREHASH_LIMIT_BYTES = 48 * 1024 * 1024; // < 48 MiB WebCrypto fast instant-dedup check
+
+const uploadQueueState = {
+  tasks: [],
+  workerRunning: false,
+  nextSeq: 1,
+};
+
+function isSupportedIngestUploadName(name) {
+  const lower = String(name || "").trim().toLowerCase();
+  return (
+    lower.endsWith(".tif") ||
+    lower.endsWith(".tiff") ||
+    lower.endsWith(".jp2") ||
+    lower.endsWith(".img") ||
+    lower.endsWith(".tar.gz") ||
+    lower.endsWith(".tgz") ||
+    lower.endsWith(".tar") ||
+    lower.endsWith(".zip")
+  );
+}
+
+function formatUploadBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function formatEtaSeconds(sec) {
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  if (sec < 60) return `剩余 ${Math.max(1, Math.round(sec))} 秒`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `剩余 ${mins} 分 ${rem} 秒`;
+}
+
+async function tryComputeFastFileSha256Hex(file) {
+  if (!file || file.size > UPLOAD_PREHASH_LIMIT_BYTES || !window.crypto?.subtle) {
+    return null;
+  }
+  try {
+    const buf = await file.arrayBuffer();
+    const digest = await window.crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
+}
+
+function updateUploadSubtabBadge() {
+  const pill = $("subtab-upload-pill");
+  const activeCount = uploadQueueState.tasks.filter(
+    (t) => t.phase === "queued" || t.phase === "uploading" || t.phase === "completing"
+  ).length;
+  state.manualScanInFlight = activeCount > 0;
+  if (pill) {
+    pill.textContent = String(activeCount);
+    pill.classList.toggle("hidden", activeCount === 0);
+  }
+}
+
+async function syncUploadedTasksWithPipelineJobs() {
+  if (!uploadQueueState.tasks.length) return;
+  let changed = false;
+  let newlyCompleted = false;
+  const byJobId = new Map((state.ingestJobsCache || []).map((j) => [j.job_id, j]));
+  for (const task of uploadQueueState.tasks) {
+    if (!task.jobId || task.phase !== "pipeline") continue;
+    let job = byJobId.get(task.jobId);
+    if (!job) {
+      try {
+        const jr = await fetch(`/api/v1/ingest/jobs/${encodeURIComponent(task.jobId)}`);
+        if (jr.ok) job = await jr.json();
+      } catch {
+        // ignore transient poll error
+      }
+    }
+    if (!job) continue;
+    const st = String(job.status || "").toUpperCase();
+    if (st === "COMPLETED") {
+      task.phase = "completed";
+      task.progressPct = 100;
+      task.itemId = job.target_item_id || task.itemId || null;
+      task.detail = job.review_context?.deduplicated
+        ? "SHA-256 命中已归档影像，自动幂等复用"
+        : "已完成标准化 COG 转码与编目入库";
+      changed = true;
+      newlyCompleted = true;
+    } else if (st === "NEEDS_REVIEW") {
+      task.phase = "needs_review";
+      task.progressPct = 100;
+      task.detail = job.error_message || "缺少空间参考或坐标范围，已转入待人工审核";
+      changed = true;
+    } else if (st === "FAILED" || st === "REJECTED") {
+      task.phase = "failed";
+      task.detail = job.error_message || "流水线标准化处理失败";
+      changed = true;
+    } else if (st === "PENDING" || st === "NORMALIZING") {
+      const pct = Number(job.review_context?.progress_pct);
+      const stage = job.review_context?.progress_stage;
+      if (stage) {
+        const nextDetail = Number.isFinite(pct) && pct > 0 ? `流水线 ${pct}% · ${stage}` : stage;
+        if (task.detail !== nextDetail) {
+          task.detail = nextDetail;
+          changed = true;
+        }
+      }
+    }
+  }
+  if (changed) {
+    renderIngestUploadQueue();
+  }
+  if (newlyCompleted) {
+    refreshMvtTiles();
+    runSearch();
+  }
+}
+
+function renderIngestUploadQueue() {
+  updateUploadSubtabBadge();
+  const head = $("ingest-upload-queue-head");
+  const summary = $("ingest-upload-queue-summary");
+  const listEl = $("ingest-upload-queue-list");
+  if (!listEl) return;
+
+  const tasks = uploadQueueState.tasks;
+  if (head) head.classList.toggle("hidden", tasks.length === 0);
+  if (summary) {
+    const doneCount = tasks.filter(
+      (t) => t.phase === "completed" || t.phase === "pipeline" || t.phase === "needs_review"
+    ).length;
+    summary.textContent = `上传队列 (${doneCount}/${tasks.length})`;
+  }
+
+  if (!tasks.length) {
+    listEl.innerHTML = "";
+    return;
+  }
+
+  listEl.innerHTML = tasks
+    .map((t) => {
+      let badgeText = "等待上传";
+      let badgeCls = "";
+      let fillCls = "";
+      if (t.phase === "uploading") {
+        badgeText = `上传中 ${t.progressPct.toFixed(1)}%`;
+        badgeCls = "is-uploading";
+      } else if (t.phase === "completing") {
+        badgeText = "校验移交中";
+        badgeCls = "is-uploading";
+      } else if (t.phase === "pipeline") {
+        badgeText = "已入流水线";
+        badgeCls = "is-pipeline";
+        fillCls = "is-ok";
+      } else if (t.phase === "completed") {
+        badgeText = t.deduplicated ? "秒传复用" : "已入库";
+        badgeCls = "is-ok";
+        fillCls = "is-ok";
+      } else if (t.phase === "needs_review") {
+        badgeText = "待人工审核";
+        badgeCls = "is-warn";
+        fillCls = "is-warn";
+      } else if (t.phase === "canceled") {
+        badgeText = "已取消";
+      } else if (t.phase === "failed") {
+        badgeText = "失败";
+        badgeCls = "is-err";
+        fillCls = "is-err";
+      }
+
+      const canCancel = t.phase === "queued" || t.phase === "uploading";
+      let actionHtml = "";
+      if (canCancel) {
+        actionHtml = `<button type="button" class="upload-task-action-link" data-upload-cancel="${t.localId}" title="取消上传">取消</button>`;
+      } else if (t.phase === "completed" && t.itemId) {
+        actionHtml = `<button type="button" class="upload-task-action-link" data-upload-locate-item="${escapeHtml(t.itemId)}">定位查看</button>`;
+      } else if (t.phase === "pipeline") {
+        actionHtml = `<button type="button" class="upload-task-action-link" data-upload-view-filter="NORMALIZING">查看进度</button>`;
+      } else if (t.phase === "needs_review") {
+        actionHtml = `<button type="button" class="upload-task-action-link" data-upload-view-filter="NEEDS_REVIEW">去审核</button>`;
+      }
+
+      const pctClamped = Math.min(100, Math.max(0, Number(t.progressPct) || 0));
+      return `
+        <div class="upload-task-card" data-upload-card="${t.localId}">
+          <div class="upload-task-top">
+            <span class="upload-task-name" title="${escapeHtml(t.fileName)}">${escapeHtml(t.fileName)}</span>
+            <div class="upload-task-right">
+              <span class="upload-task-badge ${badgeCls}">${escapeHtml(badgeText)}</span>
+              ${actionHtml}
+            </div>
+          </div>
+          <div class="upload-task-bar-track">
+            <div class="upload-task-bar-fill ${fillCls}" style="width:${pctClamped.toFixed(1)}%"></div>
+          </div>
+          <div class="upload-task-meta">
+            <span class="upload-task-detail" title="${escapeHtml(t.detail || "")}">${escapeHtml(t.detail || formatUploadBytes(t.totalBytes))}</span>
+            <span>${escapeHtml(formatUploadBytes(t.totalBytes))}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function sendChunkWithXhrProgress(url, lease, offset, blobSlice, onChunkProgress, registerXhr) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    registerXhr(xhr);
+    xhr.open("PATCH", url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("X-Upload-Lease", lease);
+    xhr.setRequestHeader("X-Upload-Offset", String(offset));
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        onChunkProgress(ev.loaded);
+      }
+    };
+    xhr.onload = () => {
+      registerXhr(null);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        const nextHeader = xhr.getResponseHeader("x-upload-offset");
+        const nextOffset = nextHeader != null ? Number(nextHeader) : offset + blobSlice.size;
+        resolve(Number.isFinite(nextOffset) ? nextOffset : offset + blobSlice.size);
+      } else {
+        let msg = `分片上传失败 (HTTP ${xhr.status})`;
+        try {
+          const parsed = JSON.parse(xhr.responseText || "{}");
+          if (parsed.error) msg = parsed.error;
+        } catch {
+          // ignore
+        }
+        reject(new Error(msg));
+      }
+    };
+    xhr.onerror = () => {
+      registerXhr(null);
+      reject(new Error("网络中断，分片上传失败"));
+    };
+    xhr.onabort = () => {
+      registerXhr(null);
+      const err = new Error("UPLOAD_ABORTED");
+      err.aborted = true;
+      reject(err);
+    };
+    xhr.send(blobSlice);
+  });
+}
+
+async function cancelUploadTask(localId) {
+  const task = uploadQueueState.tasks.find((t) => t.localId === localId);
+  if (!task) return;
+  task.canceled = true;
+  if (task.activeXhr) {
+    try {
+      task.activeXhr.abort();
+    } catch {
+      // ignore
+    }
+  }
+  if (task.jobId) {
+    fetch(`/api/v1/ingest/sessions/${encodeURIComponent(task.jobId)}`, {
+      method: "DELETE",
+      headers: task.uploadLease ? { "X-Upload-Lease": task.uploadLease } : {},
+    }).catch(() => {});
+  }
+  task.phase = "canceled";
+  task.detail = "已取消上传";
+  renderIngestUploadQueue();
+  syncIngestPollingMode();
+}
+
+async function processSingleUploadTask(task) {
+  if (task.canceled) return;
+  task.phase = "uploading";
+  task.progressPct = 0;
+  task.detail = "正在初始化上传会话…";
+  renderIngestUploadQueue();
+  syncIngestPollingMode();
+
+  const fastSha256 = await tryComputeFastFileSha256Hex(task.file);
+  if (task.canceled) return;
+
+  const initResp = await fetch("/api/v1/ingest/sessions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      file_name: task.fileName,
+      expected_bytes: task.totalBytes,
+      expected_sha256: fastSha256,
+    }),
+  });
+  const initData = await initResp.json().catch(() => ({}));
+  if (!initResp.ok) {
+    throw new Error(initData.error || `创建上传会话失败 (HTTP ${initResp.status})`);
+  }
+
+  if (initData.deduplicated && initData.item_id) {
+    task.phase = "completed";
+    task.deduplicated = true;
+    task.itemId = initData.item_id;
+    task.progressPct = 100;
+    task.detail = "SHA-256 秒传去重：影像库中已存在相同原图";
+    renderIngestUploadQueue();
+    showToast(`秒传命中：${task.fileName} 已存在于影像仓库`);
+    refreshIngestDashboard({ silent: true });
+    return;
+  }
+
+  task.jobId = initData.job_id;
+  task.uploadLease = initData.upload_lease;
+  let offset = Number(initData.received_offset) || 0;
+  const startedAt = performance.now();
+  let lastRenderAt = 0;
+
+  refreshIngestDashboard({ silent: true });
+
+  while (offset < task.totalBytes) {
+    if (task.canceled) return;
+    const end = Math.min(offset + UPLOAD_CHUNK_SIZE_BYTES, task.totalBytes);
+    const slice = task.file.slice(offset, end);
+    const chunkBase = offset;
+
+    offset = await sendChunkWithXhrProgress(
+      `/api/v1/ingest/sessions/${encodeURIComponent(task.jobId)}`,
+      task.uploadLease,
+      chunkBase,
+      slice,
+      (loadedInChunk) => {
+        const now = performance.now();
+        if (now - lastRenderAt < 90 && chunkBase + loadedInChunk < task.totalBytes) return;
+        lastRenderAt = now;
+        const sent = Math.min(task.totalBytes, chunkBase + loadedInChunk);
+        const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
+        const speedBps = sent / elapsedSec;
+        const remainSec = speedBps > 1024 ? (task.totalBytes - sent) / speedBps : 0;
+        task.sentBytes = sent;
+        task.progressPct = task.totalBytes > 0 ? (sent / task.totalBytes) * 100 : 100;
+        const etaText = formatEtaSeconds(remainSec);
+        task.detail = `${formatUploadBytes(sent)} / ${formatUploadBytes(task.totalBytes)} · ${formatUploadBytes(speedBps)}/s${etaText ? ` · ${etaText}` : ""}`;
+        renderIngestUploadQueue();
+      },
+      (xhr) => {
+        task.activeXhr = xhr;
+      }
+    );
+    task.sentBytes = offset;
+    task.progressPct = task.totalBytes > 0 ? (offset / task.totalBytes) * 100 : 100;
+  }
+
+  if (task.canceled) return;
+  task.phase = "completing";
+  task.progressPct = 100;
+  task.detail = "传输 100%，正在校验空间信息并移交入库流水线…";
+  renderIngestUploadQueue();
+
+  const completeResp = await fetch(
+    `/api/v1/ingest/sessions/${encodeURIComponent(task.jobId)}/complete?async=1`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Upload-Lease": task.uploadLease,
+      },
+      body: JSON.stringify(task.ingestOpts || {}),
+    }
+  );
+  const completeData = await completeResp.json().catch(() => ({}));
+  if (!completeResp.ok) {
+    throw new Error(completeData.error || `提交入库流水线失败 (HTTP ${completeResp.status})`);
+  }
+
+  const resStatus = String(completeData.status || "").toUpperCase();
+  if (resStatus === "NEEDS_REVIEW") {
+    task.phase = "needs_review";
+    task.detail = completeData.reason || "缺少空间参考系或地理坐标范围，已转入待人工审核";
+    showToast(`${task.fileName} 缺少空间坐标信息，已转入「待审核」队列`);
+  } else if (resStatus === "COMPLETED") {
+    task.phase = "completed";
+    task.deduplicated = Boolean(completeData.deduplicated);
+    task.itemId = completeData.itemId || null;
+    task.detail = completeData.deduplicated
+      ? "SHA-256 命中既有归档影像，已自动幂等复用"
+      : "已完成标准化 COG 转码与编目入库";
+    showToast(`${task.fileName} 已完成入库`);
+    refreshMvtTiles();
+    runSearch();
+  } else {
+    task.phase = "pipeline";
+    task.detail = completeData.message || "上传完成，已进入自动标准化入库流水线";
+    showToast(`${task.fileName} 上传完毕，已进入入库流水线`);
+  }
+
+  // Release File blob reference after upload finishes
+  task.file = null;
+  renderIngestUploadQueue();
+  refreshIngestDashboard({ silent: true });
+  syncIngestPollingMode();
+}
+
+async function runUploadQueueWorker() {
+  if (uploadQueueState.workerRunning) return;
+  uploadQueueState.workerRunning = true;
+  try {
+    while (true) {
+      const next = uploadQueueState.tasks.find((t) => t.phase === "queued" && !t.canceled);
+      if (!next) break;
+      try {
+        await processSingleUploadTask(next);
+      } catch (err) {
+        if (!next.canceled && !err?.aborted) {
+          next.phase = "failed";
+          next.detail = String(err?.message || err || "上传失败");
+          renderIngestUploadQueue();
+          showToast(`上传失败 (${next.fileName})：${next.detail}`);
+        }
+      }
+    }
+  } finally {
+    uploadQueueState.workerRunning = false;
+    updateUploadSubtabBadge();
+    syncIngestPollingMode();
+    refreshIngestDashboard({ silent: true });
+  }
+}
+
+function enqueueIngestUploadFiles(fileList) {
   if (!state.authenticated) {
     openModal("modal-login");
     return;
   }
   if (!isAdminUser()) {
-    showToast("仅管理员可执行共享目录扫描入库");
+    showToast("仅管理员可上传影像或压缩包入库");
     return;
   }
-  const dir = $("scan-dir").value.trim();
-  if (!dir) {
-    showToast("请填写待扫描的服务端共享目录路径");
-    return;
-  }
-  const box = $("scan-result-box");
-  box.classList.remove("hidden");
-  box.textContent = "正在执行递归扫描、COG 转码与 WebP 快视图生成...";
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
 
-  const options = {};
-  const c = $("scan-constellation").value.trim();
-  if (c) options.constellation = c;
-  const s = $("scan-satellite").value.trim();
-  if (s) options.satellite_id = s;
-
-  state.manualScanInFlight = true;
-  syncIngestPollingMode();
-  setTimeout(() => refreshIngestDashboard({ silent: true }), 450);
-  try {
-    const resp = await fetch("/api/v1/ingest/scan-directory", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        directory: dir,
-        options,
-        max_files: Number($("scan-max-files").value) || 200,
-      }),
-    });
-    const data = await resp.json();
-    box.textContent = JSON.stringify(data, null, 2);
-    if (resp.ok) {
-      const reviewExtra =
-        data.needs_review_count > 0 ? `，转待人工审核 ${data.needs_review_count} 景` : "";
-      showToast(
-        `扫描完成：新增入库 ${data.ingested_count} 景${reviewExtra}，幂等跳过 ${data.deduplicated_count} 景`
-      );
-      refreshMvtTiles();
-      refreshIngestDashboard();
-      runSearch();
+  const constellation = ($("upl-constellation")?.value || "").trim();
+  const sensorType = ($("upl-sensor-type")?.value || "").trim();
+  const ingestOpts = {};
+  if (constellation) {
+    ingestOpts.constellation = constellation;
+    if (constellation === "IMAGEBOT") {
+      ingestOpts.satellite_id = sensorType === "SAR" ? "IB-SAR" : sensorType === "HYPERSPECTRAL" ? "IB-HSI" : "IB-ORTHO";
     }
-  } catch (err) {
-    box.textContent = `扫描请求异常: ${err}`;
-  } finally {
-    state.manualScanInFlight = false;
-    syncIngestPollingMode();
   }
+  if (sensorType) {
+    ingestOpts.sensor_type = sensorType;
+  }
+
+  let added = 0;
+  let skippedNames = [];
+  for (const file of files) {
+    if (!isSupportedIngestUploadName(file.name)) {
+      skippedNames.push(file.name);
+      continue;
+    }
+    const localId = `upl-${uploadQueueState.nextSeq++}`;
+    uploadQueueState.tasks.unshift({
+      localId,
+      file,
+      fileName: file.name,
+      totalBytes: file.size,
+      sentBytes: 0,
+      progressPct: 0,
+      phase: "queued",
+      detail: "排队等待上传…",
+      ingestOpts: { ...ingestOpts },
+      jobId: null,
+      uploadLease: null,
+      itemId: null,
+      deduplicated: false,
+      canceled: false,
+      activeXhr: null,
+    });
+    added += 1;
+  }
+
+  if (skippedNames.length > 0) {
+    showToast(`已跳过不支持的文件格式 (${skippedNames.slice(0, 2).join("、")})，请上传 GeoTIFF 或 .tar.gz / .zip 压缩包`);
+  }
+  if (added > 0) {
+    renderIngestUploadQueue();
+    runUploadQueueWorker();
+  }
+}
+
+function initIngestUploadControls() {
+  const dz = $("ingest-upload-dropzone");
+  const fileInp = $("inp-ingest-upload-files");
+  if (dz && fileInp) {
+    dz.addEventListener("click", (e) => {
+      if (e.target === fileInp) return;
+      if (!state.authenticated) {
+        openModal("modal-login");
+        return;
+      }
+      if (!isAdminUser()) {
+        showToast("仅管理员可上传影像或压缩包入库");
+        return;
+      }
+      fileInp.value = "";
+      fileInp.click();
+    });
+    dz.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        dz.click();
+      }
+    });
+    dz.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      dz.classList.add("is-dragover");
+    });
+    dz.addEventListener("dragleave", (e) => {
+      if (!dz.contains(e.relatedTarget)) {
+        dz.classList.remove("is-dragover");
+      }
+    });
+    dz.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dz.classList.remove("is-dragover");
+      if (e.dataTransfer?.files?.length) {
+        enqueueIngestUploadFiles(e.dataTransfer.files);
+      }
+    });
+    fileInp.addEventListener("change", () => {
+      if (fileInp.files?.length) {
+        enqueueIngestUploadFiles(fileInp.files);
+      }
+    });
+  }
+
+  $("btn-upload-clear-done")?.addEventListener("click", () => {
+    uploadQueueState.tasks = uploadQueueState.tasks.filter(
+      (t) => t.phase === "queued" || t.phase === "uploading" || t.phase === "completing"
+    );
+    renderIngestUploadQueue();
+  });
+
+  $("btn-upload-goto-queue")?.addEventListener("click", () => {
+    switchIngestSubtab("queue");
+    refreshIngestDashboard();
+  });
+
+  $("ingest-upload-queue-list")?.addEventListener("click", async (e) => {
+    const cancelBtn = e.target.closest("[data-upload-cancel]");
+    if (cancelBtn) {
+      await cancelUploadTask(cancelBtn.dataset.uploadCancel);
+      return;
+    }
+    const filterBtn = e.target.closest("[data-upload-view-filter]");
+    if (filterBtn) {
+      const targetFilter = filterBtn.dataset.uploadViewFilter || "NORMALIZING";
+      switchIngestSubtab("queue");
+      setIngestJobFilter(targetFilter);
+      return;
+    }
+    const locateBtn = e.target.closest("[data-upload-locate-item]");
+    if (locateBtn) {
+      const itemId = locateBtn.dataset.uploadLocateItem;
+      if (itemId) {
+        await selectAndInspectScene(itemId, { flyTo: true });
+      }
+    }
+  });
 }
 
 const stacRegionSuggest = {
@@ -10023,6 +10554,7 @@ function isIngestTabActive() {
 
 function hasActiveIngestWork() {
   if (state.manualScanInFlight || state.activePullJobs.size > 0) return true;
+  if (uploadQueueState.tasks.some((t) => t.phase === "pipeline")) return true;
   if ((state.ingestJobsCache || []).some((j) => isJobRunningStatus(j?.status))) {
     return true;
   }
@@ -11608,6 +12140,8 @@ async function loadIngestJobs({ silent = false } = {}) {
         }
       }
     }
+
+    await syncUploadedTasksWithPipelineJobs();
 
     if (!state.ingestJobsCache.length) {
       wrap._lastJobsHtml = null;
@@ -14325,6 +14859,20 @@ async function loadDictionary() {
         .join("");
     sel.value = current;
 
+    const uplSel = $("upl-constellation");
+    if (uplSel) {
+      const prevUpl = uplSel.value;
+      uplSel.innerHTML =
+        `<option value="">自动识别 (缺省: ImageBot 自有校准影像)</option>` +
+        constellations
+          .map(
+            (c) =>
+              `<option value="${escapeHtml(c.code)}">${escapeHtml(c.name)} (${escapeHtml(c.code)})</option>`
+          )
+          .join("");
+      uplSel.value = prevUpl;
+    }
+
     renderSatelliteList();
     if (state.searchHits.length) renderSearchResults();
   } catch (err) {
@@ -16115,8 +16663,8 @@ function bindEvents() {
     syncEditDatasetModalUi();
   });
 
-  $("btn-trigger-scan").addEventListener("click", triggerDirectoryScan);
-  $("btn-trigger-stac-sync").addEventListener("click", triggerStacSync);
+  initIngestUploadControls();
+  $("btn-trigger-stac-sync")?.addEventListener("click", triggerStacSync);
   $("btn-refresh-jobs").addEventListener("click", () => refreshIngestDashboard());
   $("btn-watch-toggle")?.addEventListener("click", handleToggleAutoWatch);
   $("btn-watch-config")?.addEventListener("click", () => openPipelineConfigModal("watch"));
@@ -16387,15 +16935,37 @@ function bindEvents() {
     }
     applyActiveRasterLayers();
   });
+  $("chk-layer-boundaries")?.addEventListener("change", () => {
+    updateHudLayersSummary();
+    syncEarthBaseLayers();
+  });
+  $("chk-layer-graticule")?.addEventListener("change", () => {
+    updateHudLayersSummary();
+    syncEarthBaseLayers();
+  });
+  $("chk-layer-atmosphere")?.addEventListener("change", () => {
+    const visible = Boolean($("chk-layer-atmosphere")?.checked);
+    updateHudLayersSummary();
+    getEarth()?.setAtmosphereVisible?.(visible);
+  });
+  $("chk-layer-logo")?.addEventListener("change", () => {
+    const visible = Boolean($("chk-layer-logo")?.checked);
+    updateHudLayersSummary();
+    getEarth()?.setLogoVisible?.(visible);
+  });
+  window.imageBotSetEarthLogoVisible = (visible) => {
+    const next = Boolean(visible);
+    const chk = $("chk-layer-logo");
+    if (chk) chk.checked = next;
+    updateHudLayersSummary();
+    return getEarth()?.setLogoVisible?.(next) ?? next;
+  };
+  window.imageBotIsEarthLogoVisible = () => {
+    const earth = getEarth();
+    if (earth?.isLogoVisible) return earth.isLogoVisible();
+    return $("chk-layer-logo") ? Boolean($("chk-layer-logo").checked) : true;
+  };
   updateHudLayersSummary();
-  $("btn-layer-boundaries")?.addEventListener("click", () => {
-    setHudIconTogglePressed("btn-layer-boundaries", !isHudIconTogglePressed("btn-layer-boundaries"));
-    syncEarthBaseLayers();
-  });
-  $("btn-layer-graticule")?.addEventListener("click", () => {
-    setHudIconTogglePressed("btn-layer-graticule", !isHudIconTogglePressed("btn-layer-graticule"));
-    syncEarthBaseLayers();
-  });
   initOverlaySwipeDragController();
   $("btn-layer-swipe")?.addEventListener("click", () => {
     toggleOverlaySwipeAxis("x");
@@ -25339,6 +25909,10 @@ function bindDatasetSamplesAndInferencesEvents() {
   });
   $("btn-menu-label-catalog")?.addEventListener("click", () => {
     setUserMenuOpen(false);
+    if (!state.authenticated) {
+      openModal("modal-login");
+      return;
+    }
     openSampleLabelClassesModal({ targetMode: "global-catalog" });
   });
   bindSampleLabelCatalogModalEvents();
