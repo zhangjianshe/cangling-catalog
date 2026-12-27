@@ -2434,7 +2434,7 @@ th {
   z-index: 10;
 }
 
-.map-hud-top:has(#hud-layers-popover:not(.hidden)) {
+.map-hud-top:has(#hud-layers-popover:not(.hidden), .hud-select-popover:not(.hidden)) {
   z-index: 36;
 }
 
@@ -2500,33 +2500,84 @@ th {
   font-size: 12px;
 }
 
-.hud-layers-dropdown {
+.hud-layers-dropdown,
+.hud-custom-select {
   position: relative;
   display: inline-flex;
   align-items: center;
 }
 
-.hud-layers-trigger {
+.hud-select-caption {
+  cursor: pointer;
+}
+
+.hud-layers-trigger,
+.hud-custom-select-trigger {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   height: 26px;
+  min-height: 26px;
+  max-height: 26px;
   padding: 0 8px;
   font-size: 12px;
-  font-weight: 500;
+  font-weight: 400;
+  font-family: inherit;
   color: var(--text);
-  background: var(--bg-3);
+  background: var(--bg-input);
   border: 1px solid var(--line);
-  border-radius: 4px;
+  border-radius: 0;
+  outline: none;
   cursor: pointer;
   user-select: none;
-  transition: border-color 0.14s ease, background 0.14s ease;
+  transition: border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.hud-layers-trigger {
+  gap: 5px;
+  font-weight: 500;
+}
+
+.hud-custom-select-trigger {
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px 0 9px;
+}
+
+#btn-hud-band-toggle {
+  min-width: 204px;
+  max-width: 244px;
+}
+
+#btn-hud-stretch-toggle {
+  min-width: 232px;
+  max-width: 268px;
+}
+
+.hud-custom-select-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  flex: 1 1 auto;
 }
 
 .hud-layers-trigger:hover,
-.hud-layers-trigger[aria-expanded="true"] {
+.hud-custom-select-trigger:hover {
   border-color: var(--line-hover);
-  background: var(--bg-2);
+  background: var(--bg-input);
+}
+
+.hud-layers-trigger:focus,
+.hud-layers-trigger:focus-visible,
+.hud-layers-trigger:active,
+.hud-layers-trigger[aria-expanded="true"],
+.hud-custom-select-trigger:focus,
+.hud-custom-select-trigger:focus-visible,
+.hud-custom-select-trigger:active,
+.hud-custom-select-trigger[aria-expanded="true"] {
+  background: var(--bg-input);
+  border-color: var(--accent-emphasis);
+  box-shadow: 0 0 0 3px var(--bg-active);
 }
 
 .hud-layers-icon {
@@ -2541,7 +2592,7 @@ th {
   min-width: 24px;
   height: 17px;
   padding: 0 5px;
-  border-radius: 3px;
+  border-radius: 0;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: var(--accent);
@@ -2550,7 +2601,7 @@ th {
 
 .hud-layers-count.is-none {
   color: var(--muted);
-  background: var(--bg-2);
+  background: var(--bg-3);
 }
 
 .hud-layers-caret {
@@ -2560,24 +2611,92 @@ th {
   transition: transform 0.15s ease;
 }
 
-.hud-layers-trigger[aria-expanded="true"] .hud-layers-caret {
+.hud-layers-trigger[aria-expanded="true"] .hud-layers-caret,
+.hud-custom-select-trigger[aria-expanded="true"] .hud-layers-caret {
   transform: rotate(180deg);
 }
 
-.hud-layers-popover {
+.hud-layers-popover,
+.hud-select-popover {
   position: absolute;
   top: calc(100% + 5px);
   left: 0;
-  min-width: 154px;
   padding: 5px 0;
-  background: var(--bg-2);
+  background: var(--bg-input);
   border: 1px solid var(--line);
-  border-radius: 5px;
+  border-radius: 0;
   box-shadow: var(--shadow-float);
   z-index: 45;
   display: flex;
   flex-direction: column;
   gap: 0;
+}
+
+.hud-layers-popover {
+  min-width: 154px;
+}
+
+.hud-select-popover {
+  min-width: 100%;
+  width: max-content;
+  max-height: min(380px, calc(100vh - 110px));
+  overflow-y: auto;
+}
+
+.hud-select-group-head {
+  padding: 6px 12px 3px;
+  margin: 0;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: color-mix(in srgb, var(--text) 65%, var(--text-2));
+  letter-spacing: 0.01em;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.hud-select-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  margin: 0;
+  padding: 6px 12px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.hud-select-option:hover,
+.hud-select-option:focus-visible {
+  background: var(--bg-3);
+  outline: none;
+}
+
+.hud-select-option.is-selected {
+  background: var(--bg-active);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.hud-select-option-check {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--accent);
+  opacity: 0;
+}
+
+.hud-select-option.is-selected .hud-select-option-check {
+  opacity: 1;
 }
 
 .hud-layer-menu-item {
@@ -3017,6 +3136,10 @@ th {
   height: auto;
   min-height: 0;
   max-height: none;
+}
+
+#dataset-inspector-card.dataset-float-card {
+  bottom: 76px;
 }
 
 /* 地图交互样本标绘玻璃层与浮动提示栏 */
@@ -5146,6 +5269,229 @@ th {
   padding: 6px 14px;
   border-top: 1px solid var(--line-muted);
   background: var(--bg-2);
+}
+
+.map-canvas-area:has(#dataset-timeline-bar:not(.hidden)) .map-transect-card {
+  bottom: 70px;
+}
+
+/* 数据集视图地图底部透明影像时间轴（左起经纬度定位框右侧，右至三维地球比例尺左侧） */
+.dataset-timeline-bar {
+  position: absolute;
+  left: 282px;
+  right: 432px;
+  bottom: 12px;
+  z-index: 13;
+  padding: 5px 12px 7px;
+  background: rgba(10, 14, 22, 0.24);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  border-radius: 0;
+  color: #f4f7fb;
+  user-select: none;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.dataset-timeline-bar:hover {
+  z-index: 17;
+  background: rgba(10, 14, 22, 0.36);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.ds-tl-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 5px;
+  line-height: 1.25;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.88), 0 0 8px rgba(0, 0, 0, 0.45);
+}
+
+.ds-tl-endpoint {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ds-tl-clock-icon {
+  color: #7cc4ff;
+  flex-shrink: 0;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
+}
+
+.ds-tl-date {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+  letter-spacing: 0.01em;
+}
+
+.ds-tl-summary {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: rgba(240, 246, 252, 0.92);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  text-align: center;
+}
+
+.ds-tl-track {
+  position: relative;
+  height: 18px;
+  margin: 0 4px;
+}
+
+.ds-tl-axis-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 7px;
+  height: 1px;
+  background: rgba(255, 255, 255, 0.32);
+}
+
+.ds-tl-range-fill {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 6px;
+  height: 3px;
+  background: linear-gradient(90deg, rgba(107, 168, 255, 0.85), rgba(74, 222, 154, 0.9));
+  box-shadow: 0 0 6px rgba(74, 222, 154, 0.32);
+}
+
+.ds-tl-range-fill.is-empty {
+  opacity: 0;
+}
+
+.ds-tl-ticks {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.ds-tl-tick {
+  position: absolute;
+  top: 3px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.ds-tl-tick-mark {
+  width: 1px;
+  height: 9px;
+  background: rgba(255, 255, 255, 0.55);
+}
+
+.ds-tl-tick.is-minor .ds-tl-tick-mark {
+  margin-top: 2px;
+  height: 5px;
+  background: rgba(255, 255, 255, 0.38);
+}
+
+.ds-tl-tick-label {
+  margin-top: 1px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: rgba(232, 240, 250, 0.82);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  white-space: nowrap;
+}
+
+.ds-tl-nodes {
+  position: absolute;
+  inset: 0;
+}
+
+.ds-tl-node {
+  position: absolute;
+  top: 7px;
+  width: 10px;
+  height: 10px;
+  padding: 0;
+  margin: 0;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid #ffffff;
+  background: #38c080;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+  cursor: pointer;
+  z-index: 2;
+  transition: transform 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.ds-tl-node.is-remote {
+  background: rgba(245, 180, 65, 0.9);
+}
+
+.ds-tl-node.is-hidden-scene {
+  opacity: 0.35;
+  background: rgba(180, 190, 205, 0.65);
+}
+
+.ds-tl-node:hover,
+.ds-tl-node:focus-visible {
+  transform: translate(-50%, -50%) scale(1.28);
+  z-index: 5;
+  outline: none;
+  box-shadow: 0 0 0 3px rgba(124, 196, 255, 0.38), 0 1px 5px rgba(0, 0, 0, 0.75);
+}
+
+.ds-tl-node.is-active {
+  background: #6ba8ff;
+  border-color: #ffffff;
+  transform: translate(-50%, -50%) scale(1.32);
+  z-index: 4;
+  box-shadow: 0 0 0 3px rgba(107, 168, 255, 0.48), 0 1px 6px rgba(0, 0, 0, 0.8);
+}
+
+.ds-tl-node::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: calc(100% + 8px);
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 4px 8px;
+  background: rgba(12, 16, 24, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.24);
+  color: #f4f7fb;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transition: opacity 0.12s ease;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+  z-index: 20;
+}
+
+.ds-tl-node.tip-align-left::after {
+  left: -4px;
+  transform: none;
+}
+
+.ds-tl-node.tip-align-right::after {
+  left: auto;
+  right: -4px;
+  transform: none;
+}
+
+.ds-tl-node:hover::after,
+.ds-tl-node:focus-visible::after {
+  opacity: 1;
+  visibility: visible;
 }
 
 .map-goto-box {

@@ -14,7 +14,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=210" />
+  <link rel="stylesheet" href="/ui/styles.css?v=214" />
 </head>
 <body>
   <div class="app">
@@ -686,47 +686,79 @@
             <button type="button" class="cd-target-pill" data-cd-style-target="t2" title="单独调节上面影像（后期 T2）的色彩模式与亮度增强">上层 T2</button>
             <button type="button" class="cd-target-pill" data-cd-style-target="t1" title="单独调节底下影像（前期 T1）的色彩模式与亮度增强">下层 T1</button>
           </div>
-          <label class="hud-select" title="切换光学多光谱波段组合或 SAR 雷达单波段感知伪彩色表">
-            <span>色彩模式</span>
-            <select id="sel-band-preset">
-              <option value="">自然真彩色 / 默认灰度</option>
-              <optgroup label="SAR 雷达单波段">
-                <option value="sar_gray">SAR 雷达高对比灰度</option>
-                <option value="sar_inferno">SAR 目标热力 (Inferno 舰船/飞机)</option>
-                <option value="sar_cividis">SAR 蓝黄科学色 (Cividis 水陆/农林)</option>
-                <option value="sar_water">SAR 水体青蓝反相 (洪涝/水网)</option>
-              </optgroup>
-              <optgroup label="光学多光谱">
-                <option value="4,1,2">植被增强假彩色</option>
-                <option value="ndvi:4,1">植被长势分析 (NDVI)</option>
-                <option value="ndwi:2,4">水体河道提取 (NDWI)</option>
-                <option value="4">近红外黑白图</option>
-                <option value="custom">自定义波段号...</option>
-              </optgroup>
-            </select>
-          </label>
+          <div class="hud-select">
+            <span class="hud-select-caption" data-hud-select-for="btn-hud-band-toggle" title="切换光学多光谱波段组合或 SAR 雷达单波段感知伪彩色表">色彩模式</span>
+            <div id="hud-band-dropdown" class="hud-custom-select">
+              <select id="sel-band-preset" class="hidden" aria-hidden="true" tabindex="-1">
+                <option value="">自然真彩色 / 默认灰度</option>
+                <optgroup label="SAR 雷达单波段">
+                  <option value="sar_gray">SAR 雷达高对比灰度</option>
+                  <option value="sar_inferno">SAR 目标热力 (Inferno 舰船/飞机)</option>
+                  <option value="sar_cividis">SAR 蓝黄科学色 (Cividis 水陆/农林)</option>
+                  <option value="sar_water">SAR 水体青蓝反相 (洪涝/水网)</option>
+                </optgroup>
+                <optgroup label="光学多光谱">
+                  <option value="4,1,2">植被增强假彩色</option>
+                  <option value="ndvi:4,1">植被长势分析 (NDVI)</option>
+                  <option value="ndwi:2,4">水体河道提取 (NDWI)</option>
+                  <option value="4">近红外黑白图</option>
+                  <option value="custom">自定义波段号...</option>
+                </optgroup>
+              </select>
+              <button
+                id="btn-hud-band-toggle"
+                type="button"
+                class="hud-custom-select-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                title="切换光学多光谱波段组合或 SAR 雷达单波段感知伪彩色表"
+              >
+                <span id="hud-band-label" class="hud-custom-select-label">自然真彩色 / 默认灰度</span>
+                <svg class="hud-layers-caret" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.75 4.5 6 7.75 9.25 4.5" />
+                </svg>
+              </button>
+              <div id="hud-band-popover" class="hud-select-popover hidden" role="listbox" aria-label="色彩模式"></div>
+            </div>
+          </div>
           <input id="inp-custom-bands" type="text" class="hud-mini-input hidden" placeholder="如 3,2,1" />
-          <label class="hud-select" title="调节 16 位卫星影像动态范围（SAR 支持对数分贝均衡与强散射目标/水体增强；光学支持反射率固定色阶）">
-            <span>亮度增强</span>
-            <select id="sel-stretch-preset">
-              <option value="">自动均衡亮度 (智能识别光学/SAR)</option>
-              <option id="opt-stretch-custom" value="" hidden>直方图自定义调光</option>
-              <optgroup label="SAR 雷达动态范围">
-                <option value="sar">SAR 对数均衡 (陆地/建筑/道路)</option>
-                <option value="sar_target">SAR 强目标增强 (压杂波·凸显舰船/飞机)</option>
-                <option value="sar_water">SAR 水体岸线增强 (洪涝/养殖边界)</option>
-              </optgroup>
-              <optgroup label="光学多光谱色阶">
-                <option value="s2">哨兵标准色阶 (跨期同尺度)</option>
-                <option value="minmax:80,2200,1.25">固定色阶 · 提亮 (+25%)</option>
-                <option value="minmax:60,1700,1.32">固定色阶 · 强提亮 (+50%)</option>
-                <option value="minmax:160,3800,1.08">固定色阶 · 压暗去雾 (-20%)</option>
-                <option value="minmax:150,2400,1.2">高对比度增强</option>
-                <option value="auto">整图分位数均衡 (2%–98%)</option>
-                <option value="none">原始亮度 (不调亮)</option>
-              </optgroup>
-            </select>
-          </label>
+          <div class="hud-select">
+            <span class="hud-select-caption" data-hud-select-for="btn-hud-stretch-toggle" title="调节 16 位卫星影像动态范围（SAR 支持对数分贝均衡与强散射目标/水体增强；光学支持反射率固定色阶）">亮度增强</span>
+            <div id="hud-stretch-dropdown" class="hud-custom-select">
+              <select id="sel-stretch-preset" class="hidden" aria-hidden="true" tabindex="-1">
+                <option value="">自动均衡亮度 (智能识别光学/SAR)</option>
+                <option id="opt-stretch-custom" value="" hidden>直方图自定义调光</option>
+                <optgroup label="SAR 雷达动态范围">
+                  <option value="sar">SAR 对数均衡 (陆地/建筑/道路)</option>
+                  <option value="sar_target">SAR 强目标增强 (压杂波·凸显舰船/飞机)</option>
+                  <option value="sar_water">SAR 水体岸线增强 (洪涝/养殖边界)</option>
+                </optgroup>
+                <optgroup label="光学多光谱色阶">
+                  <option value="s2">哨兵标准色阶 (跨期同尺度)</option>
+                  <option value="minmax:80,2200,1.25">固定色阶 · 提亮 (+25%)</option>
+                  <option value="minmax:60,1700,1.32">固定色阶 · 强提亮 (+50%)</option>
+                  <option value="minmax:160,3800,1.08">固定色阶 · 压暗去雾 (-20%)</option>
+                  <option value="minmax:150,2400,1.2">高对比度增强</option>
+                  <option value="auto">整图分位数均衡 (2%–98%)</option>
+                  <option value="none">原始亮度 (不调亮)</option>
+                </optgroup>
+              </select>
+              <button
+                id="btn-hud-stretch-toggle"
+                type="button"
+                class="hud-custom-select-trigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                title="调节 16 位卫星影像动态范围（SAR 支持对数分贝均衡与强散射目标/水体增强；光学支持反射率固定色阶）"
+              >
+                <span id="hud-stretch-label" class="hud-custom-select-label">自动均衡亮度 (智能识别光学/SAR)</span>
+                <svg class="hud-layers-caret" viewBox="0 0 12 12" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.75 4.5 6 7.75 9.25 4.5" />
+                </svg>
+              </button>
+              <div id="hud-stretch-popover" class="hud-select-popover hidden" role="listbox" aria-label="亮度增强"></div>
+            </div>
+          </div>
           <span class="hud-divider" aria-hidden="true"></span>
           <div class="hud-icon-toggles" role="group" aria-label="影像比对与定量探查工具">
             <button
@@ -1487,6 +1519,29 @@
               <div id="transect-hover-readout" class="transect-hover-readout hidden" translate="no"></div>
             </div>
           </aside>
+
+          <!-- 数据集视图底部透明影像时间轴 -->
+          <div id="dataset-timeline-bar" class="dataset-timeline-bar hidden" role="region" aria-label="当前数据集影像时间范围">
+            <div class="ds-tl-head">
+              <span class="ds-tl-endpoint ds-tl-start-wrap">
+                <svg class="ds-tl-clock-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="8" cy="8" r="6.1" />
+                  <path d="M8 4.5V8l2.5 1.6" />
+                </svg>
+                <span id="ds-tl-start" class="ds-tl-date" translate="no">--</span>
+              </span>
+              <span id="ds-tl-summary" class="ds-tl-summary">影像时间范围</span>
+              <span class="ds-tl-endpoint ds-tl-end-wrap">
+                <span id="ds-tl-end" class="ds-tl-date" translate="no">--</span>
+              </span>
+            </div>
+            <div id="ds-tl-track" class="ds-tl-track">
+              <div class="ds-tl-axis-line"></div>
+              <div id="ds-tl-range-fill" class="ds-tl-range-fill"></div>
+              <div id="ds-tl-ticks" class="ds-tl-ticks" aria-hidden="true"></div>
+              <div id="ds-tl-nodes" class="ds-tl-nodes"></div>
+            </div>
+          </div>
 
           <!-- 地图经纬度快速定位浮窗 -->
           <form id="form-map-goto" class="map-goto-box" autocomplete="off">
@@ -3899,6 +3954,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=211"></script>
+  <script type="module" src="/ui/app.js?v=214"></script>
 </body>
 </html>

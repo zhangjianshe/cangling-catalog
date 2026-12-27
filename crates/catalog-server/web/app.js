@@ -2450,6 +2450,7 @@ function restoreActiveDatasetInspector() {
     applyActiveRasterLayers();
     syncEarthVectorScene();
   }
+  renderDatasetTimelineBar();
   return true;
 }
 
@@ -2620,11 +2621,200 @@ function handleEarthGroundClick(pt) {
   }
 }
 
+const HUD_CUSTOM_SELECT_SPECS = [
+  {
+    selectId: "sel-band-preset",
+    wrapId: "hud-band-dropdown",
+    buttonId: "btn-hud-band-toggle",
+    labelId: "hud-band-label",
+    popoverId: "hud-band-popover",
+  },
+  {
+    selectId: "sel-stretch-preset",
+    wrapId: "hud-stretch-dropdown",
+    buttonId: "btn-hud-stretch-toggle",
+    labelId: "hud-stretch-label",
+    popoverId: "hud-stretch-popover",
+  },
+];
+
 function closeHudLayersPopover() {
   const pop = $("hud-layers-popover");
   const btn = $("btn-hud-layers-toggle");
   if (pop) pop.classList.add("hidden");
   if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function closeHudCustomSelectPopovers(exceptSelectId = null) {
+  for (const spec of HUD_CUSTOM_SELECT_SPECS) {
+    if (exceptSelectId && spec.selectId === exceptSelectId) continue;
+    const pop = $(spec.popoverId);
+    const btn = $(spec.buttonId);
+    if (pop) pop.classList.add("hidden");
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  }
+}
+
+function hasOpenHudDropdownPopover() {
+  if (!$("hud-layers-popover")?.classList.contains("hidden")) return true;
+  return HUD_CUSTOM_SELECT_SPECS.some((spec) => !$(spec.popoverId)?.classList.contains("hidden"));
+}
+
+function renderHudCustomSelectPopover(spec) {
+  const sel = $(spec.selectId);
+  const pop = $(spec.popoverId);
+  if (!sel || !pop) return;
+  const curVal = sel.value;
+  const frag = document.createDocumentFragment();
+  let hasRenderedAny = false;
+
+  const appendOptionBtn = (optEl) => {
+    if (!optEl || optEl.hidden || optEl.disabled) return;
+    const optVal = optEl.value;
+    const isSelected = optVal === curVal;
+    const itemBtn = document.createElement("button");
+    itemBtn.type = "button";
+    itemBtn.className = `hud-select-option${isSelected ? " is-selected" : ""}`;
+    itemBtn.setAttribute("role", "option");
+    itemBtn.setAttribute("aria-selected", isSelected ? "true" : "false");
+    itemBtn.dataset.value = optVal;
+
+    const textSpan = document.createElement("span");
+    textSpan.textContent = (optEl.textContent || "").trim();
+    itemBtn.appendChild(textSpan);
+
+    const checkSvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    checkSvg.setAttribute("class", "hud-select-option-check");
+    checkSvg.setAttribute("viewBox", "0 0 16 16");
+    checkSvg.setAttribute("fill", "none");
+    checkSvg.setAttribute("stroke", "currentColor");
+    checkSvg.setAttribute("stroke-width", "1.8");
+    checkSvg.setAttribute("stroke-linecap", "round");
+    checkSvg.setAttribute("stroke-linejoin", "round");
+    checkSvg.setAttribute("aria-hidden", "true");
+    const checkPath = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    checkPath.setAttribute("d", "M3.2 8.4 6.5 11.6 12.8 4.8");
+    checkSvg.appendChild(checkPath);
+    itemBtn.appendChild(checkSvg);
+
+    itemBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      const prevVal = sel.value;
+      sel.value = optVal;
+      syncHudCustomSelectUi(spec.selectId);
+      closeHudCustomSelectPopovers();
+      $(spec.buttonId)?.focus();
+      if (prevVal !== optVal) {
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      } else if (spec.selectId === "sel-band-preset" && optVal === "custom") {
+        $("inp-custom-bands")?.classList.remove("hidden");
+        $("inp-custom-bands")?.focus();
+      }
+    });
+    frag.appendChild(itemBtn);
+    hasRenderedAny = true;
+  };
+
+  for (const child of Array.from(sel.children)) {
+    const tag = child.tagName?.toUpperCase();
+    if (tag === "OPTION") {
+      appendOptionBtn(child);
+    } else if (tag === "OPTGROUP") {
+      const visibleGroupOpts = Array.from(child.children).filter(
+        (o) => o.tagName?.toUpperCase() === "OPTION" && !o.hidden && !o.disabled
+      );
+      if (visibleGroupOpts.length === 0) continue;
+      if (hasRenderedAny) {
+        const sep = document.createElement("div");
+        sep.className = "hud-layer-menu-sep";
+        sep.setAttribute("role", "separator");
+        frag.appendChild(sep);
+      }
+      const groupLabel = (child.getAttribute("label") || "").trim();
+      if (groupLabel) {
+        const head = document.createElement("div");
+        head.className = "hud-select-group-head";
+        head.textContent = groupLabel;
+        frag.appendChild(head);
+      }
+      for (const optEl of visibleGroupOpts) {
+        appendOptionBtn(optEl);
+      }
+    }
+  }
+
+  pop.replaceChildren(frag);
+}
+
+function syncHudCustomSelectUi(selectId) {
+  const spec = HUD_CUSTOM_SELECT_SPECS.find((s) => s.selectId === selectId);
+  if (!spec) return;
+  const sel = $(spec.selectId);
+  const labelEl = $(spec.labelId);
+  const btn = $(spec.buttonId);
+  if (!sel) return;
+  const selectedOpt =
+    sel.selectedOptions && sel.selectedOptions.length > 0
+      ? sel.selectedOptions[0]
+      : Array.from(sel.options).find((o) => o.value === sel.value) || sel.options[0];
+  const displayText = selectedOpt ? (selectedOpt.textContent || "").trim() : "";
+  if (labelEl) {
+    labelEl.textContent = displayText;
+  }
+  if (btn) {
+    btn.dataset.value = sel.value;
+  }
+  const pop = $(spec.popoverId);
+  if (pop && !pop.classList.contains("hidden")) {
+    renderHudCustomSelectPopover(spec);
+  }
+}
+
+function syncAllHudCustomSelects() {
+  for (const spec of HUD_CUSTOM_SELECT_SPECS) {
+    syncHudCustomSelectUi(spec.selectId);
+  }
+}
+
+function initHudCustomSelects() {
+  for (const spec of HUD_CUSTOM_SELECT_SPECS) {
+    const btn = $(spec.buttonId);
+    const pop = $(spec.popoverId);
+    if (!btn || !pop) continue;
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const willOpen = pop.classList.contains("hidden");
+      closeHudLayersPopover();
+      closeHudCustomSelectPopovers(spec.selectId);
+      $("basemap-popover")?.classList.add("hidden");
+      if (willOpen) {
+        renderHudCustomSelectPopover(spec);
+        pop.classList.remove("hidden");
+        btn.setAttribute("aria-expanded", "true");
+        pop.querySelector(".hud-select-option.is-selected")?.scrollIntoView({ block: "nearest" });
+      } else {
+        pop.classList.add("hidden");
+        btn.setAttribute("aria-expanded", "false");
+      }
+    });
+    btn.addEventListener("keydown", (e) => {
+      if ((e.key === "ArrowDown" || e.key === "ArrowUp") && pop.classList.contains("hidden")) {
+        e.preventDefault();
+        btn.click();
+      }
+    });
+  }
+  document.querySelectorAll("[data-hud-select-for]").forEach((cap) => {
+    cap.addEventListener("click", (e) => {
+      const targetId = cap.getAttribute("data-hud-select-for");
+      const targetBtn = targetId ? $(targetId) : null;
+      if (!targetBtn) return;
+      e.stopPropagation();
+      targetBtn.focus();
+      targetBtn.click();
+    });
+  });
+  syncAllHudCustomSelects();
 }
 
 function updateHudLayersSummary() {
@@ -2663,6 +2853,7 @@ function closeFloatingPopoversOnEarthClick() {
   closeRegionSuggestPopover();
   closeMapGotoHistoryPopover();
   closeHudLayersPopover();
+  closeHudCustomSelectPopovers();
   $("basemap-popover")?.classList.add("hidden");
 }
 
@@ -6543,6 +6734,7 @@ function writeHudRasterStyleInputs(styleObj) {
       stretchSel.value = "";
     }
   }
+  syncAllHudCustomSelects();
 }
 
 function buildRasterStyleQueryFromObj(styleObj) {
@@ -7185,6 +7377,305 @@ function syncChangeDetectionDualCompareMode() {
   }
 }
 
+function formatTimelineDateLabel(ms, includeTime = false) {
+  if (!Number.isFinite(ms)) return "--";
+  const d = new Date(ms);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  if (!includeTime) return `${yyyy}-${mm}-${dd}`;
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mi = String(d.getUTCMinutes()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd} ${hh}:${mi}`;
+}
+
+function formatTimelineSpanDuration(spanMs) {
+  if (!Number.isFinite(spanMs) || spanMs <= 60 * 1000) return "同刻成像";
+  const mins = Math.round(spanMs / 60000);
+  if (mins < 60) return `跨度 ${mins} 分钟`;
+  const hours = spanMs / 3600000;
+  if (hours < 24) return `跨度 ${hours < 10 ? hours.toFixed(1).replace(/\.0$/, "") : Math.round(hours)} 小时`;
+  const days = Math.round(spanMs / 86400000);
+  if (days < 365) return `跨度 ${Math.max(1, days)} 天`;
+  const years = Math.floor(days / 365);
+  const remMonths = Math.round((days % 365) / 30.4375);
+  if (remMonths >= 12) return `跨度 ${years + 1} 年`;
+  return remMonths > 0 ? `跨度 ${years} 年 ${remMonths} 个月` : `跨度 ${years} 年`;
+}
+
+let datasetTimelineResizeObsMounted = false;
+
+function syncDatasetTimelineBounds() {
+  const bar = $("dataset-timeline-bar");
+  if (!bar || bar.classList.contains("hidden")) return;
+  const stage = bar.parentElement;
+  if (!stage) return;
+
+  const stageW = stage.clientWidth || 0;
+  const stageH = stage.clientHeight || 0;
+  if (stageW <= 0 || stageH <= 0) return;
+
+  // 左边界：紧接左下角“经度,纬度 定位”框右侧留出 12px 间距
+  const gotoEl = $("form-map-goto");
+  const leftPx =
+    gotoEl && gotoEl.offsetWidth > 0
+      ? Math.round(gotoEl.offsetLeft + gotoEl.offsetWidth + 12)
+      : 282;
+
+  // 右边界：精确对齐三维地球右下角比例尺（NavLayout: WIDTH=218, margin=18, scale_left=-150 -> 386*scale）左侧并留出 16px 间距
+  const earthWin = $("earth-frame")?.contentWindow;
+  const dpr = earthWin?.devicePixelRatio || window.devicePixelRatio || 1;
+  const physW = Math.max(1, Math.round(stageW * dpr));
+  const physH = Math.max(1, Math.round(stageH * dpr));
+  const navScale = Math.min(
+    Math.max(physH / 750, 0.65),
+    1.6,
+    physW / 406,
+    physH / 96
+  );
+  const scaleLeftFromRightCss = (386 * navScale) / dpr;
+  let rightPx = Math.round(scaleLeftFromRightCss + 16);
+
+  const rightInsp = $("inspector-card");
+  if (rightInsp && !rightInsp.classList.contains("hidden")) {
+    rightPx = Math.max(rightPx, 376);
+  }
+
+  const maxAllowedRight = Math.max(12, stageW - leftPx - 220);
+  const finalRight = Math.min(rightPx, maxAllowedRight);
+
+  bar.style.left = `${leftPx}px`;
+  bar.style.right = `${finalRight}px`;
+}
+
+function ensureDatasetTimelineResizeObserver() {
+  if (datasetTimelineResizeObsMounted) return;
+  datasetTimelineResizeObsMounted = true;
+  window.addEventListener("resize", () => syncDatasetTimelineBounds());
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => syncDatasetTimelineBounds());
+    const stage = $("dataset-timeline-bar")?.parentElement;
+    const gotoEl = $("form-map-goto");
+    if (stage) ro.observe(stage);
+    if (gotoEl) ro.observe(gotoEl);
+  }
+}
+
+function renderDatasetTimelineBar() {
+  const bar = $("dataset-timeline-bar");
+  if (!bar) return;
+  ensureDatasetTimelineResizeObserver();
+  const shouldShow = Boolean(
+    state.workspaceCardMode === "dataset" && state.activeMosaicDatasetCode
+  );
+  bar.classList.toggle("hidden", !shouldShow);
+  if (!shouldShow) return;
+  syncDatasetTimelineBounds();
+
+  const startEl = $("ds-tl-start");
+  const endEl = $("ds-tl-end");
+  const sumEl = $("ds-tl-summary");
+  const fillEl = $("ds-tl-range-fill");
+  const ticksEl = $("ds-tl-ticks");
+  const nodesEl = $("ds-tl-nodes");
+  if (!startEl || !endEl || !sumEl || !fillEl || !ticksEl || !nodesEl) return;
+
+  const scenes = Array.isArray(state.activeMosaicScenes) ? state.activeMosaicScenes : [];
+  const dated = [];
+  let undatedCount = 0;
+  scenes.forEach((sc, orderIdx) => {
+    if (!sc) return;
+    const ts = sc.acquisition_time ? Date.parse(sc.acquisition_time) : NaN;
+    if (Number.isFinite(ts)) {
+      dated.push({ scene: sc, ts, layerNum: orderIdx + 1 });
+    } else {
+      undatedCount += 1;
+    }
+  });
+
+  if (dated.length === 0) {
+    startEl.textContent = "--";
+    endEl.textContent = "--";
+    sumEl.textContent =
+      scenes.length > 0
+        ? `共 ${scenes.length} 景影像（未记录采集时间戳）`
+        : "当前数据集暂无关联影像";
+    fillEl.classList.add("is-empty");
+    ticksEl.replaceChildren();
+    nodesEl.replaceChildren();
+    return;
+  }
+
+  dated.sort((a, b) => a.ts - b.ts || a.layerNum - b.layerNum);
+  const minTs = dated[0].ts;
+  const maxTs = dated[dated.length - 1].ts;
+  const spanMs = Math.max(0, maxTs - minTs);
+  const showHm = spanMs < 3 * 86400000;
+
+  startEl.textContent = formatTimelineDateLabel(minTs, showHm);
+  endEl.textContent = formatTimelineDateLabel(maxTs, showHm);
+
+  const visibleCount = scenes.filter(
+    (s) => s && !state.hiddenMosaicSceneIds.has(String(s.id || ""))
+  ).length;
+  const countPart =
+    visibleCount < scenes.length
+      ? `显示 ${visibleCount}/${scenes.length} 景`
+      : `共 ${scenes.length} 景影像`;
+  const undatedPart = undatedCount > 0 ? ` · ${undatedCount} 景无时间` : "";
+  const dsName = state.activeMosaicDatasetName || state.activeMosaicDatasetCode || "";
+  if (spanMs < 60 * 1000) {
+    sumEl.textContent = `${dsName ? `${dsName} · ` : ""}单期成像（${countPart}${undatedPart}）`;
+  } else {
+    sumEl.textContent = `${dsName ? `${dsName} · ` : ""}${formatTimelineSpanDuration(spanMs)}（${countPart}${undatedPart}）`;
+  }
+
+  fillEl.classList.remove("is-empty");
+  if (spanMs < 60 * 1000) {
+    fillEl.style.left = "35%";
+    fillEl.style.right = "35%";
+  } else {
+    fillEl.style.left = "0%";
+    fillEl.style.right = "0%";
+  }
+
+  // 生成刻度线（首尾端刻度 + 中间自适应比例日期刻度）
+  const ticksFrag = document.createDocumentFragment();
+  const addTick = (pct, labelText = "", minor = false) => {
+    const t = document.createElement("div");
+    t.className = `ds-tl-tick${minor ? " is-minor" : ""}`;
+    t.style.left = `${pct}%`;
+    const mark = document.createElement("span");
+    mark.className = "ds-tl-tick-mark";
+    t.appendChild(mark);
+    if (labelText) {
+      const lbl = document.createElement("span");
+      lbl.className = "ds-tl-tick-label";
+      lbl.textContent = labelText;
+      t.appendChild(lbl);
+    }
+    ticksFrag.appendChild(t);
+  };
+
+  addTick(0);
+  if (spanMs >= 60 * 1000) {
+    for (const frac of [0.25, 0.5, 0.75]) {
+      const midTs = minTs + spanMs * frac;
+      const midLabel = frac === 0.5 || spanMs >= 14 * 86400000
+        ? formatTimelineDateLabel(midTs, spanMs < 86400000)
+        : "";
+      addTick(frac * 100, midLabel, true);
+    }
+  } else {
+    addTick(50, "", true);
+  }
+  addTick(100);
+  ticksEl.replaceChildren(ticksFrag);
+
+  // 将时间极近的同轨多景（< 0.9% 轴宽）聚合为一个可点击轮换节点
+  const buckets = [];
+  const bucketTolPct = 0.9;
+  for (const entry of dated) {
+    const pct =
+      spanMs < 60 * 1000
+        ? 50
+        : Math.max(0, Math.min(100, ((entry.ts - minTs) / spanMs) * 100));
+    const last = buckets[buckets.length - 1];
+    if (last && Math.abs(pct - last.pct) <= bucketTolPct && buckets.length >= 1) {
+      last.entries.push(entry);
+    } else {
+      buckets.push({ pct, entries: [entry] });
+    }
+  }
+
+  // 若数据集只有同刻 2~5 景，微幅居中展开以便逐景独立点选
+  if (buckets.length === 1 && buckets[0].entries.length > 1 && buckets[0].entries.length <= 5 && spanMs < 60 * 1000) {
+    const items = buckets[0].entries;
+    buckets.length = 0;
+    const step = 4;
+    const startPct = 50 - ((items.length - 1) * step) / 2;
+    items.forEach((entry, idx) => {
+      buckets.push({ pct: startPct + idx * step, entries: [entry] });
+    });
+  }
+
+  const activeIdStr = String(state.activeItemId || "");
+  const nodesFrag = document.createDocumentFragment();
+  for (const b of buckets) {
+    const entries = b.entries;
+    const activeIdx = entries.findIndex((e) => String(e.scene.id || "") === activeIdStr);
+    const primary = activeIdx >= 0 ? entries[activeIdx] : entries[0];
+    const sc = primary.scene;
+    const hasAnyLocal = entries.some((e) => Boolean(e.scene.has_local_cog));
+    const allHidden = entries.every((e) =>
+      state.hiddenMosaicSceneIds.has(String(e.scene.id || ""))
+    );
+    const isActive = activeIdx >= 0;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = [
+      "ds-tl-node",
+      !hasAnyLocal ? "is-remote" : "",
+      allHidden ? "is-hidden-scene" : "",
+      isActive ? "is-active" : "",
+      b.pct < 16 ? "tip-align-left" : b.pct > 84 ? "tip-align-right" : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    btn.style.left = `${b.pct.toFixed(2)}%`;
+
+    const dateText = formatTimelineDateLabel(primary.ts, true);
+    const satText = sc.satellite_id ? ` · ${sc.satellite_id}` : "";
+    const gsdText = sc.gsd != null ? ` · ${Number(sc.gsd).toFixed(2)}m` : "";
+    const tipText =
+      entries.length > 1
+        ? `${dateText}${satText}（同刻 ${entries.length} 景 · 点击轮换预览）`
+        : `${dateText}${satText}${gsdText} · 镶嵌第 ${primary.layerNum} 层`;
+    btn.setAttribute("data-tip", tipText);
+    btn.setAttribute("aria-label", tipText);
+
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      if (entries.length === 1) {
+        const target = entries[0].scene;
+        if (!target?.id) return;
+        if (String(state.activeItemId || "") === String(target.id)) {
+          restoreActiveDatasetInspector();
+          if (state.activeMosaicScenes) {
+            renderDatasetInspectorScenesPage(state.activeMosaicScenes);
+          }
+          return;
+        }
+        state.hiddenMosaicSceneIds.delete(String(target.id));
+        await selectAndInspectScene(target.id, { flyTo: true, preserveDatasetMosaic: true });
+        if (state.activeMosaicScenes) {
+          renderDatasetInspectorScenesPage(state.activeMosaicScenes);
+        }
+      } else {
+        const nextIdx = activeIdx >= 0 ? activeIdx + 1 : 0;
+        if (nextIdx >= entries.length) {
+          restoreActiveDatasetInspector();
+          if (state.activeMosaicScenes) {
+            renderDatasetInspectorScenesPage(state.activeMosaicScenes);
+          }
+          return;
+        }
+        const target = entries[nextIdx].scene;
+        if (!target?.id) return;
+        state.hiddenMosaicSceneIds.delete(String(target.id));
+        await selectAndInspectScene(target.id, { flyTo: true, preserveDatasetMosaic: true });
+        if (state.activeMosaicScenes) {
+          renderDatasetInspectorScenesPage(state.activeMosaicScenes);
+        }
+      }
+    });
+
+    nodesFrag.appendChild(btn);
+  }
+  nodesEl.replaceChildren(nodesFrag);
+}
+
 function syncDatasetSampleFloatingDockVisibility() {
   const dock = $("ds-sample-floating-dock");
   if (!dock) return;
@@ -7198,6 +7689,7 @@ function syncDatasetSampleFloatingDockVisibility() {
   );
   const showFloatingBars = isSpCardVisible && state.spInspectorTab === "work";
   dock.classList.toggle("hidden", !showFloatingBars);
+  renderDatasetTimelineBar();
   if (showFloatingBars && typeof syncSampleToolbarForActiveTask === "function") {
     syncSampleToolbarForActiveTask();
   }
@@ -7541,6 +8033,7 @@ function renderDatasetMosaicInspector(info) {
   renderDatasetInspectorScenesPage(scenes);
   renderDatasetInspectorInferencesPane();
   renderDatasetInspectorHistoryPage(activityLogs);
+  renderDatasetTimelineBar();
 }
 
 function formatSceneAcqDateTitle(iso, fallbackId = "") {
@@ -8286,6 +8779,7 @@ function renderDatasetInspectorScenesPage(scenes) {
   if (!scenes.length) {
     listEl.innerHTML = `<div class="insp-empty-row">暂无关联影像条目</div>`;
     pagWrap?.classList.add("hidden");
+    renderDatasetTimelineBar();
     return;
   }
 
@@ -8551,6 +9045,8 @@ function renderDatasetInspectorScenesPage(scenes) {
     });
   });
 
+  renderDatasetTimelineBar();
+
   if (!pagWrap || !pageInfoEl || !pageCtrlEl) return;
   if (totalPages <= 1) {
     pagWrap.classList.add("hidden");
@@ -8768,6 +9264,7 @@ async function selectAndInspectScene(
     applyActiveRasterLayers();
 
     renderInspectorDrawer(item, assets, offerings || [], hasLocalCog);
+    renderDatasetTimelineBar();
   } catch (err) {
     showToast(`加载影像详情失败: ${err}`);
   }
@@ -16302,10 +16799,24 @@ function bindEvents() {
     if (layersWrap && !layersWrap.contains(e.target)) {
       closeHudLayersPopover();
     }
+    for (const spec of HUD_CUSTOM_SELECT_SPECS) {
+      const wrap = $(spec.wrapId);
+      if (wrap && !wrap.contains(e.target) && !e.target.closest(`[data-hud-select-for="${spec.buttonId}"]`)) {
+        const pop = $(spec.popoverId);
+        const btn = $(spec.buttonId);
+        if (pop) pop.classList.add("hidden");
+        if (btn) btn.setAttribute("aria-expanded", "false");
+      }
+    }
   });
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
+      if (hasOpenHudDropdownPopover()) {
+        closeHudLayersPopover();
+        closeHudCustomSelectPopovers();
+        return;
+      }
       if (sharedUserPickerState.open) {
         closeSharedUserPicker();
         return;
@@ -16344,6 +16855,7 @@ function bindEvents() {
       closeRegionSuggestPopover();
       closeMapGotoHistoryPopover();
       closeHudLayersPopover();
+      closeHudCustomSelectPopovers();
       $("basemap-popover")?.classList.add("hidden");
       if (!$("modal-public-source")?.classList.contains("hidden")) {
         closeModal("modal-public-source");
@@ -16913,6 +17425,8 @@ function bindEvents() {
     const btn = $("btn-hud-layers-toggle");
     if (!pop) return;
     const willOpen = pop.classList.contains("hidden");
+    closeHudCustomSelectPopovers();
+    $("basemap-popover")?.classList.add("hidden");
     pop.classList.toggle("hidden", !willOpen);
     btn?.setAttribute("aria-expanded", willOpen ? "true" : "false");
   });
@@ -17048,13 +17562,24 @@ function bindEvents() {
         stretchSel.value = "";
       }
     }
-    if (!isCustom) applyHudRasterStyleChange();
+    syncAllHudCustomSelects();
+    if (!isCustom) {
+      applyHudRasterStyleChange();
+    } else {
+      $("inp-custom-bands")?.focus();
+    }
   });
   $("inp-custom-bands").addEventListener("change", () => applyHudRasterStyleChange());
-  $("sel-stretch-preset").addEventListener("change", () => applyHudRasterStyleChange());
+  $("sel-stretch-preset").addEventListener("change", () => {
+    syncHudCustomSelectUi("sel-stretch-preset");
+    applyHudRasterStyleChange();
+  });
+  initHudCustomSelects();
 
   $("btn-basemap-cfg").addEventListener("click", (e) => {
     e.stopPropagation();
+    closeHudLayersPopover();
+    closeHudCustomSelectPopovers();
     const pop = $("basemap-popover");
     const willShow = pop.classList.contains("hidden");
     pop.classList.toggle("hidden", !willShow);
@@ -27678,6 +28203,7 @@ function applyCustomStretchToHud(mode, minVal, maxVal, gammaVal) {
     customOpt.hidden = false;
     customOpt.textContent = mode === "logminmax" ? "直方图对数调光" : "直方图自定义调光";
     sel.value = valStr;
+    syncHudCustomSelectUi("sel-stretch-preset");
   }
   if (histApplyTimer) clearTimeout(histApplyTimer);
   histApplyTimer = setTimeout(() => {
@@ -27689,6 +28215,7 @@ function resetHudStretchToDefault() {
   const sel = $("sel-stretch-preset");
   if (sel) {
     sel.value = "";
+    syncHudCustomSelectUi("sel-stretch-preset");
   }
   applyHudRasterStyleChange();
 }
