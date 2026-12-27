@@ -975,3 +975,17 @@ ON CONFLICT (code) DO UPDATE SET
 ```
 
 - **设计约束**：用户通过 WebUI 分片上传或盯盘投递已具备合法空间参考（CRS + GeoTransform）但无伴随 XML/STAC 元数据且文件名无已知商业/开源卫星前缀的校准 GeoTIFF 时，入库引擎统一将其归入 `constellation = 'IMAGEBOT'`，并依据栅格波段特征自动赋予缺省卫星与载荷类型（光学正射 `IB-ORTHO / OPTICAL`、雷达后向散射 `IB-SAR / SAR`、16 波段以上高光谱 `IB-HSI / HYPERSPECTRAL`）直通入库；同时**不写入** `cc_satellites` 轨道表（无 NORAD 编号），保证「卫星轨道」页签仅展示真实在轨卫星。
+
+
+---
+
+## 10. 遥感 AI 样本集授权、模型训练与模型发布表（`0034_model_training_and_sample_sets.sql`）
+
+为支撑「样本工程 → 服务器共享目录样本集（Sample Set）→ 授权模型项目训练（`ib-modules` 独立容器）→ 发布新 AI 模型」全链路闭环，新增以下 `cc_` 命名空间核心表（完整设计见 [`design/08-model-training-and-ib-modules.md`](./08-model-training-and-ib-modules.md)）：
+
+- **`cc_sample_sets`**：持久化训练样本集主表，记录来源样本工程、任务类型（`segmentation` / `detection` / `change_detection` / `classification`）、通道位深模式（`rgb_8bit` / `multiband_16bit`）、切片规格、类别统计以及在服务器共享目录 `CATALOG_SHARED_AI_DIR` 下的相对路径 `storage_path` 与 `manifest_sha256`。
+- **`cc_sample_set_grants`**：私有样本集引用授权表，支持样本集创建者或管理员按用户（`USER`）或按模型训练项目（`TRAINING_PROJECT`）授予训练引用与可选归档下载权限。
+- **`cc_training_projects` & `cc_training_project_members`**：模型训练项目与协作者权限表，绑定任务类型、已授权样本集与历史最优训练实验指标。
+- **`cc_training_runs`**：模型训练实验运行表，管理每次训练的候选模型架构（`arch_id`）、超参数快照、独立容器认领租约（`worker_id` / `lease_expires_at`）、状态机（`QUEUED -> RUNNING -> STOPPING -> STOPPED / COMPLETED / FAILED`）、逐 Epoch `metrics_history`、验证集预测对比图与最佳权重路径。
+- **`cc_ai_models`**：平台 AI 模型注册表，统一纳管内置基座模型（`BUILTIN`）与训练项目正式发布的业务模型（`TRAINED`），供样本工程 `✨AI` 辅助提取与数据集全图批量解译（**`cc_ai_inference_jobs`**）直接调用。
+- **`cc_ai_workers`**：独立 `ib-modules` GPU/CPU 容器算力节点心跳与设备显存状态表。

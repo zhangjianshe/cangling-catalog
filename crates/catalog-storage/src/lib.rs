@@ -2,6 +2,7 @@ pub mod admin_regions;
 pub mod pg;
 pub mod posix;
 pub mod s3;
+pub mod training_pg;
 
 pub use admin_regions::{
     AdminRegionBoundaryResponse, AdminRegionImportItem, AdminRegionImportReport,

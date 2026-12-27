@@ -74,6 +74,7 @@ use uuid::Uuid;
 
 mod auth;
 mod oidc;
+mod training_api;
 use auth::{ADMIN_USERNAME, AdminAuthService, MACHINE_PRINCIPAL, Principal};
 use oidc::{
     DEFAULT_OIDC_SCOPES, OIDC_TX_TTL_SECS, OidcBrowserTx, OidcParamsStored, OidcRuntimeHandle,
@@ -237,13 +238,17 @@ struct Cli {
     #[arg(long, env = "CATALOG_SECURE_COOKIES", default_value_t = false)]
     secure_cookies: bool,
 
-    /// 可选：外部解耦 GPU AI 责任格自动提取微服务地址（未启动或置空时自动回退至内置纯 Rust 多光谱/双时相提取引擎）
+    /// 可选：外部解耦 GPU AI 责任格自动提取与训练推理微服务地址（未启动或置空时自动回退至内置纯 Rust 多光谱/双时相提取引擎）
     #[arg(
         long,
         env = "CATALOG_AI_EXTRACT_URL",
         default_value = "http://127.0.0.1:7609"
     )]
     ai_extract_url: String,
+
+    /// 服务器 AI 训练样本集、训练实验工作区与已发布模型权重的统一共享目录（未指定时默认使用 `<CATALOG_DATA_DIR>/ai-shared`）
+    #[arg(long, env = "CATALOG_SHARED_AI_DIR")]
+    ai_shared_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Option<Commands>,
@@ -961,6 +966,7 @@ pub struct AppState {
     pub scan_allowed_roots: Arc<[PathBuf]>,
     pub system_params: Arc<std::sync::RwLock<SystemParamsStored>>,
     pub ai_extract_url: Option<String>,
+    pub ai_shared_dir: PathBuf,
     pub ai_http_client: reqwest::Client,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
 }
@@ -1442,6 +1448,13 @@ async fn async_main(cli: Cli) -> Result<()> {
         .timeout(Duration::from_secs(60))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
+    let ai_shared_dir = cli
+        .ai_shared_dir
+        .clone()
+        .unwrap_or_else(|| cli.data_dir.join("ai-shared"));
+    for sub in ["sample-sets", "training-runs", "published-models", "pretrained"] {
+        let _ = std::fs::create_dir_all(ai_shared_dir.join(sub));
+    }
 
     let state = AppState {
         repo,
@@ -1464,6 +1477,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         scan_allowed_roots: Arc::from(scan_allowed_roots),
         system_params: Arc::new(std::sync::RwLock::new(initial_sys_params)),
         ai_extract_url,
+        ai_shared_dir,
         ai_http_client,
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
@@ -1993,6 +2007,7 @@ pub fn build_router(state: AppState) -> Router {
             post(api_promote_dataset_asset_to_samples),
         )
         .route("/api/v1/earth-cache", get(api_earth_resource_cache))
+        .merge(training_api::build_training_routes())
         .merge(mcp_routes)
         .merge(upload_routes)
         .layer(axum::middleware::from_fn_with_state(
@@ -12997,9 +13012,43 @@ async fn api_ai_extract_dataset_grid_cell(
             .iter()
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
+        let mut published_model_spec = Value::Null;
+        if let Some(id_or_code) = model_pref.strip_prefix("model:").or_else(|| {
+            if model_pref != "auto"
+                && model_pref != "sam2"
+                && model_pref != "ftw"
+                && model_pref != "yolo_obb"
+                && model_pref != "cva_sam"
+            {
+                Some(model_pref.as_str())
+            } else {
+                None
+            }
+        }) && let Ok(Some(pm)) = repo.get_ai_model(id_or_code).await
+        {
+            let full_w = if pm.weights_path.starts_with("builtin://") {
+                pm.weights_path.clone()
+            } else {
+                training_api::resolve_safe_shared_subpath(&state.ai_shared_dir, &pm.weights_path)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|_| pm.weights_path.clone())
+            };
+            published_model_spec = json!({
+                "model_id": pm.model_id,
+                "code": pm.code,
+                "version": pm.version,
+                "name": pm.name,
+                "task_type": pm.task_type,
+                "arch_id": pm.arch_id,
+                "weights_path": full_w,
+                "input_spec": pm.input_spec,
+                "label_classes": pm.label_classes,
+            });
+        }
         let sidecar_body = json!({
             "task_type": task_type,
             "model": model_pref,
+            "published_model": published_model_spec,
             "bbox": core_bbox,
             "gsd_m": gsd_m,
             "sensitivity": sensitivity,
@@ -15373,6 +15422,8 @@ async fn api_get_dataset_earth_overlay_png(
 struct RasterStatsQuery {
     bbox: Option<String>,
     refresh: Option<String>,
+    item_id: Option<Uuid>,
+    exclude_items: Option<String>,
     access_token: Option<String>,
     token: Option<String>,
 }
@@ -15540,30 +15591,107 @@ async fn api_dataset_raster_stats(
     Query(q): Query<RasterStatsQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
-    let ds = repo
-        .get_model_dataset(&code_or_id)
-        .await?
-        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let (ds, _, _, scenes) = repo.list_dataset_mosaic_scenes(&code_or_id).await?;
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
 
     let viewport_bbox = parse_optional_bbox_param(q.bbox.as_deref())?;
-    let (_, hrefs) = repo
-        .resolve_dataset_mosaic_window_sources(&code_or_id, viewport_bbox)
-        .await?;
-    let mut paths = Vec::with_capacity(hrefs.len());
-    for href in &hrefs {
-        if let Ok(p) = state.storage.resolve_gdal_dataset_path(href) {
-            paths.push(p);
+    let force_refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+    let exclude_ids: Vec<Uuid> = q
+        .exclude_items
+        .as_deref()
+        .map(|raw| {
+            raw.split(',')
+                .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // 统一采用与单景详情面板完全一致的 `pick_primary_local_cog_asset`（优先 `analytic_cog` 16-bit 分析原图），
+    // 并支持通过 `?item_id=` 精确查询数据集中单景影像直方图及通过 `?exclude_items=` 过滤已隐藏图层。
+    if let Some(target_id) = q.item_id {
+        if !scenes.iter().any(|s| s.id == target_id) {
+            return Err(CatalogError::NotFound("指定影像不属于当前数据集".into()).into());
+        }
+        let item = repo
+            .get_item(&target_id.to_string())
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {target_id}")))?;
+        let assets = repo.list_assets(item.id).await?;
+        let cog_asset = pick_primary_local_cog_asset(&assets).ok_or_else(|| {
+            CatalogError::NotFound("所选影像尚未归档本地 COG 原图".into())
+        })?;
+        if viewport_bbox.is_none()
+            && !force_refresh
+            && let Some(cached_val) = cog_asset.extra_metadata.get("stats")
+            && let Ok(report) = serde_json::from_value::<RasterAnalyticsReport>(cached_val.clone())
+            && report.schema_version == catalog_tile::analytics::ANALYTICS_SCHEMA_VERSION
+        {
+            return Ok(Json(report));
+        }
+        let gdal_path = state.storage.resolve_gdal_dataset_path(&cog_asset.href)?;
+        let (is_sar, _) = infer_item_sar_calibration(&item);
+        let report = tokio::task::spawn_blocking(move || {
+            compute_raster_analytics_stats(std::slice::from_ref(&gdal_path), viewport_bbox, is_sar)
+        })
+        .await
+        .map_err(|e| CatalogError::Internal(format!("数据集单景直方图统计线程异常退出: {e}")))??;
+        return Ok(Json(report));
+    }
+
+    let mut paths = Vec::new();
+    let mut any_sar = false;
+    let mut single_cached_report: Option<RasterAnalyticsReport> = None;
+
+    for sc in &scenes {
+        if !sc.has_local_cog || exclude_ids.contains(&sc.id) {
+            continue;
+        }
+        if let Some([vw, vs, ve, vn]) = viewport_bbox {
+            let [sw, ss, se, sn] = sc.bbox;
+            if (se - sw) <= 180.0 && (se < vw || sw > ve || sn < vs || ss > vn) {
+                continue;
+            }
+        }
+        if let Ok(Some(item)) = repo.get_item(&sc.id.to_string()).await
+            && let Ok(assets) = repo.list_assets(item.id).await
+            && let Some(cog_asset) = pick_primary_local_cog_asset(&assets)
+            && let Ok(gpath) = state.storage.resolve_gdal_dataset_path(&cog_asset.href)
+        {
+            let (sc_sar, _) = infer_item_sar_calibration(&item);
+            if sc_sar {
+                any_sar = true;
+            }
+            if paths.is_empty()
+                && viewport_bbox.is_none()
+                && !force_refresh
+                && let Some(cached_val) = cog_asset.extra_metadata.get("stats")
+                && let Ok(rep) = serde_json::from_value::<RasterAnalyticsReport>(cached_val.clone())
+                && rep.schema_version == catalog_tile::analytics::ANALYTICS_SCHEMA_VERSION
+            {
+                single_cached_report = Some(rep);
+            }
+            paths.push(gpath);
+            if paths.len() >= 10 {
+                break;
+            }
         }
     }
+
     if paths.is_empty() {
         return Err(CatalogError::NotFound("当前数据集或视野内尚无已归档本地 COG 影像".into()).into());
     }
-    let (is_sar, _) = detect_dataset_sar_calibration(repo, &code_or_id).await;
+    if paths.len() == 1
+        && let Some(cached) = single_cached_report
+    {
+        return Ok(Json(cached));
+    }
 
     let report = tokio::task::spawn_blocking(move || {
-        compute_raster_analytics_stats(&paths, viewport_bbox, is_sar)
+        compute_raster_analytics_stats(&paths, viewport_bbox, any_sar)
     })
     .await
     .map_err(|e| CatalogError::Internal(format!("数据集直方图统计工作线程异常退出: {e}")))??;
@@ -16073,6 +16201,7 @@ mod tests {
             scan_allowed_roots: Arc::from(Vec::new()),
             system_params: Arc::new(std::sync::RwLock::new(SystemParamsStored::default())),
             ai_extract_url: None,
+            ai_shared_dir: tmp.path().join("ai-shared"),
             ai_http_client: reqwest::Client::new(),
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
         };

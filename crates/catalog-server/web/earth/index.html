@@ -246,7 +246,7 @@
       </div>
     </div>
     <script type="module" src="./navigation-mode.js"></script>
-    <script type="module" src="./catalog-bridge.js?v=12"></script>
+    <script type="module" src="./catalog-bridge.js?v=13"></script>
     <script type="module">
       window.addEventListener(
         "keydown",
@@ -385,11 +385,11 @@
         setLoaderUi(5, "正在初始化数据线程与绑定脚本…", `0.00 / ${formatMb(EXPECTED_WASM_BYTES)}`);
         const [{ startDataWorker }, { default: init, start }] = await Promise.all([
           import("./data-worker-client.js?v=3"),
-          import("./pkg/cangling_desktop.js?v=10"),
+          import("./pkg/cangling_desktop.js?v=11"),
         ]);
         startDataWorker();
 
-        const wasmResponse = await fetchWasmWithProgress("./pkg/cangling_desktop_bg.wasm?v=10");
+        const wasmResponse = await fetchWasmWithProgress("./pkg/cangling_desktop_bg.wasm?v=11");
         await init({ module_or_path: wasmResponse });
 
         setLoaderUi(

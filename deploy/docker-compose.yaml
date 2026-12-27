@@ -149,7 +149,7 @@ services:
       - ${DATA_ROOT:-/data/cangling-catalog}/broker:/data
 
   cangling-catalog:
-    image: harbor.cangling.cn:22002/cangling/cangling-catalog:${CATALOG_IMAGE_TAG:-0.2.13}
+    image: harbor.cangling.cn:22002/cangling/cangling-catalog:${CATALOG_IMAGE_TAG:-0.2.14}
     container_name: cangling-catalog
     restart: unless-stopped
     depends_on:
@@ -166,6 +166,7 @@ services:
       - CATALOG_LISTEN_ADDR=0.0.0.0:7605
       - CATALOG_PUBLIC_BASE_URL=${CATALOG_PUBLIC_BASE_URL:-https://catalog.cangling.cn}
       - CATALOG_DATA_DIR=/app/data
+      - CATALOG_SHARED_AI_DIR=/app/data/ai-shared
       - CATALOG_AUTH_TOKEN=${CATALOG_AUTH_TOKEN:?CATALOG_AUTH_TOKEN is required}
       - CATALOG_LEASE_SECRET=${CATALOG_LEASE_SECRET:?CATALOG_LEASE_SECRET is required}
       - CATALOG_ADMIN_PASSWORD=${CATALOG_ADMIN_PASSWORD:?CATALOG_ADMIN_PASSWORD is required}

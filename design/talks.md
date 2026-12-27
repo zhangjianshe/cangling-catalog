@@ -2137,7 +2137,7 @@
      - 「图层显示」「色彩模式」「亮度增强」触发器统一使用 `var(--bg-input)` 底色与 `26px` 等高几何，点击/展开态统一使用 `border-color: var(--accent-emphasis); box-shadow: 0 0 0 3px var(--bg-active)`；
      - 「色彩模式」与「亮度增强」由原生 `<select>` 升级为自定义贴边弹出菜单（零水平外边距、加深高对比度分组标题、当前项勾选标识，并与双时相 `T1/T2` 切换、SAR 波段自动色阶联动及直方图交互调光动态项双向实时同步）。
   2. **数据集视图地图底部透明影像时间轴（`#dataset-timeline-bar`）**：
-     - 在数据集视图下，于地图底部「左下角经纬度定位框右侧 ↔ 右下角三维地球比例尺左侧」区间渲染轻量高通透毛玻璃时间轴（通过 `ResizeObserver` 与三维球 `NavLayout` 比例尺公式自适应对齐，并将左侧 `#dataset-inspector-card` 底边抬高至 `bottom: 76px` 留出空间）；
+     - 在数据集视图下，于地图底部「左下角经纬度定位框右侧 ↔ 右下角三维地球比例尺左侧」区间渲染轻量半透明无模糊时间轴（通过 `ResizeObserver` 与三维球 `NavLayout` 比例尺公式自适应对齐，并将左侧 `#dataset-inspector-card` 底边抬高至 `bottom: 76px` 留出空间）；
      - 自动提取并展示当前数据集起止采集时间、时间跨度、景数统计、比例刻度与各景时间节点（同刻多景自动聚合轮换），支持悬停查看单景元数据及点击定位预览单景。
 
 
@@ -2154,3 +2154,68 @@
   2. **ImageBot Earth WASM 流式加载进度条与体积/网速指示（`earth/index.html`、`catalog-bridge.js`、`main.rs`、`deploy/nginx.conf`）**：
      - 基于 `ReadableStream` 包装 `Response` 直通 `WebAssembly.instantiateStreaming`（零额外内存拷贝、边下载边流式编译），在同步深/浅主题底色的加载卡片中实时显示进度条、百分比、已下载/总大小（`xx.xx / 12.73 MB`）、传输速率（`MB/s`）与本地缓存命中状态；
      - 服务端静态资源响应新增 `X-Uncompressed-Length` 标头，并在 `deploy/nginx.conf` 中开启 `application/wasm` Gzip 压缩（公网首次传输由 `12.73 MB` 降至约 `4.2 MB`，且流式进度条在反代分块压缩下仍能精确显示 `100%` 字节进度）。
+
+
+---
+
+## #199 遥感 AI 模型训练模块、共享样本集授权体系与独立算力项目 `ib-modules` 架构设计
+
+- **时间**：2026-12-27
+- **议题**：规划并设计「模型训练」主模块：明确主流遥感模型分类与选型，新建 `ib-modules` 独立模型与 Docker 容器项目，将样本工程导出升级为带服务器共享存储地址与授权控制的「样本集（Sample Set）」，设计独立训练容器与 `cangling-catalog` 的通信机制及训练成果发布为新 AI 模型的完整闭环
+- **核心结论与设计方案**（详见 [`design/08-model-training-and-ib-modules.md`](./08-model-training-and-ib-modules.md)）：
+  1. **主流遥感模型 4+1 分类与选型**：对齐平台四大任务建立标准模型矩阵——**地物语义/地块分割**（`SegFormer-B2/B4`、`UNet++-ConvNeXt` 双头防粘连、`UPerNet-Swin` / `Prithvi-EO2`）、**旋转/水平目标检测**（`YOLO11-OBB`、`YOLO11-HBB`、`Oriented R-CNN`、`Rotated-RTMDet`）、**双时相变化检测**（`BIT`、`ChangeFormer`、`SNUNet-CD`）、**场景分类**（`ConvNeXt-V2`、`Swin-V2`、`RemoteCLIP`），并内置 `SAM 2.1 / FTW` 零样本基座。
+  2. **独立项目 `ib-modules` 与统一 Docker 镜像**：新建 `/zjs/satway/dev/ib-modules`（镜像 `harbor.cangling.cn:22002/cangling/ib-modules`），单一镜像通过命令切换 `worker`（独立子进程训练与全图批量解译）、`serve`（热加载内置与新发布模型提供 `:7609` 交互提取）及 `cli`（单次沙箱容器执行）三种角色。
+  3. **样本集（Sample Set）与授权引用**：样本工程生成持久化样本集落盘至服务器共享目录 `CATALOG_SHARED_AI_DIR/sample-sets/`（支持 8-bit RGB 与 16-bit 多波段 GeoTIFF），通过 `cc_sample_sets` 与 `cc_sample_set_grants` 实现公开共享或按用户/按训练项目显式授权后方可被训练工程引用。
+  4. **跨容器通信与模型发布飞轮**：采用「Worker 主动出向 HTTP 租约认领与逐 Epoch 指标/急停捎带回调 + 共享存储卷零拷贝读写（兼顾无共享盘 HTTP 流式回退）」协议；训练完成后一键发布至 `cc_ai_models`，即刻可供样本工程 `✨AI` 按钮自动提取与数据集全图批量解译调用。
+
+---
+
+## #200 完成遥感模型训练主模块、共享样本集授权与 `ib-modules` 独立模型库/容器镜像全链路研发落地
+
+- **时间**：2026-12-27
+- **议题**：按批准的 `08-model-training-and-ib-modules.md` 方案，完成 `cangling-catalog` 模型训练主模块与独立算力工程 `/zjs/satway/dev/ib-modules`（含统一 Docker 镜像）的端到端开发与 GPU 实测验证
+- **核心结论与变更**：
+  1. **数据库 Schema 迁移与仓储层（[0034_model_training_and_sample_sets.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0034_model_training_and_sample_sets.sql)、[training.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-core/src/training.rs)、[training_pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/training_pg.rs)）**：
+     - 新增 `cc_sample_sets`、`cc_sample_set_grants`、`cc_training_projects`、`cc_training_project_members`、`cc_training_runs`、`cc_ai_models`、`cc_ai_inference_jobs` 与 `cc_ai_workers` 八张核心表（严格遵守 `cc_` / `idx_cc_` 前缀规范），预置 3 款零样本基座并统一注册四大任务分类共 13 款主流遥感模型架构；
+     - 实现私有样本集引用鉴权门禁（`verify_sample_set_reference_authorized`）、`FOR UPDATE SKIP LOCKED` 并发安全训练任务租约认领、逐轮指标历史与验证对比图归档。
+  2. **16-bit 多波段样本集落盘引擎与 REST API（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/lib.rs)、[training_api.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/training_api.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)）**：
+     - `catalog-tile` 新增 `render_raw_multiband_geotiff_patch`，支持将多景镶嵌窗口直接重投影输出为无损 16-bit 多波段 `DEFLATE` GeoTIFF 切片（保留全部光谱通道反射率原值与波段语义描述）；
+     - 样本工程支持一键在服务器共享目录 `CATALOG_SHARED_AI_DIR/sample-sets/<code_vN>/` 生成包含 `sample_set_manifest.json`、自动 80/20 训练验证划分、防粘连边界掩膜 `boundaries/` 及 OBB/DOTA/双时相/分类清单的持久化样本集，并提供按用户/训练项目细粒度授权及 `.zip` 流式下载；
+     - 提供完整的训练项目 CRUD、Worker 租约认领/事件回传/急停捎带、训练成果一键固化发布至 `published-models/` 以及责任格 `✨ AI` 与数据集全图滑窗解译热加载转发。
+  3. **独立算力项目 `ib-modules` 与统一容器镜像（[ib-modules](file:///zjs/satway/dev/ib-modules)）**：
+     - 汇总实现地物分割（`segformer_b2`、`unetpp_convnext_dual` 双头边界监督、`upernet_swin_base`、`deeplabv3p_resnet50`）、旋转/水平目标检测（`yolo11m_obb`、`yolo11s_obb`、`yolo11m_hbb`、`oriented_rcnn_r50`）、双时相变化检测（`bit_resnet34`、`changeformer_b2`、`snunet_cd`）及场景分类（`convnextv2_tiny`、`swinv2_small`）共 13 款监督架构与 `SAM 2.1 / FTW / CVA` 零样本引擎（含离线安全权重初始化回退）；
+     - 构建统一容器镜像 `harbor.cangling.cn:22002/cangling/ib-modules:0.1.0`（`:latest`），通过 `serve` / `worker` / `all` 入口同时支撑独立子进程 AMP GPU 训练、验证集 `原图 | 真值 | 预测` WebP 对比图生成及已发布模型 LRU 热加载滑窗 GeoJSON 解译。
+  4. **顶栏「模型训练」主模块与前端闭环（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[training.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/training.js)）**：
+     - 顶栏新增 **`模型训练`** 主页签（遵循 Primer 双主题直角边框规范，不销毁底层三维地球上下文），左侧管理「模型项目 | 样本集库（含共享路径与授权管理）| 已发布模型」及底部在线容器 GPU 显存状态栏，右侧提供双 Canvas 实时 Loss/精度曲线、验证集对比图画廊、实时 `train.log` 终端、逐类精度评估表、模型架构卡片矩阵与一键发布上线；
+     - 样本工程「导出训练包」升级为「生成样本集」，样本工具栏 `✨ AI` 右键模型选择器与数据集「解译 → AI 全图解译」动态联动所有新发布的训练模型。
+
+
+---
+
+## #201 数据集时间轴去模糊透明背景与前端 WebGL2 透明度/色相显示样式实时调节对话框
+
+- **时间**：2026-12-28
+- **议题**：移除数据集视图底部时间轴的毛玻璃模糊滤镜，仅保留干净半透明背景；在地图 HUD 顶栏卷帘对比按钮前新增「透明度与色相显示样式调节」按钮与浮动调节对话框，支持前端 60FPS 零瓦片重传实时调色
+- **核心结论与变更**：
+  1. **数据集底部时间轴去模糊（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 移除 `.dataset-timeline-bar` 的 `backdrop-filter: blur(4px)` 与 `-webkit-backdrop-filter`，保留 `rgba(10, 14, 22, 0.36)` 轻量半透明背景，使下层卫星影像纹理清晰透出不发糊。
+  2. **三维地球 WebGL2 GPU 着色器级双通道实时调色（`cangling-desktop` WASM `v=11`、[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)）**：
+     - 在 `tile.wgsl`（地球底图 / 变化检测前期 `T1`）、`overlay_tile.wgsl`（数据集镶嵌与单景 COG 切片）与 `image_layer.wgsl`（快视图贴图层）中注入 `@group(2) @binding(0) var<uniform> raster_style: RasterStyle`，实现中性灰保持的 Rodrigues 色相旋转、Rec.709 饱和度、对比反差、明暗亮度、暗部伽马、反相负片与独立 Alpha 不透明度混合；
+     - 相比对 `<iframe>` 施加 CSS `filter`，GPU Uniform 通道可将「叠加卫星影像」与「底层地球底图 / `T1`」完全独立控制——调低叠加影像透明度时仅卫星影像平滑半透淡出以透视核对底层道路与水系，矢量边界、责任格、样本图斑与 HUD 文字保持 100% 锐利原色，且全程 60FPS 零后端瓦片重请求。
+  3. **地图顶栏触发按钮与可拖拽调节浮窗（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 在 `.hud-icon-toggles` 最前端（`#btn-layer-swipe` 左侧）新增 `26×26` 等高描边滑块图标按钮 `#btn-layer-display-style`（激活自定义参数时右上角显示强调色状态点）；
+     - 点击弹出 `#map-display-style-card`（`z-index: 22`，遵循 Primer 双主题直角无圆角规范，右侧单景详情卡展开时自动左移避让，支持按住标题栏自由拖拽与 `Esc` 逐层关闭），内置 `叠加影像 | 底图 / T1 | 全部同步` 目标切换、6 项实时滑块（双击任意滑块单项复位）、`反相负片` 开关、`半透 55% / 鲜艳 / 冷调 / 去色` 快捷预设与一键重置。
+
+---
+
+## #202 数据集直方图四周标准留白、多景/单景统计源切换与跨传感器异构定标检测优化
+
+- **时间**：2026-12-28
+- **议题**：修复左侧数据集卡片「直方图」页签四周紧贴边框缺少内边距的问题，消除多景异构定标影像（如对数 dB 量化的 `Sentinel-1` 与线性振幅 `CAPELLA-18`）合并统计造成与右侧单景直方图不一致的歧义
+- **核心结论与变更**：
+  1. **数据集直方图四周对称内边距（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - 将 `#ds-insp-pane-analytics .insp-analytics-wrap` 内边距从 `6px 2px 8px` 调整为 `12px 14px 14px`（与卡片标题栏及列表 `14px` 水平网格对齐），确保画布、双端黑白场滑块手柄与底部标签四周留有舒展呼吸空间。
+  2. **统一 `analytic_cog` 统计资产优先级、支持单景统计源切换与异构量纲识别（[analytics.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-tile/src/analytics.rs)、[main.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/src/main.rs)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `/api/v1/model/datasets/{code}/stats` 统一改为通过 `pick_primary_local_cog_asset` 优先读取 16-bit `analytic_cog`，并新增 `?item_id=`（按单景精确统计并复用单景缓存）与 `?exclude_items=`（自动剔除用户在影像列表中隐藏的图层）；
+     - `RasterAnalyticsReport` 新增 `heterogeneous_domains` 自动检测（识别跨景位深、波段数、线性/对数域差异或中位数跨度 `> 8×`），多景合并模式下顶部明确标记 **`多景合并 (N景)`**、底部标记 **`N景镶嵌`**（不再误导性展示第 1 景像素尺寸），并在混合异构定标影像时给出清晰提示及防拉偏保护；
+     - 多景数据集直方图顶部新增 `26px` 等高 **`统计源`** 下拉切换器（支持在 `全部显隐影像合并` 与 `#1..#N` 各单景间一键切换）；当用户在右侧打开数据集中某景影像详情时，若未手动锁定其他统计源，左侧自动对齐至该景直方图，确保左右对比完全一致。

@@ -5,7 +5,7 @@ import {
   is_logo_visible,
   set_atmosphere_visible,
   is_atmosphere_visible,
-} from "./pkg/cangling_desktop.js?v=10";
+} from "./pkg/cangling_desktop.js?v=11";
 
 let ready = false;
 let activeBackend = "webgl2";
@@ -168,6 +168,19 @@ function schedulePersistCameraView(view) {
 let pendingVectorScene = null;
 let pendingOverlayTileLayers = [];
 let pendingOverlaySplit = { enabled: false, axis: "x", ratio: 0.5, flipped: false };
+const DEFAULT_RASTER_DISPLAY_CHANNEL = {
+  opacity: 1,
+  hue: 0,
+  saturation: 1,
+  brightness: 1,
+  contrast: 1,
+  gamma: 1,
+  invert: false,
+};
+let pendingRasterDisplayStyle = {
+  overlay: { ...DEFAULT_RASTER_DISPLAY_CHANNEL },
+  base: { ...DEFAULT_RASTER_DISPLAY_CHANNEL },
+};
 let pendingLogoVisible = true;
 let pendingAtmosphereVisible = true;
 let pendingLayersConfig = {
@@ -570,6 +583,41 @@ const catalogEarth = {
   getOverlaySplit() {
     return { ...pendingOverlaySplit };
   },
+  setRasterDisplayStyle(patch = {}) {
+    const sanitizeCh = (raw, prev) => {
+      if (!raw || typeof raw !== "object") return { ...prev };
+      const num = (v, fb, lo, hi) => {
+        const n = Number(v);
+        return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fb;
+      };
+      return {
+        opacity: num(raw.opacity, prev.opacity, 0, 1),
+        hue: num(raw.hue, prev.hue, -180, 180),
+        saturation: num(raw.saturation, prev.saturation, 0, 3),
+        brightness: num(raw.brightness, prev.brightness, 0.05, 3),
+        contrast: num(raw.contrast, prev.contrast, 0.05, 3),
+        gamma: num(raw.gamma, prev.gamma, 0.2, 4),
+        invert: typeof raw.invert === "boolean" ? raw.invert : prev.invert,
+      };
+    };
+    pendingRasterDisplayStyle = {
+      overlay: sanitizeCh(patch.overlay, pendingRasterDisplayStyle.overlay),
+      base: sanitizeCh(patch.base, pendingRasterDisplayStyle.base),
+    };
+    if (!ready) return pendingRasterDisplayStyle;
+    try {
+      callNative("raster_display_style", pendingRasterDisplayStyle);
+    } catch (err) {
+      console.warn("[catalogEarth:raster_display_style]", err);
+    }
+    return pendingRasterDisplayStyle;
+  },
+  getRasterDisplayStyle() {
+    return {
+      overlay: { ...pendingRasterDisplayStyle.overlay },
+      base: { ...pendingRasterDisplayStyle.base },
+    };
+  },
   setImageOverlays(descriptors = []) {
     return applyImageOverlays(descriptors);
   },
@@ -641,6 +689,7 @@ window.imageBotEarth = catalogEarth;
         callNative("overlay_tiles", pendingOverlayTileLayers);
       }
       callNative("overlay_split", pendingOverlaySplit);
+      callNative("raster_display_style", pendingRasterDisplayStyle);
       ready = true;
       lastViewJson = JSON.stringify(view);
       emit("ready", view);

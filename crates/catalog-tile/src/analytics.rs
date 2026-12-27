@@ -73,6 +73,9 @@ pub struct RasterAnalyticsReport {
     pub scope: String,
     pub bbox_wgs84: Option<[f64; 4]>,
     pub scene_count: usize,
+    /// 多景合并统计时，若检测到跨传感器/不同定标量纲（如对数 dB 量化与线性振幅混合、数值中位数跨度 > 8× 或波段/位深不一致）则为 `true`
+    #[serde(default)]
+    pub heterogeneous_domains: bool,
     pub structure: CogStructureProfile,
     pub bands: Vec<BandHistogramStats>,
 }
@@ -375,16 +378,24 @@ pub fn compute_raster_analytics_stats(
     let mut per_band_samples: Vec<Vec<f32>> = vec![Vec::new(); usable_color];
     let mut total_sampled_cells = 0_usize;
     let mut valid_sampled_cells = 0_usize;
+    // 记录每景主波段的快速辐射特征：(dtype, usable_bands, is_log_domain, p50)
+    let mut scene_signatures: Vec<(String, usize, bool, f64)> = Vec::with_capacity(max_scenes);
 
     for scene_path in paths.iter().take(max_scenes) {
         let Ok(ds) = Dataset::open(scene_path) else {
             continue;
         };
         let (sw, sh) = ds.raster_size();
-        let sc_usable = detect_usable_color_bands(&ds).min(usable_color);
+        let sc_raw_usable = detect_usable_color_bands(&ds);
+        let sc_usable = sc_raw_usable.min(usable_color);
         if sw == 0 || sh == 0 || sc_usable == 0 {
             continue;
         }
+        let Ok(sc_b1) = ds.rasterband(1) else {
+            continue;
+        };
+        let sc_dtype = gdal_dtype_label(sc_b1.band_type()).to_string();
+        let sc_is_uint8 = sc_b1.band_type() == GdalDataType::UInt8;
         let Ok(gt) = ds.geo_transform() else {
             continue;
         };
@@ -427,6 +438,7 @@ pub fn compute_raster_analytics_stats(
             continue;
         }
 
+        let b0_start_len = per_band_samples[0].len();
         total_sampled_cells += cell_len;
         for i in 0..cell_len {
             let mut any_valid = false;
@@ -440,7 +452,7 @@ pub fn compute_raster_analytics_stats(
                 {
                     continue;
                 }
-                if !is_uint8 && v == 0.0 {
+                if !sc_is_uint8 && v == 0.0 {
                     continue;
                 }
                 any_valid = true;
@@ -450,7 +462,54 @@ pub fn compute_raster_analytics_stats(
                 valid_sampled_cells += 1;
             }
         }
+
+        let sc_b0_slice = &per_band_samples[0][b0_start_len..];
+        if sc_b0_slice.len() >= 16 {
+            let step = (sc_b0_slice.len() / 4096).max(1);
+            let mut sub: Vec<f32> = sc_b0_slice.iter().step_by(step).copied().collect();
+            sub.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let m = sub.len();
+            let q = |permille: usize| -> f64 {
+                sub[((m.saturating_sub(1)) * permille / 1000).min(m - 1)] as f64
+            };
+            let sp002 = q(2);
+            let sp005 = q(5);
+            let sp50 = q(500);
+            let sp995 = q(995);
+            let sc_skew = (sp50 - sp005) / (sp995 - sp005).max(1e-9);
+            let sc_is_log = (sc_raw_usable == 1 || is_sar_hint)
+                && !sc_is_uint8
+                && sp002 > 0.0
+                && sc_skew < 0.25;
+            scene_signatures.push((sc_dtype, sc_raw_usable, sc_is_log, sp50));
+        }
     }
+
+    let sampled_scene_count = if !scene_signatures.is_empty() {
+        scene_signatures.len()
+    } else if valid_sampled_cells > 0 {
+        1
+    } else {
+        max_scenes
+    };
+    let heterogeneous_domains = if scene_signatures.len() >= 2 {
+        let (ref dt0, ub0, log0, _) = scene_signatures[0];
+        let mut min_med = f64::INFINITY;
+        let mut max_med = 0.0_f64;
+        let mut mismatch = false;
+        for (dt, ub, is_lg, med) in &scene_signatures {
+            if dt != dt0 || *ub != ub0 || *is_lg != log0 {
+                mismatch = true;
+            }
+            if *med > 0.0 && med.is_finite() {
+                min_med = min_med.min(*med);
+                max_med = max_med.max(*med);
+            }
+        }
+        mismatch || (min_med.is_finite() && min_med > 0.0 && (max_med / min_med) > 8.0)
+    } else {
+        false
+    };
 
     let valid_pixel_pct = if total_sampled_cells > 0 {
         (((valid_sampled_cells as f64) / (total_sampled_cells as f64)) * 10_000.0).round() / 100.0
@@ -620,7 +679,8 @@ pub fn compute_raster_analytics_stats(
             "scene".into()
         },
         bbox_wgs84: viewport_bbox_wgs84,
-        scene_count: max_scenes,
+        scene_count: sampled_scene_count,
+        heterogeneous_domains,
         structure: CogStructureProfile {
             width: width as u32,
             height: height as u32,

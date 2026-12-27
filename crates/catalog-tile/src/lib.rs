@@ -3603,6 +3603,275 @@ pub fn build_cache_item_key(item_prefix: &str, style_signature: &str) -> String 
     }
 }
 
+/// 将多景镶嵌数据源在指定 WGS84 (`EPSG:4326`) 窗口内重投影并裁切为原生多波段 `UInt16` GeoTIFF 样本块（供 16-bit 多光谱模型训练使用）。
+/// 返回 `(band_count, band_names)`。
+pub fn render_raw_multiband_geotiff_patch(
+    raster_paths: &[PathBuf],
+    bbox_4326: [f64; 4],
+    out_w: u32,
+    out_h: u32,
+    out_path: &Path,
+) -> Result<(usize, Vec<String>), CatalogError> {
+    if raster_paths.is_empty() {
+        return Err(CatalogError::InvalidInput("多波段样本切片输入路径为空".into()));
+    }
+    let out_w_us = (out_w.clamp(16, 4096)) as usize;
+    let out_h_us = (out_h.clamp(16, 4096)) as usize;
+    let px_total = out_w_us * out_h_us;
+
+    let mut dst_srs = SpatialRef::from_epsg(4326)
+        .map_err(|e| CatalogError::Internal(format!("初始化 EPSG:4326 失败: {e}")))?;
+    dst_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+
+    // 探测首景有效波段数（剥离末尾 Alpha 透明通道）
+    let first_ds = Dataset::open(&raster_paths[0])
+        .map_err(|e| CatalogError::Internal(format!("打开栅格文件失败: {e}")))?;
+    let first_total = first_ds.raster_count().max(1);
+    let has_trailing_alpha = first_total > 1
+        && first_ds
+            .rasterband(first_total)
+            .map(|rb| rb.color_interpretation() == ColorInterpretation::AlphaBand)
+            .unwrap_or(false);
+    let target_bands = if has_trailing_alpha {
+        (first_total - 1).clamp(1, 16)
+    } else {
+        first_total.clamp(1, 16)
+    };
+
+    let mut band_names = Vec::with_capacity(target_bands);
+    for b in 1..=target_bands {
+        let desc = first_ds
+            .rasterband(b)
+            .ok()
+            .and_then(|rb| rb.description().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("B{b}"));
+        band_names.push(desc);
+    }
+    drop(first_ds);
+
+    let mut accum: Vec<Vec<u16>> = (0..target_bands).map(|_| vec![0_u16; px_total]).collect();
+    let mut filled = vec![false; px_total];
+    let mut filled_count = 0usize;
+
+    let span_x = bbox_4326[2] - bbox_4326[0];
+    let span_y = bbox_4326[3] - bbox_4326[1];
+
+    for rpath in raster_paths {
+        if filled_count >= px_total {
+            break;
+        }
+        let Ok(ds) = Dataset::open(rpath) else {
+            continue;
+        };
+        let (src_w, src_h) = ds.raster_size();
+        let ds_bands = ds.raster_count();
+        if src_w == 0 || src_h == 0 || ds_bands == 0 {
+            continue;
+        }
+        let Ok(gt) = ds.geo_transform() else {
+            continue;
+        };
+        let Ok(inv_gt) = gt.invert() else {
+            continue;
+        };
+        let Ok(mut src_srs) = ds.spatial_ref() else {
+            continue;
+        };
+        src_srs.set_axis_mapping_strategy(AxisMappingStrategy::TraditionalGisOrder);
+        let Ok(ct) = CoordTransform::new(&dst_srs, &src_srs) else {
+            continue;
+        };
+
+        const STEP: usize = 16;
+        let gx_nodes = out_w_us.div_ceil(STEP) + 1;
+        let gy_nodes = out_h_us.div_ceil(STEP) + 1;
+        let n_nodes = gx_nodes * gy_nodes;
+        let mut xs = Vec::with_capacity(n_nodes);
+        let mut ys = Vec::with_capacity(n_nodes);
+        for gy in 0..gy_nodes {
+            let py = (gy * STEP).min(out_h_us) as f64;
+            let ty = bbox_4326[3] - (py / (out_h_us as f64)) * span_y;
+            for gx in 0..gx_nodes {
+                let px = (gx * STEP).min(out_w_us) as f64;
+                let tx = bbox_4326[0] + (px / (out_w_us as f64)) * span_x;
+                xs.push(tx);
+                ys.push(ty);
+            }
+        }
+        let mut zs = vec![0.0_f64; n_nodes];
+        if ct.transform_coords(&mut xs, &mut ys, &mut zs).is_err() {
+            continue;
+        }
+        let mut gcols = vec![f64::NAN; n_nodes];
+        let mut grows = vec![f64::NAN; n_nodes];
+        let mut min_c = f64::INFINITY;
+        let mut max_c = f64::NEG_INFINITY;
+        let mut min_r = f64::INFINITY;
+        let mut max_r = f64::NEG_INFINITY;
+        for i in 0..n_nodes {
+            if xs[i].is_finite() && ys[i].is_finite() {
+                let (c, r) = inv_gt.apply(xs[i], ys[i]);
+                if c.is_finite() && r.is_finite() {
+                    gcols[i] = c;
+                    grows[i] = r;
+                    min_c = min_c.min(c);
+                    max_c = max_c.max(c);
+                    min_r = min_r.min(r);
+                    max_r = max_r.max(r);
+                }
+            }
+        }
+        if !min_c.is_finite()
+            || max_c <= 0.0
+            || min_c >= (src_w as f64)
+            || max_r <= 0.0
+            || min_r >= (src_h as f64)
+        {
+            continue;
+        }
+
+        let wx0 = (min_c.floor() as isize).clamp(0, (src_w as isize) - 1);
+        let wy0 = (min_r.floor() as isize).clamp(0, (src_h as isize) - 1);
+        let wx1 = (max_c.ceil() as isize + 1).clamp(wx0 + 1, src_w as isize);
+        let wy1 = (max_r.ceil() as isize + 1).clamp(wy0 + 1, src_h as isize);
+        let win_w = (wx1 - wx0) as usize;
+        let win_h = (wy1 - wy0) as usize;
+        let buf_w = win_w.min(out_w_us * 2).max(1);
+        let buf_h = win_h.min(out_h_us * 2).max(1);
+
+        let mut band_bufs: Vec<Vec<f32>> = Vec::with_capacity(target_bands);
+        let mut read_ok = true;
+        for b in 1..=target_bands {
+            let src_b = b.min(ds_bands);
+            match ds
+                .rasterband(src_b)
+                .and_then(|rb| rb.read_as::<f32>((wx0, wy0), (win_w, win_h), (buf_w, buf_h), None))
+            {
+                Ok(buf) => band_bufs.push(buf.into_shape_and_vec().1),
+                Err(_) => {
+                    read_ok = false;
+                    break;
+                }
+            }
+        }
+        if !read_ok {
+            continue;
+        }
+
+        let sx = (buf_w as f64) / (win_w as f64);
+        let sy = (buf_h as f64) / (win_h as f64);
+
+        for py in 0..out_h_us {
+            let gy = py / STEP;
+            let fy = ((py - gy * STEP) as f64) / (STEP.min(out_h_us - gy * STEP).max(1) as f64);
+            for px in 0..out_w_us {
+                let dst_idx = py * out_w_us + px;
+                if filled[dst_idx] {
+                    continue;
+                }
+                let gx = px / STEP;
+                let fx =
+                    ((px - gx * STEP) as f64) / (STEP.min(out_w_us - gx * STEP).max(1) as f64);
+                let i00 = gy * gx_nodes + gx;
+                let i10 = i00 + 1;
+                let i01 = i00 + gx_nodes;
+                let i11 = i01 + 1;
+                let c = (1.0 - fx) * (1.0 - fy) * gcols[i00]
+                    + fx * (1.0 - fy) * gcols[i10]
+                    + (1.0 - fx) * fy * gcols[i01]
+                    + fx * fy * gcols[i11];
+                let r = (1.0 - fx) * (1.0 - fy) * grows[i00]
+                    + fx * (1.0 - fy) * grows[i10]
+                    + (1.0 - fx) * fy * grows[i01]
+                    + fx * fy * grows[i11];
+                if !c.is_finite()
+                    || !r.is_finite()
+                    || c < 0.0
+                    || r < 0.0
+                    || c >= (src_w as f64)
+                    || r >= (src_h as f64)
+                {
+                    continue;
+                }
+                let bx = (((c - (wx0 as f64)) * sx).floor() as isize).clamp(0, (buf_w as isize) - 1)
+                    as usize;
+                let by = (((r - (wy0 as f64)) * sy).floor() as isize).clamp(0, (buf_h as isize) - 1)
+                    as usize;
+                let b_idx = by * buf_w + bx;
+
+                let mut any_nonzero = false;
+                for b_vec in &band_bufs {
+                    let v = b_vec[b_idx];
+                    if v.is_finite() && v > 0.0 {
+                        any_nonzero = true;
+                        break;
+                    }
+                }
+                if !any_nonzero {
+                    continue;
+                }
+                for b_zero in 0..target_bands {
+                    let v = band_bufs[b_zero][b_idx];
+                    let u16_v = if v.is_finite() && v > 0.0 {
+                        // 若源为 0..1 归一化浮点 SAR 后向散射，线性缩放至 1..65535 保留动态范围
+                        if v <= 2.0 && v.fract() != 0.0 {
+                            (v * 10000.0).round().clamp(1.0, 65535.0) as u16
+                        } else {
+                            v.round().clamp(0.0, 65535.0) as u16
+                        }
+                    } else {
+                        0_u16
+                    };
+                    accum[b_zero][dst_idx] = u16_v;
+                }
+                filled[dst_idx] = true;
+                filled_count += 1;
+            }
+        }
+    }
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| CatalogError::Internal(format!("创建样本切片目录失败: {e}")))?;
+    }
+    let gtiff = DriverManager::get_driver_by_name("GTiff")
+        .map_err(|e| CatalogError::Internal(format!("获取 GTiff 驱动失败: {e}")))?;
+    let opts = RasterCreationOptions::from_iter(["COMPRESS=DEFLATE", "TILED=YES"]);
+    let mut out_ds = gtiff
+        .create_with_band_type_with_options::<u16, _>(
+            out_path,
+            out_w_us,
+            out_h_us,
+            target_bands,
+            &opts,
+        )
+        .map_err(|e| CatalogError::Internal(format!("创建多波段 GeoTIFF 样本文件失败: {e}")))?;
+    let dx = span_x / (out_w_us as f64);
+    let dy = span_y / (out_h_us as f64);
+    out_ds
+        .set_geo_transform(&[bbox_4326[0], dx, 0.0, bbox_4326[3], 0.0, -dy])
+        .map_err(|e| CatalogError::Internal(format!("写入样本 GeoTransform 失败: {e}")))?;
+    let _ = out_ds.set_spatial_ref(&dst_srs);
+
+    for (b_zero, plane) in accum.into_iter().enumerate() {
+        let mut rb = out_ds
+            .rasterband(b_zero + 1)
+            .map_err(|e| CatalogError::Internal(format!("获取输出波段失败: {e}")))?;
+        let _ = rb.set_no_data_value(Some(0.0));
+        let _ = rb.set_description(&band_names[b_zero]);
+        let mut buf = Buffer::new((out_w_us, out_h_us), plane);
+        rb.write((0, 0), (out_w_us, out_h_us), &mut buf)
+            .map_err(|e| CatalogError::Internal(format!("写入样本多波段像素失败: {e}")))?;
+    }
+    out_ds
+        .flush_cache()
+        .map_err(|e| CatalogError::Internal(format!("刷盘多波段样本失败: {e}")))?;
+
+    Ok((target_bands, band_names))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,4 +1,7 @@
+import { initModelTrainingModule } from "/ui/training.js?v=216";
+
 const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
+let trainingModule = null;
 const EARTH_CUSTOM_BASEMAP_STORAGE_KEY = "cangling_catalog_earth_custom_basemap_v1";
 const EARTH_TIANDITU_TK_STORAGE_KEY = "cangling_catalog_tianditu_tk_v1";
 const THEME_STORAGE_KEY = "cangling-catalog-theme";
@@ -1934,6 +1937,10 @@ function setHudIconTogglePressed(btnId, pressed) {
     el.title = on
       ? "上下卷帘对比（已按下开启 · 点击弹起关闭）"
       : "上下卷帘对比（未按下 · 点击开启数据集/影像与地球底图上下拉动对比，与左右卷帘互斥）";
+  } else if (btnId === "btn-layer-display-style") {
+    el.title = on
+      ? "透明度与色相调节（已打开 · 点击收起前端显示样式对话框）"
+      : "透明度与色相调节（未打开 · 点击弹出前端显示样式对话框，60FPS 实时调整叠加影像与底图透明度、色相、饱和度、明暗、对比度）";
   }
 }
 
@@ -2382,6 +2389,7 @@ function syncEarthBaseLayers() {
     if (state.overlaySwipeEnabled) {
       syncOverlaySwipeState();
     }
+    pushFrontendDisplayStyleToEarth();
     return;
   }
   const custom = state.earthCustomBasemap || { url: "", name: "自定义地图", maxLevel: 19 };
@@ -2408,6 +2416,7 @@ function syncEarthBaseLayers() {
   if (state.overlaySwipeEnabled) {
     syncOverlaySwipeState();
   }
+  pushFrontendDisplayStyleToEarth();
 }
 
 function updateEarthStatusBarFromCamera(cam) {
@@ -2449,6 +2458,9 @@ function restoreActiveDatasetInspector() {
   if (hadSelectedScene) {
     applyActiveRasterLayers();
     syncEarthVectorScene();
+    if (state.mosaicInspectorTab === "analytics") {
+      loadDatasetAnalyticsPanel(state.activeMosaicDatasetCode);
+    }
   }
   renderDatasetTimelineBar();
   return true;
@@ -6930,6 +6942,7 @@ function applyActiveRasterLayers() {
     if (state.overlaySwipeEnabled) {
       syncOverlaySwipeState();
     }
+    pushFrontendDisplayStyleToEarth();
     return;
   }
 
@@ -6962,6 +6975,7 @@ function applyActiveRasterLayers() {
   if (state.overlaySwipeEnabled) {
     syncOverlaySwipeState();
   }
+  pushFrontendDisplayStyleToEarth();
 }
 
 let activeDatasetPullPollTimer = null;
@@ -9218,6 +9232,13 @@ function renderInspectorDrawer(item, assets, offerings, hasLocalCog) {
       mount.innerHTML = "";
       mount.classList.add("hidden");
     }
+  }
+  if (
+    state.activeMosaicDatasetCode &&
+    state.workspaceCardMode === "dataset" &&
+    state.mosaicInspectorTab === "analytics"
+  ) {
+    loadDatasetAnalyticsPanel(state.activeMosaicDatasetCode);
   }
 
   const origin = window.location.origin;
@@ -16062,8 +16083,9 @@ async function activateSampleProjectWorkspace(
     document.querySelectorAll(".tab-pane").forEach((p) => {
       p.classList.toggle("active", p.id === "tab-sample-projects");
     });
-    $("app-shell")?.classList.remove("mode-ingest");
+    $("app-shell")?.classList.remove("mode-ingest", "mode-training");
     $("ingest-top-band")?.classList.add("hidden");
+    $("training-main-stage")?.classList.add("hidden");
     syncDatasetsSidebarVisibility({ skipResize: false });
     syncIngestPollingMode();
   }
@@ -16429,6 +16451,7 @@ function switchTab(tabName) {
   });
   $("app-shell")?.classList.toggle("mode-ingest", isIngest);
   $("ingest-top-band")?.classList.toggle("hidden", !isIngest);
+  trainingModule?.onTabSwitched(tabName);
 
   clearEarthAllOverlaysAndDrawers();
   syncDatasetsSidebarVisibility({ skipResize: true });
@@ -17376,6 +17399,7 @@ function bindEvents() {
   };
   updateHudLayersSummary();
   initOverlaySwipeDragController();
+  initFrontendDisplayStyleController();
   $("btn-layer-swipe")?.addEventListener("click", () => {
     toggleOverlaySwipeAxis("x");
   });
@@ -19395,9 +19419,9 @@ function renderDatasetGridPanel() {
     $("btn-ds-export-patches").disabled = totalProjDoneCnt === 0 || !canExportSamples;
     $("btn-ds-export-patches").title = canExportSamples
       ? totalProjDoneCnt > 0
-        ? "打开导出对话框，按目标模型尺寸与重叠度滑窗导出原生标准训练集 ZIP"
-        : "请先完成至少 1 个责任格并点击「完成本格」后再导出训练包"
-      : "需作业人员「导出」权限才可导出训练切片包";
+        ? "将当前样本工程切分生成为服务器共享目录下的标准化样本集（经授权后供模型训练项目引用，亦支持下载 ZIP）"
+        : "请先完成至少 1 个责任格并点击「完成本格」后再生成样本集"
+      : "需作业人员「导出」权限才可生成训练样本集";
   }
   updateExportPatchesEstimateHint();
 
@@ -19762,6 +19786,7 @@ function openExportSamplePatchesModal() {
   }
 
   updateExportPatchesEstimateHint();
+  trainingModule?.onOpenSampleSetExportModal(proj, code);
   openModal("modal-export-sample-patches");
 }
 
@@ -20303,6 +20328,12 @@ function renderDatasetInspectorInferencesPane() {
   );
   if ($("btn-ds-asset-upload-toggle")) {
     $("btn-ds-asset-upload-toggle").classList.toggle("hidden", !canWrite);
+  }
+  if ($("btn-ds-ai-infer-open")) {
+    $("btn-ds-ai-infer-open").classList.toggle(
+      "hidden",
+      !canWrite || state.workspaceCardMode === "sample-project"
+    );
   }
 
   const assets = (state.dsAssets || []).filter((a) => a.asset_category === "INFERENCE");
@@ -22004,6 +22035,7 @@ function openAiExtractSettingsModal() {
   if ($("btn-sp-ai-run-now")) {
     $("btn-sp-ai-run-now").disabled = !editSt.editable || Boolean(state.dsAiExtracting);
   }
+  trainingModule?.refreshPublishedModelsInSampleExtractSelect(getActiveSampleTaskType());
   openModal("modal-sp-ai-extract");
 }
 
@@ -28117,7 +28149,11 @@ function resetHudStretchToDefault() {
   applyHudRasterStyleChange();
 }
 
-function mountInteractiveAnalyticsWidget(container, report, { onRequestDra, onRequestReset }) {
+function mountInteractiveAnalyticsWidget(
+  container,
+  report,
+  { onRequestDra, onRequestReset, headerPrefixHtml = "", onSourceSelectChange = null } = {}
+) {
   if (!container || !report || !Array.isArray(report.bands) || report.bands.length === 0) {
     return;
   }
@@ -28125,6 +28161,9 @@ function mountInteractiveAnalyticsWidget(container, report, { onRequestDra, onRe
   const bands = report.bands;
   const st = report.structure || {};
   const isDra = report.scope === "viewport";
+  const sceneCount = Math.max(1, Number(report.scene_count) || 1);
+  const isMultiScene = sceneCount > 1;
+  const isHetero = Boolean(report.heterogeneous_domains && isMultiScene);
   const primary = bands[0];
   const isLog = Boolean(primary.is_log_domain);
 
@@ -28176,17 +28215,38 @@ function mountInteractiveAnalyticsWidget(container, report, { onRequestDra, onRe
       : "-";
   const compText = st.compression && st.compression !== "NONE" ? st.compression : "未压缩";
 
+  const scopeBadgeText = isDra
+    ? isMultiScene
+      ? `当前视野 DRA (${sceneCount}景)`
+      : "当前视野 DRA"
+    : isMultiScene
+      ? `多景合并 (${sceneCount}景)`
+      : "整景统计";
+  const dimTagHtml = isMultiScene
+    ? `<span class="cog-profile-tag" title="对当前数据集内 ${sceneCount} 景已入库原图联合等权抽样统计">${escapeHtml(
+        `${sceneCount}景镶嵌`
+      )}</span>`
+    : `<span class="cog-profile-tag" title="矩阵像素尺寸">${escapeHtml(
+        `${st.width || "-"}×${st.height || "-"}`
+      )}</span>`;
+
   container.innerHTML = `
+    ${headerPrefixHtml}
     <div class="hist-head-row">
       <div class="hist-head-left">
         <span class="hist-head-title">辐射直方图${isLog ? " (对数域)" : ""}</span>
-        <span class="hist-scope-badge ${isDra ? "is-dra" : ""}">${isDra ? "当前视野 DRA" : "整景统计"}</span>
+        <span class="hist-scope-badge ${isDra ? "is-dra" : ""}">${escapeHtml(scopeBadgeText)}</span>
       </div>
       <div class="hist-head-actions">
         <button type="button" class="hist-mini-btn is-dra-btn" data-role="hist-dra" title="仅统计当前屏幕视野内的有效像元分布并自动提亮局部细节">视野拉伸 (DRA)</button>
         <button type="button" class="hist-mini-btn" data-role="hist-reset" title="恢复整景默认自动亮度">重置</button>
       </div>
     </div>
+    ${
+      isHetero
+        ? `<div class="hist-hetero-note">合并了不同定标量纲的影像（如对数 dB 与线性振幅混合），可在上方切换单景查看精确分布；地图默认按各景独立自动均衡渲染。</div>`
+        : ""
+    }
     ${
       bands.length > 1
         ? `<div class="hist-band-chips" data-role="band-chips">
@@ -28222,9 +28282,7 @@ function mountInteractiveAnalyticsWidget(container, report, { onRequestDra, onRe
       <span class="cog-profile-tag" title="原始栅格位深与有效颜色波段数">${escapeHtml(
         `${st.data_type || "-"} · ${st.usable_color_bands || bands.length}B`
       )}</span>
-      <span class="cog-profile-tag" title="矩阵像素尺寸">${escapeHtml(
-        `${st.width || "-"}×${st.height || "-"}`
-      )}</span>
+      ${dimTagHtml}
       <span class="cog-profile-tag" title="剔除四周 NoData 空白角后的真实有效像元占比">有效 ${escapeHtml(
         st.valid_pixel_pct != null ? `${Number(st.valid_pixel_pct).toFixed(1)}%` : "-"
       )}</span>
@@ -28429,6 +28487,11 @@ function mountInteractiveAnalyticsWidget(container, report, { onRequestDra, onRe
   container.querySelector('[data-role="hist-reset"]')?.addEventListener("click", () => {
     onRequestReset?.();
   });
+  if (onSourceSelectChange) {
+    container.querySelector('[data-role="ds-hist-source-sel"]')?.addEventListener("change", (e) => {
+      onSourceSelectChange(e.target.value);
+    });
+  }
 
   requestAnimationFrame(syncVisuals);
 }
@@ -28484,13 +28547,83 @@ async function loadItemAnalyticsPanel(item, { viewportBbox = null, autoApplyStre
   }
 }
 
-async function loadDatasetAnalyticsPanel(datasetCode, { viewportBbox = null, autoApplyStretch = false } = {}) {
+async function loadDatasetAnalyticsPanel(
+  datasetCode,
+  { viewportBbox = null, autoApplyStretch = false, targetItemId = undefined } = {}
+) {
   const mount = $("ds-analytics-mount");
   if (!mount || !datasetCode) return;
+  if (!state.dsAnalyticsTargetMap) {
+    state.dsAnalyticsTargetMap = {};
+  }
+
+  const allScenes = Array.isArray(state.activeMosaicScenes) ? state.activeMosaicScenes : [];
+  const localScenes = allScenes
+    .map((sc, idx) => ({ sc, layerNum: idx + 1 }))
+    .filter(({ sc }) => sc && sc.has_local_cog);
+  const visibleLocalScenes = localScenes.filter(
+    ({ sc }) => !state.hiddenMosaicSceneIds?.has(String(sc.id || ""))
+  );
+
+  if (targetItemId !== undefined) {
+    state.dsAnalyticsTargetMap[datasetCode] = targetItemId || "__all__";
+  }
+
+  const manualChoice = state.dsAnalyticsTargetMap[datasetCode];
+  const activeSceneInDataset =
+    state.activeItemId &&
+    localScenes.some(({ sc }) => String(sc.id) === String(state.activeItemId))
+      ? String(state.activeItemId)
+      : null;
+
+  let effectiveTarget = "__all__";
+  if (
+    manualChoice &&
+    manualChoice !== "__all__" &&
+    localScenes.some(({ sc }) => String(sc.id) === String(manualChoice))
+  ) {
+    effectiveTarget = String(manualChoice);
+  } else if (manualChoice === "__all__") {
+    effectiveTarget = "__all__";
+  } else if (activeSceneInDataset) {
+    // 当右侧已点选数据集内某景单景详情面板时，默认自动对齐至该景直方图，确保左右对比完全一致
+    effectiveTarget = activeSceneInDataset;
+  }
+
+  let headerPrefixHtml = "";
+  if (localScenes.length > 1) {
+    const mergedCount = visibleLocalScenes.length || localScenes.length;
+    const optsHtml = [
+      `<option value="__all__"${effectiveTarget === "__all__" ? " selected" : ""}>全部显隐影像合并 (${mergedCount} 景)</option>`,
+      ...localScenes.map(({ sc, layerNum }) => {
+        const sid = String(sc.id);
+        const sat = sc.satellite_id ? `${sc.satellite_id} · ` : "";
+        const label = sc.scene_id || sid.slice(0, 8);
+        const hiddenTag = state.hiddenMosaicSceneIds?.has(sid) ? " [已隐藏]" : "";
+        return `<option value="${escapeHtml(sid)}"${
+          effectiveTarget === sid ? " selected" : ""
+        }>#${layerNum} ${escapeHtml(sat + label + hiddenTag)}</option>`;
+      }),
+    ].join("");
+    headerPrefixHtml = `
+      <div class="ds-hist-source-bar">
+        <span class="ds-hist-source-label">统计源</span>
+        <select class="ds-hist-scene-select" data-role="ds-hist-source-sel" aria-label="选择数据集直方图统计对象">
+          ${optsHtml}
+        </select>
+      </div>
+    `;
+  }
+
   const seq = (datasetAnalyticsSeq += 1);
-  mount.innerHTML = `<div class="insp-dim" style="font-size:11.5px;padding:8px 4px;">正在统计数据集波段直方图…</div>`;
+  mount.innerHTML = `<div class="insp-dim" style="font-size:11.5px;padding:6px 2px;">正在统计数据集波段直方图…</div>`;
   const params = new URLSearchParams();
   if (viewportBbox) params.set("bbox", viewportBbox.join(","));
+  if (effectiveTarget !== "__all__") {
+    params.set("item_id", effectiveTarget);
+  } else if (state.hiddenMosaicSceneIds && state.hiddenMosaicSceneIds.size > 0) {
+    params.set("exclude_items", Array.from(state.hiddenMosaicSceneIds).join(","));
+  }
   if (state.activeDatasetShareToken) params.set("access_token", state.activeDatasetShareToken);
   const qs = params.toString() ? `?${params.toString()}` : "";
   try {
@@ -28503,6 +28636,14 @@ async function loadDatasetAnalyticsPanel(datasetCode, { viewportBbox = null, aut
     if (seq !== datasetAnalyticsSeq || state.activeMosaicDatasetCode !== datasetCode) return;
 
     mountInteractiveAnalyticsWidget(mount, data, {
+      headerPrefixHtml,
+      onSourceSelectChange: (nextVal) => {
+        loadDatasetAnalyticsPanel(datasetCode, {
+          viewportBbox: null,
+          autoApplyStretch: false,
+          targetItemId: nextVal || "__all__",
+        });
+      },
       onRequestDra: () => {
         const scope = getCurrentMapViewportSpatialScope();
         if (!Array.isArray(scope?.bbox) || scope.bbox.length !== 4) {
@@ -28524,22 +28665,34 @@ async function loadDatasetAnalyticsPanel(datasetCode, { viewportBbox = null, aut
     });
 
     if (autoApplyStretch && Array.isArray(data.bands) && data.bands.length > 0) {
-      const p = data.bands[0];
-      const lo = Math.min(...data.bands.map((b) => Number(b.recommended_min) || 0));
-      const hi = Math.max(...data.bands.map((b) => Number(b.recommended_max) || 255));
-      applyCustomStretchToHud(
-        p.is_log_domain ? "logminmax" : "minmax",
-        lo,
-        hi,
-        Number(p.recommended_gamma) || 1.15
-      );
-      showToast("已按当前视野动态优化数据集镶嵌色阶 (DRA)");
+      if (data.heterogeneous_domains && Number(data.scene_count) > 1) {
+        resetHudStretchToDefault();
+        showToast("当前视野同时包含不同定标量纲的影像，已保持各景独立自动均衡渲染；可在上方切换单景单独拉伸");
+      } else {
+        const p = data.bands[0];
+        const lo = Math.min(...data.bands.map((b) => Number(b.recommended_min) || 0));
+        const hi = Math.max(...data.bands.map((b) => Number(b.recommended_max) || 255));
+        applyCustomStretchToHud(
+          p.is_log_domain ? "logminmax" : "minmax",
+          lo,
+          hi,
+          Number(p.recommended_gamma) || 1.15
+        );
+        showToast("已按当前视野动态优化数据集镶嵌色阶 (DRA)");
+      }
     }
   } catch (err) {
     if (seq !== datasetAnalyticsSeq) return;
-    mount.innerHTML = `<div class="insp-dim" style="font-size:11.5px;padding:8px 4px;">${escapeHtml(
+    mount.innerHTML = `${headerPrefixHtml}<div class="insp-dim" style="font-size:11.5px;padding:6px 2px;">${escapeHtml(
       String(err.message || err)
     )}</div>`;
+    mount.querySelector('[data-role="ds-hist-source-sel"]')?.addEventListener("change", (e) => {
+      loadDatasetAnalyticsPanel(datasetCode, {
+        viewportBbox: null,
+        autoApplyStretch: false,
+        targetItemId: e.target.value || "__all__",
+      });
+    });
   }
 }
 
@@ -28629,6 +28782,317 @@ function renderObservationGeometryRose(item) {
       Number.isFinite(sunEl) ? `高度 ${sunEl.toFixed(0)}°` : "阴影朝向"
     }</div>
   `;
+}
+
+const DEFAULT_FRONTEND_STYLE_CHANNEL = Object.freeze({
+  opacity: 1,
+  hue: 0,
+  saturation: 1,
+  brightness: 1,
+  contrast: 1,
+  gamma: 1,
+  invert: false,
+});
+
+function isFrontendStyleChannelDefault(ch) {
+  if (!ch || typeof ch !== "object") return true;
+  return (
+    Math.abs((Number(ch.opacity) ?? 1) - 1) < 0.005 &&
+    Math.abs(Number(ch.hue) || 0) < 0.5 &&
+    Math.abs((Number(ch.saturation) ?? 1) - 1) < 0.005 &&
+    Math.abs((Number(ch.brightness) ?? 1) - 1) < 0.005 &&
+    Math.abs((Number(ch.contrast) ?? 1) - 1) < 0.005 &&
+    Math.abs((Number(ch.gamma) ?? 1) - 1) < 0.005 &&
+    !ch.invert
+  );
+}
+
+function ensureFrontendDisplayStyleState() {
+  if (!state.frontendDisplayStyle) {
+    state.frontendDisplayStyle = {
+      open: false,
+      target: "overlay",
+      overlay: { ...DEFAULT_FRONTEND_STYLE_CHANNEL },
+      base: { ...DEFAULT_FRONTEND_STYLE_CHANNEL },
+    };
+  }
+  return state.frontendDisplayStyle;
+}
+
+function pushFrontendDisplayStyleToEarth() {
+  const st = ensureFrontendDisplayStyleState();
+  const earth = getEarth();
+  if (earth?.setRasterDisplayStyle) {
+    earth.setRasterDisplayStyle({
+      overlay: st.overlay,
+      base: st.base,
+    });
+  }
+  const hasCustom =
+    !isFrontendStyleChannelDefault(st.overlay) || !isFrontendStyleChannelDefault(st.base);
+  $("btn-layer-display-style")?.classList.toggle("has-custom-style", hasCustom);
+}
+
+function renderFrontendDisplayStyleCard() {
+  const st = ensureFrontendDisplayStyleState();
+  const activeCh = st.target === "base" ? st.base : st.overlay;
+
+  document.querySelectorAll("[data-disp-target]").forEach((btn) => {
+    const t = btn.getAttribute("data-disp-target");
+    btn.classList.toggle("active", t === st.target);
+  });
+
+  const opPct = Math.round(Math.min(1, Math.max(0, Number(activeCh.opacity) ?? 1)) * 100);
+  const hueDeg = Math.round(Math.min(180, Math.max(-180, Number(activeCh.hue) || 0)));
+  const satPct = Math.round(Math.min(250, Math.max(0, (Number(activeCh.saturation) ?? 1) * 100)));
+  const briPct = Math.round(Math.min(220, Math.max(25, (Number(activeCh.brightness) ?? 1) * 100)));
+  const conPct = Math.round(Math.min(220, Math.max(25, (Number(activeCh.contrast) ?? 1) * 100)));
+  const gamPct = Math.round(Math.min(240, Math.max(40, (Number(activeCh.gamma) ?? 1) * 100)));
+
+  if ($("rng-disp-opacity")) $("rng-disp-opacity").value = String(opPct);
+  if ($("val-disp-opacity")) $("val-disp-opacity").textContent = `${opPct}%`;
+
+  if ($("rng-disp-hue")) $("rng-disp-hue").value = String(hueDeg);
+  if ($("val-disp-hue")) $("val-disp-hue").textContent = `${hueDeg > 0 ? "+" : ""}${hueDeg}°`;
+
+  if ($("rng-disp-sat")) $("rng-disp-sat").value = String(satPct);
+  if ($("val-disp-sat")) $("val-disp-sat").textContent = `${satPct}%`;
+
+  if ($("rng-disp-bri")) $("rng-disp-bri").value = String(briPct);
+  if ($("val-disp-bri")) $("val-disp-bri").textContent = `${briPct}%`;
+
+  if ($("rng-disp-con")) $("rng-disp-con").value = String(conPct);
+  if ($("val-disp-con")) $("val-disp-con").textContent = `${conPct}%`;
+
+  if ($("rng-disp-gam")) $("rng-disp-gam").value = String(gamPct);
+  if ($("val-disp-gam")) $("val-disp-gam").textContent = (gamPct / 100).toFixed(2);
+
+  if ($("chk-disp-invert")) $("chk-disp-invert").checked = Boolean(activeCh.invert);
+}
+
+function setFrontendDisplayStyleOpen(open) {
+  const st = ensureFrontendDisplayStyleState();
+  const next = Boolean(open);
+  st.open = next;
+  const card = $("map-display-style-card");
+  if (card) {
+    card.classList.toggle("hidden", !next);
+  }
+  setHudIconTogglePressed("btn-layer-display-style", next);
+  if (next) {
+    closeHudLayersPopover();
+    closeHudCustomSelectPopovers();
+    $("basemap-popover")?.classList.add("hidden");
+    renderFrontendDisplayStyleCard();
+    pushFrontendDisplayStyleToEarth();
+  }
+}
+
+function applyFrontendDisplayChannelPatch(patch) {
+  const st = ensureFrontendDisplayStyleState();
+  if (st.target === "overlay" || st.target === "both") {
+    st.overlay = { ...st.overlay, ...patch };
+  }
+  if (st.target === "base" || st.target === "both") {
+    st.base = { ...st.base, ...patch };
+  }
+  renderFrontendDisplayStyleCard();
+  pushFrontendDisplayStyleToEarth();
+}
+
+function initFrontendDisplayStyleController() {
+  ensureFrontendDisplayStyleState();
+
+  $("btn-layer-display-style")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const st = ensureFrontendDisplayStyleState();
+    setFrontendDisplayStyleOpen(!st.open);
+  });
+
+  $("btn-close-display-style-card")?.addEventListener("click", () => {
+    setFrontendDisplayStyleOpen(false);
+  });
+
+  $("btn-display-style-reset")?.addEventListener("click", (e) => {
+    const st = ensureFrontendDisplayStyleState();
+    if (e.shiftKey || st.target === "both") {
+      st.overlay = { ...DEFAULT_FRONTEND_STYLE_CHANNEL };
+      st.base = { ...DEFAULT_FRONTEND_STYLE_CHANNEL };
+    } else if (st.target === "base") {
+      st.base = { ...DEFAULT_FRONTEND_STYLE_CHANNEL };
+    } else {
+      st.overlay = { ...DEFAULT_FRONTEND_STYLE_CHANNEL };
+    }
+    renderFrontendDisplayStyleCard();
+    pushFrontendDisplayStyleToEarth();
+  });
+
+  document.querySelectorAll("[data-disp-target]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.getAttribute("data-disp-target") || "overlay";
+      const st = ensureFrontendDisplayStyleState();
+      st.target = target === "base" || target === "both" ? target : "overlay";
+      renderFrontendDisplayStyleCard();
+    });
+  });
+
+  const bindRange = (id, toPatch, defaultVal, defaultPatch) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("input", () => {
+      const v = Number(el.value);
+      if (!Number.isFinite(v)) return;
+      applyFrontendDisplayChannelPatch(toPatch(v));
+    });
+    el.addEventListener("dblclick", () => {
+      el.value = String(defaultVal);
+      applyFrontendDisplayChannelPatch(defaultPatch);
+    });
+  };
+
+  bindRange(
+    "rng-disp-opacity",
+    (v) => ({ opacity: Math.min(1, Math.max(0, v / 100)) }),
+    100,
+    { opacity: 1 }
+  );
+  bindRange(
+    "rng-disp-hue",
+    (v) => ({ hue: Math.min(180, Math.max(-180, v)) }),
+    0,
+    { hue: 0 }
+  );
+  bindRange(
+    "rng-disp-sat",
+    (v) => ({ saturation: Math.min(2.5, Math.max(0, v / 100)) }),
+    100,
+    { saturation: 1 }
+  );
+  bindRange(
+    "rng-disp-bri",
+    (v) => ({ brightness: Math.min(2.2, Math.max(0.25, v / 100)) }),
+    100,
+    { brightness: 1 }
+  );
+  bindRange(
+    "rng-disp-con",
+    (v) => ({ contrast: Math.min(2.2, Math.max(0.25, v / 100)) }),
+    100,
+    { contrast: 1 }
+  );
+  bindRange(
+    "rng-disp-gam",
+    (v) => ({ gamma: Math.min(2.4, Math.max(0.4, v / 100)) }),
+    100,
+    { gamma: 1 }
+  );
+
+  $("chk-disp-invert")?.addEventListener("change", (e) => {
+    applyFrontendDisplayChannelPatch({ invert: Boolean(e.target.checked) });
+  });
+
+  document.querySelectorAll("[data-disp-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = btn.getAttribute("data-disp-preset");
+      const st = ensureFrontendDisplayStyleState();
+      if (p === "half") {
+        if (st.target === "base") {
+          st.base = { ...st.base, opacity: 0.55 };
+        } else {
+          st.overlay = { ...st.overlay, opacity: 0.55 };
+        }
+        renderFrontendDisplayStyleCard();
+        pushFrontendDisplayStyleToEarth();
+      } else if (p === "vivid") {
+        applyFrontendDisplayChannelPatch({
+          opacity: 1,
+          hue: 0,
+          saturation: 1.48,
+          brightness: 1.04,
+          contrast: 1.18,
+          gamma: 0.96,
+          invert: false,
+        });
+      } else if (p === "cool") {
+        applyFrontendDisplayChannelPatch({
+          hue: -24,
+          saturation: 1.18,
+          contrast: 1.1,
+          invert: false,
+        });
+      } else if (p === "mono") {
+        applyFrontendDisplayChannelPatch({
+          saturation: 0,
+          contrast: 1.12,
+          invert: false,
+        });
+      }
+    });
+  });
+
+  // 支持按住浮窗标题栏在地图画布内自由拖拽定位
+  const headEl = $("map-display-style-head");
+  const cardEl = $("map-display-style-card");
+  if (headEl && cardEl) {
+    let dragCtx = null;
+    headEl.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest("button")) return;
+      const areaEl = cardEl.closest(".map-canvas-area");
+      if (!areaEl) return;
+      const areaRect = areaEl.getBoundingClientRect();
+      const cardRect = cardEl.getBoundingClientRect();
+      dragCtx = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        origLeft: cardRect.left - areaRect.left,
+        origTop: cardRect.top - areaRect.top,
+        areaW: areaRect.width,
+        areaH: areaRect.height,
+        cardW: cardRect.width,
+        cardH: cardRect.height,
+      };
+      headEl.setPointerCapture?.(e.pointerId);
+      e.preventDefault();
+    });
+    headEl.addEventListener("pointermove", (e) => {
+      if (!dragCtx || e.pointerId !== dragCtx.pointerId) return;
+      const dx = e.clientX - dragCtx.startX;
+      const dy = e.clientY - dragCtx.startY;
+      const maxL = Math.max(6, dragCtx.areaW - dragCtx.cardW - 6);
+      const maxT = Math.max(6, dragCtx.areaH - dragCtx.cardH - 6);
+      const nextL = Math.min(maxL, Math.max(6, dragCtx.origLeft + dx));
+      const nextT = Math.min(maxT, Math.max(6, dragCtx.origTop + dy));
+      cardEl.classList.add("is-user-dragged");
+      cardEl.style.left = `${Math.round(nextL)}px`;
+      cardEl.style.top = `${Math.round(nextT)}px`;
+      cardEl.style.right = "auto";
+    });
+    const endDrag = (e) => {
+      if (!dragCtx || (e && e.pointerId !== dragCtx.pointerId)) return;
+      try {
+        headEl.releasePointerCapture?.(dragCtx.pointerId);
+      } catch {
+        // ignore
+      }
+      dragCtx = null;
+    };
+    headEl.addEventListener("pointerup", endDrag);
+    headEl.addEventListener("pointercancel", endDrag);
+  }
+
+  // Esc 逐层关闭：仅当无更高层级模态框或 HUD 下拉菜单打开时收起显示样式对话框
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const st = ensureFrontendDisplayStyleState();
+    if (!st.open) return;
+    const hasOpenModal = Boolean(
+      document.querySelector(".modal-backdrop:not(.hidden), .confirm-backdrop:not(.hidden)")
+    );
+    if (hasOpenModal || hasOpenHudDropdownPopover()) return;
+    if (!$("basemap-popover")?.classList.contains("hidden")) return;
+    setFrontendDisplayStyleOpen(false);
+  });
 }
 
 function setPixelProbeMode(active) {
@@ -29309,6 +29773,44 @@ function buildProbeAndTransectVectorLayers() {
 
 initMap();
 bindEvents();
+trainingModule = initModelTrainingModule({
+  state,
+  openModal,
+  closeModal,
+  showToast,
+  showConfirmDialog,
+  escapeHtml,
+  formatBytes,
+  switchTab,
+  async reloadActiveDatasetAssets(dsCode, autoAssetId) {
+    await loadActiveDatasetSamplesAndAssets(dsCode, { autoShowLatestVector: false });
+    if (autoAssetId) {
+      await toggleDatasetAssetOverlay(autoAssetId, { forceOn: true, silent: true });
+      renderDatasetInspectorInferencesPane();
+      applyActiveRasterLayers();
+      syncEarthVectorScene();
+    }
+  },
+});
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "Escape") return;
+  const trModals = [
+    "modal-tr-preview-zoom",
+    "modal-tr-sample-set-picker",
+    "modal-sample-set-grants",
+    "modal-tr-publish-model",
+    "modal-ds-ai-infer",
+    "modal-tr-project",
+  ];
+  for (const mid of trModals) {
+    const el = $(mid);
+    if (el && !el.classList.contains("hidden")) {
+      ev.preventDefault();
+      closeModal(mid);
+      return;
+    }
+  }
+});
 ensureGlobalLabelCatalogLoaded();
 consumeOidcCallbackQueryNotice();
 renderLiveIngestPipelineTopology(null);
