@@ -8,6 +8,6 @@ pub use admin_regions::{
     AdminRegionLevelCount, AdminRegionSearchResponse, AdminRegionService, AdminRegionStatsResponse,
     AdminRegionSummary, GeojsonImportOptions,
 };
-pub use pg::CatalogRepository;
+pub use pg::{CatalogRepository, DatabaseHealthInfo};
 pub use posix::PosixStorage;
 pub use s3::{S3Config, S3Storage, parse_s3_href};

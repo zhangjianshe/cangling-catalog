@@ -2,7 +2,7 @@
 
 ## 1. 系统定位与架构边界
 
-`cangling-catalog` 是苍灵（Cangling）体系中的**全局空间数据管理与编目中心（Single Source of Truth for Geospatial Assets）**，采用 **Rust (`Axum 0.8` + `Tokio` + `sqlx`)** 构建为自包含的高性能服务，统一负责全球商业/开源遥感编目汇聚、本地空间资产归档、实时预览瓦片输出、AI Agent MCP 服务以及面向模型的样本与推理数据供给。
+`cangling-catalog` 是 ImageBot 体系中的**全局空间数据管理与编目中心（Single Source of Truth for Geospatial Assets）**，采用 **Rust (`Axum 0.8` + `Tokio` + `sqlx`)** 构建为自包含的高性能服务，统一负责全球商业/开源遥感编目汇聚、本地空间资产归档、实时预览瓦片输出、AI Agent MCP 服务以及面向模型的样本与推理数据供给。
 
 ### 1.1 核心生态边界（已确认决策）
 
@@ -94,7 +94,7 @@ flowchart TB
 - **面向 `cangling-daemon` 多算力推理**：直接导出符合 `cangling-protocol` 规范的 `RasterSource`（精确 `crs`、`geotransform`、波段数与受管文件路径/流地址），驱动昇腾/海光/NVIDIA 节点执行建筑物、道路、耕地等解译流水线，并支持将产出的掩膜栅格或矢量成果反向挂载为该景影像的衍生资产（Derived Assets）。
 
 ### 3.5 安全与鉴权边界
-严格对齐苍灵基础服务三权分离规范：
+严格对齐 ImageBot 基础服务三权分离规范：
 1. **公开/签名浏览层**：公开编目元数据检索、快视图与预览瓦片 `GET` 接口（私有资产使用短期 HMAC 签名 URL）。
 2. **机器与 Keeper 传输层**：入库上传、数据同步、模型批量拉取及集群内部调用采用 `Authorization: Bearer <CANGLING_CATALOG_AUTH_TOKEN>` 或短期受限 **HMAC 传输租约（Upload/Export Lease）**。
 3. **内置管理 WebUI 层**：`/ui/*` 管理接口强制校验管理员 Cookie 会话（`argon2` 密码哈希存储），禁止在浏览器 URL 中传递内部服务令牌。

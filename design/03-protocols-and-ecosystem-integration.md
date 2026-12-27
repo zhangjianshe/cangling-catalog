@@ -1,6 +1,6 @@
-# 03. 跨系统协议契约与苍灵生态集成规范
+# 03. 跨系统协议契约与 ImageBot 生态集成规范
 
-本文档定义 `cangling-catalog` 与苍灵既有基础设施（`cangling-gdal`、`cangling-tile`、`cangling-keeper`、`cangling-broker`、`cangling-daemon`）对接的精确接口契约与工程约束。
+本文档定义 `cangling-catalog` 与 ImageBot 既有基础设施（`cangling-gdal`、`cangling-tile`、`cangling-keeper`、`cangling-broker`、`cangling-daemon`）对接的精确接口契约与工程约束。
 
 ---
 
@@ -33,8 +33,11 @@ cangling-gdal-core = { git = "ssh://git@github.com/zhangjianshe/cangling-gdal.gi
 | :--- | :--- | :--- | :--- |
 | `GET /api/v1/items/{id}/quicklook.webp` | 单景快视图直出 | `image/webp` | 原生带透明边界，16-bit 影像自动按整景 2%–98% 分位数拉伸 |
 | `GET /api/v1/items/{id}/earth-overlay.png` | Keeper 三维地球北向上贴图 | `image/png` | 由 GDAL 重投影至 `EPSG:4326` 北向上透明 PNG（边长 `<= 2048px`） |
-| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持 `bands=1,2,3\|4,1,2\|4\|ndvi:4,1\|ndwi:2,4\|sar_gray[:b]\|sar_inferno[:b]\|sar_cividis[:b]\|sar_water[:b]` 与 `stretch=auto\|s2\|sar\|sar_target\|sar_water\|minmax:min,max[,gamma]\|none` |
+| `GET /tiles/raster/{item_id}/{z}/{x}/{y}.{ext}` | 单景实景动态栅格瓦片 | `webp` (默认推荐) / `png` / `jpg` | 支持 `bands=1,2,3\|4,1,2\|4\|ndvi:4,1\|ndwi:2,4\|sar_gray[:b]\|sar_inferno[:b]\|sar_cividis[:b]\|sar_water[:b]` 与 `stretch=auto\|s2\|sar\|sar_target\|sar_water\|minmax:min,max[,gamma]\|logminmax:min,max[,gamma]\|none` |
 | `GET /tiles/dataset/{code_or_id}/{z}/{x}/{y}.{ext}` | 版本化数据集动态镶嵌瓦片 | `webp` (默认推荐) / `png` / `jpg` | PostGIS 空间裁剪命中景并按“最低云量优先 + 最新采集时间”像素级透明合成镶嵌，支持相同 `bands` / `stretch` 参数 |
+| `GET /api/v1/items/{id}/stats` / `GET /api/v1/datasets/{code}/stats` | 辐射直方图与 COG 结构体检 | `application/json` | 支持整景 JSONB 缓存读取及可选 `?bbox=w,s,e,n` 当前视野局部统计（DRA），自动输出 256 桶线性/对数直方图、分位数与金字塔结构 |
+| `GET /api/v1/items/{id}/probe` / `GET /api/v1/datasets/{code}/probe` | 原生 16-bit/Float32 像元探针 | `application/json` | 读取指定 `?lon=&lat=` 处中心像元与 `3×3` 邻域均值、光谱反射率/极化物理量及实时 `NDVI` / `NDWI` / SAR `dB` |
+| `POST /api/v1/items/{id}/transect` / `POST /api/v1/datasets/{code}/transect` | 空间剖面线定量采样 | `application/json` | 沿折线等距测地采样 `16~256` 点，返回累积距离 `distance_m`、各波段原生值及衍生光谱指数/雷达后向散射断面 |
 | `GET /tiles/footprints/{z}/{x}/{y}.pbf` | 全球/区域景框覆盖网 | `application/vnd.mapbox-vector-tile` | PostGIS `ST_AsMVT` 直出，支撑百万级景边界实时预览 |
 
 ### 2.2 对接 `cangling-tile` 缓存读写协议（可选配置）

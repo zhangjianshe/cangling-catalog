@@ -1262,7 +1262,7 @@ const backBeforeScrew = backItems.slice(0, Math.max(0, leadIdx));
 const backFromScrew = backItems.slice(Math.max(0, leadIdx));
 
 const LABEL_TEXT =
-  "苍灵遥感自动化预处理与编目流水线三维光学导轨工作台：左侧原始 L1A 归档圆筒经双导轨丝杠滑台依次通过 DEM/EGM2008 高程修正双罐、基准 DOM 光学配准与千分表（RMSE 由 4.60 m 降至 2.25 m）、四波段 BGRN 分色棱镜、水冷 wgpu 正射融合龙门压机、Auto-DOS 滤光转塔与 CANGLING 扩展 TAG 冲印头、双轴 ZSTD COG 卷带机，最终汇入右侧三抽屉 S3/PostGIS 编目柜、倾斜实时透视监控屏与 EPSG:3857 四叉树瓦片托盘。";
+  "ImageBot 遥感自动化预处理与编目流水线三维光学导轨工作台：左侧原始 L1A 归档圆筒经双导轨丝杠滑台依次通过 DEM/EGM2008 高程修正双罐、基准 DOM 光学配准与千分表（RMSE 由 4.60 m 降至 2.25 m）、四波段 BGRN 分色棱镜、水冷 wgpu 正射融合龙门压机、Auto-DOS 滤光转塔与 CANGLING 扩展 TAG 冲印头、双轴 ZSTD COG 卷带机，最终汇入右侧三抽屉 S3/PostGIS 编目柜、倾斜实时透视监控屏与 EPSG:3857 四叉树瓦片托盘。";
 
 const svg = k.figureSvg({
   width: W,
@@ -1308,7 +1308,7 @@ const plate =
   `<style>${CSS}</style>` +
   k.plateHtml({
     fig: "Fig 1 · Pipeline",
-    title: "苍灵遥感正射与编目自动流水线",
+    title: "ImageBot 遥感正射与编目自动流水线",
     hint: "拖动导轨滑台 · ← → 或 1–8 切工位 · 空格抬升检修",
     readout: formatReadout(startState, false),
     keys: [
@@ -1317,11 +1317,11 @@ const plate =
       { mark: "blue", label: "B1 蓝光 485nm / B2 绿光 555nm / B3 红光 660nm / B4 近红外 830nm 四通道分色波导" },
     ],
     caption: `对应 cangling-data v0.1.7 → cangling-catalog v0.2.0 生产流水线（以商河 ${SCENE_TRUTH.satellite} ${SCENE_TRUTH.panGsdM} m 实测景为例）：原始 ${SCENE_TRUTH.rawBytesGb} GB L1A 归档包在工位 01 解包提取 90 项 RPC00B 系数；工位 02 融合 ${SCENE_TRUTH.demName} 与 ${SCENE_TRUTH.geoidName} 大地水准面（高程 ${SCENE_TRUTH.elevMinM}..${SCENE_TRUTH.elevMaxM} m）；工位 03 与 ${SCENE_TRUTH.refDomName} 匹配 ${SCENE_TRUTH.ransacInliers}/${SCENE_TRUTH.tieCandidates} 个 RANSAC 内点，千分表读数由原始 ${SCENE_TRUTH.rmseBeforeM.toFixed(2)} m 锁死至 ${SCENE_TRUTH.rmseAfterM.toFixed(2)} m（${SCENE_TRUTH.rmseAfterPx} px）；工位 04–06 经四波段 GS 拟合、wgpu 1024px 瓦片流正射融合、Auto-DOS 去雾与 Level-0 四角吸附后将 ${SCENE_TRUTH.canglingJsonBytes} B CANGLING_JSON 压入 TIFF 42112 头部；工位 07–08 单遍写出 ${SCENE_TRUTH.cogBytesGb.toFixed(2)} GB 双轨 ZSTD COG 与单页 HTML 精度报告，归档至 S3 / PostGIS cc_* 并由 cangling-tile 以 ${SCENE_TRUTH.warmTileMs} ms 热缓存分发 EPSG:3857 透明 WebP 瓦片。`,
-    body: `<div class="iso-stage cp-stage" tabindex="0" role="slider" aria-label="苍灵遥感自动化流水线三维导轨台：左右方向键或数字 1 至 8 切换八个流水线工位，空格键抬升 GPU 与冲印龙门架" aria-valuemin="1" aria-valuemax="8" aria-valuenow="1" aria-valuetext="工位 01 盯盘解包与 RPC 探查">${svg}<span class="cp-sr" role="status" aria-live="polite" data-status></span></div>`,
+    body: `<div class="iso-stage cp-stage" tabindex="0" role="slider" aria-label="ImageBot 遥感自动化流水线三维导轨台：左右方向键或数字 1 至 8 切换八个流水线工位，空格键抬升 GPU 与冲印龙门架" aria-valuemin="1" aria-valuemax="8" aria-valuenow="1" aria-valuetext="工位 01 盯盘解包与 RPC 探查">${svg}<span class="cp-sr" role="status" aria-live="polite" data-status></span></div>`,
   });
 
 const page = k.pageHtml({
-  title: "苍灵遥感正射与编目自动流水线 — 3D Anatomy",
+  title: "ImageBot 遥感正射与编目自动流水线 — 3D Anatomy",
   theme: THEME,
   body: plate,
   script: kitScript() + LIVE,

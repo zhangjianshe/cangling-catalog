@@ -1,6 +1,6 @@
 ---
 name: cangling-catalog
-description: 连接苍灵全局空间数据管理与编目中心 (cangling-catalog)，执行多源遥感时空检索、VLM 快视图看图验云、Keeper 三维地球北向上精确叠加预览、本地影像断点续传归档及版本化 AI 训练数据集固化。
+description: 连接 ImageBot 全局空间数据管理与编目中心 (cangling-catalog)，执行多源遥感时空检索、VLM 快视图看图验云、Keeper 三维地球北向上精确叠加预览、本地影像断点续传归档及版本化 AI 训练数据集固化。
 ---
 
 # Cangling Catalog 空间编目与三维地球联动工作流

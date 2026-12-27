@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>数据资产 — 苍灵卫星影像管理与检索中心</title>
+  <title>数据资产 — ImageBot 卫星影像管理与检索中心</title>
   <link rel="icon" type="image/svg+xml" href="/ui/logo.svg" />
   <script>
     (function () {
@@ -14,13 +14,13 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=196" />
+  <link rel="stylesheet" href="/ui/styles.css?v=203" />
 </head>
 <body>
   <div class="app">
     <header>
       <div class="header-left">
-        <a class="brand" href="./" title="苍灵卫星影像管理与检索中心">
+        <a class="brand" href="./" title="ImageBot 卫星影像管理与检索中心">
           <svg class="topbar-logo" viewBox="0 0 64 64" width="34" height="34" aria-hidden="true">
             <path d="M 54.55 40.21 A 24 24 0 1 1 48.06 14.16" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" />
             <path d="M 30.8 15.9 L 38.1 23.2 L 30.8 30.5 L 23.5 23.2 Z" fill="currentColor" />
@@ -70,7 +70,7 @@
             </svg>
             样本工程
           </button>
-          <button type="button" class="btn tab" data-tab="dict" title="查看支持的卫星名录与外部程序对接地址">
+          <button type="button" class="btn tab" data-tab="dict" title="查看支持的卫星名录与实时三维轨道预报">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M13 7 9 3 5 7l4 4" />
               <path d="m17 11 4 4-4 4-4-4" />
@@ -79,7 +79,7 @@
               <path d="M9 21a6 6 0 0 0-6-6" />
               <path d="M5.5 21A2.5 2.5 0 0 0 3 18.5" />
             </svg>
-            卫星与接口
+            卫星轨道
           </button>
         </nav>
       </div>
@@ -132,12 +132,6 @@
               </svg>
               <span>系统日志</span>
             </button>
-            <a class="btn menu-link" href="/stac/v1" target="_blank" rel="noopener">
-              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14" />
-              </svg>
-              <span>标准元数据接口</span>
-            </a>
             <a class="btn menu-link" href="/health" target="_blank" rel="noopener">
               <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 12h4l2.5-6 5 12 2.5-6H21" />
@@ -310,7 +304,7 @@
 
       <!-- 左侧多标签业务工作面板 -->
       <aside class="sidebar">
-        <!-- Tab 1: 数据入库（下部左侧三标签面板：1. 任务队列 | 2. 手动扫描 | 3. 卫星目录同步） -->
+        <!-- Tab 1: 数据入库（下部左侧双标签面板：1. 任务队列 | 2. 手动扫描） -->
         <section id="tab-ingest" class="tab-pane active">
           <div class="ingest-subtabs" role="tablist" aria-label="数据入库操作与队列切换">
             <button type="button" class="ingest-subtab active" data-ingest-subtab="queue" role="tab" aria-selected="true">
@@ -319,9 +313,6 @@
             </button>
             <button type="button" class="ingest-subtab" data-ingest-subtab="scan" role="tab" aria-selected="false">
               <span>手动扫描</span>
-            </button>
-            <button type="button" class="ingest-subtab" data-ingest-subtab="stac" role="tab" aria-selected="false">
-              <span>卫星目录同步</span>
             </button>
           </div>
 
@@ -403,46 +394,6 @@
                 <button id="btn-trigger-scan" type="button" class="btn primary">开始扫描文件夹</button>
               </div>
               <pre id="scan-result-box" class="code-box compact hidden"></pre>
-            </div>
-          </div>
-
-          <!-- 子标签 3：卫星目录同步 -->
-          <div id="ingest-subpane-stac" class="ingest-subpane">
-            <div class="ingest-subpane-pad">
-              <p class="subcard-desc">从外部公开卫星平台拉取拍摄时间与覆盖范围索引（仅同步目录与缩略图，不下载庞大原图；需要时再按区域拉取并标准化转码入库）。</p>
-              <div id="stac-sync-source-presets" class="pub-preset-bar hidden" aria-label="快捷选择已配置的公开数据源"></div>
-              <label class="field">
-                <span>外部目录检索地址</span>
-                <input id="stac-sync-url" type="text" value="https://earth-search.aws.element84.com/v1/search" />
-              </label>
-              <div class="field-grid-3">
-                <label class="field">
-                  <span>来源名称</span>
-                  <input id="stac-sync-vendor" type="text" value="EARTH_SEARCH" />
-                </label>
-                <label class="field">
-                  <span>卫星产品集合</span>
-                  <input id="stac-sync-collections" type="text" value="sentinel-2-l2a" placeholder="逗号分隔" />
-                </label>
-                <label class="field">
-                  <span>单次拉取条数</span>
-                  <input id="stac-sync-limit" type="number" min="1" max="200" value="15" />
-                </label>
-              </div>
-              <div class="field-grid-2">
-                <label class="field">
-                  <span>经纬度范围 [西,南,东,北]</span>
-                  <input id="stac-sync-bbox" type="text" placeholder="如: 113.4,34.5,114.2,35.1" />
-                </label>
-                <label class="field">
-                  <span>拍摄时间范围</span>
-                  <input id="stac-sync-datetime" type="text" placeholder="2026-12-01T00:00:00Z/2026-12-15T23:59:59Z" />
-                </label>
-              </div>
-              <div class="btn-row">
-                <button id="btn-trigger-stac-sync" type="button" class="btn primary">开始同步卫星目录</button>
-              </div>
-              <pre id="stac-sync-result-box" class="code-box compact hidden"></pre>
             </div>
           </div>
         </section>
@@ -590,15 +541,12 @@
         <!-- Tab 3b: 样本工程（全幅地球模式，打开工程直接进入交互样本工作台） -->
         <section id="tab-sample-projects" class="tab-pane" aria-hidden="true"></section>
 
-        <!-- Tab 4: 卫星与接口（左侧三子标签：支持的卫星 | 公开数据源 | 对外服务；右侧三维地球显示卫星实时轨道） -->
+        <!-- Tab 4: 卫星轨道（支持卫星名录与右侧三维地球实时轨道预报） -->
         <section id="tab-dict" class="tab-pane">
-          <div class="dict-subtabs" role="tablist" aria-label="卫星与接口分类切换">
-            <button type="button" class="dict-subtab active" data-dict-subtab="sats" role="tab" aria-selected="true">支持的卫星</button>
-            <button type="button" class="dict-subtab" data-dict-subtab="sources" role="tab" aria-selected="false">公开数据源</button>
-            <button type="button" class="dict-subtab" data-dict-subtab="services" role="tab" aria-selected="false">对外服务</button>
+          <div class="pane-head">
+            <h2>支持卫星与实时轨道</h2>
           </div>
 
-          <!-- 子标签 1：支持的卫星（点击查看实时轨道） -->
           <div id="dict-subpane-sats" class="dict-subpane active" role="tabpanel">
             <div class="ds-index-bar">
               <div class="ds-search-wrap">
@@ -615,65 +563,10 @@
               <span>点击卫星查看实时轨道</span>
             </div>
           </div>
-
-          <!-- 子标签 2：公开数据源 -->
-          <div id="dict-subpane-sources" class="dict-subpane" role="tabpanel">
-            <div class="dict-subpane-pad">
-              <div class="subcard-header">
-                <p class="subcard-desc">联网查询时按下列公开 STAC 数据源检索免费卫星目录。</p>
-                <button id="btn-open-add-source" type="button" class="btn btn-xs hidden">+ 新增数据源</button>
-              </div>
-              <div class="pub-online-policy-row">
-                <label id="pub-online-switch-label" class="checkbox-inline pub-online-switch">
-                  <input id="chk-dict-global-online" type="checkbox" />
-                  <span>允许在线搜索公开卫星目录</span>
-                </label>
-                <span id="pub-online-policy-note" class="pub-policy-note">加载中…</span>
-              </div>
-              <div id="public-sources-list" class="pub-sources-list">
-                <div class="empty-hint" style="padding:14px 8px">正在读取公开数据源配置…</div>
-              </div>
-            </div>
-          </div>
-
-          <!-- 子标签 3：对外服务 -->
-          <div id="dict-subpane-services" class="dict-subpane" role="tabpanel">
-            <div class="dict-subpane-pad">
-              <p class="subcard-desc">供桌面端、推理服务与 AI 智能体调用的对接地址。</p>
-              <div class="snippet-group">
-                <div class="snippet-label">
-                  <span>智能体工具调用地址 (Cangling Keeper MCP)</span>
-                  <button type="button" class="btn btn-xs ghost" data-copy-target="mcp-snippet">复制</button>
-                </div>
-                <code id="mcp-snippet" class="snippet-code"></code>
-              </div>
-              <div class="snippet-group">
-                <div class="snippet-label">
-                  <span>推理服务原图直读地址 (Cangling Daemon)</span>
-                  <button type="button" class="btn btn-xs ghost" data-copy-target="daemon-snippet">复制</button>
-                </div>
-                <code id="daemon-snippet" class="snippet-code"></code>
-              </div>
-              <div class="snippet-group">
-                <div class="snippet-label">
-                  <span>按区域裁切训练小图地址</span>
-                  <button type="button" class="btn btn-xs ghost" data-copy-target="patch-snippet">复制</button>
-                </div>
-                <code id="patch-snippet" class="snippet-code"></code>
-              </div>
-              <div class="snippet-group">
-                <div class="snippet-label">
-                  <span>卫星实时轨道预报接口</span>
-                  <button type="button" class="btn btn-xs ghost" data-copy-target="orbit-snippet">复制</button>
-                </div>
-                <code id="orbit-snippet" class="snippet-code"></code>
-              </div>
-            </div>
-          </div>
         </section>
       </aside>
 
-      <!-- 右侧苍灵三维地球工作区：顶部独立操作栏 + 中间三维地球画布 + 底部状态栏 -->
+      <!-- 右侧 ImageBot 三维地球工作区：顶部独立操作栏 + 中间三维地球画布 + 底部状态栏 -->
       <main class="map-stage">
         <!-- 地图上方独立操作顶栏 (Topbar) -->
         <div class="map-hud-top" role="toolbar" aria-label="三维地球图层与色彩控制栏">
@@ -778,6 +671,7 @@
             <span>亮度增强</span>
             <select id="sel-stretch-preset">
               <option value="">自动均衡亮度 (智能识别光学/SAR)</option>
+              <option id="opt-stretch-custom" value="" hidden>直方图自定义调光</option>
               <optgroup label="SAR 雷达动态范围">
                 <option value="sar">SAR 对数均衡 (陆地/建筑/道路)</option>
                 <option value="sar_target">SAR 强目标增强 (压杂波·凸显舰船/飞机)</option>
@@ -851,6 +745,33 @@
                 <path d="M6.4 5.5 8 3.9l1.6 1.6M6.4 10.5 8 12.1l1.6-1.6" />
               </svg>
             </button>
+            <button
+              id="btn-layer-probe"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="像元探针"
+              title="像元探针（未按下 · 点击开启后点选影像任意位置读取原生 16-bit 波段值、光谱折线与 SAR dB）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.2" />
+                <circle cx="8" cy="8" r="1.4" fill="currentColor" stroke="none" />
+                <path d="M8 1.2v2.1M8 12.7v2.1M1.2 8h2.1M12.7 8h2.1" />
+              </svg>
+            </button>
+            <button
+              id="btn-layer-transect"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="空间剖面线"
+              title="空间剖面线（未按下 · 点击开启后在影像上点选起止点 A→B 绘制辐射/NDVI/SAR dB 空间断面图）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1.8 13.5h12.4" />
+                <path d="M2.2 10.8 5.2 5.4l3.1 4.1 2.7-6.1 2.8 5.8" />
+              </svg>
+            </button>
           </div>
           <button id="btn-basemap-cfg" type="button" class="btn btn-icon hud-basemap-btn" title="地球底图" aria-label="地球底图">
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -864,7 +785,7 @@
         <!-- 三维地球画布与悬浮浮层容器 -->
         <div class="map-canvas-area">
           <div id="map" class="ol-map-canvas earth-stage-wrap">
-            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=10" title="苍灵三维地球"></iframe>
+            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=11" title="ImageBot 三维地球"></iframe>
             <div id="aoi-drag-glass" class="aoi-drag-glass hidden" aria-hidden="true">
               <div id="aoi-drag-rect" class="aoi-drag-rect hidden"></div>
             </div>
@@ -913,7 +834,7 @@
           <div id="basemap-popover" class="basemap-popover hidden">
             <div class="popover-title">切换地球底图源（自带全球三维高程地形起伏）</div>
             <div class="earth-basemap-options">
-              <button type="button" class="btn btn-xs primary earth-basemap-opt" data-earth-source="0">苍灵全球卫星影像</button>
+              <button type="button" class="btn btn-xs primary earth-basemap-opt" data-earth-source="0">ImageBot 全球卫星影像</button>
               <button type="button" class="btn btn-xs earth-basemap-opt" data-earth-source="1">OpenStreetMap 街道</button>
               <button type="button" class="btn btn-xs earth-basemap-opt" data-earth-source="2">自定义地图源</button>
             </div>
@@ -1232,6 +1153,7 @@
               <div class="ds-insp-tabs" role="tablist" aria-label="数据集详情标签页">
                 <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="info">基本信息</button>
                 <button type="button" class="ds-insp-tab active" role="tab" aria-selected="true" data-ds-insp-tab="scenes">影像<span id="ds-insp-tab-scenes-count" class="ds-insp-tab-count"></span></button>
+                <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="analytics">直方图</button>
                 <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="inferences">解译<span id="ds-insp-tab-inferences-count" class="ds-insp-tab-count"></span></button>
                 <button type="button" class="ds-insp-tab" role="tab" aria-selected="false" data-ds-insp-tab="history">历史<span id="ds-insp-tab-history-count" class="ds-insp-tab-count"></span></button>
               </div>
@@ -1240,6 +1162,9 @@
             <div class="inspector-scroll ds-inspector-scroll">
               <div id="ds-insp-pane-info" class="ds-insp-pane" role="tabpanel" hidden>
                 <dl id="ds-insp-meta-grid" class="insp-props ds-insp-props"></dl>
+              </div>
+              <div id="ds-insp-pane-analytics" class="ds-insp-pane" role="tabpanel" hidden>
+                <div id="ds-analytics-mount" class="insp-analytics-wrap"></div>
               </div>
               <div id="ds-insp-pane-scenes" class="ds-insp-pane" role="tabpanel">
                 <div class="ds-insp-pane-head">
@@ -1494,7 +1419,11 @@
             <div class="insp-toolbar" id="insp-links" role="toolbar" aria-label="影像操作"></div>
             <div id="insp-pull-progress" class="insp-pull-box hidden"></div>
             <div class="inspector-scroll">
-              <dl id="insp-meta-grid" class="insp-props"></dl>
+              <div id="insp-analytics-mount" class="insp-analytics-wrap hidden"></div>
+              <div class="insp-meta-with-rose">
+                <dl id="insp-meta-grid" class="insp-props"></dl>
+                <div id="insp-geom-rose" class="insp-geom-rose hidden" aria-label="成像观测几何罗盘"></div>
+              </div>
               <div class="insp-list-section">
                 <div class="insp-section-head">
                   <h4>数据文件</h4>
@@ -1508,6 +1437,42 @@
                 </div>
                 <div id="insp-offerings-list" class="insp-flat-list"></div>
               </div>
+            </div>
+          </aside>
+
+          <!-- 第二期：原生 16-bit 像元探针与光谱/SAR dB 浮窗 -->
+          <aside id="map-probe-card" class="map-probe-card hidden" aria-label="像元探针读数">
+            <div class="map-probe-head">
+              <div class="map-probe-title-wrap">
+                <span class="map-probe-dot" aria-hidden="true"></span>
+                <strong class="map-probe-title">像元探针</strong>
+                <span id="map-probe-coords" class="map-probe-coords" translate="no"></span>
+              </div>
+              <button type="button" id="btn-close-probe-card" class="close-btn" title="关闭像元探针面板" aria-label="关闭像元探针面板">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+              </button>
+            </div>
+            <div id="map-probe-body" class="map-probe-body"></div>
+          </aside>
+
+          <!-- 第三期：空间剖面线定量断面图浮窗 -->
+          <aside id="map-transect-card" class="map-transect-card hidden" aria-label="空间剖面线图表">
+            <div class="map-transect-head">
+              <div class="map-transect-head-left">
+                <strong class="map-transect-title">空间剖面线</strong>
+                <span id="map-transect-summary" class="map-transect-summary" translate="no">请在影像上依次点击起点 A 与终点 B</span>
+              </div>
+              <div class="map-transect-head-right">
+                <select id="sel-transect-metric" class="transect-metric-sel" aria-label="剖面分析指标"></select>
+                <button type="button" id="btn-transect-clear" class="btn btn-xs" title="重新在地图上点选起止点">重画</button>
+                <button type="button" id="btn-close-transect-card" class="close-btn" title="关闭空间剖面线" aria-label="关闭空间剖面线">
+                  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="map-transect-canvas-wrap">
+              <canvas id="transect-chart-canvas" width="520" height="128"></canvas>
+              <div id="transect-hover-readout" class="transect-hover-readout hidden" translate="no"></div>
             </div>
           </aside>
 
@@ -1641,7 +1606,7 @@
               <path d="M8 1.6 2.8 3.8v3.9c0 3.4 2.2 5.8 5.2 6.7 3-.9 5.2-3.3 5.2-6.7V3.8L8 1.6Z"/>
               <path d="m5.7 8.1 1.6 1.6 3.1-3.2"/>
             </svg>
-            <span>使用苍灵统一登录</span>
+            <span>使用 ImageBot 统一登录</span>
           </a>
           <button type="submit" id="btn-local-login-submit" class="btn primary">本地登录</button>
           <button type="button" class="btn" data-close-modal="modal-login">关闭</button>
@@ -2456,7 +2421,7 @@
   </div>
 
   <!-- 新增 / 编辑公开卫星数据源弹窗 -->
-  <div id="modal-public-source" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="pub-src-modal-title">
+  <div id="modal-public-source" class="modal-backdrop hidden" style="z-index: 62" role="dialog" aria-modal="true" aria-labelledby="pub-src-modal-title">
     <div class="modal-card">
       <div class="modal-head">
         <h3 id="pub-src-modal-title">配置公开卫星数据源</h3>
@@ -2680,7 +2645,7 @@
 
       <form id="form-system-params" class="modal-form sysparams-form">
         <div class="sysparams-split">
-          <!-- 左列：配置项导航列表 -->
+          <!-- 左列：配置项导航列表（与顶部弹出菜单项一致的零左右边距与图标排版） -->
           <nav class="sysparams-nav" role="tablist" aria-orientation="vertical" aria-label="系统参数分类">
             <button
               type="button"
@@ -2688,7 +2653,29 @@
               role="tab"
               aria-selected="true"
               data-sysparam-tab="base-data"
-            >基础数据目录</button>
+            >
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <ellipse cx="12" cy="5" rx="9" ry="3" />
+                <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5" />
+                <path d="M3 12c0 1.66 4 3 9 3s9-1.34 9-3" />
+              </svg>
+              <span>基础数据目录</span>
+            </button>
+
+            <button
+              type="button"
+              class="sysparams-nav-item"
+              role="tab"
+              aria-selected="false"
+              data-sysparam-tab="catalog-sync"
+            >
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9" />
+                <path d="M3.6 9h16.8M3.6 15h16.8" />
+                <path d="M12 3a14.5 14.5 0 0 1 0 18M12 3a14.5 14.5 0 0 0 0 18" />
+              </svg>
+              <span>目录同步与查询</span>
+            </button>
 
             <button
               type="button"
@@ -2696,7 +2683,15 @@
               role="tab"
               aria-selected="false"
               data-sysparam-tab="tile-cache"
-            >瓦片缓存配置</button>
+            >
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="3" width="7" height="7" />
+                <rect x="14" y="3" width="7" height="7" />
+                <rect x="14" y="14" width="7" height="7" />
+                <rect x="3" y="14" width="7" height="7" />
+              </svg>
+              <span>瓦片缓存配置</span>
+            </button>
 
             <button
               type="button"
@@ -2704,7 +2699,13 @@
               role="tab"
               aria-selected="false"
               data-sysparam-tab="remote-pull"
-            >远程拉取配置</button>
+            >
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 17l4 4 4-4M12 12v9" />
+                <path d="M20.88 18.09A5 5 0 0 0 18 9h-1.26A8 8 0 1 0 3 16.29" />
+              </svg>
+              <span>远程拉取配置</span>
+            </button>
 
             <button
               type="button"
@@ -2712,7 +2713,26 @@
               role="tab"
               aria-selected="false"
               data-sysparam-tab="oidc"
-            >统一身份认证</button>
+            >
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                <path d="m9 12 2 2 4-4" />
+              </svg>
+              <span>统一身份认证</span>
+            </button>
+
+            <button
+              type="button"
+              class="sysparams-nav-item"
+              role="tab"
+              aria-selected="false"
+              data-sysparam-tab="api-docs"
+            >
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 5l-4 14" />
+              </svg>
+              <span>对外服务与接口</span>
+            </button>
           </nav>
 
           <!-- 右列：对应参数配置详情 -->
@@ -2727,7 +2747,7 @@
               <div class="sysparams-pane-head">
                 <div>
                   <h4>基础空间数据目录</h4>
-                  <p class="muted-text">供 <code>cangling-data</code> 预处理引擎按待处理影像地理位置自动匹配数字高程模型（DEM）、大地水准面格网（Geoid）与基准参考正射影像（Reference DOM）。</p>
+                  <p class="muted-text">供 <code>cangling-data</code> 预处理引擎与空间检索引擎自动匹配数字高程模型（DEM）、大地水准面格网（Geoid）、基准正射影像（Reference DOM）及行政区划库（<code>admin.sql</code> / <code>admin.sqlite</code>）。</p>
                 </div>
               </div>
 
@@ -2764,6 +2784,10 @@
                     <span class="sysparams-inv-k">基准正射影像 (<code>ref/</code>)</span>
                     <span class="sysparams-inv-v" id="sysparam-inv-ref">—</span>
                   </div>
+                  <div class="sysparams-inv-row">
+                    <span class="sysparams-inv-k">行政区划数据库 (<code>admin.sql</code> / <code>admin.sqlite</code>)</span>
+                    <span class="sysparams-inv-v" id="sysparam-inv-admin">—</span>
+                  </div>
                 </div>
               </div>
 
@@ -2792,6 +2816,120 @@
                 </label>
               </div>
               <small class="field-hint">提示：通常仅需填写上方「基础数据根目录」，下方两个单文件覆盖项留空即可自动按景范围与最优分辨率优选 VRT/COG。</small>
+            </section>
+
+            <!-- 面板 1b：卫星目录同步与联网查询设置 -->
+            <section
+              id="sysparam-pane-catalog-sync"
+              class="sysparams-pane"
+              role="tabpanel"
+              data-sysparam-pane="catalog-sync"
+              hidden
+            >
+              <div class="sysparams-pane-head sysparams-pane-head-row">
+                <div>
+                  <h4>联网查询与公开卫星数据源</h4>
+                  <p class="muted-text">统一管理影像检索时的外部公开 STAC 在线搜索开关与数据源列表（修改开关与数据源实时生效）。</p>
+                </div>
+                <button id="btn-open-add-source" type="button" class="btn btn-xs hidden">+ 新增数据源</button>
+              </div>
+
+              <div class="pub-online-policy-row">
+                <label id="pub-online-switch-label" class="checkbox-inline pub-online-switch">
+                  <input id="chk-dict-global-online" type="checkbox" />
+                  <span>允许在线搜索公开卫星目录</span>
+                </label>
+                <span id="pub-online-policy-note" class="pub-policy-note">加载中…</span>
+              </div>
+
+              <div id="public-sources-list" class="pub-sources-list">
+                <div class="empty-hint" style="padding:14px 8px">正在读取公开数据源配置…</div>
+              </div>
+
+              <div class="sysparams-divider"></div>
+
+              <div class="sysparams-pane-head">
+                <div>
+                  <h4>卫星目录批量同步</h4>
+                  <p class="muted-text">从外部公开卫星平台批量拉取指定时空范围的编目索引与缩略快视图入库（不下载庞大原图，后续按需远程拉取转码 COG）。</p>
+                </div>
+              </div>
+
+              <div id="stac-sync-source-presets" class="pub-preset-bar hidden" aria-label="快捷选择已配置的公开数据源"></div>
+
+              <label class="field">
+                <span>外部目录检索地址</span>
+                <input id="stac-sync-url" type="text" value="https://earth-search.aws.element84.com/v1/search" />
+              </label>
+
+              <div class="field-grid-3">
+                <label class="field">
+                  <span>来源名称</span>
+                  <input id="stac-sync-vendor" type="text" value="EARTH_SEARCH" />
+                </label>
+                <label class="field">
+                  <span>卫星产品集合</span>
+                  <input id="stac-sync-collections" type="text" value="sentinel-2-l2a" placeholder="逗号分隔" />
+                </label>
+                <label class="field">
+                  <span>单次拉取条数</span>
+                  <input id="stac-sync-limit" type="number" min="1" max="200" value="15" />
+                </label>
+              </div>
+
+              <div class="field">
+                <div class="field-label-row">
+                  <label for="stac-sync-bbox">空间范围（行政区划 / 经纬度）</label>
+                  <div class="field-label-actions anat-btn-group" role="group" aria-label="同步空间范围地图操作">
+                    <button id="btn-stac-draw-aoi" type="button" class="btn btn-icon" title="暂时收起弹窗并在三维地球上框选区域" aria-label="在地图上框选区域">
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M2.5 5.2V3.5a1 1 0 0 1 1-1h1.7M10.8 2.5h1.7a1 1 0 0 1 1 1v1.7M2.5 10.8v1.7a1 1 0 0 0 1 1h1.7" />
+                        <path d="M9.4 9.4 14 11.1l-1.9.7-.7 1.9Z" fill="currentColor" stroke-width="1.1" />
+                      </svg>
+                    </button>
+                    <button id="btn-stac-use-view" type="button" class="btn btn-icon ghost" title="填入当前三维地球视野经纬度范围" aria-label="填入当前地图视野范围">
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <circle cx="8" cy="8" r="5.75" />
+                        <ellipse cx="8" cy="8" rx="2.6" ry="5.75" />
+                        <path d="M2.5 8h11" />
+                      </svg>
+                    </button>
+                    <button id="btn-stac-clear-aoi" type="button" class="btn btn-icon ghost" title="清空空间范围" aria-label="清空空间范围">
+                      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <rect x="2.5" y="2.5" width="11" height="11" rx="2" stroke-dasharray="2.2 2" />
+                        <path d="m5.75 5.75 4.5 4.5M10.25 5.75l-4.5 4.5" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+                <div id="stac-aoi-input-wrap" class="aoi-input-wrap">
+                  <input id="stac-sync-bbox" type="text" placeholder="留空不限范围（可输入省/市/区县或 西,南,东,北）" autocomplete="off" spellcheck="false" />
+                  <button type="button" id="stac-aoi-inline-clear" class="aoi-inline-clear hidden" title="清空空间范围" aria-label="清空空间范围">
+                    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+                  </button>
+                  <div id="stac-region-suggest-popover" class="region-suggest-popover stac-region-suggest-popover" hidden></div>
+                </div>
+              </div>
+
+              <div class="field">
+                <span>拍摄时间范围</span>
+                <div id="stac-sync-dt-range-bar" class="dt-range-bar">
+                  <input id="stac-sync-start" type="text" class="dt-range-input" data-dt-role="start" placeholder="开始时间（留空不限）" autocomplete="off" spellcheck="false" aria-label="开始拍摄时间" />
+                  <span class="dt-range-sep" aria-hidden="true">至</span>
+                  <input id="stac-sync-end" type="text" class="dt-range-input" data-dt-role="end" placeholder="结束时间（留空不限）" autocomplete="off" spellcheck="false" aria-label="结束拍摄时间" />
+                  <button type="button" id="stac-sync-dt-inline-clear" class="dt-inline-clear hidden" aria-label="清空拍摄时间范围" title="清空时间范围">
+                    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+                  </button>
+                  <button type="button" id="stac-sync-dt-trigger" class="dt-trigger-btn" aria-label="打开拍摄时间范围选择器" title="选择拍摄时间范围">
+                    <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M4.75 0a.75.75 0 0 1 .75.75V2h5V.75a.75.75 0 0 1 1.5 0V2h1.25c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25V3.75C1 2.784 1.784 2 2.75 2H4V.75A.75.75 0 0 1 4.75 0ZM2.5 7.5v6.75c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V7.5Zm10.75-4H2.75a.25.25 0 0 0-.25.25V6h11V3.75a.25.25 0 0 0-.25-.25Z"/></svg>
+                  </button>
+                </div>
+              </div>
+
+              <div class="btn-row">
+                <button id="btn-trigger-stac-sync" type="button" class="btn primary">开始同步卫星目录</button>
+              </div>
+              <pre id="stac-sync-result-box" class="code-box compact hidden"></pre>
             </section>
 
             <!-- 面板 2：瓦片缓存配置 -->
@@ -3077,12 +3215,149 @@
               </div>
             </section>
 
+            <!-- 面板 5：对外服务与接口文档汇总（STAC v1 / MCP / 动态瓦片 / 模型供数与定量分析 API） -->
+            <section
+              id="sysparam-pane-api-docs"
+              class="sysparams-pane"
+              role="tabpanel"
+              data-sysparam-pane="api-docs"
+              hidden
+            >
+              <div class="sysparams-pane-head sysparams-pane-head-row">
+                <div>
+                  <h4>对外服务与接口文档汇总</h4>
+                  <p class="muted-text">统一提供标准 STAC 1.0 元数据协议、AI 智能体 MCP 工具协议、XYZ/MVT 动态瓦片与模型训练/推理供数 REST 接口说明。</p>
+                </div>
+                <a class="btn btn-xs" href="/health" target="_blank" rel="noopener">运行健康探针</a>
+              </div>
+
+              <div class="apidoc-auth-note">
+                <strong>鉴权方式：</strong>公开编目检索（<code>/stac/v1/*</code>）、公开地图瓦片（<code>/tiles/*</code>）可免鉴权只读访问；私有数据集、MCP 写入及自动化脚本统一在 HTTP 请求头携带 <code>Authorization: Bearer &lt;个人访问令牌 PAT / 数据集 Token&gt;</code>（点击右上角用户名 →「我的 Token」签发）。
+              </div>
+
+              <!-- 1. 标准 STAC API v1.0 -->
+              <div class="apidoc-card">
+                <div class="apidoc-card-head">
+                  <div>
+                    <strong>1. 标准 STAC API v1.0 元数据服务</strong>
+                    <span class="apidoc-badge">OGC / STAC 1.0.0</span>
+                  </div>
+                  <div class="apidoc-actions">
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="stac-root-snippet">复制地址</button>
+                    <a class="btn btn-xs" href="/stac/v1" target="_blank" rel="noopener">打开 /stac/v1</a>
+                  </div>
+                </div>
+                <p class="apidoc-desc">兼容 QGIS STAC 插件、<code>pystac-client</code>、<code>odc-stac</code> 等开源 GIS 工具链直连检索（空间坐标统一 <code>EPSG:4326</code>，时间统一 <code>UTC RFC3339</code>）。</p>
+                <code id="stac-root-snippet" class="snippet-code"></code>
+                <div class="apidoc-table">
+                  <div class="apidoc-row"><span class="apidoc-method is-get">GET</span><code>/stac/v1</code><span>Landing Page 根入口与 Conformance 能力声明</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-get">GET</span><code>/stac/v1/collections</code><span>全部遥感星座集合列表与时空覆盖包络</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-post">POST</span><code>/stac/v1/search</code><span>标准时空检索（支持 <code>bbox</code>、<code>datetime</code>、<code>collections</code>、<code>intersects</code>、<code>limit</code>）</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-get">GET</span><code>/stac/v1/items/{item_id}</code><span>获取单景标准 STAC Item Feature 及 COG / 快视图资产链接</span></div>
+                </div>
+              </div>
+
+              <!-- 2. MCP 智能体协议 -->
+              <div class="apidoc-card">
+                <div class="apidoc-card-head">
+                  <div>
+                    <strong>2. Model Context Protocol (MCP) 智能体服务</strong>
+                    <span class="apidoc-badge">Streamable HTTP · 2025-03-26</span>
+                  </div>
+                  <div class="apidoc-actions">
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="mcp-url-snippet">复制端点</button>
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="mcp-snippet">复制客户端配置</button>
+                  </div>
+                </div>
+                <p class="apidoc-desc">供 ImageBot Keeper、Claude Code、Cursor 等支持 MCP 的 AI 智能体直接检索卫星影像、调用 VLM 看图验云并构建训练数据集。</p>
+                <code id="mcp-url-snippet" class="snippet-code" style="display:none"></code>
+                <code id="mcp-snippet" class="snippet-code"></code>
+                <div class="apidoc-table">
+                  <div class="apidoc-row"><span class="apidoc-method is-tool">TOOL</span><code>list_constellations_and_satellites</code><span>获取已登记商业/开源遥感星座、卫星与载荷分辨率字典</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-tool">TOOL</span><code>search_catalog_items</code><span>按时空范围、云量、分辨率及椭球真实覆盖率检索影像</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-tool">TOOL</span><code>get_catalog_item</code><span>读取单景完整属性、多源商业渠道与本地/远端资产清单</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-tool">TOOL</span><code>inspect_item_quicklook</code><span>返回 WebP 快视图供多模态大模型视觉验云与地物判读</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-tool">TOOL</span><code>get_keeper_earth_overlay</code><span>获取北向上透明重投影贴图、四角坐标与推荐三维相机视角</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-tool">TOOL</span><code>create_model_dataset</code><span>将筛选命中的多景影像一键固化为版本化 AI 训练数据集</span></div>
+                </div>
+              </div>
+
+              <!-- 3. 动态瓦片服务 -->
+              <div class="apidoc-card">
+                <div class="apidoc-card-head">
+                  <div>
+                    <strong>3. 动态地图瓦片服务（XYZ 栅格 / 多景去云镶嵌 / MVT 矢量）</strong>
+                    <span class="apidoc-badge">EPSG:3857 WebMercator</span>
+                  </div>
+                </div>
+                <div class="snippet-group">
+                  <div class="snippet-label">
+                    <span>单景 COG 动态波段合成与拉伸瓦片（支持 <code>bands</code> / <code>stretch</code> / <code>colormap</code>）</span>
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="tile-raster-snippet">复制</button>
+                  </div>
+                  <code id="tile-raster-snippet" class="snippet-code"></code>
+                </div>
+                <div class="snippet-group">
+                  <div class="snippet-label">
+                    <span>数据集多景实时去云镶嵌瓦片（支持 <code>decloud=1</code>）</span>
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="tile-dataset-snippet">复制</button>
+                  </div>
+                  <code id="tile-dataset-snippet" class="snippet-code"></code>
+                </div>
+                <div class="snippet-group">
+                  <div class="snippet-label">
+                    <span>PostGIS 全球影像边界矢量瓦片 (Mapbox Vector Tile)</span>
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="tile-mvt-snippet">复制</button>
+                  </div>
+                  <code id="tile-mvt-snippet" class="snippet-code"></code>
+                </div>
+              </div>
+
+              <!-- 4. AI 模型供数、定量分析与轨道预报 REST API -->
+              <div class="apidoc-card">
+                <div class="apidoc-card-head">
+                  <div>
+                    <strong>4. AI 模型供数、定量探查与轨道预报 REST 接口</strong>
+                    <span class="apidoc-badge">JSON / Binary</span>
+                  </div>
+                </div>
+                <div class="snippet-group">
+                  <div class="snippet-label">
+                    <span>推理服务原图 GDAL / S3 直读描述符</span>
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="daemon-snippet">复制</button>
+                  </div>
+                  <code id="daemon-snippet" class="snippet-code"></code>
+                </div>
+                <div class="snippet-group">
+                  <div class="snippet-label">
+                    <span>按经纬度窗口实时裁切训练/推理小图</span>
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="patch-snippet">复制</button>
+                  </div>
+                  <code id="patch-snippet" class="snippet-code"></code>
+                </div>
+                <div class="snippet-group">
+                  <div class="snippet-label">
+                    <span>卫星 SGP4 实时三维轨道与星下点预报</span>
+                    <button type="button" class="btn btn-xs ghost" data-copy-target="orbit-snippet">复制</button>
+                  </div>
+                  <code id="orbit-snippet" class="snippet-code"></code>
+                </div>
+                <div class="apidoc-table" style="margin-top:4px">
+                  <div class="apidoc-row"><span class="apidoc-method is-post">POST</span><code>/api/v1/items/search</code><span>平台增强时空检索（支持行政区划 <code>admin_region_id</code> 与椭球覆盖率过滤）</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-get">GET</span><code>/api/v1/items/{id}/stats</code><span>256 桶辐射直方图、分位数与 COG 结构探查（支持 <code>?bbox=w,s,e,n</code> 视野统计）</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-get">GET</span><code>/api/v1/items/{id}/probe</code><span>指定 <code>?lon=&amp;lat=</code> 原生 16-bit/Float32 波段值、NDVI/NDWI 与 SAR dB 探针</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-post">POST</span><code>/api/v1/items/{id}/transect</code><span>沿测地折线等距采样空间剖面数值曲线</span></div>
+                  <div class="apidoc-row"><span class="apidoc-method is-get">GET</span><code>/api/v1/model/datasets/{code}/manifest</code><span>导出版本化训练数据集清单及预签名资产下载链接</span></div>
+                </div>
+              </div>
+            </section>
+
             <div id="sysparams-flash" class="flash hidden" style="margin-top: 10px"></div>
           </div>
         </div>
 
         <div class="modal-foot">
-          <button type="button" class="btn" data-close-modal="modal-system-params">取消</button>
+          <button type="button" id="btn-sysparams-cancel" class="btn" data-close-modal="modal-system-params">取消</button>
           <button type="submit" id="btn-sysparams-save" class="btn primary">保存配置</button>
         </div>
       </form>
@@ -3612,6 +3887,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=198"></script>
+  <script type="module" src="/ui/app.js?v=205"></script>
 </body>
 </html>

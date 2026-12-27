@@ -1,6 +1,6 @@
 //! `catalog-mcp` — 无状态 Streamable HTTP MCP 协议处理器
 //!
-//! 严格对齐苍灵生态 (`cangling-keeper` & `cangling-map/docs/mcp.md`) 契约：
+//! 严格对齐 ImageBot 生态 (`cangling-keeper` & `cangling-map/docs/mcp.md`) 契约：
 //! - 支持协议版本：`2025-03-26`、`2025-06-18`（Keeper 默认协商版本）、`2025-11-25`；
 //! - 默认拒绝未知浏览器 `Origin`，不应用通配符 CORS；
 //! - 严格防爆上下文：返回结构化摘要、`quicklookUrl` 及带 `SHA-256` 校验的 `footprintGeojsonUrl`，不向模型直接倾倒长篇坐标串。
@@ -646,7 +646,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_constellations_and_satellites",
-            "description": "获取苍灵全局编目中心已登记的商业与开源遥感星座、卫星及载荷分辨率字典。",
+            "description": "获取 ImageBot 全局编目中心已登记的商业与开源遥感星座、卫星及载荷分辨率字典。",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

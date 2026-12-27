@@ -156,6 +156,7 @@ struct PostgisAdmin {
 #[derive(Clone)]
 struct LocalSqliteAdmin {
     pool: SqlitePool,
+    path: PathBuf,
     revision: Arc<str>,
     adcode_names: Arc<HashMap<String, String>>,
 }
@@ -288,6 +289,17 @@ impl AdminRegionService {
         self.postgis
             .as_ref()
             .is_some_and(|pg| pg.row_count.load(Ordering::Relaxed) > 0)
+    }
+
+    pub fn postgis_region_count(&self) -> u64 {
+        self.postgis
+            .as_ref()
+            .map(|pg| pg.row_count.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub fn local_sqlite_path(&self) -> Option<&Path> {
+        self.local.as_ref().map(|l| l.path.as_path())
     }
 
     pub fn is_available(&self) -> bool {
@@ -1912,12 +1924,21 @@ fn resolve_sqlite_candidate(explicit: Option<&Path>) -> Option<PathBuf> {
     {
         return Some(p.to_path_buf());
     }
-    let candidates = [
+    let mut candidates = Vec::new();
+    if let Ok(base_dir) = std::env::var("CANGLING_BASE_DATA_DIR") {
+        let bd = base_dir.trim();
+        if !bd.is_empty() {
+            let bp = PathBuf::from(bd);
+            candidates.push(bp.join("admin.sqlite"));
+            candidates.push(bp.join("admin").join("admin.sqlite"));
+        }
+    }
+    candidates.extend([
         PathBuf::from("/data/admin.sqlite"),
         PathBuf::from("./data/admin.sqlite"),
         PathBuf::from("../cangling-map/data/admin.sqlite"),
         PathBuf::from("/zjs/satway/dev/cangling-map/data/admin.sqlite"),
-    ];
+    ]);
     candidates.into_iter().find(|p| p.is_file())
 }
 
@@ -1981,6 +2002,7 @@ impl LocalSqliteAdmin {
 
         Ok(Self {
             pool,
+            path: path.to_path_buf(),
             revision: Arc::from(revision),
             adcode_names: Arc::new(adcode_names),
         })

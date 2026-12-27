@@ -240,7 +240,7 @@ impl AdminAuthService {
                 }
                 Some((_, _, _, _, src)) if src != "local" => {
                     return Err(CatalogError::Conflict(
-                        "统一身份认证 (OIDC) 账号请前往苍灵统一身份中心修改密码".into(),
+                        "统一身份认证 (OIDC) 账号请前往 ImageBot 统一身份中心修改密码".into(),
                     ));
                 }
                 Some((h, _, _, _, _)) => Some(h),

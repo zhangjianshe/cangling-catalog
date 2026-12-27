@@ -915,7 +915,7 @@ def main() -> None:
 
     device = "cuda:0" if torch.cuda.is_available() else "cpu"
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
-    print(f"=== 苍灵编目中心 AI 遥感解译实测 | 计算设备: {device} ({gpu_name}) ===")
+    print(f"=== ImageBot 编目中心 AI 遥感解译实测 | 计算设备: {device} ({gpu_name}) ===")
 
     client = CatalogClient(
         args.catalog_url,

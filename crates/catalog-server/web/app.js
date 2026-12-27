@@ -30,6 +30,8 @@ const state = {
   onlineSettings: null,
   editingPublicSourceId: null,
   createDsRegion: null,
+  stacSyncRegion: null,
+  drawAoiReturnToStacSync: false,
   constellationNames: new Map(),
   activePullJobs: new Map(),
   pullTargetItem: null,
@@ -455,6 +457,10 @@ function closeModal(id) {
   if (el) {
     el.classList.add("hidden");
   }
+  if (id === "modal-system-params") {
+    closeZhDateTimePicker();
+    closeStacRegionSuggestPopover();
+  }
   if (id === "modal-dataset-picker") {
     const mode = state.datasetPickerSelectMode;
     state.datasetPickerSelectMode = null;
@@ -811,6 +817,26 @@ function renderMetaPanel() {
     return;
   }
   const dbOk = Boolean(h.database_connected);
+  let dbDesc = "未连接数据库";
+  if (dbOk) {
+    const engineParts = [];
+    if (h.postgres_version) {
+      engineParts.push(`PostgreSQL ${h.postgres_version}`);
+    }
+    if (h.postgis_version) {
+      engineParts.push(`PostGIS ${h.postgis_version}`);
+    }
+    const engineLabel = engineParts.join(" · ");
+    if (h.database_name && engineLabel) {
+      dbDesc = `${h.database_name} (${engineLabel})`;
+    } else if (h.database_name) {
+      dbDesc = h.database_name;
+    } else if (engineLabel) {
+      dbDesc = engineLabel;
+    } else {
+      dbDesc = "连接正常";
+    }
+  }
   const tileDesc = h.remote_tile_cache ? "实时出图 + 切片缓存服务" : "本地实时出图";
   const storageDesc =
     h.storage_backend === "S3_INTERNAL"
@@ -831,11 +857,13 @@ function renderMetaPanel() {
   if (!deployOnlineAllowed) {
     onlineHtml = `<b class="bad">已禁止 (部署离线锁定)</b>`;
   } else {
-    const statusText = onlineEnabled ? "允许联网查询" : "已全局禁止";
-    const toggleBtn = isAdminUser()
-      ? `<button type="button" id="btn-toggle-global-online" class="btn btn-xs">${onlineEnabled ? "禁止联网" : "允许联网"}</button>`
+    const statusText = onlineEnabled
+      ? `允许联网查询 (${Number(h.online_search_active_sources) || 0} 源)`
+      : "已全局禁止";
+    const cfgBtn = isAdminUser()
+      ? `<button type="button" id="btn-open-online-settings" class="btn btn-xs">去配置</button>`
       : "";
-    onlineHtml = `<span class="meta-inline-action"><b class="${onlineEnabled ? "ok" : "bad"}">${statusText}</b>${toggleBtn}</span>`;
+    onlineHtml = `<span class="meta-inline-action"><b class="${onlineEnabled ? "ok" : "bad"}">${escapeHtml(statusText)}</b>${cfgBtn}</span>`;
   }
   const roleDesc = state.authenticated
     ? `${state.displayName ? `${state.displayName} (${state.username})` : state.username} · ${
@@ -845,20 +873,36 @@ function renderMetaPanel() {
 
   metaEl.innerHTML =
     `<div class="meta-row"><span>服务版本</span><b>数据资产 v${escapeHtml(h.version)}</b></div>` +
-    `<div class="meta-row"><span>空间数据库</span><b class="${dbOk ? "ok" : "bad"}">${dbOk ? "连接正常" : "未连接数据库"}</b></div>` +
+    `<div class="meta-row"><span>空间数据库</span><b class="${dbOk ? "ok" : "bad"}">${escapeHtml(dbDesc)}</b></div>` +
     `<div class="meta-row"><span>存储引擎</span><b>${escapeHtml(storageDesc)}</b></div>` +
     `<div class="meta-row"><span>行政区划库</span><b>${escapeHtml(adminRegionDesc)}</b></div>` +
     `<div class="meta-row"><span>全局联网查询</span>${onlineHtml}</div>` +
     `<div class="meta-row"><span>地图出图</span><b>${escapeHtml(tileDesc)}</b></div>` +
     `<div class="meta-row"><span>当前身份</span><b>${escapeHtml(roleDesc)}</b></div>` +
     `<div class="meta-row"><span>元数据接口</span><b>${escapeHtml(origin)}/stac/v1</b></div>` +
-    `<div class="meta-row"><span>智能体接口</span><b>${escapeHtml(origin)}/mcp</b></div>`;
+    `<div class="meta-row"><span>智能体接口</span><span class="meta-inline-action"><b>${escapeHtml(origin)}/mcp</b>${
+      isAdminUser()
+        ? `<button type="button" id="btn-open-api-docs" class="btn btn-xs">接口文档</button>`
+        : ""
+    }</span></div>`;
 
-  const toggleOnlineBtn = $("btn-toggle-global-online");
-  if (toggleOnlineBtn) {
-    toggleOnlineBtn.addEventListener("click", async (e) => {
+  const openApiDocsBtn = $("btn-open-api-docs");
+  if (openApiDocsBtn) {
+    openApiDocsBtn.addEventListener("click", (e) => {
       e.stopPropagation();
-      await toggleGlobalOnlineSearch(!onlineEnabled);
+      setMetaPanelOpen(false);
+      setUserMenuOpen(false);
+      openSystemParamsModal("api-docs");
+    });
+  }
+
+  const openOnlineCfgBtn = $("btn-open-online-settings");
+  if (openOnlineCfgBtn) {
+    openOnlineCfgBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      setMetaPanelOpen(false);
+      setUserMenuOpen(false);
+      openSystemParamsModal("catalog-sync");
     });
   }
 
@@ -1217,7 +1261,7 @@ function buildGotoPinFeatures(coords) {
   if (!Array.isArray(coords) || coords.length !== 2) return [];
   const [lon, lat] = coords;
   const camHeight = getEarth()?.getView()?.height || 45_000;
-  const radiusLat = Math.min(2.2, Math.max(0.0025, (camHeight * 0.022) / 111_320));
+  const radiusLat = Math.min(2.2, Math.max(0.00004, (camHeight * 0.014) / 111_320));
   const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
   const radiusLon = radiusLat / cosLat;
 
@@ -1726,6 +1770,7 @@ function syncEarthVectorScene() {
 
   layers.push(...buildOrbitVectorLayers());
   layers.push(...buildDatasetInferenceAndSampleVectorLayers(clipBox));
+  layers.push(...buildProbeAndTransectVectorLayers());
 
   try {
     earth.setVectorScene(layers);
@@ -1841,7 +1886,7 @@ function updateCustomBasemapPopoverUi(errorMsg = "", { syncInputs = true } = {})
         ? `地球底图 · ${custom.name || "自定义"}`
         : state.earthBasemapSource === 1
           ? "地球底图 · OpenStreetMap 街道"
-          : "地球底图 · 苍灵全球卫星影像";
+          : "地球底图 · ImageBot 全球卫星影像";
     cfgBtn.title = bmLabel;
     cfgBtn.setAttribute("aria-label", bmLabel);
   }
@@ -2444,6 +2489,15 @@ function handleEarthGroundClick(pt) {
   const lat = Number(pt.latitude);
   if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
 
+  if (state.pixelProbeActive) {
+    runMapPixelProbeAt(lon, lat, null);
+    return;
+  }
+  if (state.transectActive) {
+    handleMapTransectClickAt(lon, lat);
+    return;
+  }
+
   const showAnyScene =
     Boolean($("chk-layer-mvt")?.checked) ||
     Boolean($("chk-layer-quicklook")?.checked) ||
@@ -2863,6 +2917,20 @@ function initEarthAoiDragGlass() {
     }
 
     const bboxStr = `${w.toFixed(4)},${s.toFixed(4)},${east.toFixed(4)},${n.toFixed(4)}`;
+    if (state.drawAoiReturnToStacSync) {
+      state.drawAoiReturnToStacSync = false;
+      state.stacSyncRegion = null;
+      closeStacRegionSuggestPopover();
+      if ($("stac-sync-bbox")) $("stac-sync-bbox").value = bboxStr;
+      updateStacAoiInputVisualState();
+      recordBboxSearchHistory([w, s, east, n]);
+      renderAoiBoxOnMap([w, s, east, n]);
+      setDrawAoiMode(false);
+      openModal("modal-system-params");
+      switchSystemParamsTab("catalog-sync");
+      showToast(`已填入框选范围 ${bboxStr}`);
+      return;
+    }
     state.selectedRegion = null;
     closeRegionSuggestPopover();
     $("f-bbox").value = bboxStr;
@@ -2938,6 +3006,20 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
   });
 
   bridge.on("vectorPick", (picked) => {
+    if ((state.pixelProbeActive || state.transectActive) && picked?.ground) {
+      const gLon = Number(picked.ground.longitude);
+      const gLat = Number(picked.ground.latitude);
+      const pickedItemId = picked?.properties?.itemId || null;
+      if (Number.isFinite(gLon) && Number.isFinite(gLat)) {
+        closeFloatingPopoversOnEarthClick();
+        if (state.pixelProbeActive) {
+          runMapPixelProbeAt(gLon, gLat, pickedItemId);
+        } else {
+          handleMapTransectClickAt(gLon, gLat);
+        }
+        return;
+      }
+    }
     const rawId = String(picked?.properties?.id || "");
     if (rawId.startsWith("grid-deco:")) {
       if (picked?.ground) {
@@ -3267,14 +3349,42 @@ function clearMapGotoPin() {
 
 // ---------------- 健康检查与管理员会话鉴权 ----------------
 
-async function refreshHealthAndAuth() {
+function populateExternalApiDocsSnippets() {
   const origin = window.location.origin;
-  $("mcp-snippet").textContent = JSON.stringify({
-    mcpServers: { "cangling-catalog": { type: "http", url: `${origin}/mcp` } },
-  });
-  $("daemon-snippet").textContent = `${origin}/api/v1/model/items/{item_id}/raster-source`;
-  $("orbit-snippet").textContent = `${origin}/api/v1/satellites/{satellite_id}/orbit?before_min=50&after_min=150&step_sec=30`;
-  $("patch-snippet").textContent = `${origin}/api/v1/model/items/{item_id}/patch?bbox=W,S,E,N&width=512&height=512&format=png`;
+  const setTxt = (id, val) => {
+    const el = $(id);
+    if (el) el.textContent = val;
+  };
+  setTxt("stac-root-snippet", `${origin}/stac/v1`);
+  setTxt("mcp-url-snippet", `${origin}/mcp`);
+  setTxt(
+    "mcp-snippet",
+    JSON.stringify({
+      mcpServers: { "cangling-catalog": { type: "http", url: `${origin}/mcp` } },
+    })
+  );
+  setTxt(
+    "tile-raster-snippet",
+    `${origin}/tiles/raster/{item_id}/{z}/{x}/{y}.webp?bands=default&stretch=auto`
+  );
+  setTxt(
+    "tile-dataset-snippet",
+    `${origin}/tiles/dataset/{dataset_code}/{z}/{x}/{y}.webp?decloud=1`
+  );
+  setTxt("tile-mvt-snippet", `${origin}/tiles/footprints/{z}/{x}/{y}.pbf`);
+  setTxt("daemon-snippet", `${origin}/api/v1/model/items/{item_id}/raster-source`);
+  setTxt(
+    "orbit-snippet",
+    `${origin}/api/v1/satellites/{satellite_id}/orbit?before_min=50&after_min=150&step_sec=30`
+  );
+  setTxt(
+    "patch-snippet",
+    `${origin}/api/v1/model/items/{item_id}/patch?bbox=W,S,E,N&width=512&height=512&format=png`
+  );
+}
+
+async function refreshHealthAndAuth() {
+  populateExternalApiDocsSnippets();
 
   try {
     const [hResp, aResp] = await Promise.all([
@@ -3345,9 +3455,9 @@ function consumeOidcCallbackQueryNotice() {
   window.history.replaceState({}, "", cleanHref);
 
   if (loginOk === "ok") {
-    showToast("已通过苍灵统一身份认证 (SSO) 登录");
+    showToast("已通过 ImageBot 统一身份认证 (SSO) 登录");
   } else if (logoutOk) {
-    showToast("已同步退出编目中心与苍灵统一身份会话");
+    showToast("已同步退出编目中心与 ImageBot 统一身份会话");
   } else if (oidcErr) {
     openModal("modal-login");
     const errEl = $("login-error");
@@ -3594,7 +3704,7 @@ function updateProfilePasswordBanner(authSource) {
     banner.classList.add("is-enabled");
     if (dot) dot.className = "insp-dot ok";
     const issHint = state.oidcIssuer ? ` (${state.oidcIssuer})` : "";
-    txt.textContent = `当前为苍灵统一身份认证 (OIDC) 账号${issHint}，登录口令由统一身份中心集中托管；您仍可在“我的 Token”页签签发个人访问令牌。`;
+    txt.textContent = `当前为 ImageBot 统一身份认证 (OIDC) 账号${issHint}，登录口令由统一身份中心集中托管；您仍可在“我的 Token”页签签发个人访问令牌。`;
   } else {
     banner.classList.remove("is-enabled");
     if (dot) dot.className = "insp-dot ok";
@@ -3656,7 +3766,7 @@ async function loadMyUserProfile() {
     }
     const isOidc = data.auth_source === "oidc";
     if ($("prof-meta-source")) {
-      $("prof-meta-source").textContent = isOidc ? "苍灵统一身份 (OIDC)" : "本地账号";
+      $("prof-meta-source").textContent = isOidc ? "ImageBot 统一身份 (OIDC)" : "本地账号";
     }
     if ($("prof-meta-created")) {
       $("prof-meta-created").textContent = data.created_at ? formatDsDate(data.created_at) : "--";
@@ -3993,7 +4103,14 @@ function setSystemParamsFeedback(elId, msg, isOk = true) {
 }
 
 function switchSystemParamsTab(tabId) {
-  const target = ["base-data", "tile-cache", "remote-pull", "oidc"].includes(tabId)
+  const target = [
+    "base-data",
+    "catalog-sync",
+    "tile-cache",
+    "remote-pull",
+    "oidc",
+    "api-docs",
+  ].includes(tabId)
     ? tabId
     : "base-data";
   document.querySelectorAll("[data-sysparam-tab]").forEach((btn) => {
@@ -4005,6 +4122,13 @@ function switchSystemParamsTab(tabId) {
     const active = pane.dataset.sysparamPane === target;
     pane.hidden = !active;
   });
+  const isReadOnlyDocTab = target === "api-docs";
+  $("btn-sysparams-save")?.classList.toggle("hidden", isReadOnlyDocTab);
+  if ($("btn-sysparams-cancel")) {
+    $("btn-sysparams-cancel").textContent = isReadOnlyDocTab ? "关闭" : "取消";
+  }
+  closeZhDateTimePicker();
+  closeStacRegionSuggestPopover();
   setSystemParamsFeedback("sysparams-flash", "", true);
 }
 
@@ -4013,6 +4137,7 @@ function renderBaseDataInventory(inv) {
   const demEl = $("sysparam-inv-dem");
   const geoidEl = $("sysparam-inv-geoid");
   const refEl = $("sysparam-inv-ref");
+  const adminEl = $("sysparam-inv-admin");
   const navSub = $("sysparam-nav-sub-basedata");
   if (!inv || typeof inv !== "object") return;
 
@@ -4060,6 +4185,44 @@ function renderBaseDataInventory(inv) {
     } else {
       refEl.textContent = "未放置（仅执行 RPC+DEM 正射）";
     }
+  }
+
+  if (adminEl) {
+    const adminParts = [];
+    const dirAdminFiles = Array.isArray(inv.admin_files) ? inv.admin_files : [];
+    if (dirAdminFiles.length > 0) {
+      const fileDesc = dirAdminFiles
+        .slice(0, 2)
+        .map((f) => {
+          const sz = Number(f.size_bytes) > 0 ? ` (${formatBytes(Number(f.size_bytes))})` : "";
+          return `${f.rel_path || f.name}${sz}`;
+        })
+        .join(" · ");
+      adminParts.push(
+        dirAdminFiles.length > 2 ? `${fileDesc} 等 ${dirAdminFiles.length} 项` : fileDesc
+      );
+    }
+    const pgCount = Number(inv.admin_postgis_count) || 0;
+    if (pgCount > 0) {
+      adminParts.push(`PostGIS 已入库 ${pgCount.toLocaleString("zh-CN")} 条`);
+    }
+    if (dirAdminFiles.length === 0 && inv.admin_mounted_sqlite_path) {
+      const sz =
+        Number(inv.admin_mounted_sqlite_bytes) > 0
+          ? ` (${formatBytes(Number(inv.admin_mounted_sqlite_bytes))})`
+          : "";
+      adminParts.push(`外部挂载 admin.sqlite${sz}`);
+    } else if (
+      dirAdminFiles.length === 0 &&
+      pgCount === 0 &&
+      inv.admin_active_source === "cangling-map"
+    ) {
+      adminParts.push("远端 cangling-map 服务");
+    }
+    adminEl.textContent =
+      adminParts.length > 0
+        ? adminParts.join(" · ")
+        : "未检测到 admin.sql / admin.sqlite";
   }
 
   if (navSub) {
@@ -4237,8 +4400,10 @@ async function openSystemParamsModal(initialTab = "base-data") {
   setSystemParamsFeedback("sysparams-flash", "", true);
   setSystemParamsFeedback("sysparam-tile-test-result", "", true);
   setSystemParamsFeedback("sysparam-oidc-test-result", "", true);
+  populateExternalApiDocsSnippets();
   switchSystemParamsTab(initialTab);
   openModal("modal-system-params");
+  loadPublicSourcesSettings();
   try {
     const resp = await fetch("/api/v1/settings/system-params");
     const data = await resp.json();
@@ -4501,7 +4666,7 @@ async function loadConsoleUsers() {
         const isSelf = u.username === state.username;
         const isOidcUser = u.auth_source === "oidc";
         const sourceBadge = isOidcUser
-          ? `<span class="user-source-tag" title="苍灵统一身份认证 (OIDC) 同步账号">OIDC</span>`
+          ? `<span class="user-source-tag" title="ImageBot 统一身份认证 (OIDC) 同步账号">OIDC</span>`
           : "";
         const roleTag =
           u.role === "admin"
@@ -4666,7 +4831,23 @@ async function toggleConsoleUserDisabled(username, disabled) {
 
 // ---------------- 全中文日期时间选择器 (UTC) ----------------
 
+const DT_TARGETS = {
+  search: {
+    barId: "dt-range-bar",
+    startId: "f-start",
+    endId: "f-end",
+    clearId: "dt-range-inline-clear",
+  },
+  stacSync: {
+    barId: "stac-sync-dt-range-bar",
+    startId: "stac-sync-start",
+    endId: "stac-sync-end",
+    clearId: "stac-sync-dt-inline-clear",
+  },
+};
+
 const dtPicker = {
+  targetKey: "search",
   viewYear: 2026,
   viewMonth: 10, // 左侧面板月份 (0-based, 右侧自动为下一月)
   startDate: null, // { y, m0, d } | null
@@ -4680,6 +4861,10 @@ const dtPicker = {
   backupStart: "",
   backupEnd: "",
 };
+
+function activeDtTarget(targetKey = dtPicker.targetKey) {
+  return DT_TARGETS[targetKey] || DT_TARGETS.search;
+}
 
 function pad2(n) {
   return String(n).padStart(2, "0");
@@ -4816,9 +5001,10 @@ function initZhDateTimePicker() {
 
   $("dt-btn-cancel").addEventListener("click", (e) => {
     e.stopPropagation();
-    $("f-start").value = dtPicker.backupStart;
-    $("f-end").value = dtPicker.backupEnd;
-    updateInlineClearVisibility();
+    const t = activeDtTarget();
+    if ($(t.startId)) $(t.startId).value = dtPicker.backupStart;
+    if ($(t.endId)) $(t.endId).value = dtPicker.backupEnd;
+    updateInlineClearVisibility(dtPicker.targetKey);
     closeZhDateTimePicker();
   });
 
@@ -4828,42 +5014,52 @@ function initZhDateTimePicker() {
     closeZhDateTimePicker();
   });
 
-  const inlineClear = $("dt-range-inline-clear");
-  if (inlineClear) {
-    inlineClear.addEventListener("click", (e) => {
-      e.stopPropagation();
-      clearDateRangeInputs();
-      closeZhDateTimePicker();
-    });
-  }
+  const bindDtRangeTarget = (targetKey, triggerBtnId) => {
+    const t = activeDtTarget(targetKey);
+    const inlineClear = $(t.clearId);
+    if (inlineClear) {
+      inlineClear.addEventListener("click", (e) => {
+        e.stopPropagation();
+        clearDateRangeInputs(targetKey);
+        if (dtPicker.targetKey === targetKey) {
+          closeZhDateTimePicker();
+        }
+      });
+    }
 
-  ["f-start", "f-end"].forEach((id) => {
-    const inp = $(id);
-    if (!inp) return;
-    const role = inp.dataset.dtRole || "start";
-    inp.addEventListener("focus", () => openZhDateTimePicker(role));
-    inp.addEventListener("click", (e) => {
-      e.stopPropagation();
-      openZhDateTimePicker(role);
+    [t.startId, t.endId].forEach((id) => {
+      const inp = $(id);
+      if (!inp) return;
+      const role = inp.dataset.dtRole || "start";
+      inp.addEventListener("focus", () => openZhDateTimePicker(role, targetKey));
+      inp.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openZhDateTimePicker(role, targetKey);
+      });
+      inp.addEventListener("input", () => {
+        updateInlineClearVisibility(targetKey);
+        if (dtPicker.targetKey === targetKey) {
+          syncInputsIntoOpenRangePicker();
+        }
+      });
     });
-    inp.addEventListener("input", () => {
-      updateInlineClearVisibility();
-      syncInputsIntoOpenRangePicker();
-    });
-  });
 
-  const triggerBtn = $("dt-range-trigger");
-  if (triggerBtn) {
-    triggerBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const pop = $("zh-dt-popover");
-      if (pop && !pop.hidden) {
-        closeZhDateTimePicker();
-      } else {
-        openZhDateTimePicker("start");
-      }
-    });
-  }
+    const triggerBtn = $(triggerBtnId);
+    if (triggerBtn) {
+      triggerBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const pop = $("zh-dt-popover");
+        if (pop && !pop.hidden && dtPicker.targetKey === targetKey) {
+          closeZhDateTimePicker();
+        } else {
+          openZhDateTimePicker("start", targetKey);
+        }
+      });
+    }
+  };
+
+  bindDtRangeTarget("search", "dt-range-trigger");
+  bindDtRangeTarget("stacSync", "stac-sync-dt-trigger");
 
   const calWrap = document.querySelector(".dt-calendars");
   if (calWrap) {
@@ -4875,28 +5071,34 @@ function initZhDateTimePicker() {
     });
   }
 
+  dtPicker.targetKey = "search";
   if (!$("f-start")?.value.trim() && !$("f-end")?.value.trim()) {
     applyDateRangePreset("7d");
   } else {
-    updateInlineClearVisibility();
+    updateInlineClearVisibility("search");
   }
+  updateInlineClearVisibility("stacSync");
 }
 
-function updateInlineClearVisibility() {
-  const clearBtn = $("dt-range-inline-clear");
+function updateInlineClearVisibility(targetKey = dtPicker.targetKey) {
+  const t = activeDtTarget(targetKey);
+  const clearBtn = $(t.clearId);
   if (!clearBtn) return;
-  const hasVal = Boolean($("f-start")?.value.trim() || $("f-end")?.value.trim());
+  const hasVal = Boolean($(t.startId)?.value.trim() || $(t.endId)?.value.trim());
   clearBtn.classList.toggle("hidden", !hasVal);
 }
 
-function clearDateRangeInputs() {
-  $("f-start").value = "";
-  $("f-end").value = "";
-  dtPicker.startDate = null;
-  dtPicker.endDate = null;
-  dtPicker.hoverDate = null;
-  dtPicker.picking = "start";
-  updateInlineClearVisibility();
+function clearDateRangeInputs(targetKey = dtPicker.targetKey) {
+  const t = activeDtTarget(targetKey);
+  if ($(t.startId)) $(t.startId).value = "";
+  if ($(t.endId)) $(t.endId).value = "";
+  if (dtPicker.targetKey === targetKey) {
+    dtPicker.startDate = null;
+    dtPicker.endDate = null;
+    dtPicker.hoverDate = null;
+    dtPicker.picking = "start";
+  }
+  updateInlineClearVisibility(targetKey);
 }
 
 function applyDateRangePreset(presetKey) {
@@ -4962,15 +5164,18 @@ function applyDateRangePreset(presetKey) {
 function syncInputsIntoOpenRangePicker() {
   const pop = $("zh-dt-popover");
   if (!pop || pop.hidden) return;
+  const t = activeDtTarget();
+  const sVal = $(t.startId)?.value || "";
+  const eVal = $(t.endId)?.value || "";
   let sParsed = null;
   let eParsed = null;
   try {
-    sParsed = parseFlexibleDateTimeParts($("f-start").value, false);
+    sParsed = parseFlexibleDateTimeParts(sVal, false);
   } catch {
     sParsed = null;
   }
   try {
-    eParsed = parseFlexibleDateTimeParts($("f-end").value, true);
+    eParsed = parseFlexibleDateTimeParts(eVal, true);
   } catch {
     eParsed = null;
   }
@@ -4980,7 +5185,7 @@ function syncInputsIntoOpenRangePicker() {
     dtPicker.startMinute = sParsed.minute;
     $("dt-start-hour").value = String(dtPicker.startHour);
     $("dt-start-minute").value = String(dtPicker.startMinute);
-  } else if (!$("f-start").value.trim()) {
+  } else if (!sVal.trim()) {
     dtPicker.startDate = null;
   }
   if (eParsed) {
@@ -4989,32 +5194,41 @@ function syncInputsIntoOpenRangePicker() {
     dtPicker.endMinute = eParsed.minute;
     $("dt-end-hour").value = String(dtPicker.endHour);
     $("dt-end-minute").value = String(dtPicker.endMinute);
-  } else if (!$("f-end").value.trim()) {
+  } else if (!eVal.trim()) {
     dtPicker.endDate = null;
   }
   updateRangeHighlightClasses();
   updateRangeStatusLabel();
 }
 
-function openZhDateTimePicker(focusRole = "start") {
-  const bar = $("dt-range-bar");
+function openZhDateTimePicker(focusRole = "start", targetKey = "search") {
+  const prevTargetKey = dtPicker.targetKey;
+  dtPicker.targetKey = DT_TARGETS[targetKey] ? targetKey : "search";
+  const t = activeDtTarget();
+  const bar = $(t.barId);
   const pop = $("zh-dt-popover");
   if (!bar || !pop) return;
 
-  const wasHidden = pop.hidden;
+  if (prevTargetKey !== dtPicker.targetKey) {
+    $(activeDtTarget(prevTargetKey).barId)?.classList.remove("active");
+  }
+
+  const wasHidden = pop.hidden || prevTargetKey !== dtPicker.targetKey;
   if (wasHidden) {
-    dtPicker.backupStart = $("f-start").value;
-    dtPicker.backupEnd = $("f-end").value;
+    const startRaw = $(t.startId)?.value || "";
+    const endRaw = $(t.endId)?.value || "";
+    dtPicker.backupStart = startRaw;
+    dtPicker.backupEnd = endRaw;
 
     let sParsed = null;
     let eParsed = null;
     try {
-      sParsed = parseFlexibleDateTimeParts($("f-start").value, false);
+      sParsed = parseFlexibleDateTimeParts(startRaw, false);
     } catch {
       sParsed = null;
     }
     try {
-      eParsed = parseFlexibleDateTimeParts($("f-end").value, true);
+      eParsed = parseFlexibleDateTimeParts(endRaw, true);
     } catch {
       eParsed = null;
     }
@@ -5096,15 +5310,17 @@ function openZhDateTimePicker(focusRole = "start") {
 function closeZhDateTimePicker() {
   const pop = $("zh-dt-popover");
   if (pop) pop.hidden = true;
-  const bar = $("dt-range-bar");
-  if (bar) bar.classList.remove("active");
+  Object.values(DT_TARGETS).forEach((spec) => {
+    $(spec.barId)?.classList.remove("active");
+  });
   dtPicker.hoverDate = null;
   dtPicker.picking = "start";
 }
 
 function syncRangePickerToInputs() {
-  if (dtPicker.startDate) {
-    $("f-start").value = formatZhPickerValue(
+  const t = activeDtTarget();
+  if (dtPicker.startDate && $(t.startId)) {
+    $(t.startId).value = formatZhPickerValue(
       dtPicker.startDate.y,
       dtPicker.startDate.m0,
       dtPicker.startDate.d,
@@ -5112,8 +5328,8 @@ function syncRangePickerToInputs() {
       dtPicker.startMinute
     );
   }
-  if (dtPicker.endDate) {
-    $("f-end").value = formatZhPickerValue(
+  if (dtPicker.endDate && $(t.endId)) {
+    $(t.endId).value = formatZhPickerValue(
       dtPicker.endDate.y,
       dtPicker.endDate.m0,
       dtPicker.endDate.d,
@@ -5121,7 +5337,7 @@ function syncRangePickerToInputs() {
       dtPicker.endMinute
     );
   }
-  updateInlineClearVisibility();
+  updateInlineClearVisibility(dtPicker.targetKey);
 }
 
 function updateRangeStatusLabel() {
@@ -5224,20 +5440,23 @@ function renderSingleMonthGrid(gridEl, titleEl, year, month0) {
 }
 
 function handleRangeDayClick(clicked) {
+  const t = activeDtTarget();
   if (dtPicker.picking === "start" || !dtPicker.startDate) {
     dtPicker.startDate = clicked;
     dtPicker.endDate = null;
     dtPicker.hoverDate = null;
     dtPicker.picking = "end";
-    $("f-start").value = formatZhPickerValue(
-      clicked.y,
-      clicked.m0,
-      clicked.d,
-      dtPicker.startHour,
-      dtPicker.startMinute
-    );
-    $("f-end").value = "";
-    updateInlineClearVisibility();
+    if ($(t.startId)) {
+      $(t.startId).value = formatZhPickerValue(
+        clicked.y,
+        clicked.m0,
+        clicked.d,
+        dtPicker.startHour,
+        dtPicker.startMinute
+      );
+    }
+    if ($(t.endId)) $(t.endId).value = "";
+    updateInlineClearVisibility(dtPicker.targetKey);
   } else {
     const aKey = dayKey(dtPicker.startDate);
     const bKey = dayKey(clicked);
@@ -6294,7 +6513,22 @@ function writeHudRasterStyleInputs(styleObj) {
   }
   const st = styleObj.stretch ?? "";
   if (stretchSel) {
-    stretchSel.value = Array.from(stretchSel.options).some((o) => o.value === st) ? st : "";
+    const customOpt = $("opt-stretch-custom");
+    const hasStatic = Array.from(stretchSel.options).some(
+      (o) => o.id !== "opt-stretch-custom" && o.value === st
+    );
+    if (hasStatic) {
+      stretchSel.value = st;
+    } else if (st && customOpt) {
+      customOpt.value = st;
+      customOpt.hidden = false;
+      customOpt.textContent = st.startsWith("logminmax:")
+        ? "直方图对数调光"
+        : "直方图自定义调光";
+      stretchSel.value = st;
+    } else {
+      stretchSel.value = "";
+    }
   }
 }
 
@@ -6965,7 +7199,10 @@ function syncDatasetSampleFloatingDockVisibility() {
 
 function switchDatasetInspectorTab(tabName) {
   const validTab =
-    tabName === "scenes" || tabName === "inferences" || tabName === "history"
+    tabName === "scenes" ||
+    tabName === "analytics" ||
+    tabName === "inferences" ||
+    tabName === "history"
       ? tabName
       : "info";
   state.mosaicInspectorTab = validTab;
@@ -6976,12 +7213,17 @@ function switchDatasetInspectorTab(tabName) {
   });
   const paneInfo = $("ds-insp-pane-info");
   const paneScenes = $("ds-insp-pane-scenes");
+  const paneAnalytics = $("ds-insp-pane-analytics");
   const paneInferences = $("ds-insp-pane-inferences");
   const paneHist = $("ds-insp-pane-history");
   if (paneInfo) paneInfo.hidden = validTab !== "info";
   if (paneScenes) paneScenes.hidden = validTab !== "scenes";
+  if (paneAnalytics) paneAnalytics.hidden = validTab !== "analytics";
   if (paneInferences) paneInferences.hidden = validTab !== "inferences";
   if (paneHist) paneHist.hidden = validTab !== "history";
+  if (validTab === "analytics" && state.activeMosaicDatasetCode) {
+    loadDatasetAnalyticsPanel(state.activeMosaicDatasetCode);
+  }
   syncDatasetSampleFloatingDockVisibility();
 }
 
@@ -8562,6 +8804,17 @@ function renderInspectorDrawer(item, assets, offerings, hasLocalCog) {
     <dd>云量 ${escapeHtml(cloudVal)} <span class="insp-dim">· 侧视 ${escapeHtml(nadirVal)}</span></dd>
   `;
 
+  renderObservationGeometryRose(item);
+  if (hasLocalCog) {
+    loadItemAnalyticsPanel(item);
+  } else {
+    const mount = $("insp-analytics-mount");
+    if (mount) {
+      mount.innerHTML = "";
+      mount.classList.add("hidden");
+    }
+  }
+
   const origin = window.location.origin;
   const linksWrap = $("insp-links");
   const qs = getCurrentRasterStyleQuery();
@@ -9074,6 +9327,307 @@ async function triggerDirectoryScan() {
   }
 }
 
+const stacRegionSuggest = {
+  items: [],
+  activeIndex: -1,
+  seq: 0,
+  timer: null,
+};
+
+function updateStacAoiInputVisualState() {
+  const inp = $("stac-sync-bbox");
+  const wrap = $("stac-aoi-input-wrap");
+  const clearBtn = $("stac-aoi-inline-clear");
+  if (!inp) return;
+  const val = inp.value.trim();
+  if (clearBtn) {
+    clearBtn.classList.toggle("hidden", !val);
+  }
+  if (wrap) {
+    const locked = Boolean(state.stacSyncRegion && val === state.stacSyncRegion.inputLabel);
+    wrap.classList.toggle("region-locked", locked);
+  }
+}
+
+function closeStacRegionSuggestPopover() {
+  if (stacRegionSuggest.timer) {
+    clearTimeout(stacRegionSuggest.timer);
+    stacRegionSuggest.timer = null;
+  }
+  stacRegionSuggest.items = [];
+  stacRegionSuggest.activeIndex = -1;
+  const pop = $("stac-region-suggest-popover");
+  if (pop) pop.hidden = true;
+}
+
+function clearStacAoiInput() {
+  state.stacSyncRegion = null;
+  closeStacRegionSuggestPopover();
+  const inp = $("stac-sync-bbox");
+  if (inp) inp.value = "";
+  updateStacAoiInputVisualState();
+}
+
+function applyPickedStacRegion(region) {
+  if (!region) return;
+  const inputLabel = formatRegionInputLabel(region);
+  state.stacSyncRegion = {
+    ...region,
+    inputLabel,
+  };
+  const inp = $("stac-sync-bbox");
+  if (inp) inp.value = inputLabel;
+  updateStacAoiInputVisualState();
+  recordRegionSearchHistory(region);
+  closeStacRegionSuggestPopover();
+}
+
+function renderStacAoiHistoryPopover() {
+  const pop = $("stac-region-suggest-popover");
+  if (!pop) return;
+  const list = loadAoiSearchHistory();
+  stacRegionSuggest.items = list;
+  stacRegionSuggest.activeIndex = list.length > 0 ? 0 : -1;
+  if (!list.length) {
+    pop.hidden = true;
+    return;
+  }
+  const rowsHtml = list
+    .map((entry, idx) => {
+      if (entry.kind === "bbox") {
+        return `
+          <button type="button" class="region-suggest-item${idx === 0 ? " active" : ""}" data-idx="${idx}">
+            <div class="region-suggest-main">
+              <span class="region-suggest-name">${escapeHtml(entry.label)}</span>
+              <span class="region-suggest-sub">经纬度范围</span>
+            </div>
+            <div class="region-suggest-meta">
+              <span class="region-level-tag">BBOX</span>
+            </div>
+          </button>
+        `;
+      }
+      const sub = entry.parent_label || "";
+      const codeHtml = entry.adcode
+        ? `<span class="region-code">${escapeHtml(entry.adcode)}</span>`
+        : "";
+      return `
+        <button type="button" class="region-suggest-item${idx === 0 ? " active" : ""}" data-idx="${idx}">
+          <div class="region-suggest-main">
+            <span class="region-suggest-name">${escapeHtml(entry.name)}</span>
+            <span class="region-suggest-sub">${escapeHtml(sub)}</span>
+          </div>
+          <div class="region-suggest-meta">
+            ${codeHtml}
+            <span class="region-level-tag">${escapeHtml(entry.level_label || "区划")}</span>
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+  pop.innerHTML =
+    `<div class="region-suggest-head"><span>历史空间搜索</span></div>` + rowsHtml;
+  pop.querySelectorAll(".region-suggest-item").forEach((btn) => {
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const picked = stacRegionSuggest.items[Number(btn.dataset.idx)];
+      if (!picked) return;
+      if (picked.kind === "bbox" && Array.isArray(picked.bbox) && picked.bbox.length === 4) {
+        state.stacSyncRegion = null;
+        if ($("stac-sync-bbox")) $("stac-sync-bbox").value = picked.label;
+        updateStacAoiInputVisualState();
+        closeStacRegionSuggestPopover();
+      } else {
+        applyPickedStacRegion(picked);
+      }
+    });
+  });
+  pop.hidden = false;
+}
+
+async function queryStacRegionSuggestions(keyword) {
+  const pop = $("stac-region-suggest-popover");
+  if (!pop) return;
+  const reqSeq = ++stacRegionSuggest.seq;
+  try {
+    const resp = await fetch(
+      `/api/v1/admin/regions/search?q=${encodeURIComponent(keyword)}&limit=10`
+    );
+    if (reqSeq !== stacRegionSuggest.seq) return;
+    if (!resp.ok) {
+      closeStacRegionSuggestPopover();
+      return;
+    }
+    const data = await resp.json();
+    if (reqSeq !== stacRegionSuggest.seq) return;
+    if (!data.available) {
+      pop.innerHTML = `<div class="region-suggest-empty">未连接行政区划库，可直接输入 西,南,东,北 经纬度</div>`;
+      stacRegionSuggest.items = [];
+      stacRegionSuggest.activeIndex = -1;
+      pop.hidden = false;
+      return;
+    }
+    const list = Array.isArray(data.regions)
+      ? data.regions.map((it) => ({ ...it, source: data.source || null }))
+      : [];
+    stacRegionSuggest.items = list;
+    stacRegionSuggest.activeIndex = list.length > 0 ? 0 : -1;
+    if (!list.length) {
+      pop.innerHTML = `<div class="region-suggest-empty">未找到匹配的行政区划“${escapeHtml(
+        keyword
+      )}”</div>`;
+      pop.hidden = false;
+      return;
+    }
+    pop.innerHTML = list
+      .map((r, idx) => {
+        const sub = r.parent_label
+          ? r.parent_label
+          : `${r.center[0].toFixed(2)}°E, ${r.center[1].toFixed(2)}°N`;
+        const codeHtml = r.adcode
+          ? `<span class="region-code">${escapeHtml(r.adcode)}</span>`
+          : "";
+        return `
+          <button type="button" class="region-suggest-item${idx === 0 ? " active" : ""}" data-idx="${idx}">
+            <div class="region-suggest-main">
+              <span class="region-suggest-name">${escapeHtml(r.name)}</span>
+              <span class="region-suggest-sub">${escapeHtml(sub)}</span>
+            </div>
+            <div class="region-suggest-meta">
+              ${codeHtml}
+              <span class="region-level-tag">${escapeHtml(r.level_label)}</span>
+            </div>
+          </button>
+        `;
+      })
+      .join("");
+    pop.querySelectorAll(".region-suggest-item").forEach((btn) => {
+      btn.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const picked = stacRegionSuggest.items[Number(btn.dataset.idx)];
+        if (picked) applyPickedStacRegion(picked);
+      });
+    });
+    pop.hidden = false;
+  } catch {
+    closeStacRegionSuggestPopover();
+  }
+}
+
+function updateStacRegionSuggestActiveRow() {
+  const pop = $("stac-region-suggest-popover");
+  if (!pop) return;
+  pop.querySelectorAll(".region-suggest-item").forEach((row, idx) => {
+    const active = idx === stacRegionSuggest.activeIndex;
+    row.classList.toggle("active", active);
+    if (active) row.scrollIntoView({ block: "nearest" });
+  });
+}
+
+function initStacSyncSpatialAutocomplete() {
+  const inp = $("stac-sync-bbox");
+  if (!inp) return;
+
+  $("stac-aoi-inline-clear")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    clearStacAoiInput();
+  });
+  $("btn-stac-clear-aoi")?.addEventListener("click", () => {
+    clearStacAoiInput();
+  });
+  $("btn-stac-use-view")?.addEventListener("click", () => {
+    const vp = getCurrentMapViewportSpatialScope();
+    if (!vp.bbox) {
+      showToast("当前全球视野跨度过大，请先缩放三维地球到目标区域或输入区划名");
+      return;
+    }
+    state.stacSyncRegion = null;
+    closeStacRegionSuggestPopover();
+    inp.value = vp.bbox.map((v) => Number(v).toFixed(4)).join(",");
+    updateStacAoiInputVisualState();
+    showToast("已填入当前三维地球视野范围");
+  });
+  $("btn-stac-draw-aoi")?.addEventListener("click", () => {
+    closeModal("modal-system-params");
+    state.drawAoiReturnToStacSync = true;
+    setDrawAoiMode(true);
+    showToast("请在三维地球上拖拽框选同步范围（按 Esc 取消并返回系统参数）");
+  });
+
+  inp.addEventListener("input", () => {
+    const val = inp.value.trim();
+    if (state.stacSyncRegion && val !== state.stacSyncRegion.inputLabel) {
+      state.stacSyncRegion = null;
+    }
+    updateStacAoiInputVisualState();
+    if (!val) {
+      if (stacRegionSuggest.timer) clearTimeout(stacRegionSuggest.timer);
+      renderStacAoiHistoryPopover();
+      return;
+    }
+    if (isCoordinateBboxText(val)) {
+      closeStacRegionSuggestPopover();
+      return;
+    }
+    if (stacRegionSuggest.timer) clearTimeout(stacRegionSuggest.timer);
+    stacRegionSuggest.timer = setTimeout(() => {
+      queryStacRegionSuggestions(val);
+    }, 160);
+  });
+
+  const openOnFocus = () => {
+    const val = inp.value.trim();
+    const isCommitted = Boolean(
+      state.stacSyncRegion && val === state.stacSyncRegion.inputLabel
+    );
+    if (!val || isCommitted || isCoordinateBboxText(val)) {
+      renderStacAoiHistoryPopover();
+    } else {
+      queryStacRegionSuggestions(val);
+    }
+  };
+
+  inp.addEventListener("focus", openOnFocus);
+  inp.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("stac-region-suggest-popover");
+    if (pop && pop.hidden) openOnFocus();
+  });
+
+  inp.addEventListener("keydown", (e) => {
+    const pop = $("stac-region-suggest-popover");
+    const open = pop && !pop.hidden && stacRegionSuggest.items.length > 0;
+    if (e.key === "ArrowDown" && open) {
+      e.preventDefault();
+      stacRegionSuggest.activeIndex =
+        (stacRegionSuggest.activeIndex + 1) % stacRegionSuggest.items.length;
+      updateStacRegionSuggestActiveRow();
+    } else if (e.key === "ArrowUp" && open) {
+      e.preventDefault();
+      stacRegionSuggest.activeIndex =
+        (stacRegionSuggest.activeIndex - 1 + stacRegionSuggest.items.length) %
+        stacRegionSuggest.items.length;
+      updateStacRegionSuggestActiveRow();
+    } else if (e.key === "Enter" && open) {
+      e.preventDefault();
+      const idx = stacRegionSuggest.activeIndex >= 0 ? stacRegionSuggest.activeIndex : 0;
+      const picked = stacRegionSuggest.items[idx];
+      if (picked) {
+        if (picked.kind === "bbox" && Array.isArray(picked.bbox) && picked.bbox.length === 4) {
+          state.stacSyncRegion = null;
+          inp.value = picked.label;
+          updateStacAoiInputVisualState();
+          closeStacRegionSuggestPopover();
+        } else {
+          applyPickedStacRegion(picked);
+        }
+      }
+    }
+  });
+}
+
 async function triggerStacSync() {
   if (!state.authenticated) {
     openModal("modal-login");
@@ -9101,17 +9655,74 @@ async function triggerStacSync() {
       .filter(Boolean),
     limit: Number($("stac-sync-limit").value) || 15,
   };
-  const bboxRaw = $("stac-sync-bbox").value.trim();
+  const bboxRaw = ($("stac-sync-bbox")?.value || "").trim();
   if (bboxRaw) {
-    const parts = bboxRaw.split(",").map((s) => Number(s.trim()));
-    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) {
-      box.textContent = "Bounds 须为 4 个英文逗号分隔数字: west,south,east,north";
-      return;
+    if (
+      state.stacSyncRegion &&
+      bboxRaw === state.stacSyncRegion.inputLabel &&
+      Array.isArray(state.stacSyncRegion.bbox) &&
+      state.stacSyncRegion.bbox.length === 4
+    ) {
+      payload.bbox = state.stacSyncRegion.bbox.map(Number);
+    } else if (isCoordinateBboxText(bboxRaw)) {
+      try {
+        const parsedBbox = parseBboxCoordinates(bboxRaw);
+        recordBboxSearchHistory(parsedBbox);
+        payload.bbox = parsedBbox;
+      } catch (err) {
+        box.textContent = err.message || String(err);
+        showToast(err.message || String(err));
+        return;
+      }
+    } else {
+      try {
+        const rResp = await fetch(
+          `/api/v1/admin/regions/search?q=${encodeURIComponent(bboxRaw)}&limit=1`
+        );
+        const rData = rResp.ok ? await rResp.json() : null;
+        const top = rData?.regions?.[0]
+          ? { ...rData.regions[0], source: rData.source || null }
+          : null;
+        if (!top || !Array.isArray(top.bbox) || top.bbox.length !== 4) {
+          const msg = `未找到匹配的行政区划“${bboxRaw}”，也可直接输入 西,南,东,北 经纬度`;
+          box.textContent = msg;
+          showToast(msg);
+          return;
+        }
+        applyPickedStacRegion(top);
+        payload.bbox = top.bbox.map(Number);
+      } catch (err) {
+        box.textContent = `解析行政区划范围失败: ${err}`;
+        return;
+      }
     }
-    payload.bbox = parts;
   }
-  const dtRaw = $("stac-sync-datetime").value.trim();
-  if (dtRaw) payload.datetime = dtRaw;
+
+  const startRaw = ($("stac-sync-start")?.value || "").trim();
+  const endRaw = ($("stac-sync-end")?.value || "").trim();
+  let sParsed = null;
+  let eParsed = null;
+  try {
+    if (startRaw) sParsed = parseFlexibleDateTimeParts(startRaw, false);
+    if (endRaw) eParsed = parseFlexibleDateTimeParts(endRaw, true);
+  } catch (err) {
+    box.textContent = err.message || String(err);
+    showToast(err.message || String(err));
+    return;
+  }
+  if (sParsed && eParsed && sParsed.isoUtc > eParsed.isoUtc) {
+    const msg = "开始拍摄时间不能晚于结束拍摄时间";
+    box.textContent = msg;
+    showToast(msg);
+    return;
+  }
+  if (sParsed && eParsed) {
+    payload.datetime = `${sParsed.isoUtc}/${eParsed.isoUtc}`;
+  } else if (sParsed) {
+    payload.datetime = `${sParsed.isoUtc}/..`;
+  } else if (eParsed) {
+    payload.datetime = `../${eParsed.isoUtc}`;
+  }
 
   try {
     const resp = await fetch("/api/v1/ingest/sync-stac", {
@@ -13644,6 +14255,8 @@ async function savePublicSourceEntry(payload, { closeDialog = true } = {}) {
       return false;
     }
     state.onlineSettings = data;
+    renderPublicSourcesPanel();
+    renderStacSyncSourcePresets();
     if (closeDialog) {
       closeModal("modal-public-source");
       showToast(`已保存公开数据源「${payload.name}」`);
@@ -13673,6 +14286,8 @@ async function deletePublicSourceEntry(id, name) {
       return;
     }
     state.onlineSettings = data;
+    renderPublicSourcesPanel();
+    renderStacSyncSourcePresets();
     showToast(`已删除公开数据源「${name}」`);
     await refreshHealthAndAuth();
   } catch (err) {
@@ -15108,6 +15723,15 @@ function bindEvents() {
     ) {
       closeRegionSuggestPopover();
     }
+    const stacRegPop = $("stac-region-suggest-popover");
+    if (
+      stacRegPop &&
+      !stacRegPop.hidden &&
+      !stacRegPop.contains(e.target) &&
+      !e.target.closest("#stac-aoi-input-wrap")
+    ) {
+      closeStacRegionSuggestPopover();
+    }
     const gotoPop = $("map-goto-history-popover");
     if (
       gotoPop &&
@@ -15143,7 +15767,28 @@ function bindEvents() {
         return;
       }
       if (state.drawAoiActive) {
+        const restoreStacModal = Boolean(state.drawAoiReturnToStacSync);
+        state.drawAoiReturnToStacSync = false;
         setDrawAoiMode(false);
+        if (restoreStacModal) {
+          openModal("modal-system-params");
+          switchSystemParamsTab("catalog-sync");
+        }
+        return;
+      }
+      if (!$("zh-dt-popover")?.hidden) {
+        closeZhDateTimePicker();
+        return;
+      }
+      if (!$("stac-region-suggest-popover")?.hidden) {
+        closeStacRegionSuggestPopover();
+        return;
+      }
+      if (state.pixelProbeActive) {
+        setPixelProbeMode(false);
+      }
+      if (state.transectActive) {
+        setSpatialTransectMode(false);
       }
       setUserMenuOpen(false);
       setMetaPanelOpen(false);
@@ -15152,6 +15797,10 @@ function bindEvents() {
       closeMapGotoHistoryPopover();
       closeHudLayersPopover();
       $("basemap-popover")?.classList.add("hidden");
+      if (!$("modal-public-source")?.classList.contains("hidden")) {
+        closeModal("modal-public-source");
+        return;
+      }
       if (!$("modal-sample-custom-class")?.classList.contains("hidden")) {
         closeModal("modal-sample-custom-class");
         return;
@@ -15188,6 +15837,7 @@ function bindEvents() {
   });
 
   initAdminRegionAutocomplete();
+  initStacSyncSpatialAutocomplete();
   $("f-local-only").addEventListener("change", syncOnlineSearchControlsVisibility);
   $("btn-search").addEventListener("click", runSearch);
   $("btn-draw-aoi").addEventListener("click", () => setDrawAoiMode(!state.drawAoiActive));
@@ -15753,6 +16403,39 @@ function bindEvents() {
   $("btn-layer-swipe-y")?.addEventListener("click", () => {
     toggleOverlaySwipeAxis("y");
   });
+  $("btn-layer-probe")?.addEventListener("click", () => {
+    setPixelProbeMode(!state.pixelProbeActive);
+  });
+  $("btn-layer-transect")?.addEventListener("click", () => {
+    setSpatialTransectMode(!state.transectActive);
+  });
+  $("btn-close-probe-card")?.addEventListener("click", () => {
+    setPixelProbeMode(false);
+    $("map-probe-card")?.classList.add("hidden");
+    state.probePinCoords = null;
+    syncEarthVectorScene();
+  });
+  $("btn-close-transect-card")?.addEventListener("click", () => {
+    setSpatialTransectMode(false);
+    clearSpatialTransectState();
+  });
+  $("btn-transect-clear")?.addEventListener("click", () => {
+    state.transectStartPt = null;
+    state.transectCoords = null;
+    state.transectReport = null;
+    state.transectHoverPt = null;
+    if (!state.transectActive) {
+      setSpatialTransectMode(true);
+    }
+    if ($("map-transect-summary")) {
+      $("map-transect-summary").textContent = "请在影像上依次点击起点 A 与终点 B";
+    }
+    renderTransectChart();
+    syncEarthVectorScene();
+  });
+  $("sel-transect-metric")?.addEventListener("change", () => {
+    renderTransectChart();
+  });
   $("btn-swipe-swap")?.addEventListener("pointerdown", (e) => {
     e.stopPropagation();
   });
@@ -15957,7 +16640,7 @@ function bindEvents() {
       syncEarthBaseLayers();
       $("basemap-popover").classList.add("hidden");
       showToast(
-        nextSrc === 0 ? "已切换至苍灵全球卫星影像" : "已切换至 OpenStreetMap 街道底图"
+        nextSrc === 0 ? "已切换至 ImageBot 全球卫星影像" : "已切换至 OpenStreetMap 街道底图"
       );
     });
   });
@@ -26384,6 +27067,1244 @@ function bindSystemLogsModalEvents() {
       closeModal("modal-system-logs");
     }
   });
+}
+
+// ================ 遥感影像定量统计与探查套件 (Phase 1 直方图/DRA · Phase 2 探针/罗盘 · Phase 3 空间剖面线) ================
+
+const HIST_BAND_COLORS = ["#ef4444", "#22c55e", "#3b82f6", "#a855f7", "#eab308", "#06b6d4"];
+let histApplyTimer = null;
+let itemAnalyticsSeq = 0;
+let datasetAnalyticsSeq = 0;
+
+function formatHistNum(val, isLog) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return "--";
+  if (Math.abs(n) >= 100) return String(Math.round(n));
+  if (Math.abs(n) >= 10) return n.toFixed(1);
+  if (isLog && Math.abs(n) < 1) return n.toFixed(4);
+  return n.toFixed(2);
+}
+
+function applyCustomStretchToHud(mode, minVal, maxVal, gammaVal) {
+  const safeMin = Math.max(mode === "logminmax" ? 1e-6 : -1e9, Number(minVal) || 0);
+  const safeMax = Math.max(
+    mode === "logminmax" ? safeMin * 1.02 : safeMin + 0.01,
+    Number(maxVal) || safeMin + 1
+  );
+  const safeGamma = Math.min(3.8, Math.max(0.25, Number(gammaVal) || 1.0));
+  const valStr =
+    mode === "logminmax"
+      ? `logminmax:${safeMin.toFixed(4)},${safeMax.toFixed(4)},${safeGamma.toFixed(2)}`
+      : `minmax:${safeMin.toFixed(2)},${safeMax.toFixed(2)},${safeGamma.toFixed(2)}`;
+
+  const sel = $("sel-stretch-preset");
+  const customOpt = $("opt-stretch-custom");
+  if (sel && customOpt) {
+    customOpt.value = valStr;
+    customOpt.hidden = false;
+    customOpt.textContent = mode === "logminmax" ? "直方图对数调光" : "直方图自定义调光";
+    sel.value = valStr;
+  }
+  if (histApplyTimer) clearTimeout(histApplyTimer);
+  histApplyTimer = setTimeout(() => {
+    applyHudRasterStyleChange();
+  }, 110);
+}
+
+function resetHudStretchToDefault() {
+  const sel = $("sel-stretch-preset");
+  if (sel) {
+    sel.value = "";
+  }
+  applyHudRasterStyleChange();
+}
+
+function mountInteractiveAnalyticsWidget(container, report, { onRequestDra, onRequestReset }) {
+  if (!container || !report || !Array.isArray(report.bands) || report.bands.length === 0) {
+    return;
+  }
+  container.classList.remove("hidden");
+  const bands = report.bands;
+  const st = report.structure || {};
+  const isDra = report.scope === "viewport";
+  const primary = bands[0];
+  const isLog = Boolean(primary.is_log_domain);
+
+  let domMin = Math.min(...bands.map((b) => Number(b.hist_min) || 0));
+  let domMax = Math.max(...bands.map((b) => Number(b.hist_max) || 255));
+  if (isLog) {
+    domMin = Math.max(1e-6, domMin);
+    domMax = Math.max(domMin * 1.05, domMax);
+  } else if (domMax <= domMin + 1e-6) {
+    domMax = domMin + 1;
+  }
+
+  const valToU = (v) => {
+    const cv = Math.min(domMax, Math.max(domMin, Number(v) || domMin));
+    if (isLog) {
+      const l0 = Math.log(domMin);
+      const l1 = Math.log(domMax);
+      return (Math.log(Math.max(1e-7, cv)) - l0) / Math.max(1e-6, l1 - l0);
+    }
+    return (cv - domMin) / Math.max(1e-6, domMax - domMin);
+  };
+  const uToVal = (u) => {
+    const cu = Math.min(1, Math.max(0, u));
+    if (isLog) {
+      const l0 = Math.log(domMin);
+      const l1 = Math.log(domMax);
+      return Math.exp(l0 + cu * (l1 - l0));
+    }
+    return domMin + cu * (domMax - domMin);
+  };
+
+  let curMin = Math.min(
+    ...bands.map((b) => Number(b.recommended_min) || domMin)
+  );
+  let curMax = Math.max(
+    ...bands.map((b) => Number(b.recommended_max) || domMax)
+  );
+  if (curMax <= curMin) {
+    curMin = domMin;
+    curMax = domMax;
+  }
+  let curGamma = Number(primary.recommended_gamma) || 1.12;
+  const visibleSet = new Set(bands.map((b) => b.band));
+
+  const ovCount = Array.isArray(st.overviews) ? st.overviews.length : 0;
+  const blockText =
+    Array.isArray(st.block_size) && st.block_size.length === 2
+      ? `${st.block_size[0]}×${st.block_size[1]}`
+      : "-";
+  const compText = st.compression && st.compression !== "NONE" ? st.compression : "未压缩";
+
+  container.innerHTML = `
+    <div class="hist-head-row">
+      <div class="hist-head-left">
+        <span class="hist-head-title">辐射直方图${isLog ? " (对数域)" : ""}</span>
+        <span class="hist-scope-badge ${isDra ? "is-dra" : ""}">${isDra ? "当前视野 DRA" : "整景统计"}</span>
+      </div>
+      <div class="hist-head-actions">
+        <button type="button" class="hist-mini-btn is-dra-btn" data-role="hist-dra" title="仅统计当前屏幕视野内的有效像元分布并自动提亮局部细节">视野拉伸 (DRA)</button>
+        <button type="button" class="hist-mini-btn" data-role="hist-reset" title="恢复整景默认自动亮度">重置</button>
+      </div>
+    </div>
+    ${
+      bands.length > 1
+        ? `<div class="hist-band-chips" data-role="band-chips">
+            ${bands
+              .map((b, idx) => {
+                const col = HIST_BAND_COLORS[idx % HIST_BAND_COLORS.length];
+                const shortName = String(b.name || `B${b.band}`).replace(/\s*\(.*\)/, "");
+                return `<button type="button" class="hist-band-chip" data-band="${b.band}" title="${escapeHtml(
+                  `${b.name} · 均值 ${formatHistNum(b.mean, isLog)} ± ${formatHistNum(b.stddev, isLog)}`
+                )}"><i class="hist-band-dot" style="background:${col}"></i><span>${escapeHtml(shortName)}</span></button>`;
+              })
+              .join("")}
+          </div>`
+        : ""
+    }
+    <div class="hist-stage">
+      <canvas class="hist-canvas" data-role="hist-canvas"></canvas>
+    </div>
+    <div class="hist-slider-track" data-role="slider-track" title="拖动左右滑块截断黑白场，拖动中间金色圆点调节 Gamma 中灰明暗">
+      <div class="hist-slider-rail"></div>
+      <div class="hist-slider-fill" data-role="slider-fill"></div>
+      <div class="hist-handle is-min" data-handle="min" title="黑场起点 (Min)"></div>
+      <div class="hist-handle is-gamma" data-handle="gamma" title="中灰伽马 (Gamma)"></div>
+      <div class="hist-handle is-max" data-handle="max" title="白场终点 (Max)"></div>
+    </div>
+    <div class="hist-readout-row" translate="no">
+      <span data-role="readout-range"></span>
+      <span data-role="readout-stats">μ=${escapeHtml(formatHistNum(primary.mean, isLog))} · σ=${escapeHtml(
+        formatHistNum(primary.stddev, isLog)
+      )}</span>
+    </div>
+    <div class="cog-profile-strip" translate="no">
+      <span class="cog-profile-tag" title="原始栅格位深与有效颜色波段数">${escapeHtml(
+        `${st.data_type || "-"} · ${st.usable_color_bands || bands.length}B`
+      )}</span>
+      <span class="cog-profile-tag" title="矩阵像素尺寸">${escapeHtml(
+        `${st.width || "-"}×${st.height || "-"}`
+      )}</span>
+      <span class="cog-profile-tag" title="剔除四周 NoData 空白角后的真实有效像元占比">有效 ${escapeHtml(
+        st.valid_pixel_pct != null ? `${Number(st.valid_pixel_pct).toFixed(1)}%` : "-"
+      )}</span>
+      <span class="cog-profile-tag" title="COG 内部分块尺寸与无损压缩编码">${escapeHtml(
+        `${blockText} ${compText}`
+      )}</span>
+      <span class="cog-profile-tag" title="内置多分辨率金字塔概览层级数">金字塔 ${escapeHtml(
+        `${ovCount}层`
+      )}</span>
+    </div>
+  `;
+
+  const canvas = container.querySelector('[data-role="hist-canvas"]');
+  const track = container.querySelector('[data-role="slider-track"]');
+  const fillEl = container.querySelector('[data-role="slider-fill"]');
+  const hMin = container.querySelector('[data-handle="min"]');
+  const hGamma = container.querySelector('[data-handle="gamma"]');
+  const hMax = container.querySelector('[data-handle="max"]');
+  const rangeEl = container.querySelector('[data-role="readout-range"]');
+
+  const gammaToMidRatio = (g) => Math.pow(0.5, Math.min(3.8, Math.max(0.25, g)));
+  const midRatioToGamma = (r) => {
+    const cr = Math.min(0.88, Math.max(0.12, r));
+    return Math.min(3.6, Math.max(0.32, Math.log(cr) / Math.log(0.5)));
+  };
+
+  const syncVisuals = () => {
+    const uMin = Math.min(0.97, Math.max(0, valToU(curMin)));
+    const uMax = Math.min(1, Math.max(uMin + 0.02, valToU(curMax)));
+    const uGam = uMin + (uMax - uMin) * gammaToMidRatio(curGamma);
+
+    hMin.style.left = `${(uMin * 100).toFixed(2)}%`;
+    hMax.style.left = `${(uMax * 100).toFixed(2)}%`;
+    hGamma.style.left = `${(uGam * 100).toFixed(2)}%`;
+    fillEl.style.left = `${(uMin * 100).toFixed(2)}%`;
+    fillEl.style.width = `${((uMax - uMin) * 100).toFixed(2)}%`;
+    if (rangeEl) {
+      rangeEl.textContent = `${formatHistNum(curMin, isLog)} ~ ${formatHistNum(curMax, isLog)} · γ=${curGamma.toFixed(2)}`;
+    }
+    drawCanvas(uMin, uMax, uGam);
+  };
+
+  const drawCanvas = (uMin, uMax, uGam) => {
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const cssW = Math.max(180, Math.round(rect.width || 276));
+    const cssH = Math.max(64, Math.round(rect.height || 86));
+    if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+      canvas.width = Math.round(cssW * dpr);
+      canvas.height = Math.round(cssH * dpr);
+    }
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.save();
+    ctx.scale(dpr, dpr);
+    ctx.clearRect(0, 0, cssW, cssH);
+
+    // 暗部/高光截断区遮罩
+    ctx.fillStyle = "rgba(128, 138, 152, 0.11)";
+    ctx.fillRect(0, 0, uMin * cssW, cssH);
+    ctx.fillRect(uMax * cssW, 0, (1 - uMax) * cssW, cssH);
+
+    let peak = 1;
+    for (const b of bands) {
+      if (!visibleSet.has(b.band) || !Array.isArray(b.bins)) continue;
+      // 忽略首尾单桶极端毛刺以保证主体波形饱满
+      for (let i = 1; i < b.bins.length - 1; i += 1) {
+        if (b.bins[i] > peak) peak = b.bins[i];
+      }
+    }
+    const logPeak = Math.log1p(peak);
+
+    bands.forEach((b, idx) => {
+      if (!visibleSet.has(b.band) || !Array.isArray(b.bins) || b.bins.length === 0) return;
+      const color =
+        bands.length === 1
+          ? "#38bdf8"
+          : HIST_BAND_COLORS[idx % HIST_BAND_COLORS.length];
+      const bMin = Math.max(isLog ? 1e-7 : -1e9, Number(b.hist_min) || domMin);
+      const bMax = Math.max(isLog ? bMin * 1.01 : bMin + 1e-6, Number(b.hist_max) || domMax);
+      const binValAt = (k) => {
+        const t = (k + 0.5) / b.bins.length;
+        if (isLog) {
+          return Math.exp(Math.log(bMin) + t * (Math.log(bMax) - Math.log(bMin)));
+        }
+        return bMin + t * (bMax - bMin);
+      };
+
+      ctx.beginPath();
+      let started = false;
+      for (let k = 0; k < b.bins.length; k += 1) {
+        const x = valToU(binValAt(k)) * cssW;
+        const normH = Math.sqrt(Math.log1p(b.bins[k]) / Math.max(1e-6, logPeak));
+        const y = cssH - 2 - normH * (cssH - 8);
+        if (!started) {
+          ctx.moveTo(x, cssH - 1);
+          ctx.lineTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.lineTo(valToU(binValAt(b.bins.length - 1)) * cssW, cssH - 1);
+      ctx.closePath();
+      ctx.fillStyle = bands.length === 1 ? "rgba(56, 189, 248, 0.24)" : `${color}26`;
+      ctx.fill();
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+    });
+
+    // 绘制传输曲线 (Transfer Curve: Min -> Gamma -> Max)
+    ctx.beginPath();
+    const steps = 36;
+    for (let s = 0; s <= steps; s += 1) {
+      const t = s / steps;
+      const x = (uMin + t * (uMax - uMin)) * cssW;
+      const outY = Math.pow(t, 1 / Math.max(0.2, curGamma));
+      const y = cssH - 3 - outY * (cssH - 8);
+      if (s === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    }
+    ctx.strokeStyle = "rgba(242, 204, 96, 0.85)";
+    ctx.setLineDash([3, 2]);
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 边界竖线
+    for (const [ux, col] of [
+      [uMin, "#2f81f7"],
+      [uGam, "#d29922"],
+      [uMax, "#2f81f7"],
+    ]) {
+      ctx.beginPath();
+      ctx.moveTo(ux * cssW, 0);
+      ctx.lineTo(ux * cssW, cssH);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    }
+    ctx.restore();
+  };
+
+  let activeHandle = null;
+  track?.addEventListener("pointerdown", (e) => {
+    const h = e.target.closest("[data-handle]");
+    if (!h) return;
+    e.preventDefault();
+    activeHandle = h.dataset.handle;
+    h.classList.add("is-dragging");
+    track.setPointerCapture?.(e.pointerId);
+  });
+  track?.addEventListener("pointermove", (e) => {
+    if (!activeHandle) return;
+    const rect = track.getBoundingClientRect();
+    if (!rect.width) return;
+    const u = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const uMinCur = valToU(curMin);
+    const uMaxCur = valToU(curMax);
+    if (activeHandle === "min") {
+      const nextU = Math.min(uMaxCur - 0.03, u);
+      curMin = uToVal(Math.max(0, nextU));
+    } else if (activeHandle === "max") {
+      const nextU = Math.max(uMinCur + 0.03, u);
+      curMax = uToVal(Math.min(1, nextU));
+    } else if (activeHandle === "gamma") {
+      const ratio = (u - uMinCur) / Math.max(0.03, uMaxCur - uMinCur);
+      curGamma = midRatioToGamma(ratio);
+    }
+    syncVisuals();
+    applyCustomStretchToHud(isLog ? "logminmax" : "minmax", curMin, curMax, curGamma);
+  });
+  const finishDrag = () => {
+    if (!activeHandle) return;
+    activeHandle = null;
+    container
+      .querySelectorAll(".hist-handle.is-dragging")
+      .forEach((el) => el.classList.remove("is-dragging"));
+  };
+  track?.addEventListener("pointerup", finishDrag);
+  track?.addEventListener("pointercancel", finishDrag);
+
+  container.querySelectorAll(".hist-band-chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const bNo = Number(chip.dataset.band);
+      if (visibleSet.has(bNo) && visibleSet.size > 1) {
+        visibleSet.delete(bNo);
+        chip.classList.add("is-off");
+      } else {
+        visibleSet.add(bNo);
+        chip.classList.remove("is-off");
+      }
+      syncVisuals();
+    });
+  });
+
+  container.querySelector('[data-role="hist-dra"]')?.addEventListener("click", () => {
+    onRequestDra?.();
+  });
+  container.querySelector('[data-role="hist-reset"]')?.addEventListener("click", () => {
+    onRequestReset?.();
+  });
+
+  requestAnimationFrame(syncVisuals);
+}
+
+async function loadItemAnalyticsPanel(item, { viewportBbox = null, autoApplyStretch = false } = {}) {
+  const mount = $("insp-analytics-mount");
+  if (!mount || !item?.id) return;
+  const seq = (itemAnalyticsSeq += 1);
+  if (!mount.innerHTML) {
+    mount.classList.remove("hidden");
+    mount.innerHTML = `<div class="insp-dim" style="font-size:11.5px;">正在读取 COG 波段直方图…</div>`;
+  }
+  const qs = viewportBbox ? `?bbox=${encodeURIComponent(viewportBbox.join(","))}` : "";
+  try {
+    const resp = await fetch(`/api/v1/items/${encodeURIComponent(item.id)}/stats${qs}`, {
+      credentials: "same-origin",
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const report = await resp.json();
+    if (seq !== itemAnalyticsSeq || state.activeItemId !== item.id) return;
+
+    mountInteractiveAnalyticsWidget(mount, report, {
+      onRequestDra: () => {
+        const scope = getCurrentMapViewportSpatialScope();
+        const box = scope?.bbox || item.bbox;
+        if (!Array.isArray(box) || box.length !== 4) {
+          showToast("请先缩放地球至影像局部区域后再执行视野拉伸");
+          return;
+        }
+        loadItemAnalyticsPanel(item, { viewportBbox: box, autoApplyStretch: true });
+      },
+      onRequestReset: () => {
+        resetHudStretchToDefault();
+        loadItemAnalyticsPanel(item, { viewportBbox: null, autoApplyStretch: false });
+      },
+    });
+
+    if (autoApplyStretch && Array.isArray(report.bands) && report.bands.length > 0) {
+      const p = report.bands[0];
+      const lo = Math.min(...report.bands.map((b) => Number(b.recommended_min) || 0));
+      const hi = Math.max(...report.bands.map((b) => Number(b.recommended_max) || 255));
+      applyCustomStretchToHud(
+        p.is_log_domain ? "logminmax" : "minmax",
+        lo,
+        hi,
+        Number(p.recommended_gamma) || 1.15
+      );
+      showToast("已按当前屏幕视野动态优化色阶对比度 (DRA)");
+    }
+  } catch (err) {
+    if (seq !== itemAnalyticsSeq) return;
+    mount.innerHTML = `<div class="insp-dim" style="font-size:11.5px;">直方图暂不可用: ${escapeHtml(String(err.message || err))}</div>`;
+  }
+}
+
+async function loadDatasetAnalyticsPanel(datasetCode, { viewportBbox = null, autoApplyStretch = false } = {}) {
+  const mount = $("ds-analytics-mount");
+  if (!mount || !datasetCode) return;
+  const seq = (datasetAnalyticsSeq += 1);
+  mount.innerHTML = `<div class="insp-dim" style="font-size:11.5px;padding:8px 4px;">正在统计数据集波段直方图…</div>`;
+  const params = new URLSearchParams();
+  if (viewportBbox) params.set("bbox", viewportBbox.join(","));
+  if (state.activeDatasetShareToken) params.set("access_token", state.activeDatasetShareToken);
+  const qs = params.toString() ? `?${params.toString()}` : "";
+  try {
+    const resp = await fetch(
+      `/api/v1/model/datasets/${encodeURIComponent(datasetCode)}/stats${qs}`,
+      { credentials: "same-origin" }
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    if (seq !== datasetAnalyticsSeq || state.activeMosaicDatasetCode !== datasetCode) return;
+
+    mountInteractiveAnalyticsWidget(mount, data, {
+      onRequestDra: () => {
+        const scope = getCurrentMapViewportSpatialScope();
+        if (!Array.isArray(scope?.bbox) || scope.bbox.length !== 4) {
+          showToast("请先放大至数据集局部视野后再执行视野拉伸");
+          return;
+        }
+        loadDatasetAnalyticsPanel(datasetCode, {
+          viewportBbox: scope.bbox,
+          autoApplyStretch: true,
+        });
+      },
+      onRequestReset: () => {
+        resetHudStretchToDefault();
+        loadDatasetAnalyticsPanel(datasetCode, {
+          viewportBbox: null,
+          autoApplyStretch: false,
+        });
+      },
+    });
+
+    if (autoApplyStretch && Array.isArray(data.bands) && data.bands.length > 0) {
+      const p = data.bands[0];
+      const lo = Math.min(...data.bands.map((b) => Number(b.recommended_min) || 0));
+      const hi = Math.max(...data.bands.map((b) => Number(b.recommended_max) || 255));
+      applyCustomStretchToHud(
+        p.is_log_domain ? "logminmax" : "minmax",
+        lo,
+        hi,
+        Number(p.recommended_gamma) || 1.15
+      );
+      showToast("已按当前视野动态优化数据集镶嵌色阶 (DRA)");
+    }
+  } catch (err) {
+    if (seq !== datasetAnalyticsSeq) return;
+    mount.innerHTML = `<div class="insp-dim" style="font-size:11.5px;padding:8px 4px;">${escapeHtml(
+      String(err.message || err)
+    )}</div>`;
+  }
+}
+
+// ---------------- 第二期：成像观测几何极坐标罗盘 & 原生 16-bit 像元探针 ----------------
+
+function renderObservationGeometryRose(item) {
+  const el = $("insp-geom-rose");
+  if (!el) return;
+  const p = item?.properties || {};
+  const isSar = item?.sensor_type === "SAR";
+
+  const polarPt = (cx, cy, r, azDeg) => {
+    const rad = ((Number(azDeg) - 90) * Math.PI) / 180;
+    return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)];
+  };
+
+  if (isSar) {
+    const orbitRaw = String(p["sat:orbit_state"] || "").toLowerCase();
+    const lookDir = String(p["sar:observation_direction"] || "right").toLowerCase();
+    const inc =
+      item?.incidence_angle ??
+      p["view:incidence_angle"] ??
+      p["sar:incidence_angle"] ??
+      null;
+    const viewAz = Number(p["view:azimuth"]);
+    const hasOrbit = orbitRaw.includes("asc") || orbitRaw.includes("desc");
+    if (!hasOrbit && !Number.isFinite(viewAz) && inc == null) {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+      return;
+    }
+    const isAsc = !orbitRaw.includes("desc");
+    // 极轨卫星升轨约 348° (北偏西 12°)，降轨约 192° (南偏西 12°)
+    const trackAz = hasOrbit ? (isAsc ? 348 : 192) : Number.isFinite(viewAz) ? (viewAz - 90 + 360) % 360 : 348;
+    const beamAz = Number.isFinite(viewAz)
+      ? (viewAz + 180) % 360
+      : (trackAz + (lookDir.includes("left") ? -90 : 90) + 360) % 360;
+
+    const [tx0, ty0] = polarPt(29, 29, -18, trackAz);
+    const [tx1, ty1] = polarPt(29, 29, 19, trackAz);
+    const [bx1, by1] = polarPt(29, 29, 18, beamAz);
+    const incStr = inc != null ? `入射 ${Number(inc).toFixed(1)}°` : "SAR 侧视";
+    const orbitLabel = hasOrbit ? (isAsc ? "升轨" : "降轨") : "侧视";
+    const lookLabel = lookDir.includes("left") ? "左侧视" : "右侧视";
+
+    el.classList.remove("hidden");
+    el.title = `SAR 成像几何：${orbitLabel} · ${lookLabel}（琥珀色箭头为雷达波照射/阴影投射方向，建筑叠掩向反方向倾倒）`;
+    el.innerHTML = `
+      <svg viewBox="0 0 58 58" width="56" height="56" aria-hidden="true">
+        <circle cx="29" cy="29" r="22" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" />
+        <circle cx="29" cy="29" r="11" fill="none" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="2 2" stroke-width="0.9" />
+        <text x="29" y="6.2" text-anchor="middle" font-size="6.5" fill="currentColor" opacity="0.65">N</text>
+        <line x1="${tx0.toFixed(1)}" y1="${ty0.toFixed(1)}" x2="${tx1.toFixed(1)}" y2="${ty1.toFixed(1)}" stroke="#38bdf8" stroke-width="1.5" />
+        <circle cx="${tx1.toFixed(1)}" cy="${ty1.toFixed(1)}" r="2" fill="#38bdf8" />
+        <line x1="29" y1="29" x2="${bx1.toFixed(1)}" y2="${by1.toFixed(1)}" stroke="#f59e0b" stroke-width="1.7" />
+        <circle cx="${bx1.toFixed(1)}" cy="${by1.toFixed(1)}" r="2.2" fill="#f59e0b" />
+      </svg>
+      <div class="insp-geom-rose-cap">${escapeHtml(`${orbitLabel}·${lookLabel}`)}<br/>${escapeHtml(incStr)}</div>
+    `;
+    return;
+  }
+
+  const sunAz = Number(p["view:sun_azimuth"]);
+  const sunEl = Number(item?.sun_elevation ?? p["view:sun_elevation"]);
+  if (!Number.isFinite(sunAz)) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  const elevClamped = Number.isFinite(sunEl) ? Math.min(90, Math.max(0, sunEl)) : 45;
+  const sunR = 6 + ((90 - elevClamped) / 90) * 15;
+  const [sx, sy] = polarPt(29, 29, sunR, sunAz);
+  const [shx, shy] = polarPt(29, 29, 19, (sunAz + 180) % 360);
+
+  el.classList.remove("hidden");
+  el.title = `太阳方位角 ${sunAz.toFixed(1)}°${Number.isFinite(sunEl) ? ` · 太阳高度角 ${sunEl.toFixed(1)}°` : ""}（虚线指示地物阴影投射方向）`;
+  el.innerHTML = `
+    <svg viewBox="0 0 58 58" width="56" height="56" aria-hidden="true">
+      <circle cx="29" cy="29" r="22" fill="none" stroke="currentColor" stroke-opacity="0.22" stroke-width="1" />
+      <circle cx="29" cy="29" r="11" fill="none" stroke="currentColor" stroke-opacity="0.14" stroke-dasharray="2 2" stroke-width="0.9" />
+      <text x="29" y="6.2" text-anchor="middle" font-size="6.5" fill="currentColor" opacity="0.65">N</text>
+      <line x1="29" y1="29" x2="${shx.toFixed(1)}" y2="${shy.toFixed(1)}" stroke="currentColor" stroke-opacity="0.45" stroke-dasharray="2.2 1.8" stroke-width="1.2" />
+      <line x1="29" y1="29" x2="${sx.toFixed(1)}" y2="${sy.toFixed(1)}" stroke="#f59e0b" stroke-width="1.5" />
+      <circle cx="${sx.toFixed(1)}" cy="${sy.toFixed(1)}" r="3.1" fill="#fbbf24" />
+    </svg>
+    <div class="insp-geom-rose-cap">太阳 ${sunAz.toFixed(0)}°<br/>${
+      Number.isFinite(sunEl) ? `高度 ${sunEl.toFixed(0)}°` : "阴影朝向"
+    }</div>
+  `;
+}
+
+function setPixelProbeMode(active) {
+  const next = Boolean(active);
+  if (next) {
+    if (state.transectActive) {
+      setSpatialTransectMode(false);
+      clearSpatialTransectState();
+    }
+    if (state.drawAoiActive) setDrawAoiMode(false);
+  }
+  state.pixelProbeActive = next;
+  setHudIconTogglePressed("btn-layer-probe", next);
+  const btn = $("btn-layer-probe");
+  if (btn) {
+    btn.title = next
+      ? "像元探针（已开启 · 点击影像任意位置读取原生 16-bit 数值、光谱曲线或 SAR dB，按 Esc 退出）"
+      : "像元探针（未按下 · 点击开启后点选影像任意位置读取原生 16-bit 波段值、光谱折线与 SAR dB）";
+  }
+  if (next) {
+    showToast("像元探针已开启：点击地球上任意已入库影像即可读取原生波段值");
+  }
+}
+
+function findBestLocalSceneAtLonLat(lon, lat, preferredItemId = null) {
+  if (preferredItemId) {
+    const hit = state.searchHits.find((h) => h?.item?.id === preferredItemId);
+    if (hit?.item?.availability_status === "LOCAL_ARCHIVE") return preferredItemId;
+  }
+  if (state.activeItemId && state.activeItemHasLocalCog) {
+    const b = state.activeItemBbox;
+    if (!Array.isArray(b) || (lon >= b[0] - 0.02 && lon <= b[2] + 0.02 && lat >= b[1] - 0.02 && lat <= b[3] + 0.02)) {
+      return state.activeItemId;
+    }
+  }
+  for (const h of state.searchHits) {
+    const it = h?.item;
+    if (!it || it.availability_status !== "LOCAL_ARCHIVE" || !Array.isArray(it.bbox)) continue;
+    const [w, s, e, n] = it.bbox;
+    if (lon >= w && lon <= e && lat >= s && lat <= n) {
+      return it.id;
+    }
+  }
+  return state.activeItemId || null;
+}
+
+function buildMiniSpectrumSvg(bands) {
+  if (!Array.isArray(bands) || bands.length < 3) return "";
+  const vals = bands.map((b) => Number(b.center_value) || 0);
+  const minV = Math.min(0, ...vals);
+  const maxV = Math.max(minV + 1, ...vals);
+  const W = 276;
+  const H = 64;
+  const padX = 24;
+  const padY = 12;
+  const pts = vals.map((v, idx) => {
+    const x = padX + (idx / Math.max(1, vals.length - 1)) * (W - padX * 2);
+    const y = H - padY - ((v - minV) / (maxV - minV)) * (H - padY * 2 - 4);
+    return [x, y, bands[idx]];
+  });
+  const poly = pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  return `
+    <svg class="probe-spectrum-svg" viewBox="0 0 ${W} ${H}" aria-label="像元多光谱曲线">
+      <polyline points="${poly}" fill="none" stroke="#2f81f7" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
+      ${pts
+        .map(([x, y, b], idx) => {
+          const col = HIST_BAND_COLORS[idx % HIST_BAND_COLORS.length];
+          const lbl = b.wavelength_nm ? `${Math.round(b.wavelength_nm)}nm` : `B${b.band}`;
+          return `
+            <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.2" fill="${col}" />
+            <text x="${x.toFixed(1)}" y="${H - 2}" text-anchor="middle" font-size="8.5" fill="currentColor" opacity="0.7">${escapeHtml(lbl)}</text>
+          `;
+        })
+        .join("")}
+    </svg>
+  `;
+}
+
+async function runMapPixelProbeAt(lon, lat, preferredItemId = null) {
+  state.probePinCoords = [lon, lat];
+  syncEarthVectorScene();
+
+  const card = $("map-probe-card");
+  const coordsEl = $("map-probe-coords");
+  const bodyEl = $("map-probe-body");
+  if (!card || !bodyEl) return;
+  card.classList.remove("hidden");
+  if (coordsEl) coordsEl.textContent = `${lon.toFixed(5)}°, ${lat.toFixed(5)}°`;
+  bodyEl.innerHTML = `<div class="insp-dim">正在读取原生 16-bit 像元值…</div>`;
+
+  try {
+    if (state.activeMosaicDatasetCode && !state.activeItemId) {
+      const params = new URLSearchParams({
+        lon: String(lon),
+        lat: String(lat),
+      });
+      if (state.activeDatasetShareToken) {
+        params.set("access_token", state.activeDatasetShareToken);
+      }
+      const resp = await fetch(
+        `/api/v1/model/datasets/${encodeURIComponent(state.activeMosaicDatasetCode)}/probe?${params}`,
+        { credentials: "same-origin" }
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      if (!data.hit || !data.primary_hit?.probe) {
+        bodyEl.innerHTML = `<div class="insp-dim">该位置位于数据集本地 COG 有效像素之外（NoData 或未拉取原图）。</div>`;
+        return;
+      }
+      renderProbeCardContent(bodyEl, data.primary_hit, data.scene_hits || []);
+      return;
+    }
+
+    const targetId = findBestLocalSceneAtLonLat(lon, lat, preferredItemId);
+    if (!targetId) {
+      bodyEl.innerHTML = `<div class="insp-dim">请先选中一景本地已归档（LOCAL_ARCHIVE）影像或打开数据集后再点击探查。</div>`;
+      return;
+    }
+    const resp = await fetch(
+      `/api/v1/items/${encodeURIComponent(targetId)}/probe?lon=${encodeURIComponent(lon)}&lat=${encodeURIComponent(lat)}`,
+      { credentials: "same-origin" }
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+    if (!data.hit || !data.probe) {
+      bodyEl.innerHTML = `<div class="insp-dim">点击位置处于该影像倾斜条带外部透明填充区（NoData）。</div>`;
+      return;
+    }
+    renderProbeCardContent(bodyEl, data, []);
+  } catch (err) {
+    bodyEl.innerHTML = `<div class="insp-dim">${escapeHtml(String(err.message || err))}</div>`;
+  }
+}
+
+function renderProbeCardContent(bodyEl, hitObj, multiSceneHits) {
+  const pr = hitObj.probe;
+  const pills = [];
+  if (pr.sar_db != null) {
+    const unit = pr.sar_db_unit || "dB";
+    pills.push(
+      `<span class="probe-metric-pill is-highlight">中心 ${escapeHtml(String(pr.sar_db))} ${escapeHtml(unit)}</span>`
+    );
+    if (pr.sar_db_3x3 != null) {
+      pills.push(
+        `<span class="probe-metric-pill" title="3×3 邻域均值（抑制单像素相干斑噪声）">3×3均值 ${escapeHtml(String(pr.sar_db_3x3))} dB</span>`
+      );
+    }
+  }
+  if (pr.ndvi != null) {
+    pills.push(`<span class="probe-metric-pill is-highlight">NDVI ${Number(pr.ndvi).toFixed(3)}</span>`);
+  }
+  if (pr.ndwi != null) {
+    pills.push(`<span class="probe-metric-pill">NDWI ${Number(pr.ndwi).toFixed(3)}</span>`);
+  }
+  pills.push(
+    `<span class="probe-metric-pill">${escapeHtml(pr.data_type)} · 行列 (${Math.round(pr.pixel_col)}, ${Math.round(pr.pixel_row)})</span>`
+  );
+
+  const multiHtml =
+    Array.isArray(multiSceneHits) && multiSceneHits.length > 1
+      ? `<div style="margin-top:4px;border-top:1px dashed var(--line);padding-top:5px;">
+          <div class="insp-dim" style="margin-bottom:3px;">多时相 / 重叠景穿透比对 (${multiSceneHits.length} 景)：</div>
+          <table class="probe-band-table" translate="no">
+            <thead><tr><th>采集日期 / 卫星</th><th class="is-num">主值</th><th class="is-num">${
+              pr.sar_db != null ? "dB(3×3)" : pr.ndvi != null ? "NDVI" : "B2/均值"
+            }</th></tr></thead>
+            <tbody>
+              ${multiSceneHits
+                .map((sh) => {
+                  const sp = sh.probe;
+                  const dt = String(sh.acquisition_time || "").slice(0, 10);
+                  const b0 = sp?.bands?.[0]?.center_value ?? "--";
+                  const sec =
+                    sp?.sar_db_3x3 != null
+                      ? `${sp.sar_db_3x3} dB`
+                      : sp?.ndvi != null
+                        ? Number(sp.ndvi).toFixed(3)
+                        : sp?.bands?.[1]?.center_value ?? sp?.bands?.[0]?.mean_3x3 ?? "--";
+                  return `<tr><td title="${escapeHtml(sh.stac_id || "")}">${escapeHtml(
+                    `${dt} ${sh.satellite_id || ""}`
+                  )}</td><td class="is-num">${escapeHtml(String(b0))}</td><td class="is-num">${escapeHtml(
+                    String(sec)
+                  )}</td></tr>`;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>`
+      : "";
+
+  bodyEl.innerHTML = `
+    <div class="insp-dim" translate="no" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(
+      hitObj.stac_id || ""
+    )}">${escapeHtml(hitObj.stac_id || "")}</div>
+    <div class="probe-badges-row" translate="no">${pills.join("")}</div>
+    ${buildMiniSpectrumSvg(pr.bands)}
+    <table class="probe-band-table" translate="no">
+      <thead>
+        <tr><th>波段</th><th class="is-num">中心原始值</th><th class="is-num">3×3 邻域均值</th></tr>
+      </thead>
+      <tbody>
+        ${(pr.bands || [])
+          .map(
+            (b) => `
+          <tr>
+            <td>${escapeHtml(b.name)}</td>
+            <td class="is-num">${escapeHtml(String(b.center_value))}</td>
+            <td class="is-num">${escapeHtml(String(b.mean_3x3))}</td>
+          </tr>`
+          )
+          .join("")}
+      </tbody>
+    </table>
+    ${multiHtml}
+  `;
+}
+
+// ---------------- 第三期：空间剖面线 (Spatial Transect) 采样与三维地球联动断面图 ----------------
+
+function setSpatialTransectMode(active) {
+  const next = Boolean(active);
+  if (next) {
+    if (state.pixelProbeActive || state.probePinCoords) {
+      setPixelProbeMode(false);
+      state.probePinCoords = null;
+      $("map-probe-card")?.classList.add("hidden");
+    }
+    if (state.drawAoiActive) setDrawAoiMode(false);
+  }
+  state.transectActive = next;
+  state.transectStartPt = null;
+  setHudIconTogglePressed("btn-layer-transect", next);
+  const btn = $("btn-layer-transect");
+  if (btn) {
+    btn.title = next
+      ? "空间剖面线（已开启 · 在影像上点击起点 A 与终点 B 生成辐射/NDVI/SAR dB 空间断面图，按 Esc 退出）"
+      : "空间剖面线（未按下 · 点击开启后在影像上点选起止点 A→B 绘制辐射/NDVI/SAR dB 空间断面图）";
+  }
+  if (next) {
+    $("map-transect-card")?.classList.remove("hidden");
+    if (!state.transectReport && $("map-transect-summary")) {
+      $("map-transect-summary").textContent = "请在影像上依次点击起点 A 与终点 B";
+      renderTransectChart();
+    }
+    showToast("空间剖面线已开启：请在影像上点击起点 A 与终点 B");
+  }
+}
+
+function clearSpatialTransectState() {
+  state.transectStartPt = null;
+  state.transectCoords = null;
+  state.transectReport = null;
+  state.transectHoverPt = null;
+  $("map-transect-card")?.classList.add("hidden");
+  syncEarthVectorScene();
+}
+
+function formatDistanceLabel(meters) {
+  const m = Number(meters) || 0;
+  return m >= 1000 ? `${(m / 1000).toFixed(2)} km` : `${Math.round(m)} m`;
+}
+
+async function handleMapTransectClickAt(lon, lat) {
+  $("map-transect-card")?.classList.remove("hidden");
+  if (!state.transectStartPt) {
+    state.transectStartPt = [lon, lat];
+    state.transectCoords = [[lon, lat]];
+    state.transectHoverPt = null;
+    if ($("map-transect-summary")) {
+      $("map-transect-summary").textContent = `已定起点 A (${lon.toFixed(4)}°, ${lat.toFixed(4)}°)，请点击终点 B`;
+    }
+    syncEarthVectorScene();
+    return;
+  }
+
+  const ptA = state.transectStartPt;
+  const ptB = [lon, lat];
+  state.transectStartPt = null;
+  state.transectCoords = [ptA, ptB];
+  state.transectHoverPt = null;
+  syncEarthVectorScene();
+
+  const summaryEl = $("map-transect-summary");
+  if (summaryEl) summaryEl.textContent = "正在沿测地剖面线等距采样 96 点…";
+
+  try {
+    let url = "";
+    const payload = { coordinates: [ptA, ptB], steps: 96 };
+    if (state.activeMosaicDatasetCode && !state.activeItemId) {
+      if (state.activeDatasetShareToken) {
+        payload.access_token = state.activeDatasetShareToken;
+      }
+      url = `/api/v1/model/datasets/${encodeURIComponent(state.activeMosaicDatasetCode)}/transect`;
+    } else {
+      const targetId =
+        findBestLocalSceneAtLonLat(ptA[0], ptA[1]) ||
+        findBestLocalSceneAtLonLat(ptB[0], ptB[1]);
+      if (!targetId) {
+        if (summaryEl) {
+          summaryEl.textContent = "未命中本地已归档 COG 影像，请先选中本地影像或打开数据集";
+        }
+        return;
+      }
+      url = `/api/v1/items/${encodeURIComponent(targetId)}/transect`;
+    }
+
+    const resp = await fetch(url, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const report = await resp.json().catch(() => ({}));
+    if (!resp.ok) throw new Error(report.error || `HTTP ${resp.status}`);
+
+    state.transectReport = report;
+    populateTransectMetricSelect(report);
+    renderTransectChart();
+  } catch (err) {
+    if (summaryEl) {
+      summaryEl.textContent = `采样失败: ${String(err.message || err)}`;
+    }
+  }
+}
+
+function populateTransectMetricSelect(report) {
+  const sel = $("sel-transect-metric");
+  if (!sel || !report) return;
+  const prev = sel.value;
+  const opts = [];
+  if (report.has_sar_db) {
+    opts.push(["sar_db", `SAR 后向散射 (${report.sar_db_unit || "dB"})`]);
+  }
+  if ((report.band_names || []).length >= 3) {
+    opts.push(["rgb", "多波段辐射曲线 (RGB/NIR)"]);
+  }
+  (report.band_names || []).forEach((name, idx) => {
+    opts.push([`band:${idx}`, name]);
+  });
+  if (report.has_ndvi) opts.push(["ndvi", "NDVI 植被指数"]);
+  if (report.has_ndwi) opts.push(["ndwi", "NDWI 水体指数"]);
+
+  sel.innerHTML = opts
+    .map(([v, label]) => `<option value="${escapeHtml(v)}">${escapeHtml(label)}</option>`)
+    .join("");
+  if (opts.some(([v]) => v === prev)) {
+    sel.value = prev;
+  } else if (opts.length > 0) {
+    sel.value = opts[0][0];
+  }
+}
+
+function renderTransectChart(hoverIdx = null) {
+  const canvas = $("transect-chart-canvas");
+  const readout = $("transect-hover-readout");
+  const summaryEl = $("map-transect-summary");
+  if (!canvas) return;
+
+  const dpr = window.devicePixelRatio || 1;
+  const rect = canvas.getBoundingClientRect();
+  const cssW = Math.max(300, Math.round(rect.width || 520));
+  const cssH = Math.max(96, Math.round(rect.height || 124));
+  if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
+    canvas.width = Math.round(cssW * dpr);
+    canvas.height = Math.round(cssH * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  const report = state.transectReport;
+  if (!report || !Array.isArray(report.points) || report.valid_count === 0) {
+    ctx.fillStyle = "#8b949e";
+    ctx.font = "12px sans-serif";
+    ctx.fillText(
+      report && report.valid_count === 0
+        ? "剖面线经过区域无有效本地像元 (NoData)"
+        : "点击地图上任意两点 A → B 生成定量空间断面曲线",
+      16,
+      cssH / 2
+    );
+    ctx.restore();
+    readout?.classList.add("hidden");
+    return;
+  }
+
+  const metric = $("sel-transect-metric")?.value || "band:0";
+  const pts = report.points;
+  const seriesList = [];
+  if (metric === "rgb") {
+    const count = Math.min(4, (report.band_names || []).length);
+    for (let bi = 0; bi < count; bi += 1) {
+      seriesList.push({
+        label: report.band_names[bi] || `B${bi + 1}`,
+        color: HIST_BAND_COLORS[bi % HIST_BAND_COLORS.length],
+        getter: (p) => (p.valid && Array.isArray(p.bands) ? p.bands[bi] : null),
+      });
+    }
+  } else if (metric === "sar_db") {
+    seriesList.push({
+      label: report.sar_db_unit || "dB",
+      color: "#38bdf8",
+      getter: (p) => (p.valid ? p.sar_db : null),
+    });
+  } else if (metric === "ndvi") {
+    seriesList.push({
+      label: "NDVI",
+      color: "#22c55e",
+      getter: (p) => (p.valid ? p.ndvi : null),
+    });
+  } else if (metric === "ndwi") {
+    seriesList.push({
+      label: "NDWI",
+      color: "#06b6d4",
+      getter: (p) => (p.valid ? p.ndwi : null),
+    });
+  } else {
+    const bi = Number(metric.split(":")[1]) || 0;
+    seriesList.push({
+      label: report.band_names?.[bi] || `B${bi + 1}`,
+      color: "#2f81f7",
+      getter: (p) => (p.valid && Array.isArray(p.bands) ? p.bands[bi] : null),
+    });
+  }
+
+  let minV = Infinity;
+  let maxV = -Infinity;
+  for (const s of seriesList) {
+    for (const p of pts) {
+      const v = s.getter(p);
+      if (v != null && Number.isFinite(v)) {
+        if (v < minV) minV = v;
+        if (v > maxV) maxV = v;
+      }
+    }
+  }
+  if (!Number.isFinite(minV) || !Number.isFinite(maxV)) {
+    minV = 0;
+    maxV = 1;
+  }
+  if (Math.abs(maxV - minV) < 1e-6) {
+    maxV = minV + 1;
+  }
+
+  if (summaryEl) {
+    summaryEl.textContent = `总长 ${formatDistanceLabel(report.total_length_m)} · 有效 ${report.valid_count}/${report.step_count} 点 · 范围 ${formatHistNum(minV, false)} ~ ${formatHistNum(maxV, false)}`;
+  }
+
+  const padL = 44;
+  const padR = 12;
+  const padT = 10;
+  const padB = 20;
+  const plotW = cssW - padL - padR;
+  const plotH = cssH - padT - padB;
+
+  // 水平参考网格线
+  ctx.strokeStyle = "rgba(128, 138, 152, 0.18)";
+  ctx.fillStyle = "#8b949e";
+  ctx.font = "10px monospace";
+  ctx.lineWidth = 1;
+  for (let g = 0; g <= 2; g += 1) {
+    const ratio = g / 2;
+    const gy = padT + ratio * plotH;
+    const gv = maxV - ratio * (maxV - minV);
+    ctx.beginPath();
+    ctx.moveTo(padL, gy);
+    ctx.lineTo(padL + plotW, gy);
+    ctx.stroke();
+    ctx.fillText(formatHistNum(gv, false), 4, gy + 3);
+  }
+  ctx.fillText("0 m", padL, cssH - 4);
+  const endLbl = formatDistanceLabel(report.total_length_m);
+  ctx.fillText(endLbl, padL + plotW - ctx.measureText(endLbl).width, cssH - 4);
+
+  // 曲线绘制
+  seriesList.forEach((s) => {
+    ctx.beginPath();
+    let penDown = false;
+    let firstX = padL;
+    let lastX = padL;
+    pts.forEach((p, idx) => {
+      const v = s.getter(p);
+      if (v == null || !Number.isFinite(v)) {
+        penDown = false;
+        return;
+      }
+      const x = padL + (idx / Math.max(1, pts.length - 1)) * plotW;
+      const y = padT + ((maxV - v) / (maxV - minV)) * plotH;
+      if (!penDown) {
+        ctx.moveTo(x, y);
+        firstX = x;
+        penDown = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
+      lastX = x;
+    });
+    ctx.strokeStyle = s.color;
+    ctx.lineWidth = 1.65;
+    ctx.stroke();
+    if (seriesList.length === 1 && lastX > firstX) {
+      ctx.lineTo(lastX, padT + plotH);
+      ctx.lineTo(firstX, padT + plotH);
+      ctx.closePath();
+      ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+      ctx.fill();
+    }
+  });
+
+  if (hoverIdx != null && hoverIdx >= 0 && hoverIdx < pts.length) {
+    const hp = pts[hoverIdx];
+    const hx = padL + (hoverIdx / Math.max(1, pts.length - 1)) * plotW;
+    ctx.beginPath();
+    ctx.moveTo(hx, padT);
+    ctx.lineTo(hx, padT + plotH);
+    ctx.strokeStyle = "#f2cc60";
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    const valParts = seriesList
+      .map((s) => {
+        const v = s.getter(hp);
+        return v != null ? `${s.label}: ${formatHistNum(v, false)}` : null;
+      })
+      .filter(Boolean);
+    if (readout) {
+      readout.classList.remove("hidden");
+      readout.textContent = `${formatDistanceLabel(hp.distance_m)} · ${
+        valParts.length ? valParts.join(" | ") : "NoData"
+      }`;
+    }
+  } else {
+    readout?.classList.add("hidden");
+  }
+
+  ctx.restore();
+
+  if (!canvas.__transectHoverBound) {
+    canvas.__transectHoverBound = true;
+    canvas.addEventListener("pointermove", (e) => {
+      const rep = state.transectReport;
+      if (!rep?.points?.length) return;
+      const r = canvas.getBoundingClientRect();
+      const xLocal = e.clientX - r.left - 44;
+      const wPlot = Math.max(1, r.width - 56);
+      const u = Math.min(1, Math.max(0, xLocal / wPlot));
+      const idx = Math.round(u * (rep.points.length - 1));
+      const pt = rep.points[idx];
+      if (pt) {
+        state.transectHoverPt = [pt.lon, pt.lat];
+        syncEarthVectorScene();
+      }
+      renderTransectChart(idx);
+    });
+    canvas.addEventListener("pointerleave", () => {
+      state.transectHoverPt = null;
+      syncEarthVectorScene();
+      renderTransectChart(null);
+    });
+  }
+}
+
+function buildMicroCrosshairFeatures(coords, armMetersHint = null) {
+  if (!Array.isArray(coords) || coords.length !== 2) return [];
+  const [lon, lat] = coords;
+  const camHeight = getEarth()?.getView()?.height || 4_000;
+  const armM = armMetersHint != null ? armMetersHint : Math.max(1.2, camHeight * 0.008);
+  const armLat = Math.min(0.8, armM / 111_320);
+  const cosLat = Math.max(0.2, Math.cos((lat * Math.PI) / 180));
+  const armLon = armLat / cosLat;
+  return [
+    {
+      type: "Feature",
+      properties: { kind: "micro-point" },
+      geometry: { type: "Point", coordinates: [lon, lat] },
+    },
+    {
+      type: "Feature",
+      properties: { kind: "micro-cross" },
+      geometry: {
+        type: "MultiLineString",
+        coordinates: [
+          [
+            [lon - armLon, lat],
+            [lon + armLon, lat],
+          ],
+          [
+            [lon, lat - armLat],
+            [lon, lat + armLat],
+          ],
+        ],
+      },
+    },
+  ];
+}
+
+function buildProbeAndTransectVectorLayers() {
+  const out = [];
+  if (Array.isArray(state.probePinCoords) && state.probePinCoords.length === 2) {
+    out.push({
+      path: "pixel-probe-pin",
+      visible: true,
+      style: {
+        strokeColor: "#38bdf8",
+        strokeOpacity: 0.98,
+        fillColor: "#38bdf8",
+        fillOpacity: 0.95,
+      },
+      data: {
+        type: "FeatureCollection",
+        features: buildMicroCrosshairFeatures(state.probePinCoords),
+      },
+    });
+  }
+
+  if (Array.isArray(state.transectCoords) && state.transectCoords.length >= 1) {
+    const feats = [];
+    if (state.transectCoords.length >= 2) {
+      feats.push({
+        type: "Feature",
+        properties: { id: "transect:line" },
+        geometry: {
+          type: "LineString",
+          coordinates: state.transectCoords,
+        },
+      });
+    }
+    state.transectCoords.forEach((pt, idx) => {
+      feats.push({
+        type: "Feature",
+        properties: { id: `transect:pt:${idx}` },
+        geometry: {
+          type: "Point",
+          coordinates: pt,
+        },
+      });
+    });
+    out.push({
+      path: "spatial-transect-line",
+      visible: true,
+      style: {
+        strokeColor: "#06b6d4",
+        strokeOpacity: 0.98,
+        fillColor: "#06b6d4",
+        fillOpacity: 1.0,
+      },
+      data: {
+        type: "FeatureCollection",
+        features: feats,
+      },
+    });
+  }
+
+  if (Array.isArray(state.transectHoverPt) && state.transectHoverPt.length === 2) {
+    const lineLenM = Number(state.transectReport?.total_length_m) || 200;
+    const tickArmM = Math.max(1.0, Math.min(2500, lineLenM * 0.018));
+    out.push({
+      path: "spatial-transect-cursor",
+      visible: true,
+      style: {
+        strokeColor: "#f2cc60",
+        strokeOpacity: 1.0,
+        fillColor: "#f2cc60",
+        fillOpacity: 1.0,
+      },
+      data: {
+        type: "FeatureCollection",
+        features: buildMicroCrosshairFeatures(state.transectHoverPt, tickArmM),
+      },
+    });
+  }
+  return out;
 }
 
 // ---------------- 启动入口 ----------------

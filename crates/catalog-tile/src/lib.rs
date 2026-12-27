@@ -30,9 +30,15 @@ use gdal::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+pub mod analytics;
 pub mod builtin_extract;
 pub mod cloud_mask;
 
+pub use analytics::{
+    BandHistogramStats, BandProbeSample, CogStructureProfile, RasterAnalyticsReport,
+    RasterPointProbe, RasterTransectReport, SarCalibrationHint, TransectSamplePoint,
+    compute_raster_analytics_stats, probe_raster_point, sample_raster_transect,
+};
 pub use builtin_extract::{
     BuiltinExtractRequest, BuiltinExtractResult, extract_cell_features_builtin_from_png,
 };
@@ -168,6 +174,8 @@ pub enum StretchMode {
     SarWater,
     /// 自定义线性区间与伽马拉伸 `minmax:min,max[,gamma]`
     MinMax { min: f32, max: f32, gamma: f32 },
+    /// 自定义对数域区间与伽马拉伸 `logminmax:min,max[,gamma]`（输入为原始正值振幅/功率，内部按 `ln(v)` 对数空间线性归一化）
+    LogMinMax { min: f32, max: f32, gamma: f32 },
     /// 不做拉伸，直接按 `0..255` 截断
     None,
 }
@@ -252,6 +260,9 @@ impl RasterStyleSpec {
             StretchMode::SarWater => "sar_water".to_string(),
             StretchMode::MinMax { min, max, gamma } => {
                 format!("minmax:{min:.2},{max:.2},{gamma:.2}")
+            }
+            StretchMode::LogMinMax { min, max, gamma } => {
+                format!("logminmax:{min:.4},{max:.4},{gamma:.2}")
             }
             StretchMode::None => "none".to_string(),
         };
@@ -415,9 +426,41 @@ fn parse_stretch_mode(raw: &str) -> Result<StretchMode, CatalogError> {
                         "minmax 格式须为 'minmax:min,max[,gamma]' 且满足 min < max".into(),
                     )),
                 }
+            } else if let Some(body) = lower.strip_prefix("logminmax:") {
+                let parts: Vec<f32> = body
+                    .split(',')
+                    .map(|p| {
+                        p.trim()
+                            .parse::<f32>()
+                            .ok()
+                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .ok_or_else(|| {
+                                CatalogError::InvalidInput(format!(
+                                    "logminmax 拉伸数值须为正实数: {p}"
+                                ))
+                            })
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                match parts.as_slice() {
+                    [min, max] if *max > *min => Ok(StretchMode::LogMinMax {
+                        min: *min,
+                        max: *max,
+                        gamma: 1.0,
+                    }),
+                    [min, max, gamma] if *max > *min && *gamma > 0.1 && *gamma <= 4.0 => {
+                        Ok(StretchMode::LogMinMax {
+                            min: *min,
+                            max: *max,
+                            gamma: *gamma,
+                        })
+                    }
+                    _ => Err(CatalogError::InvalidInput(
+                        "logminmax 格式须为 'logminmax:min,max[,gamma]' 且满足 0 < min < max".into(),
+                    )),
+                }
             } else {
                 Err(CatalogError::InvalidInput(format!(
-                    "不支持的 stretch 模式 '{raw}'（可选: auto | s2 | sar | sar_target | sar_water | minmax:min,max | none）"
+                    "不支持的 stretch 模式 '{raw}'（可选: auto | s2 | sar | sar_target | sar_water | minmax:min,max | logminmax:min,max | none）"
                 )))
             }
         }
@@ -551,7 +594,7 @@ impl CatalogTileService {
         }
     }
 
-    /// 针对内嵌苍灵三维地球的全球底图、高程 DEM、地名与行政区瓦片提供服务端本地磁盘 Read-Through 持久化缓存。
+    /// 针对内嵌 ImageBot 三维地球的全球底图、高程 DEM、地名与行政区瓦片提供服务端本地磁盘 Read-Through 持久化缓存。
     /// 严格白名单限制仅允许 `https://agri.cangling.cn:22002/` 与 `https://tile.openstreetmap.org/`，彻底杜绝 SSRF。
     pub async fn get_or_fetch_earth_resource(
         &self,
@@ -568,7 +611,7 @@ impl CatalogTileService {
             || url.chars().any(char::is_whitespace)
         {
             return Err(CatalogError::InvalidInput(
-                "仅允许缓存苍灵三维地球官方底图与高程服务域名资源".into(),
+                "仅允许缓存 ImageBot 三维地球官方底图与高程服务域名资源".into(),
             ));
         }
 
@@ -2118,6 +2161,16 @@ fn resolve_band_stretch(
             log_domain: false,
             is_uint8_identity: false,
         }),
+        StretchMode::LogMinMax { min, max, gamma } => {
+            let lo = min.max(1e-7).ln();
+            let hi = max.max(min.max(1e-7) * 1.0001).ln();
+            Ok(BandStretchSpec {
+                range: [lo, hi],
+                gamma,
+                log_domain: true,
+                is_uint8_identity: false,
+            })
+        }
     }
 }
 

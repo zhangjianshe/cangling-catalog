@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="256" height="256" role="img" aria-labelledby="cc-logo-title">
-  <title id="cc-logo-title">Cangling Catalog · 苍灵数据资产</title>
+  <title id="cc-logo-title">Cangling Catalog · ImageBot 数据资产</title>
   <style>
     :root { --cc-ink: #1b1f23; --cc-accent: #299764; }
     @media (prefers-color-scheme: dark) {

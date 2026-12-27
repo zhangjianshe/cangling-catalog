@@ -25,6 +25,13 @@ use sha2::{Digest, Sha256};
 use sqlx::{Connection as _, PgPool, Postgres, QueryBuilder, Row, postgres::PgPoolOptions};
 use uuid::Uuid;
 
+#[derive(Debug, Clone)]
+pub struct DatabaseHealthInfo {
+    pub database_name: String,
+    pub postgres_version: String,
+    pub postgis_version: Option<String>,
+}
+
 /// PostGIS 元数据与时空索引仓储层。
 /// 查询严格遵守 AGENTS.md 性能红线：
 /// - 尽可能携带 `acquisition_time` 条件触发声明式范围分区裁剪；
@@ -398,6 +405,24 @@ impl CatalogRepository {
             .await
             .map(|_| ())
             .map_err(|e| CatalogError::Internal(format!("数据库健康检查失败: {e}")))
+    }
+
+    pub async fn database_health_info(&self) -> Result<DatabaseHealthInfo, CatalogError> {
+        let row = sqlx::query(
+            "SELECT
+                 current_database()::text AS database_name,
+                 split_part(current_setting('server_version'), ' ', 1)::text AS postgres_version,
+                 (SELECT extversion::text FROM pg_extension WHERE extname = 'postgis' LIMIT 1) AS postgis_version",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("数据库健康检查失败: {e}")))?;
+
+        Ok(DatabaseHealthInfo {
+            database_name: row.try_get("database_name").unwrap_or_default(),
+            postgres_version: row.try_get("postgres_version").unwrap_or_default(),
+            postgis_version: row.try_get("postgis_version").ok().flatten(),
+        })
     }
 
     pub async fn list_constellations(&self) -> Result<Vec<Constellation>, CatalogError> {

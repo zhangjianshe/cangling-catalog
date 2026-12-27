@@ -6,7 +6,7 @@
 | :--- | :--- | :--- | :--- |
 | `postgis` | `hub.cangling.cn/cangling/postgis:17` | `127.0.0.1:15432` | PostgreSQL 17 + PostGIS 3.5 元数据与时空分区库 |
 | `cangling-tile` | `hub.cangling.cn/cangling/cangling-tile:latest` | `127.0.0.1:17601` | 持久化瓦片缓存服务（验证 Read-Through / Write-Back） |
-| `cangling-broker` | `hub.cangling.cn/cangling/cangling-broker:latest` | `127.0.0.1:17500` (gRPC) / `17501` (Web) | 苍灵消息与分布式租约协调总线 |
+| `cangling-broker` | `hub.cangling.cn/cangling/cangling-broker:latest` | `127.0.0.1:17500` (gRPC) / `17501` (Web) | ImageBot 消息与分布式租约协调总线 |
 
 ---
 

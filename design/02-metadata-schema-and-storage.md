@@ -235,7 +235,7 @@ CREATE TABLE cc_model_dataset_items (
 
 ### 3.6 Web 管理控制台管理员账户与会话表（`cc_admin_users` & `cc_admin_sessions`）
 
-对应迁移脚本 `migrations/0003_admin_auth_tables.sql`，遵循苍灵三层鉴权规范：浏览器管理控制台通过 `Argon2id` 密码哈希校验并签发 `HttpOnly; SameSite=Strict` 会话 Cookie，杜绝在前端 URL 或页面脚本中暴露机器间 `Bearer Token`：
+对应迁移脚本 `migrations/0003_admin_auth_tables.sql`，遵循 ImageBot 三层鉴权规范：浏览器管理控制台通过 `Argon2id` 密码哈希校验并签发 `HttpOnly; SameSite=Strict` 会话 Cookie，杜绝在前端 URL 或页面脚本中暴露机器间 `Bearer Token`：
 
 ```sql
 CREATE TABLE cc_admin_users (
@@ -449,7 +449,7 @@ ALTER TABLE cc_admin_users
 
 - **配置持久化与密钥脱敏**：
   - LDAP 连接参数持久化于 `cc_system_settings`（`setting_key = 'ldap_auth_config'`），同时支持环境变量（`CATALOG_LDAP_URL`、`CATALOG_LDAP_BASE_DN`、`CATALOG_LDAP_SEARCH_PATTERN`、`CATALOG_LDAP_MANAGER_DN`、`CATALOG_LDAP_MANAGER_PASSWORD`、`CATALOG_LDAP_ENABLED`）作为初始引导值，严禁在源码或迁移脚本中硬编码任何绑定密钥。
-  - 对齐苍灵 `gwt-template` / `ldap.cangling.cn` 目录结构：默认支持 `ldaps://ldap.cangling.cn:636`（或 `ldap://ldap.cangling.cn:389`），`base_dn = dc=cangling,dc=cn`，检索过滤规则 `(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))`（对 `{0}` 执行 RFC 4515 特殊字符转义防注入），可选管理绑定 `manager_dn` + `manager_password`（兼容允许匿名检索目录与需管理账号检索目录两种部署形态）。
+  - 对齐 ImageBot `gwt-template` / `ldap.cangling.cn` 目录结构：默认支持 `ldaps://ldap.cangling.cn:636`（或 `ldap://ldap.cangling.cn:389`），`base_dn = dc=cangling,dc=cn`，检索过滤规则 `(&(objectClass=inetOrgPerson)(|(uid={0})(mail={0})))`（对 `{0}` 执行 RFC 4515 特殊字符转义防注入），可选管理绑定 `manager_dn` + `manager_password`（兼容允许匿名检索目录与需管理账号检索目录两种部署形态）。
   - `GET /api/v1/settings/ldap` 始终将已保存的 `manager_password` 脱敏，仅返回 `has_manager_password: bool`；管理员更新非密码字段时若密码留空则自动保留原绑定密码。
 - **登录与自动落库授权流**：
   - 内置 `admin` 与 `auth_source = 'local'` 账号优先走本地 Argon2id 校验；当启用 LDAP 且目标账号为 `ldap` 来源或本地未命中时，执行异步 LDAPv3 子树检索（解析真实条目 DN，如 `cn=...,ou=users,dc=cangling,dc=cn` 及 `uid`、`displayName`/`cn`、`mail`）并使用用户口令对条目 DN 执行 Simple Bind（强制拦截空口令防止 RFC 4513 Unauthenticated Bind 绕过）。

@@ -38,7 +38,7 @@
     - 轻量端（桌面端 Tauri）：使用纯 Rust 生态（`geo`、`tiff`、`quick-xml`、`aws-sdk-s3`）做本地头文件/XML 解析、预检与分片直传，保持客户端安装包零重型 C++ 动态库依赖。
     - 服务端/Worker：结合纯 Rust 云原生库（`h3o`、`stac`、`async-tiff`、`object_store` 实现极速 COG Range 动态瓦片预览与模型 Patch 喂数）与 `gdal` crate（绑定系统 `libgdal` 处理异构卫星原图转 COG）。
 
-### #005 — 苍灵（Cangling）既有项目全景盘点与架构对齐收敛
+### #005 — ImageBot 既有项目全景盘点与架构对齐收敛
 - **日期**：2026-12-12
 - **议题**：全面扫描团队既有 20+ 个关联项目仓库，提炼工程基因并收敛 `cangling-catalog` 融合架构方案
 - **既有资产关键发现**：
@@ -47,7 +47,7 @@
   3. **算力调度与消息底座（Rust）**：已有 `cangling-broker`（替代 Kafka/ZK 的轻量 gRPC+MQTT 消息队列与 Leader 租约选举服务）、`cangling-daemon`（基于 `cangling-gdal-core` 的昇腾/海光/NVIDIA 遥感切片推理节点）及 `cangling-brain`。
   4. **工程与部署基因**：极简中间件（核心库已有 `PostgreSQL 17 + PostGIS`，共享存储以 **本地目录 / NFS / Samba** 为主，拒绝无谓引入 Redis/Kafka/Mongo）、单二进制内置原生 HTML/ESM WebUI（`rust-embed` + 离线 OpenLayers/Earth，三层鉴权隔离 `公开读 / Bearer Token 或 HMAC 租约机器接口 / Cookie 管理员后台`）、`hub.cangling.cn`（Zot `amd64+arm64`）+ `cangling-update` 离线交付体系。
 - **架构收敛结论**：
-  - 放弃引入外部异构重组件（无需额外引入 Python TiTiler、Redis、MinIO 强依赖或重型 Electron/Tauri 前端构建链），完全融入苍灵原生 Rust 体系：
+  - 放弃引入外部异构重组件（无需额外引入 Python TiTiler、Redis、MinIO 强依赖或重型 Electron/Tauri 前端构建链），完全融入 ImageBot 原生 Rust 体系：
   - **直接复用** `cangling-gdal-core`（元数据提取、重投影、COG/快视图生成、在线窗口裁切预览与模型喂数）、对接 `cangling-broker`（异步入库任务分发与事件广播）、按需联动 `cangling-tile` / `cangling-map`（预览瓦片缓存与图层发布）、无缝对接 `cangling-keeper`（MCP 协议规范对齐 + 桌面端重型数据 I/O 协同）与 `cangling-daemon`（向多算力解译流水线直供标准 `RasterSource` 与样本切片）。
 
 ### #006 — 敲定三大核心集成边界并正式落盘架构设计规范
@@ -61,7 +61,7 @@
 
 ### #007 — 发布 v0.1.1 架构与协议设计基线版本
 - **日期**：2026-12-12
-- **议题**：执行首次版本发布，将总体架构、存储模型与苍灵生态集成协议规范归档至远端仓库
+- **议题**：执行首次版本发布，将总体架构、存储模型与 ImageBot 生态集成协议规范归档至远端仓库
 - **结论与产出**：
   - 执行 `./release.sh` 递增修订号至 `v0.1.1`，完成设计先行阶段的基线打标与远端同步。
 
@@ -223,7 +223,7 @@
   - **数据集跨投影带实时动态镶嵌引擎（`crates/catalog-storage` + `crates/catalog-server`）**：新增 `GET /tiles/dataset/{code_or_id}/{z}/{x}/{y}.{ext}` 与 `GET /api/v1/model/datasets/{code_or_id}/mosaic-info`，通过 PostGIS GiST 空间反查命中瓦片的成员景，按 `cloud_cover ASC NULLS LAST, acquisition_time DESC` 最优像元优先合成并回写 `cangling-tile` 缓存。
   - **真实卫星数据下载与浏览器实测（`test/fetch-real-sentinel2.py`）**：从 Element84 Earth Search (AWS Open Data Sentinel-2 L2A) 下载郑州黄河大桥及黄河滩区两景跨 `UTM 49N`（`49SGU`, `EPSG:32649`）与 `UTM 50N`（`50SKD`, `EPSG:32650`）接缝重叠的真实 10m 16-bit 四波段（Red/Green/Blue/NIR）影像入库，同时同步 6 景远端 Earth Search STAC 目录记录；在内置 OpenLayers 控制台中实测真彩色、近红外假彩色（`4,1,2`）、`NDVI`、`NDWI` 及 `zhengzhou-yellowriver-s2-16bit` 跨 UTM 分带双景无缝动态镶嵌全部零错误通过，11 阶段 `test/smoke-test.sh` 全绿通过。
 
-### #027 — 参考 `cangling-update` 统一苍灵家族 WebUI 设计体系（Primer 深浅双主题 + 顶栏导航 + 品牌 SVG）
+### #027 — 参考 `cangling-update` 统一 ImageBot 家族 WebUI 设计体系（Primer 深浅双主题 + 顶栏导航 + 品牌 SVG）
 - **日期**：2026-12-14
 - **议题**：对齐 `cangling-update` 的视觉令牌、56px 顶栏横向图标导航、品牌插画资产、更多菜单与深浅色双主题体系
 - **结论与产出**：
@@ -461,7 +461,7 @@
 - **议题**：将数据入库页面重新布局为上下结构：上部横排 3 列（1. 处理信息、2. 自动流水线图示、3. 按天任务统计），下部左右结构（左侧为 `任务队列 / 手动扫描 / 卫星目录同步` 三标签页，右侧为三维地球）
 - **结论与产出**：
   1. **自动化流水线矢量示意图（[ingest-pipeline.svg](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/ingest-pipeline.svg)）**：专门绘制高对比度四阶段流水线与异常分流回流图（`① 自动监听接入 → ② 空间信息预检 → ③ 统一转码切片 → ④ 标准化入库`，以及“缺坐标系/四至范围 → 待人工审核 → 补全回流转码”闭环路径）。
-  2. **零地球重载的 CSS Grid 上下+左右复合布局（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：通过 `.shell.mode-ingest` 双行网格在不移动 `#earth-frame` DOM 节点的前提下切换为“上部全宽三列总览带 + 下部左三标签工作区与右侧苍灵三维地球”，切换标签页时三维地球零重载平滑自适应视口。
+  2. **零地球重载的 CSS Grid 上下+左右复合布局（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：通过 `.shell.mode-ingest` 双行网格在不移动 `#earth-frame` DOM 节点的前提下切换为“上部全宽三列总览带 + 下部左三标签工作区与右侧 ImageBot 三维地球”，切换标签页时三维地球零重载平滑自适应视口。
 
 ### #066 — 自动盯盘动态雷达监控图标迁入自动流水线卡片 & 处理信息四区域拟物化大图标与内部直角边框
 - **日期**：2026-12-15
@@ -759,7 +759,7 @@
 - **核心结论与变更**：
   1. **全量表名与索引 `cc_` 前缀规范化（[02-metadata-schema-and-storage.md](file:///zjs/satway/dev/cangling-catalog/design/02-metadata-schema-and-storage.md)、[AGENTS.md](file:///zjs/satway/dev/cangling-catalog/AGENTS.md)）**：
      - 全部 15 张业务表与 10 张年份分区子表统一收敛至 `cc_*` 前缀：`cc_constellations`、`cc_satellites`、`cc_imagery_items`（及 `cc_imagery_items_*` 分区）、`cc_imagery_assets`、`cc_imagery_offerings`、`cc_ingest_jobs`、`cc_system_settings`（原 `catalog_system_settings`）、`cc_admin_users`、`cc_admin_sessions`、`cc_user_access_tokens`、`cc_model_datasets`、`cc_model_dataset_items`、`cc_dataset_collaborators`、`cc_dataset_access_tokens`、`cc_dataset_activity_logs`；所有索引统一前缀 `idx_cc_*`。
-     - 迁移历史表独立为 **`cc_schema_migrations`**（并使用专属会话咨询锁），彻底避免与其他基于 `sqlx` 的苍灵微服务共用同一库时在 `_sqlx_migrations` 上发生冲突。
+     - 迁移历史表独立为 **`cc_schema_migrations`**（并使用专属会话咨询锁），彻底避免与其他基于 `sqlx` 的 ImageBot 微服务共用同一库时在 `_sqlx_migrations` 上发生冲突。
   2. **新库零污染建表 + 存量库事务级原地无损升级（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、`migrations/0001..0018`）**：
      - `migrations/0001..0018` 全部直接创建与操作 `cc_*` 表，确保接入全新库或已有其他服务表的共享库时绝不触碰任何无前缀表名；
      - `CatalogRepository::migrate()` 内置存量库自动识别与单事务原地升级逻辑：若检测到旧版 `cangling-catalog` 无前缀表（`imagery_items` + `imagery_assets` + `_sqlx_migrations`）且尚未迁移为 `cc_*`，则在单个事务内原子执行全部表、分区、索引与检查约束重命名并同步迁移历史至 `cc_schema_migrations`，实现存量数据零丢失平滑过渡。
@@ -1300,7 +1300,7 @@
      - 新增 `/api/v1/auth/oidc/login` 与 `/api/v1/auth/oidc/callback`，使用 HMAC 签名的短期 HttpOnly Cookie 托管 PKCE `code_verifier`/`state`/`nonce`，会话 Cookie 升级为 `SameSite=Lax` 以兼容跨站 OIDC 302 回跳；
      - 请求鉴权链支持直接离线验签 `cangling-auth` 签发的 Bearer JWT（支持用户令牌与 `client_credentials` M2M / Worker 令牌）。
   3. **管理员「系统参数 → 统一身份认证」热配置与前端 SSO 登录体验（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
-     - 在「系统参数配置」双栏弹窗新增「统一身份认证」分类，支持配置 Issuer、Client ID/Secret、Scopes、管理员角色映射、回调地址一键复制与在线 Discovery 连通性测试；登录框支持一键跳转苍灵统一身份 SSO 登录（同时保留本地应急密码登录折叠入口）。
+     - 在「系统参数配置」双栏弹窗新增「统一身份认证」分类，支持配置 Issuer、Client ID/Secret、Scopes、管理员角色映射、回调地址一键复制与在线 Discovery 连通性测试；登录框支持一键跳转 ImageBot 统一身份 SSO 登录（同时保留本地应急密码登录折叠入口）。
 
 
 ---
@@ -1312,7 +1312,7 @@
   1. **线上 `https://auth.cangling.cn` 对接与跨 Issuer 切换保护**：
      - 在线上 `https://auth.cangling.cn` 注册编目专属权限域（`catalog:read`、`catalog:write`、`data:worker`）与机密客户端 `cangling-catalog`（`skip_consent = true`），支持切换系统 `issuer_url` 时自动释放旧认证中心绑定的 `oidc_sub`。
   2. **登录对话框精简**：
-     - 移除登录弹窗上方说明横幅与认证状态提示条，主体仅保留用户名与密码输入框；底部操作栏左侧放置「使用苍灵统一登录」，右侧按钮统一为「本地登录」与「关闭」。
+     - 移除登录弹窗上方说明横幅与认证状态提示条，主体仅保留用户名与密码输入框；底部操作栏左侧放置「使用 ImageBot 统一登录」，右侧按钮统一为「本地登录」与「关闭」。
   3. **彻底下线内置直连 LDAP 模块与配置（[0020_remove_ldap_auth.sql](file:///zjs/satway/dev/cangling-catalog/migrations/0020_remove_ldap_auth.sql)）**：
      - 企业目录现统一由 `cangling-auth` 联邦托管，移除 `crates/catalog-server/src/ldap.rs`、`/api/v1/settings/ldap*` 路由、管理员菜单「LDAP 认证设置」及配置弹窗 `#modal-ldap-settings`；新增 `0020_remove_ldap_auth.sql` 将历史 `ldap` 账号平滑升级为 `oidc` 来源、清理 `ldap_auth_config` 配置并删除废弃列 `ldap_dn`。
 
@@ -2041,3 +2041,35 @@
 - **核心结论与变更**：
   1. **前端多选图层下拉菜单（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
      - 新增 `#hud-layers-dropdown`（「图层显示 `4/4` ▾」按钮 + `#hud-layers-popover` 悬浮多选面板），保留原 4 个复选框 ID 与联动逻辑不变，动态更新已开启项数量角标与悬浮提示，并支持连续勾选、点击外部/三维地球画布或按 `Esc` 自动收起。
+
+
+---
+
+## #191 三期递进引入遥感影像基础统计与定量探查能力（直方图交互调光 & 局部 DRA / 原生像元探针 & 成像几何罗盘 / 空间剖面线）
+
+- **时间**：2026-12-27
+- **议题**：按第一期 → 第二期 → 第三期节奏，系统性引入遥感影像基础统计分析与交互式定量探查能力
+- **核心结论与变更**：
+  1. **第一期（辐射直方图、三游标交互调光、局部视野 DRA 与 COG 结构体检）**：
+     - `catalog-tile` 新增 `StretchMode::LogMinMax`（`stretch=logminmax:min,max[,gamma]`，支持对 SAR 线性振幅数据在对数空间自定义黑/白场与伽马）及 `compute_raster_analytics_stats`（256 桶线性/对数双域自适应直方图、`Min/Max/Mean/StdDev`、`P0.5/P2/P50/P98/P99.5` 分位数、有效像元占比、分块/压缩与金字塔层级探查）；
+     - 整景统计结果自动缓存于既有 `cc_imagery_assets.extra_metadata["stats"]`（零新表），并支持 `?bbox=w,s,e,n` 实时局部视野统计（`/api/v1/items/{id}/stats` 与 `/api/v1/datasets/{code}/stats`）；
+     - 单景详情与数据集详情面板接入高分屏 Canvas 直方图、`Min / Gamma / Max` 三手柄交互滑块及 **「局部视野拉伸 (DRA)」** 一键提亮。
+  2. **第二期（原生 16-bit/Float32 像元探针与太阳/雷达成像几何微罗盘）**：
+     - 新增 `/api/v1/items/{id}/probe` 与 `/api/v1/datasets/{code}/probe`（支持单景与多景/双时相穿透读取原生中心值、`3×3` 邻域均值、实时 `NDVI` / `NDWI` 与 SAR 后向散射分贝 `dB`）；
+     - 地图顶部工具栏新增「像元探针」开关与悬浮光谱/后向散射卡片；单景详情面板新增 `56×56` 极坐标**成像几何罗盘**（直观标示光学太阳入射/阴影方向或 SAR 升降轨航向与侧视叠掩方向）。
+  3. **第三期（空间剖面线定量断面采样与联动图表）**：
+     - 新增 `POST /api/v1/items/{id}/transect` 与 `POST /api/v1/datasets/{code}/transect`，沿测地折线等距采样 `32~256` 个断面点；
+     - 地图顶部工具栏新增「空间剖面线」工具，在三维地球点选起止点绘制青色测地断面线，底部弹出交互式剖面折线图（鼠标悬停图表实时在三维地球上同步高亮对应空间游标点）。
+
+
+---
+
+## #192 系统参数整合卫星目录同步与联网查询配置、补全区划数据库巡检与导航菜单样式统一
+
+- **时间**：2026-12-27
+- **议题**：在基础数据目录探测中补全 `admin.sql` / `admin.sqlite` 与 PostGIS 区划库状态巡检，将「卫星目录同步」与「联网查询/公开数据源配置」统一收口至「系统参数」对话框，并将系统参数左侧导航列表统一为顶部弹出菜单项样式
+- **核心结论与变更**：
+  1. **基础空间数据目录巡检补全行政区划库探测（`admin_regions.rs`、`main.rs`、`app.js`）**：`probe_base_data_inventory` 新增扫描基础数据根目录及 `admin/` 子目录下的 `admin.sql` / `admin.sqlite` 文件体积，同时联动展示同库 PostGIS `cc_admin_regions` 已入库区划条数与外部挂载备用库状态；`resolve_sqlite_candidate` 支持自动发现 `CANGLING_BASE_DATA_DIR` 下的 `admin.sqlite`。
+  2. **卫星目录同步与联网查询配置统一收口至系统参数（`index.html`、`app.js`）**：将原「数据入库 -> 卫星目录同步」子标签与「卫星与接口 -> 公开数据源」子标签合并迁移至「系统参数 -> 目录同步与查询」面板；「系统信息」浮窗中的全局联网状态提供「去配置」一键直达入口。
+  3. **系统参数左栏列表与顶部弹出菜单样式对齐（`styles.css`）**：统一使用零左右外间距（`padding: 6px 0`、项宽贴边通栏、`15×15` 描边图标 + 标题）与悬浮菜单层级修复（`header z-index: 46`），同时在 `/health` 与「系统信息」中展示空间数据库实例名称及 `PostgreSQL / PostGIS` 版本号。
+  4. **对外服务协议与接口文档集中收口至系统参数（`index.html`、`styles.css`、`app.js`）**：在「系统参数」新增「对外服务与接口」面板，统一汇总鉴权约定、标准 STAC API v1.0 端点、MCP 智能体 Streamable HTTP 配置与 6 项内置 Tools、XYZ/镶嵌/MVT 动态瓦片模板及 AI 模型供数/定量分析 REST 接口文档，并将原顶栏「卫星与接口」精简为专注实时轨道预报的「卫星轨道」页签；同步完成全仓品牌文案向 `ImageBot` 的统一升级。

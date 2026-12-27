@@ -34,7 +34,7 @@
 ## 3. 数据建模与数据库演进规范
 
 1. **统一 `cc_` 数据库命名规范（Mandatory `cc_` Naming Convention）**：
-   - 为支持苍灵平台多微服务安全共享同一 PostgreSQL 数据库实例与 `public` Schema 而不发生对象名冲突，本工程所有数据库对象**必须严格遵循 `cc_` 命名空间前缀规则**：
+   - 为支持 ImageBot 平台多微服务安全共享同一 PostgreSQL 数据库实例与 `public` Schema 而不发生对象名冲突，本工程所有数据库对象**必须严格遵循 `cc_` 命名空间前缀规则**：
      - **业务主表（Tables）**：所有持久化表必须以 **`cc_` 开头**（例如 `cc_constellations`、`cc_satellites`、`cc_imagery_items`、`cc_imagery_assets`、`cc_imagery_offerings`、`cc_ingest_jobs`、`cc_system_settings`、`cc_admin_users`、`cc_admin_sessions`、`cc_user_access_tokens`、`cc_model_datasets`、`cc_model_dataset_items`、`cc_dataset_collaborators`、`cc_dataset_access_tokens`、`cc_dataset_activity_logs` 等），严禁新建任何无 `cc_` 前缀的数据表。
      - **分区子表（Declarative Partitions）**：所有声明式分区子表（含预置历史/季度分区、默认兜底分区 `cc_imagery_items_default` 以及运行时动态创建的年度分区 `cc_imagery_items_yYYYY`）必须统一以 **`cc_` 开头**。
      - **迁移版本表（Schema Migrations）**：DDL 迁移状态必须记录在专属表 **`cc_schema_migrations`** 中，严禁使用无前缀的默认 `_sqlx_migrations`，以免与其他共库微服务的迁移历史互相干扰。

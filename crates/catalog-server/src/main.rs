@@ -54,10 +54,12 @@ use catalog_storage::{
     PosixStorage, S3Config, S3Storage,
 };
 use catalog_tile::{
-    CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, RasterStyleSpec, XyzTileCoord,
-    estimate_mosaic_texture_density_points, probe_raster_mask_metadata,
+    CanglingTileCacheConfig, CatalogTileService, OutputTileFormat, RasterAnalyticsReport,
+    RasterStyleSpec, SarCalibrationHint, XyzTileCoord, compute_raster_analytics_stats,
+    estimate_mosaic_texture_density_points, probe_raster_mask_metadata, probe_raster_point,
     rasterize_grid_patch_boundary_mask_png, rasterize_grid_patch_mask_png,
     rasterize_samples_mask_png, render_mosaic_window_in_process, render_raster_mask_xyz_tile,
+    sample_raster_transect,
 };
 use chrono::{TimeZone as _, Utc};
 use clap::{Parser, Subcommand};
@@ -86,7 +88,7 @@ struct EmbeddedWebAssets;
 #[command(
     name = "cangling-catalog",
     version,
-    about = "苍灵全局空间数据管理与编目中心"
+    about = "ImageBot 全局空间数据管理与编目中心"
 )]
 struct Cli {
     /// HTTP 服务监听地址
@@ -1522,7 +1524,7 @@ async fn async_main(cli: Cli) -> Result<()> {
             "SERVER_START",
             "system",
             Some(&cli.addr.to_string()),
-            &format!("苍灵空间数据编目中心服务启动就绪（监听 {}）", cli.addr),
+            &format!("ImageBot 空间数据编目中心服务启动就绪（监听 {}）", cli.addr),
             &json!({
                 "addr": cli.addr.to_string(),
                 "data_dir": cli.data_dir.display().to_string(),
@@ -1707,6 +1709,9 @@ pub fn build_router(state: AppState) -> Router {
             get(api_presign_item_asset),
         )
         .route("/api/v1/items/{id}/pull", post(api_pull_remote_item))
+        .route("/api/v1/items/{id}/stats", get(api_item_raster_stats))
+        .route("/api/v1/items/{id}/probe", get(api_item_raster_probe))
+        .route("/api/v1/items/{id}/transect", post(api_item_raster_transect))
         .route("/api/v1/ingest/items", post(api_ingest_scene_metadata))
         .route("/api/v1/ingest/stats", get(api_get_ingest_stats))
         .route(
@@ -1832,6 +1837,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/model/datasets/{code_or_id}/earth-overlay.png",
             get(api_get_dataset_earth_overlay_png),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/stats",
+            get(api_dataset_raster_stats),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/probe",
+            get(api_dataset_raster_probe),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/transect",
+            post(api_dataset_raster_transect),
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/collaborators",
@@ -2117,15 +2134,19 @@ async fn api_earth_resource_cache(
 }
 
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
-    let db_ok = match &state.repo {
-        Some(repo) => repo.ping().await.is_ok(),
-        None => false,
+    let db_info = match &state.repo {
+        Some(repo) => repo.database_health_info().await.ok(),
+        None => None,
     };
+    let db_ok = db_info.is_some();
     Json(json!({
         "status": "ok",
         "service": "cangling-catalog",
         "version": env!("CARGO_PKG_VERSION"),
         "database_connected": db_ok,
+        "database_name": db_info.as_ref().map(|d| d.database_name.as_str()),
+        "postgres_version": db_info.as_ref().map(|d| d.postgres_version.as_str()),
+        "postgis_version": db_info.as_ref().and_then(|d| d.postgis_version.as_deref()),
         "remote_tile_cache": state.tiles.remote_cache_enabled(),
         "storage_backend": state.storage.active_backend_kind().as_db_str(),
         "s3_bucket": state.storage.s3().map(|s| s.bucket()),
@@ -2538,10 +2559,61 @@ fn list_raster_files_shallow(dir: &std::path::Path) -> Vec<String> {
     names
 }
 
+fn list_admin_region_files(root: &std::path::Path) -> Vec<Value> {
+    let mut found = Vec::new();
+    for top_name in ["admin.sqlite", "admin.sql", "admin.sql.gz", "admin.db"] {
+        let p = root.join(top_name);
+        if let Ok(meta) = std::fs::metadata(&p)
+            && meta.is_file()
+        {
+            found.push(json!({
+                "name": top_name,
+                "rel_path": top_name,
+                "size_bytes": meta.len(),
+            }));
+        }
+    }
+    let admin_sub = root.join("admin");
+    if let Ok(rd) = std::fs::read_dir(&admin_sub) {
+        let mut sub_entries: Vec<(String, u64)> = Vec::new();
+        for entry in rd.flatten().take(64) {
+            let p = entry.path();
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = fname.to_ascii_lowercase();
+            if lower.ends_with(".sqlite")
+                || lower.ends_with(".sql")
+                || lower.ends_with(".sql.gz")
+                || lower.ends_with(".db")
+                || lower.ends_with(".geojson")
+            {
+                sub_entries.push((fname.to_string(), meta.len()));
+            }
+        }
+        sub_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (fname, sz) in sub_entries {
+            found.push(json!({
+                "name": fname,
+                "rel_path": format!("admin/{fname}"),
+                "size_bytes": sz,
+            }));
+        }
+    }
+    found
+}
+
 fn probe_base_data_inventory(
     base_data_dir: &str,
     default_dem: &str,
     default_ref_raster: &str,
+    admin_regions: &AdminRegionService,
 ) -> Value {
     let trimmed = base_data_dir.trim();
     let dem_override_trim = default_dem.trim();
@@ -2550,6 +2622,14 @@ fn probe_base_data_inventory(
         !dem_override_trim.is_empty() && std::path::Path::new(dem_override_trim).is_file();
     let ref_override_exists =
         !ref_override_trim.is_empty() && std::path::Path::new(ref_override_trim).is_file();
+    let admin_active_source = admin_regions.active_source_label();
+    let admin_postgis_count = admin_regions.postgis_region_count();
+    let admin_mounted_sqlite_path = admin_regions
+        .local_sqlite_path()
+        .map(|p| p.to_string_lossy().to_string());
+    let admin_mounted_sqlite_bytes = admin_regions
+        .local_sqlite_path()
+        .and_then(|p| std::fs::metadata(p).ok().map(|m| m.len()));
 
     if trimmed.is_empty() {
         return json!({
@@ -2561,6 +2641,11 @@ fn probe_base_data_inventory(
             "custom_dem_files": [],
             "geoid_files": [],
             "ref_dom_files": [],
+            "admin_files": [],
+            "admin_active_source": admin_active_source,
+            "admin_postgis_count": admin_postgis_count,
+            "admin_mounted_sqlite_path": admin_mounted_sqlite_path,
+            "admin_mounted_sqlite_bytes": admin_mounted_sqlite_bytes,
             "dem_override_exists": dem_override_exists,
             "ref_override_exists": ref_override_exists,
         });
@@ -2577,6 +2662,11 @@ fn probe_base_data_inventory(
             "custom_dem_files": [],
             "geoid_files": [],
             "ref_dom_files": [],
+            "admin_files": [],
+            "admin_active_source": admin_active_source,
+            "admin_postgis_count": admin_postgis_count,
+            "admin_mounted_sqlite_path": admin_mounted_sqlite_path,
+            "admin_mounted_sqlite_bytes": admin_mounted_sqlite_bytes,
             "dem_override_exists": dem_override_exists,
             "ref_override_exists": ref_override_exists,
         });
@@ -2588,6 +2678,7 @@ fn probe_base_data_inventory(
     let custom_dems = list_raster_files_shallow(&dem_dir.join("custom"));
     let geoid_files = list_raster_files_shallow(&root.join("geoid"));
     let ref_dom_files = list_raster_files_shallow(&root.join("ref"));
+    let admin_files = list_admin_region_files(root);
     let dem_ready = china_cop30 || global_etopo || !custom_dems.is_empty() || dem_override_exists;
 
     json!({
@@ -2599,6 +2690,11 @@ fn probe_base_data_inventory(
         "custom_dem_files": custom_dems,
         "geoid_files": geoid_files,
         "ref_dom_files": ref_dom_files,
+        "admin_files": admin_files,
+        "admin_active_source": admin_active_source,
+        "admin_postgis_count": admin_postgis_count,
+        "admin_mounted_sqlite_path": admin_mounted_sqlite_path,
+        "admin_mounted_sqlite_bytes": admin_mounted_sqlite_bytes,
         "dem_override_exists": dem_override_exists,
         "ref_override_exists": ref_override_exists,
     })
@@ -2642,6 +2738,7 @@ fn build_system_params_public_json(state: &AppState, cfg: &SystemParamsStored) -
         &cfg.base_data.base_data_dir,
         &cfg.base_data.default_dem,
         &cfg.base_data.default_ref_raster,
+        &state.admin_regions,
     );
     let (earth_files, earth_bytes) = measure_earth_cache_stats(state.storage.root());
     let has_token = cfg
@@ -2984,11 +3081,13 @@ async fn api_probe_base_data_dir(
     Json(req): Json<UpdateBaseDataParamsInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     verify_machine_or_admin_read(&headers, &state).await?;
+    let admin_regions = state.admin_regions.clone();
     let probe = tokio::task::spawn_blocking(move || {
         probe_base_data_inventory(
             &req.base_data_dir,
             &req.default_dem,
             &req.default_ref_raster,
+            &admin_regions,
         )
     })
     .await
@@ -14756,6 +14855,413 @@ async fn api_get_dataset_earth_overlay_png(
         img_bytes,
     )
         .into_response())
+}
+
+// ---------------- 遥感影像定量统计、像元探针与空间剖面线 API (Phase 1 / 2 / 3) ----------------
+
+#[derive(Debug, Deserialize, Default)]
+struct RasterStatsQuery {
+    bbox: Option<String>,
+    refresh: Option<String>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RasterProbeQuery {
+    lon: f64,
+    lat: f64,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RasterTransectRequest {
+    coordinates: Vec<[f64; 2]>,
+    steps: Option<usize>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+fn parse_optional_bbox_param(raw: Option<&str>) -> Result<Option<[f64; 4]>, CatalogError> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let parts: Vec<f64> = s
+        .split(',')
+        .map(|p| {
+            p.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| CatalogError::InvalidInput(format!("非法 bbox 坐标分量: {p}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if parts.len() != 4 || parts[2] <= parts[0] || parts[3] <= parts[1] {
+        return Err(CatalogError::InvalidInput(
+            "bbox 须为 west,south,east,north 且满足 west < east, south < north".into(),
+        ));
+    }
+    Ok(Some([parts[0], parts[1], parts[2], parts[3]]))
+}
+
+fn infer_item_sar_calibration(item: &catalog_core::ImageryItem) -> (bool, SarCalibrationHint) {
+    let is_sar = item.sensor_type == SensorType::Sar;
+    if !is_sar {
+        return (false, SarCalibrationHint::None);
+    }
+    let constel = item.constellation.trim().to_ascii_uppercase();
+    let src_col = item
+        .properties
+        .get("cangling:source_collection")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if constel == "SENTINEL-1" || src_col.contains("sentinel-1-rtc") {
+        (
+            true,
+            SarCalibrationHint::PreQuantizedDb {
+                min_db: -35.0,
+                max_db: 5.0,
+            },
+        )
+    } else {
+        let sf = item
+            .properties
+            .get("sar:scale_factor")
+            .or_else(|| item.properties.get("scale_factor"))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|&v| v > 0.0 && v.is_finite());
+        (true, SarCalibrationHint::LinearAmplitude { scale_factor: sf })
+    }
+}
+
+fn pick_primary_local_cog_asset(assets: &[ImageryAsset]) -> Option<&ImageryAsset> {
+    let is_managed = |a: &ImageryAsset| {
+        matches!(
+            a.storage_backend,
+            catalog_core::StorageBackendKind::PosixShared
+                | catalog_core::StorageBackendKind::S3Internal
+        )
+    };
+    assets
+        .iter()
+        .find(|a| is_managed(a) && a.asset_key == "analytic_cog")
+        .or_else(|| {
+            assets
+                .iter()
+                .find(|a| is_managed(a) && a.asset_key == "visual_cog")
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                is_managed(a)
+                    && (a.mime_type.to_ascii_lowercase().contains("tiff")
+                        || a.href.to_ascii_lowercase().ends_with(".tif"))
+            })
+        })
+}
+
+async fn api_item_raster_stats(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<RasterStatsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let cog_asset = pick_primary_local_cog_asset(&assets).ok_or_else(|| {
+        CatalogError::NotFound("该影像尚未归档本地 COG 原图，请先拉取原图入库后再查看直方图统计".into())
+    })?;
+
+    let viewport_bbox = parse_optional_bbox_param(q.bbox.as_deref())?;
+    let force_refresh = q
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
+
+    if viewport_bbox.is_none()
+        && !force_refresh
+        && let Some(cached_val) = cog_asset.extra_metadata.get("stats")
+        && let Ok(report) = serde_json::from_value::<RasterAnalyticsReport>(cached_val.clone())
+        && report.schema_version == catalog_tile::analytics::ANALYTICS_SCHEMA_VERSION
+    {
+        return Ok(Json(report));
+    }
+
+    let gdal_path = state.storage.resolve_gdal_dataset_path(&cog_asset.href)?;
+    let (is_sar, _) = infer_item_sar_calibration(&item);
+    let report = tokio::task::spawn_blocking(move || {
+        compute_raster_analytics_stats(std::slice::from_ref(&gdal_path), viewport_bbox, is_sar)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("直方图统计工作线程异常退出: {e}")))??;
+
+    if viewport_bbox.is_none()
+        && let Ok(stats_json) = serde_json::to_value(&report)
+    {
+        let mut next_extra = if cog_asset.extra_metadata.is_object() {
+            cog_asset.extra_metadata.clone()
+        } else {
+            json!({})
+        };
+        if let Some(obj) = next_extra.as_object_mut() {
+            obj.insert("stats".into(), stats_json);
+        }
+        let repo_bg = repo.clone();
+        let aid = cog_asset.asset_id;
+        let rm_clone = cog_asset.raster_meta.clone();
+        tokio::spawn(async move {
+            let _ = repo_bg
+                .update_asset_raster_and_extra_meta(aid, rm_clone.as_ref(), &next_extra)
+                .await;
+        });
+    }
+
+    Ok(Json(report))
+}
+
+async fn api_dataset_raster_stats(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<RasterStatsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
+    let viewport_bbox = parse_optional_bbox_param(q.bbox.as_deref())?;
+    let (_, hrefs) = repo
+        .resolve_dataset_mosaic_window_sources(&code_or_id, viewport_bbox)
+        .await?;
+    let mut paths = Vec::with_capacity(hrefs.len());
+    for href in &hrefs {
+        if let Ok(p) = state.storage.resolve_gdal_dataset_path(href) {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return Err(CatalogError::NotFound("当前数据集或视野内尚无已归档本地 COG 影像".into()).into());
+    }
+    let (is_sar, _) = detect_dataset_sar_calibration(repo, &code_or_id).await;
+
+    let report = tokio::task::spawn_blocking(move || {
+        compute_raster_analytics_stats(&paths, viewport_bbox, is_sar)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("数据集直方图统计工作线程异常退出: {e}")))??;
+    Ok(Json(report))
+}
+
+async fn detect_dataset_sar_calibration(
+    repo: &CatalogRepository,
+    code_or_id: &str,
+) -> (bool, SarCalibrationHint) {
+    if let Ok((_, _, _, scenes)) = repo.list_dataset_mosaic_scenes(code_or_id).await
+        && let Some(sc) = scenes.iter().find(|s| s.has_local_cog)
+        && let Ok(Some(item)) = repo.get_item(&sc.id.to_string()).await
+    {
+        return infer_item_sar_calibration(&item);
+    }
+    (false, SarCalibrationHint::None)
+}
+
+async fn api_item_raster_probe(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<RasterProbeQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !q.lon.is_finite() || !q.lat.is_finite() || !(-180.0..=180.0).contains(&q.lon) || !(-90.0..=90.0).contains(&q.lat) {
+        return Err(CatalogError::InvalidInput("经纬度坐标超出合法范围".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let cog_asset = pick_primary_local_cog_asset(&assets).ok_or_else(|| {
+        CatalogError::NotFound("该影像尚未归档本地 COG 原图，无法执行原生 16-bit 像元探针读取".into())
+    })?;
+    let gdal_path = state.storage.resolve_gdal_dataset_path(&cog_asset.href)?;
+    let (is_sar, sar_calib) = infer_item_sar_calibration(&item);
+    let lon = q.lon;
+    let lat = q.lat;
+    let probe_opt = tokio::task::spawn_blocking(move || {
+        probe_raster_point(&gdal_path, lon, lat, is_sar, sar_calib)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("像元探针工作线程异常退出: {e}")))??;
+
+    Ok(Json(json!({
+        "hit": probe_opt.is_some(),
+        "item_id": item.id,
+        "stac_id": item.stac_id,
+        "acquisition_time": item.acquisition_time,
+        "constellation": item.constellation,
+        "satellite_id": item.satellite_id,
+        "sensor_type": item.sensor_type,
+        "probe": probe_opt,
+    })))
+}
+
+async fn api_dataset_raster_probe(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<RasterProbeQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if !q.lon.is_finite() || !q.lat.is_finite() || !(-180.0..=180.0).contains(&q.lon) || !(-90.0..=90.0).contains(&q.lat) {
+        return Err(CatalogError::InvalidInput("经纬度坐标超出合法范围".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    let (ds, _, _, scenes) = repo.list_dataset_mosaic_scenes(&code_or_id).await?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
+    let mut candidates = Vec::new();
+    for sc in &scenes {
+        if !sc.has_local_cog {
+            continue;
+        }
+        let [w, s, e, n] = sc.bbox;
+        if (e - w) <= 180.0 && (q.lon < w - 0.01 || q.lon > e + 0.01 || q.lat < s - 0.01 || q.lat > n + 0.01) {
+            continue;
+        }
+        if let Ok(Some(item)) = repo.get_item(&sc.id.to_string()).await
+            && let Ok(assets) = repo.list_assets(item.id).await
+            && let Some(cog) = pick_primary_local_cog_asset(&assets)
+            && let Ok(gpath) = state.storage.resolve_gdal_dataset_path(&cog.href)
+        {
+            let (is_sar, sar_calib) = infer_item_sar_calibration(&item);
+            candidates.push((item, gpath, is_sar, sar_calib));
+            if candidates.len() >= 8 {
+                break;
+            }
+        }
+    }
+
+    let lon = q.lon;
+    let lat = q.lat;
+    let hits = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::new();
+        for (item, gpath, is_sar, sar_calib) in candidates {
+            if let Ok(Some(pr)) = probe_raster_point(&gpath, lon, lat, is_sar, sar_calib) {
+                out.push(json!({
+                    "item_id": item.id,
+                    "stac_id": item.stac_id,
+                    "acquisition_time": item.acquisition_time,
+                    "constellation": item.constellation,
+                    "satellite_id": item.satellite_id,
+                    "sensor_type": item.sensor_type,
+                    "probe": pr,
+                }));
+            }
+        }
+        out
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("数据集像元探针工作线程异常退出: {e}")))?;
+
+    let primary = hits.first().cloned();
+    Ok(Json(json!({
+        "hit": !hits.is_empty(),
+        "dataset_code": ds.code,
+        "dataset_name": ds.name,
+        "lon": (lon * 1e6).round() / 1e6,
+        "lat": (lat * 1e6).round() / 1e6,
+        "primary_hit": primary,
+        "scene_hits": hits,
+    })))
+}
+
+async fn api_item_raster_transect(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<RasterTransectRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let item = repo
+        .get_item(&id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到影像条目: {id}")))?;
+    let assets = repo.list_assets(item.id).await?;
+    let cog_asset = pick_primary_local_cog_asset(&assets).ok_or_else(|| {
+        CatalogError::NotFound("该影像尚未归档本地 COG 原图，无法采样空间剖面线".into())
+    })?;
+    let gdal_path = state.storage.resolve_gdal_dataset_path(&cog_asset.href)?;
+    let (is_sar, sar_calib) = infer_item_sar_calibration(&item);
+    let coords = req.coordinates;
+    let steps = req.steps.unwrap_or(96);
+    let report = tokio::task::spawn_blocking(move || {
+        sample_raster_transect(std::slice::from_ref(&gdal_path), &coords, steps, is_sar, sar_calib)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("空间剖面线采样线程异常退出: {e}")))??;
+    Ok(Json(report))
+}
+
+async fn api_dataset_raster_transect(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<RasterTransectRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = req.access_token.as_deref().or(req.token.as_deref());
+    authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+
+    if req.coordinates.len() < 2 {
+        return Err(CatalogError::InvalidInput("空间剖面线至少需要 2 个经纬度顶点".into()).into());
+    }
+    let mut min_lon = f64::INFINITY;
+    let mut max_lon = f64::NEG_INFINITY;
+    let mut min_lat = f64::INFINITY;
+    let mut max_lat = f64::NEG_INFINITY;
+    for &[lon, lat] in &req.coordinates {
+        min_lon = min_lon.min(lon);
+        max_lon = max_lon.max(lon);
+        min_lat = min_lat.min(lat);
+        max_lat = max_lat.max(lat);
+    }
+    let line_bbox = Some([
+        min_lon - 0.005,
+        min_lat - 0.005,
+        max_lon + 0.005,
+        max_lat + 0.005,
+    ]);
+    let (_, hrefs) = repo
+        .resolve_dataset_mosaic_window_sources(&code_or_id, line_bbox)
+        .await?;
+    let mut paths = Vec::with_capacity(hrefs.len());
+    for href in &hrefs {
+        if let Ok(p) = state.storage.resolve_gdal_dataset_path(href) {
+            paths.push(p);
+        }
+    }
+    if paths.is_empty() {
+        return Err(CatalogError::NotFound("剖面线经过区域未命中本地已归档 COG 影像".into()).into());
+    }
+    let (is_sar, sar_calib) = detect_dataset_sar_calibration(repo, &code_or_id).await;
+    let coords = req.coordinates;
+    let steps = req.steps.unwrap_or(96);
+    let report = tokio::task::spawn_blocking(move || {
+        sample_raster_transect(&paths, &coords, steps, is_sar, sar_calib)
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("数据集空间剖面线采样线程异常退出: {e}")))??;
+    Ok(Json(report))
 }
 
 // ---------------- Streamable HTTP MCP ----------------

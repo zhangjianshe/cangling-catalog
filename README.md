@@ -32,7 +32,7 @@
 - [设计文档索引与演进路线图](./design/README.md)
 - [01. 全局数据管理中心总体架构设计](./design/01-system-architecture.md)
 - [02. 全球卫星影像元数据模型与数据库设计](./design/02-metadata-schema-and-storage.md)
-- [03. 跨系统协议契约与苍灵生态集成规范](./design/03-protocols-and-ecosystem-integration.md)
+- [03. 跨系统协议契约与 ImageBot 生态集成规范](./design/03-protocols-and-ecosystem-integration.md)
 - [架构讨论与决策记录](./design/talks.md)
 
 ---
