@@ -74,12 +74,14 @@ use uuid::Uuid;
 
 mod auth;
 mod oidc;
+mod realtime_ws;
 mod training_api;
 use auth::{ADMIN_USERNAME, AdminAuthService, MACHINE_PRINCIPAL, Principal};
 use oidc::{
     DEFAULT_OIDC_SCOPES, OIDC_TX_TTL_SECS, OidcBrowserTx, OidcParamsStored, OidcRuntimeHandle,
     probe_oidc_issuer, sanitize_oidc_username,
 };
+use realtime_ws::{RealtimeEventHub, spawn_realtime_watchdog};
 
 #[derive(Embed)]
 #[folder = "web/"]
@@ -552,6 +554,7 @@ struct GfWorkerNodeState {
 pub struct GfWorkerRegistry {
     nodes: std::sync::RwLock<HashMap<String, GfWorkerNodeState>>,
     local_fallback_running: AtomicBool,
+    realtime: std::sync::OnceLock<RealtimeEventHub>,
 }
 
 const GF_WORKER_IDLE_TTL_SECS: u64 = 12;
@@ -559,6 +562,10 @@ const GF_WORKER_BUSY_TTL_SECS: u64 = 90;
 const GF_WORKER_PRUNE_SECS: u64 = 600;
 
 impl GfWorkerRegistry {
+    pub fn attach_realtime(&self, hub: RealtimeEventHub) {
+        let _ = self.realtime.set(hub);
+    }
+
     pub fn record_heartbeat(
         &self,
         worker_id: &str,
@@ -567,71 +574,93 @@ impl GfWorkerRegistry {
         claimed_job: Option<(Uuid, String)>,
         is_local_fallback: bool,
     ) {
-        let mut map = self.nodes.write().expect("gf_workers lock");
-        let now_inst = std::time::Instant::now();
-        let now_utc = Utc::now();
-        let entry = map
-            .entry(worker_id.to_string())
-            .or_insert_with(|| GfWorkerNodeState {
-                worker_id: worker_id.to_string(),
-                hostname: hostname.to_string(),
-                gpu_adapters: gpu_adapters.to_vec(),
-                is_local_fallback,
-                active_job_id: None,
-                active_file_name: None,
-                progress_pct: None,
-                progress_stage: None,
-                completed_jobs: 0,
-                failed_jobs: 0,
-                last_heartbeat: now_inst,
-                last_seen_at: now_utc,
-            });
-        if !hostname.trim().is_empty() {
-            entry.hostname = hostname.to_string();
+        let mut notify_now = claimed_job.is_some();
+        {
+            let mut map = self.nodes.write().expect("gf_workers lock");
+            let now_inst = std::time::Instant::now();
+            let now_utc = Utc::now();
+            if map
+                .get(worker_id)
+                .is_none_or(|n| Self::compute_node_status(n) == "OFFLINE")
+            {
+                notify_now = true;
+            }
+            let entry = map
+                .entry(worker_id.to_string())
+                .or_insert_with(|| GfWorkerNodeState {
+                    worker_id: worker_id.to_string(),
+                    hostname: hostname.to_string(),
+                    gpu_adapters: gpu_adapters.to_vec(),
+                    is_local_fallback,
+                    active_job_id: None,
+                    active_file_name: None,
+                    progress_pct: None,
+                    progress_stage: None,
+                    completed_jobs: 0,
+                    failed_jobs: 0,
+                    last_heartbeat: now_inst,
+                    last_seen_at: now_utc,
+                });
+            if !hostname.trim().is_empty() {
+                entry.hostname = hostname.to_string();
+            }
+            if !gpu_adapters.is_empty() {
+                entry.gpu_adapters = gpu_adapters.to_vec();
+            }
+            entry.is_local_fallback = is_local_fallback;
+            entry.last_heartbeat = now_inst;
+            entry.last_seen_at = now_utc;
+            if let Some((jid, fname)) = claimed_job {
+                entry.active_job_id = Some(jid);
+                entry.active_file_name = Some(fname);
+                entry.progress_pct = Some(2);
+                entry.progress_stage = Some("准备解包高分原始景".into());
+            }
         }
-        if !gpu_adapters.is_empty() {
-            entry.gpu_adapters = gpu_adapters.to_vec();
-        }
-        entry.is_local_fallback = is_local_fallback;
-        entry.last_heartbeat = now_inst;
-        entry.last_seen_at = now_utc;
-        if let Some((jid, fname)) = claimed_job {
-            entry.active_job_id = Some(jid);
-            entry.active_file_name = Some(fname);
-            entry.progress_pct = Some(2);
-            entry.progress_stage = Some("准备解包高分原始景".into());
+        if notify_now && let Some(hub) = self.realtime.get() {
+            hub.notify_ingest_pipeline("gf_worker_state", true);
         }
     }
 
     pub fn record_progress(&self, worker_id: &str, job_id: Uuid, pct: u8, stage: &str) {
-        let mut map = self.nodes.write().expect("gf_workers lock");
-        let now_inst = std::time::Instant::now();
-        let now_utc = Utc::now();
-        if let Some(entry) = map.get_mut(worker_id) {
-            entry.active_job_id = Some(job_id);
-            entry.progress_pct = Some(pct);
-            entry.progress_stage = Some(stage.to_string());
-            entry.last_heartbeat = now_inst;
-            entry.last_seen_at = now_utc;
+        {
+            let mut map = self.nodes.write().expect("gf_workers lock");
+            let now_inst = std::time::Instant::now();
+            let now_utc = Utc::now();
+            if let Some(entry) = map.get_mut(worker_id) {
+                entry.active_job_id = Some(job_id);
+                entry.progress_pct = Some(pct);
+                entry.progress_stage = Some(stage.to_string());
+                entry.last_heartbeat = now_inst;
+                entry.last_seen_at = now_utc;
+            }
+        }
+        if let Some(hub) = self.realtime.get() {
+            hub.notify_ingest_pipeline("gf_worker_progress", false);
         }
     }
 
     pub fn record_complete(&self, worker_id: &str, success: bool) {
-        let mut map = self.nodes.write().expect("gf_workers lock");
-        let now_inst = std::time::Instant::now();
-        let now_utc = Utc::now();
-        if let Some(entry) = map.get_mut(worker_id) {
-            entry.active_job_id = None;
-            entry.active_file_name = None;
-            entry.progress_pct = None;
-            entry.progress_stage = None;
-            if success {
-                entry.completed_jobs += 1;
-            } else {
-                entry.failed_jobs += 1;
+        {
+            let mut map = self.nodes.write().expect("gf_workers lock");
+            let now_inst = std::time::Instant::now();
+            let now_utc = Utc::now();
+            if let Some(entry) = map.get_mut(worker_id) {
+                entry.active_job_id = None;
+                entry.active_file_name = None;
+                entry.progress_pct = None;
+                entry.progress_stage = None;
+                if success {
+                    entry.completed_jobs += 1;
+                } else {
+                    entry.failed_jobs += 1;
+                }
+                entry.last_heartbeat = now_inst;
+                entry.last_seen_at = now_utc;
             }
-            entry.last_heartbeat = now_inst;
-            entry.last_seen_at = now_utc;
+        }
+        if let Some(hub) = self.realtime.get() {
+            hub.notify_ingest_pipeline("gf_worker_complete", true);
         }
     }
 
@@ -968,6 +997,7 @@ pub struct AppState {
     pub ai_extract_url: Option<String>,
     pub ai_shared_dir: PathBuf,
     pub ai_http_client: reqwest::Client,
+    pub realtime: RealtimeEventHub,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
 }
 
@@ -1456,13 +1486,17 @@ async fn async_main(cli: Cli) -> Result<()> {
         let _ = std::fs::create_dir_all(ai_shared_dir.join(sub));
     }
 
+    let realtime = RealtimeEventHub::new();
+    let gf_workers = Arc::new(GfWorkerRegistry::default());
+    gf_workers.attach_realtime(realtime.clone());
+
     let state = AppState {
         repo,
         storage,
         admin_regions,
         online_policy,
         auto_watch,
-        gf_workers: Arc::new(GfWorkerRegistry::default()),
+        gf_workers,
         client_presence: Arc::new(ClientPresenceRegistry::default()),
         tiles,
         mcp_cfg: McpConfig {
@@ -1479,8 +1513,11 @@ async fn async_main(cli: Cli) -> Result<()> {
         ai_extract_url,
         ai_shared_dir,
         ai_http_client,
+        realtime,
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
+
+    spawn_realtime_watchdog(state.clone());
 
     if state.repo.is_some() {
         let bg_state = state.clone();
@@ -2007,6 +2044,7 @@ pub fn build_router(state: AppState) -> Router {
             post(api_promote_dataset_asset_to_samples),
         )
         .route("/api/v1/earth-cache", get(api_earth_resource_cache))
+        .route("/api/v1/ws/events", get(realtime_ws::api_ws_events))
         .merge(training_api::build_training_routes())
         .merge(mcp_routes)
         .merge(upload_routes)
@@ -6348,6 +6386,7 @@ async fn run_watch_sweep_with_kind(
                     failed = report.failed_count,
                     "自动盯盘巡检处理完成"
                 );
+                state.realtime.notify_ingest_pipeline("auto_watch_sweep", true);
             }
             Ok(report)
         }
@@ -11843,9 +11882,12 @@ async fn api_get_dataset_grid(
         repo.compute_dataset_grid_spec(&code_or_id).await?
     };
 
-    let cells = repo
-        .list_dataset_grid_cells_scoped(ds.dataset_id, ctx.project_id)
-        .await?;
+    let cells = if let Some(ref proj) = ctx.project {
+        repo.list_sample_project_grid_cells(proj.project_id).await?
+    } else {
+        repo.list_dataset_grid_cells_scoped(ds.dataset_id, ctx.project_id)
+            .await?
+    };
     let assets = repo
         .list_dataset_assets(ds.dataset_id, Some("INFERENCE"))
         .await
@@ -11914,10 +11956,13 @@ async fn api_get_dataset_grid(
         0
     };
 
-    let total_sample_count = repo
-        .count_dataset_annotations_scoped(ds.dataset_id, ctx.project_id, ctx.source_id)
-        .await
-        .unwrap_or(0);
+    let total_sample_count = if let Some(ref proj) = ctx.project {
+        proj.total_sample_count
+    } else {
+        repo.count_dataset_annotations_scoped(ds.dataset_id, ctx.project_id, ctx.source_id)
+            .await
+            .unwrap_or(0)
+    };
     let features: Vec<Value> = cells.iter().map(grid_cell_to_geojson_feature).collect();
 
     Ok(Json(json!({
@@ -13468,11 +13513,16 @@ async fn api_assign_unassigned_dataset_grid(
         .into());
     }
 
+    let assign_source_filter = if ctx.project_id.is_some() {
+        None
+    } else {
+        ctx.source_id
+    };
     let updated = repo
         .assign_unassigned_grid_cells_evenly_scoped(
             ctx.anchor_dataset.dataset_id,
             ctx.project_id,
-            ctx.source_id,
+            assign_source_filter,
             &req.assignees,
             &grant.actor_username,
         )
@@ -16203,6 +16253,7 @@ mod tests {
             ai_extract_url: None,
             ai_shared_dir: tmp.path().join("ai-shared"),
             ai_http_client: reqwest::Client::new(),
+            realtime: RealtimeEventHub::new(),
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
         };
         (build_router(state), tmp)

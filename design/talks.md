@@ -2316,3 +2316,316 @@
   2. **量测卡顿根因定位与 60+FPS 零 WebGL 重建架构（[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
      - **根因 1**：`catalog-bridge.js` 原状态栏 `pointermove` 存在 `220 ms`（仅 `4.5 FPS`）与相机移动后 `260 ms` 的节流门限，导致橡皮筋跟随跳帧；新增按需开启的 `setFastPointerTracking(true)`，仅在量测标绘进行中将采样提速至 `14 ms`（`~70 Hz`、`1 px` 灵敏度），空闲浏览时零额外开销；
      - **根因 2**：原每次鼠标移动均触发 `syncEarthVectorScene()`（全场景数十个景框/区划/样本多边形在 JS 侧裁剪重算 + WASM 侧三角剖分与 WebGL 缓冲区重建）以及浮窗 `innerHTML` 全量重建；现将已确认顶点提交至三维 WebGL 矢量层，而**动态橡皮筋线段与测面闭合预览多边形**通过 WASM 轻量相机矩阵投影 `projectCoordinates`（单帧 `< 0.03 ms`）绘制在顶层无事件拦截 `#map-measure-live-svg` 上，同时浮窗读数改为仅增量更新文本节点的 `updateMapMeasureLiveNumbersOnly()`，实现全程 60~120FPS 丝滑跟手。
+
+---
+
+## #210 开源配准遥感基准集自动拉取与五大任务范式本地样本工程/训练样本集组装
+
+- **时间**：2026-12-28
+- **议题**：从免账号公开遥感开放存储（SpaceNet、RarePlanes、Sen1Floods11、EuroSAT-MS）拉取带真实地理配准（GeoTIFF `CRS + GeoTransform`）的影像与专家真值，自动化组装为本地样本工程并发布共享训练样本集
+- **核心结论与变更**：
+  1. **幂等开源样本组装工具（[import_open_rs_samples.py](file:///zjs/satway/dev/cangling-catalog/scripts/import_open_rs_samples.py)）**：
+     - 全链路走官方 REST API 幂等执行：SHA-256 入库会话秒传去重 → Sentinel-2 L1C 13 波段清洗为标准 4 波段 `[R, G, B, NIR]` `uint16` 与 Sentinel-1 SAR `NaN` 清洗量化 → 底图数据集构建 → 对齐 `1~254` 全局样本分类库（`cc_sample_label_catalog`）创建样本工程 → 激活并完结责任格（自动按 `train/val` 划分） → `EPSG:4326` 矢量修复/最小外接有向矩形（OBB）导入 → 同步生成 `ai-shared/sample-sets/` 共享训练样本集；
+     - 针对 `2.06 GB` 的 `EuroSATallBands.zip`，利用 HTTP `Range (206 Partial Content)` 仅读取中央目录与所需配准单景 GeoTIFF（总下载量 `< 6 MB`）。
+  2. **本地已就绪的五大精品样本工程与训练样本集**：
+     - `openrs-spacenet-buildings`（`segmentation`）：升级为 SpaceNet-6 荷兰鹿特丹 `0.5m` WorldView-2 亚米级正射影像双采区（`1,344` 栋 `3D-BAG` 建筑物分割，映射 `51 居民住宅`，`20` 个 `~256m` 责任格，`80` 张切片）；
+     - `openrs-rareplanes-aircraft`（`detection`）：RarePlanes 双机场 `0.3m` WorldView-3 正射 COG，`254` 架飞机有向检测框 OBB（映射 `102 固定翼飞机`，`49` 张 `YOLO-OBB/DOTA/COCO` 切片）；
+     - `openrs-sn7-urban-change`（`change_detection`）：SpaceNet-7 `2018-01 (T1) ↔ 2020-01 (T2)` 双时相配对，`203` 处新建房屋变化图斑（映射 `151 新增建设图斑`，`18` 组双时相切片）；
+     - `openrs-sen1floods-water`（`segmentation`）：Sen1Floods11 玻利维亚与印度两大洪灾区同区域 Sentinel-1 SAR + Sentinel-2 光学配对，`324` 个洪涝水体矢量图斑（映射 `31 河流渠系` / `32 湖泊水库`，`12` 张切片）；
+     - `openrs-eurosat-landcover`（`classification`）：EuroSAT-MS 6 类欧洲真实 UTM 配准 Sentinel-2 地块（映射 `12/21/25/31/51/71`，`18` 个采区 1:1 居中单格包裹，`18` 张 `训练/验证` 分类切片）。
+
+---
+
+## #211 样本工程空间配准精度核查与建筑物分割工程升级至 `0.5m` 亚米级正射影像
+
+- **时间**：2026-12-28
+- **议题**：核查 `openrs-spacenet-buildings` 在街区亚米级视野下与三维地球底图接边看似“未配准”的根因，并将城市建筑物分割工程从 `4.77m` 中分辨率升级至 `0.5m` 亚米级正射底图
+- **核心结论与变更**：
+  1. **配准核查结论（无投影偏移，系 `16~20×` 分辨率悬殊 + 跨年份新增地物导致的视觉错觉）**：
+     - 对后端 `EPSG:3857` 瓦片引擎、三维地球 `overlay_tile.rs` 四叉树 UV 变换与 `ArcGIS World_Imagery` 同级瓦片逐像素叠加与相位相关实测表明：原 SpaceNet-7（`4.77m` PlanetScope）瓦片及矢量图斑与三维地球底图的真实空间配准误差 `< 1.8 m`（小于 `0.4` 个原生像元），全部五大开源样本工程（含 `0.3m` RarePlanes、Sen1Floods11、EuroSAT-MS）地理坐标均精确对齐；
+     - 原先在 `~0.25 m/px` 街区尺度下看似“错位”由三重因素叠加造成：① `4.77 m/px` 影像放大近 `20` 倍后边界道路与渠道弯曲被严重糊化；② SpaceNet-7 拍摄于 `2020-01`，而左侧 `2024` 底图上的光伏阵列在 `2020` 年尚未建设，在影像接边处突然截断；③ `512 px` 责任格在 `4.77m` 下达 `1.93 km/格`，左下角农田渠系区无房屋分布。
+  2. **升级 `openrs-spacenet-buildings` 至 SpaceNet-6 荷兰鹿特丹 `0.5m` WorldView-2 亚米级正射影像（[import_open_rs_samples.py](file:///zjs/satway/dev/cangling-catalog/scripts/import_open_rs_samples.py)）**：
+     - 从 AWS Open Data SpaceNet-6 选取鹿特丹南部高密住宅街区（`ds-openrs-sn6-rotterdam-a`，`1800×718`）与中心混合城区（`ds-openrs-sn6-rotterdam-b`，`1787×1165`）两片 `0.50m` Maxar WorldView-2 全色锐化正射影像，严格裁剪至 `100%` 有效像元内接矩形（零条带黑边），接缝处跨幅建筑物图斑经 `UTM 31N` 拓扑融合后转换至 `EPSG:4326`；
+     - 重建 `openrs-spacenet-buildings`（`SpaceNet-6 鹿特丹 0.5m 城市建筑物高密分割工程`）：责任格尺度收敛至合理的 **`约 256 m / 格`**（`20` 个已完结责任格、`1,344` 栋亚米级 `3D-BAG` 建筑物轮廓），与三维地球底图街道及屋檐接边精度 **`< 0.3 m`**，并同步重发 `80` 张 `512×512` 亚米级共享训练样本集切片。
+
+---
+
+## #212 精简样本工程责任格列表视图冗余徽标（移除行内 `255m` 尺寸与 `当前` 标签）
+
+- **时间**：2026-12-28
+- **议题**：精简样本工程「标注作业」责任格列表视图行内容，不再重复显示单格米数徽标（如 `255m`）与 `当前` 标签
+- **核心结论与变更**：
+  1. **列表行信息减负与空间释放（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)）**：
+     - 责任格顶部已汇总展示单格物理边长（如 `约 256 m / 格`），且选中行已通过浅蓝高亮底色、左侧青色指示条与蓝色加粗格号明确标识焦点状态；
+     - 从 `.ds-grid-cell-row` 列表行中移除冗余的 `当前` 胶囊与物理边长徽标（悬停格号 `title` 仍保留像素与物理尺寸提示），仅保留格号、`train/val/test` 划分徽标与 `@作业人 · 已标数量`，避免横向拥挤截断作业人与计数信息。
+
+---
+
+## #213 划分标签全面中文化（训练/验证/测试）、样本单选/多选拖动（`M`）与快捷键地球事件彻底隔离
+
+- **时间**：2026-12-28
+- **议题**：1. 页面中所有 `train / val / test` 统一显示为 `训练 / 验证 / 测试`；2. 选中一个或多个样本目标时按 `M` 键（及工具栏新增按钮）可拖拽平移目标、按 `X` 删除、按 `E` 编辑顶点、按 `Esc` 退出当前模式，且确保事件不再透传给三维地球引擎
+- **核心结论与变更**：
+  1. **数据集划分全界面中文化（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[training.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/training.js)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)）**：
+     - 新增 `formatSampleSplitLabel()`，将责任格列表/网格徽标、样本集切片分布统计（`训练 X / 验证 Y / 测试 Z`）、批量加格/导出提示及训练监控曲线图例全面统一为中文 **`训练` / `验证` / `测试`**（底层 API 与磁盘目录契约保持 `train/val/test` 不变）。
+  2. **新增单目标/多目标批量拖拽平移工具（`move` / `M` 键）与 `E` / `X` / `Esc` 高频快捷键体系**：
+     - 浮动工具栏几何编辑组首项新增 **`移动目标 (M)`** 十字四向箭头按钮（`data-sample-tool="move"`），支持单选或 `Shift+点击` / 拉框多选后按 **`M`** 键在局部米制切平面 `60 FPS` 整体刚体拖拽平移（同步平移 OBB 有向框 `cangling:obb_corners` 朝向箭头，整组支持 `Ctrl+Z` 一步撤销）；
+     - 统一高频编辑键位：**`M`** 拖动目标、**`E`** 编辑顶点（多选时同步展示全部已选多边形顶点控制柄）、**`X`**（兼容 `Delete / Backspace`）删除单个或多个已选对象、**`Esc`** 退出当前工具模式（拖拽中途按 `Esc` 自动回滚当前位移并退回浏览态）；原拉框选择与磁吸快捷键分别平滑迁移至 `R` 与 `N`。
+  3. **跨 `iframe` 捕获阶段事件阻断（彻底杜绝透传三维地球，[earth/index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 定位到点击地球矢量图斑后浏览器焦点落入 `#earth-frame` 子窗口、按键会先触发 WASM `winit` 相机控制（如 `KeyE` 倾斜视角）的根因；在 `earth/index.html` 最顶层（WASM 加载前）注册 `capture: true` 的 `keydown/keyup` 拦截钩子 `__catalogInterceptEarthKeyDown`，命中样本快捷键时立即执行 `preventDefault + stopPropagation + stopImmediatePropagation` 并吞掉配对 `keyup`，同时 `#sample-draw-glass` 全程阻断指针冒泡，确保按键与拖拽目标时三维地球镜头零抖动、零误触发。
+
+---
+
+## #214 `训练` / `验证` / `测试` 划分标签 Primer 双主题语义色彩区分
+
+- **时间**：2026-12-28
+- **议题**：为 `训练`、`验证`、`测试` 三种样本划分 Tag 配置不同的语义颜色以便快速视觉区分
+- **核心结论与变更**：
+  1. **对齐收敛曲线色系的双主题三色徽标（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[training.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/training.js)）**：
+     - **`训练`（`.is-split-train`）**：Primer 科技蓝（深色 `#58a6ff` / 浅色 `#0969da`），与训练损失曲线色一致；
+     - **`验证`（`.is-split-val`）**：Primer 琥珀金（深色 `#e3b341` / 浅色 `#9a6700`），与验证损失曲线色一致；
+     - **`测试`（`.is-split-test`）**：Primer 紫罗兰（深色 `#a371f7` / 浅色 `#8250df`），与绿色「✓ 已完成」状态按钮形成清晰区隔；
+     - 同步覆盖样本工程责任格列表/网格视图及模型训练样本集库与样本集选择弹窗。
+
+---
+
+## #215 场景分类（`classification`）选中责任格的场景类型四维联动显隐与直改交互
+
+- **时间**：2026-12-28
+- **议题**：优化场景分类样本工程中点选某个责任格时无法直观看到该责任格当前已设场景类型的问题
+- **核心结论与变更**：
+  1. **四处同步显式回显与一键直改（[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)）**：
+     - **地图顶部悬浮 HUD 栏（`#sample-draw-hud`）**：解除原 `classification` 浏览态下隐藏 HUD 的限制，点选任一责任格后立即以带类别主色圆点的醒目胶囊展示 `当前责任格 B512_Rxxx_Cxxx · 场景类型：[● 类别名 #ID]`（未赋类显示 `尚未设置场景类型`），支持按 `X` 清空该格标签、按 `Esc` 退出选格；
+     - **右侧悬浮「场景类型」分类栏（`#ds-sample-class-palette`）**：选中责任格后抬头切换为 `场景类型 · 当前格`，对当前责任格已绑定的一个或多个场景类别高亮主题色边条与 `✓` 勾选标记；在默认浏览模式下直接点击右侧任意类别即可即时修改（多标签模式下增减）当前选中责任格的场景类型；
+     - **左侧责任格列表/网格与顶部摘要**：在责任格列表行内紧接 `训练/验证/测试` 标签后前置展示彩色场景类别胶囊（避免排在 `@admin` 后被截断），左侧顶部摘要同步显示 `当前格 B512_... · 场景：xxx`。
+
+---
+
+## #216 修复 UTM 子午线收敛角导致的倾斜影像边缘空责任格与单格对称居中包裹
+
+- **时间**：2026-12-28
+- **议题**：排查 EuroSAT 采区下出现“3 个责任格仅 1 个有影像”及“责任格与影像存在微偏角未完全对齐”的几何成因与根治优化
+- **核心结论与变更**：
+  1. **双重空间几何成因**：
+     - **UTM 投影子午线收敛旋转角**：EuroSAT 切片在 UTM 横轴墨卡托平面（`EPSG:32632/32633`）下为 `640m × 640m` 正方形，投影转换至全球统一的 WGS84 经纬度（`EPSG:4326`）后带 $1.5^\circ \sim 3^\circ$ 子午线收敛旋转角，而系统责任格为严格沿正东-正北经纬线切分的轴对齐矩形，因此影像轮廓线与经纬责任格存在微小的投影收敛夹角；
+     - **外接包络框微膨胀触发邻格微弱相交**：`640m` 旋转正方形的经纬度外接框膨胀至 `~659m`，右侧与下侧各有约 `15m`（面积占比 `< 2%`）斜边尖角越过原 `640m` 首格边界，而原 `filter_valid_coverage_grid_coords_scoped` 仅判断 `ST_Intersects`（碰触一丝尖角即激活整格），导致每个采区额外生成 2 个 `98%` 无影像的空责任格。
+  2. **引擎级根治与 EuroSAT 工程重建（[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)、[import_open_rs_samples.py](file:///zjs/satway/dev/cangling-catalog/scripts/import_open_rs_samples.py)）**：
+     - **批量布格最小有效影像覆盖率门限**：`filter_valid_coverage_grid_coords_scoped` 新增 `ST_Area(ST_Intersection(img_geom, cell_env)) >= LEAST(cell_area * 0.15, img_area * 0.50)`，自动剔除倾斜条带/切片边缘 `< 15%` 擦边空碎格，同时兼容单小景完整落入单格的场景；
+     - **单行/单列责任格对称居中锚定**：`compute_dataset_grid_spec_full` 在 `total_cols == 1` 或 `total_rows == 1` 且格宽略大于影像外接框时，自动将网格原点相对影像中心对称居中（消除偏挂在西北角造成的东南侧空余）；
+     - **重建 `openrs-eurosat-landcover`**：将 `target_gsd_m` 调至 `1.32m`（`675.8m / 格` 对称完整包裹旋转后的 `640m` UTM 地块），18 个采区严格收敛为 **`18` 个 1:1 居中有效责任格**（零空责任格），同步重发 `18` 张 `100%` 满幅场景分类训练样本集。
+
+
+---
+
+## #217 — 样本工程「标注作业」聚合列出全工程所有采区责任格与点击跨采区自动联动定位
+- **时间**：2026-12-28
+- **议题**：多采区样本工程下，「标注作业」责任网格列表此前仅返回当前地图加载的单一采区责任格，必须先切到「底图采区」选中某个采区才能看到对应责任格；升级为统一列出全工程所有采区责任格并支持点击跨采区无缝切图定位。
+- **核心结论与变更**：
+  1. **全工程责任格聚合查询与跨采区操作（`catalog-core` / `catalog-storage` / `catalog-server`）**：
+     - `DatasetGridCell` 新增可选元数据 `dataset_code` 与 `source_name`；`CatalogRepository::list_sample_project_grid_cells` 按 `project_id` 关联 `cc_model_datasets` 与 `cc_sample_project_sources`，一次性返回工程下全部挂载采区的责任格列表及工程总样本数。
+     - `update_dataset_grid_cells_scoped` 与 `assign_unassigned_grid_cells_evenly_scoped` 支持在 `project_id` 作用域下直接按格实际所属 `dataset_id` 跨采区更新完成/审核/场景分类状态及全工程未分配责任格均衡派单。
+  2. **前端列表展示、采区标识与点击跨采区自动切图飞跃（`web/app.js` / `web/styles.css`）**：
+     - `#ds-grid-cells-list`（含 `全部 / 我的 / 待完成 / 已完成` 统计、`分配责任格` 与导出切片估算）统一聚合展示全工程所有采区的责任格；多采区工程（`sources.length > 1`）自动前置紧凑采区徽标 `.ds-cell-src-tag`（`采1`..`采N`，当前地图采区高亮着色，悬停提示完整采区名称）。
+     - 点击非当前地图采区的责任格或「定位」按钮时，`focusDatasetGridCell` 自动切换 `activeSampleSourceId` 并加载对应采区底图镶嵌（含变化检测双时相配对），无缝聚焦该格、拉取相交图斑并驱动三维地球飞往目标 `patch_bbox`；三维地球视口内的网格线框渲染、顶点磁吸与地图点选继续按 `getActiveSourceGridCells()` 严格限定在当前显示的底图采区。
+
+
+---
+
+## #218 — 地图顶栏精简为「打开 / 创建 / 浏览样本集」及双栏多任务样本集浏览器
+- **时间**：2026-12-28
+- **议题**：将「样本工程」顶栏按钮精简为「打开」「创建」，并新增「浏览样本集」按钮弹出双栏对话框：左侧列出当前账号可打开的样本集，右侧提供适配四类遥感标注任务的样本切片查看 UI。
+- **核心结论与变更**：
+  1. **顶栏按钮精简与入口联动（`web/index.html` / `web/app.js` / `web/training.js`）**：
+     - `#hud-sample-projects-actions` 按钮统一精简为 `打开`、`创建`、`浏览样本集`（等高 `26px`）；同时在「模型训练 → 样本集库」卡片同步提供「浏览切片」快捷入口。
+  2. **样本集分页浏览、彩色掩膜轮廓渲染与 16-bit GeoTIFF 直读预览接口（`catalog-tile` / `training_api.rs`）**：
+     - 新增 `GET /api/v1/model/sample-sets/{id_or_code}/browse`（校验 `can_reference` 权限，支持按 `train / val / test` 划分、类别 `class_id`、切片关键字过滤分页，并自动解析 `detection` 的 YOLO-OBB / HBB 归一化四点框坐标与 `classification` 场景类别）。
+     - 新增 `GET /api/v1/model/sample-sets/{id_or_code}/file`（防路径穿越校验，支持 `render=color_mask` 将类别索引掩膜按 `label_classes` 着色为带 `1px` 增强边缘的透明 RGBA PNG、`render=boundary_mask` 渲染三值防粘连边界掩膜，以及将 `16-bit` 多波段 `.tif` 切片自动按 `2%~98%` 分位数拉伸为 8-bit RGB PNG）。
+  3. **双栏样本集浏览器对话框（`#modal-sample-set-browser`）**：
+     - 左栏采用零左右外边距贴边通栏列表，支持按关键字及 `全部 / 分割 / 检测 / 变化 / 分类` 过滤当前账号可访问的公开、自有及获授权样本集。
+     - 右栏根据样本集任务类型自适应渲染：**语义分割**（`叠加 / 双联 / 原图 / 掩膜 / 边界` + 实时掩膜透明度滑块 + 右侧详情原图↔掩膜拖动卷帘）、**目标检测**（矢量 SVG 旋转框与类别标签开关 + 悬停联动目标清单）、**双时相变化检测**（`T1+T2 双联 / T2+变化 / T1 前期 / 变化掩膜` + 详情页 `T1 ↔ T2` 拖动卷帘对比）、**场景分类**（彩色场景标签卡片），并支持键盘 `← / →` 翻片、「打开源工程」、「下载 ZIP」与「在三维地球定位该切片」。
+
+
+---
+
+## #219 — 样本集浏览器去掉顶部刷新按钮并支持右侧预览窗鼠标滚轮缩放与拖拽平移
+- **时间**：2026-12-28
+- **议题**：移除「浏览样本集」对话框顶部的刷新按钮，并为右侧单张切片预览窗口支持鼠标滚轮放大/缩小。
+- **核心结论与变更**：
+  1. **移除顶部刷新按钮（`web/index.html` / `web/app.js`）**：去掉 `#modal-sample-set-browser` 标题栏的「刷新」按钮（每次打开对话框自动拉取最新样本集列表）。
+  2. **右侧预览窗锚点滚轮缩放与拖拽平移（`web/app.js` / `web/styles.css`）**：
+     - `#ssb-detail-stage` 支持以**鼠标指针位置为缩放锚点**的滚轮平滑放大/缩小（`100% ~ 1000%`），放大后按住左键可自由拖拽平移、双击复位（或未放大时双击放大至 `250%`），右上角配备紧凑 `− / 100% / +` 缩放指示器。
+     - 缩放变换层 `.ssb-zoom-content` 在双时相 `T1 ↔ T2` 卷帘、语义分割 `原图 ↔ 掩膜` 卷帘以及目标检测 SVG 旋转框层之间保持严格亚像素同步（放大 `≥ 2.4×` 时自动切换像素级锐利采样 `image-rendering: pixelated`，检测框矢量线宽与类别字号随缩放自适应）。
+
+
+---
+
+## #220 — 模型训练工作台 v2 整体重构：左右严格双向联动、项目↔实验对比双栏与交互式收敛分析
+- **时间**：2026-12-28
+- **议题**：解决原「模型训练」界面左右页签脱节、「项目」与「单次训练（Run）」层级动作混杂、新建训练混入查看页签及图表/预览交互粗糙等问题。
+- **核心结论与变更**：
+  1. **左栏收口为两项且左右严格联动（`训练项目` | `AI 模型库`）**：
+     - 左栏宽度由 `412px` 收紧至 `312px` 并移除多余刷新按钮；原独立死页签「样本集库」统一收口复用至双栏 **「浏览样本集」**（直接支持切片检视、授权管理、删除及一键「以此新建训练项目」）。
+     - 切换到「AI 模型库」时，右侧主舞台同步切换为 **「AI 模型规格与溯源检视台」**（展示适用影像分辨率 GSD/波段位深契约、训练项目与 `Run #k` 溯源跳转、输出类别体系及一键跳往数据集执行解译）；底部算力节点栏支持点击展开查看所有 GPU/容器节点与离线启动命令复制。
+  2. **项目内采用「项目头 + 左：实验记录对比列 + 右：单次训练详情台」**：
+     - 项目头仅承载项目级信息（绑定样本集、直接点开「浏览切片」与「授权管理」、发起新训练弹窗 `#modal-tr-launch-run`）。
+     - 左侧实验记录列清晰展示 `Run #N..#1` 的架构、样本集版本、核心超参差异、`★最佳` 标记与已发布状态，支持勾选最多 3 次历史实验在右侧图表中叠加虚线对比。
+     - 右侧单次训练详情台将 **「克隆调参重训」「停止本次训练」「★ 发布本次为 AI 模型」「删除」** 明确归属在具体 `Run #k` 上；**交互式鼠标悬停十字读数曲线**与**带进度条的逐类精度明细表**同屏并排展示，**验证集预测对比大图**支持鼠标滚轮无级缩放与拖拽平移，容器日志支持按运行状态智能展开/折叠。
+
+
+---
+
+## #221 — 模型训练模块登录态展示门控与训练项目按登录用户关联隔离
+- **时间**：2026-12-28
+- **议题**：模型训练模块需用户登录后才在界面展示，且训练项目与具体登录用户账号关联隔离。
+- **核心结论与变更**：
+  1. **前端登录态显隐与会话切换清理（`web/index.html` / `web/app.js` / `web/training.js`）**：
+     - 顶栏「模型训练」按钮（`#nav-tab-training`）及样本集浏览器中的「以此新建训练项目」按钮（`#btn-ssb-create-tr-proj`）仅在 `state.authenticated === true` 时展示；未登录状态下禁止切入 `training` 视图且不发起任何 `/api/v1/training/*` 请求。
+     - 用户退出登录时自动关闭所有训练相关弹窗、清空前端缓存状态与轮询定时器，并自动从「模型训练」视图安全切回「影像检索」；切换不同账号登录时自动重置并拉取新账号专属的训练项目列表。
+     - 新建/编辑训练项目弹窗移除“公开展示训练项目”复选框，明确「训练项目归属个人账号隔离、发布后的 AI 模型可按需选择公开共享或仅个人可用」的职责边界，并在项目头部展示归属账号徽标 `@username`。
+  2. **后端训练接口强制鉴权与按用户隔离（`catalog-storage/src/training_pg.rs` / `catalog-server/src/training_api.rs`）**：
+     - `/api/v1/training/projects`、`/api/v1/training/projects/{code_or_id}`、`.../runs`、`/api/v1/training/runs/{run_id}`、`.../previews/{filename}`（`Cache-Control: private`）、`/api/v1/training/architectures` 与 `/api/v1/training/workers` 全部强制要求登录凭证（未登录返回 `401 Unauthorized`），同时保留 `ib-modules` 容器节点的 Bearer/租约令牌通道不受影响。
+     - `list_training_projects` 移除 `OR tp.is_public = TRUE` 越权可见分支，默认严格按当前登录用户过滤（`tp.created_by = viewer` 或 `cc_training_project_members` 显式成员；管理员默认同样展示「我的项目」，并可通过 `scope=all` 切换审计全部用户项目）；非项目归属用户访问他人训练项目、实验记录或验证预览图一律返回 `403 Forbidden`；私有发布的 AI 模型（`is_public = FALSE`）亦仅对发布者本人与管理员可见和可调用。
+
+---
+
+## #222 — 模型训练工作台细节打磨：用户授权联想下拉、项目头换样本集/换网络模型、恢复预测对比图与日志、算力资源独立 TAB
+- **时间**：2026-12-28
+- **议题**：完善授权给平台用户时的用户名搜索联想下拉、精简项目栏与绑定样本集栏按钮、新增「更换网络模型」入口、修复并显式化单次训练中间/最佳对比图与实时日志、并将算力资源提升为左侧栏独立 TAB。
+- **核心结论与变更**：
+  1. **样本集授权用户实时联想搜索下拉框（`#ss-grant-user-suggest`）**：在「样本集共享存储与引用授权管理」中选择「授权给平台用户」时，输入或聚焦用户名框实时查询 `/api/v1/users/directory?q=...`，采用零左右外边距贴边通栏列表展示匹配用户的姓名、`@username`、邮箱及 `创建人 / 已授权` 状态，支持鼠标点选与键盘 `↑ / ↓ / Enter / Esc` 选择。
+  2. **左侧项目工具栏与项目头部按钮重构 + 新增「更换网络模型」**：
+     - 移除左栏「训练项目」搜索工具栏中的「样本集」按钮，移除右侧项目头「绑定样本集」行中的「授权管理」按钮；
+     - 在项目头同时回显当前「绑定样本集」与「默认网络模型」，右上角操作栏规范排列为 **`编辑项目 | 更换样本集 | 更换网络模型 | + 发起新训练`**；新增 `#modal-tr-arch-picker` 支持在线切换项目默认网络模型架构。
+  3. **修复并升级单次训练「验证预测对比图」与「训练实时日志」展示**：
+     - 修复 `.tr-run-scroll`（纵向 Flex 容器）内直接子级 `.tr-card` 因 `overflow: hidden` 未设 `flex-shrink: 0` 被压缩至 `0px` 高度以及已完成实验日志默认折叠隐藏的问题；
+     - 在单次训练 KPI 状态条下方新增 **`收敛曲线与精度 | 验证预测对比图 (N) | 训练实时日志 (行数)`** 三子页签，直观展示各轮中间验证对比（`epoch_001.webp`…）与最佳权重对比（`best.webp`，支持滚轮无级放大）以及支持一键复制的 `train.log` 终端。
+  4. **「算力资源」独立为左栏第 3 个一级 TAB（`训练项目 | AI 模型库 | 算力资源`）**：移除原左栏底部的折叠状态条，将「算力资源」作为左栏第 3 个 TAB 并与右侧 `#tr-worker-workspace`（集群 KPI、节点 GPU/显存进度条监控及本地/Docker GPU 容器接入命令复制）严格双向联动。
+
+---
+
+## #223 — 训练项目头部极简化（移除三枚冗余 TAG、样本集/网络结构分行对齐、右侧按钮顶部对齐）与左栏列表精简
+- **时间**：2026-12-28
+- **议题**：移除项目名称后方的三枚 TAG、将绑定样本集与网络结构拆分为对齐的两行、右侧操作按钮垂直靠上对齐，并将项目创建信息移至左侧项目列表第二行同时去掉左栏精度百分比 TAG。
+- **核心结论与变更**：
+  1. **项目头部减负与两行垂直对齐（`web/index.html` / `web/styles.css` / `web/training.js`）**：移除项目标题行右侧的 `@owner`、`★ 最佳精度` 与 `已发布模型` 三枚 TAG；将「绑定样本集」与「网络结构」拆入 `.tr-proj-resource-rows` 独立两行（固定标签列宽 `64px` 左对齐）；`.tr-proj-header` 改为 `align-items: flex-start` 使右侧按钮组垂直靠上与标题齐平。
+  2. **左侧训练项目列表精简**：去掉列表项右上角的 `★ 20.7%` 最佳精度 TAG，并在第二行统一展示项目创建信息（`@创建人 · YYYY-MM-DD`）与实验次数。
+
+---
+
+## #224 — 单次训练顶栏恒高防跳变、去重实验标题与真正多选勾选叠加对比曲线
+- **时间**：2026-12-28
+- **议题**：切换不同训练记录时右侧上部高度跳动、标题与列表出现重复的 `Run #2 · segformer_b2`、以及左侧训练记录复选框无法同时勾选多项进行曲线对比。
+- **核心结论与变更**：
+  1. **右侧上部恒定高度零跳动（`web/styles.css`）**：将 `.tr-run-topbar` 锁定恒高 `62px`、标题行与超参行均锁定单行恒高（`20px` / `18px`，所有徽标统一 `20px` 等高），并将 `.tr-kpi-cell` 锁定恒高 `68px` 与显式行高，消除切换含/不含 `★ 项目最佳` 或 `已发布模型` 标签实验时的纵向抖动。
+  2. **去重默认生成的实验标题（`web/training.js`）**：新增 `extractCustomRunNote(run)` 自动剥离后端缺省生成的 `Run #N · <arch_id>` 冗余名称，仅在用户填写了真实实验备注时附加显示，消除右侧标题 `Run #2 · Run #2 · segformer_b2` 与左侧列表 `segformer_b2 · Run #2 · segformer_...` 的重复。
+  3. **训练记录自由多选勾选对比（`web/training.js` / `web/styles.css`）**：移除当前选中行复选框的 `disabled` 限制与切换行时自动清空勾选的副作用，支持自由多选勾选多条训练记录（如同时勾选 `Run #2` 与 `Run #1`）并独立点击任意行切换右侧主检视实验，实时在收敛曲线图中叠加对比曲线与色标。
+
+---
+
+## #225 — 任务分类徽标中文光学垂直居中与左侧列表摘要行跨中英字体基线对齐
+- **时间**：2026-12-28
+- **议题**：修复「地物分割」分类徽标文字在边框内偏上未垂直居中，以及下方 `@admin · 2026-12-28 · 实验 2 次` 三项因中英混排字体度量差异导致的上下错位。
+- **核心结论与变更**：
+  1. **任务分类徽标垂直居中（`web/styles.css`）**：`.ds-proj-task-badge` 原先继承以 `ImageBotIosevka` 为首的 `--font-sans`，浏览器以西文字体较大下伸部（descender）作为行盒支柱导致纯中文分类字形向上偏移约 `1.7px`；现改为 `display: inline-flex; align-items: center; height: 20px; line-height: 1` 并以中文无衬线字体栈作为徽标行盒支柱，上下留白严格对称。
+  2. **摘要三项跨字体基线对齐（`web/styles.css` / `web/training.js`）**：将 `@admin`、`2026-12-28`、`实验 N 次` 拆分为统一行高（`line-height: 16px`）的 `.tr-meta-item`，外层 `.tr-side-item-meta` 改为 `align-items: baseline` 共享同一字形基线（英文与数字仍由 `ImageBotIosevka` 渲染），分隔符统一使用垂直居中的 `3×3px` 几何圆点 `.tr-meta-sep`。
+
+---
+
+## #226 — 移除单次训练冗余蓝色进度横条并改为「整行等分固定 TAB + 下方内容区独立滚动」
+- **时间**：2026-12-28
+- **议题**：移除五格 KPI 上方的冗余蓝色横条，并将下方三个检视 TAB 改为充满整行且固定不随内容滚走，仅让下方当前激活的 TAB 内容独立滚动。
+- **核心结论与变更**：
+  1. **删除冗余蓝色进度条（`web/index.html` / `web/styles.css` / `web/training.js`）**：移除 `.tr-progress-bar-slim`（轮次与百分比进度已由紧邻的五格 KPI 条完整展示）。
+  2. **整行三等分固定 TAB 与下方内容区独立滚动**：将五格 KPI 状态条（`.tr-run-fixed-kpis`）与三等分整行通栏页签（`.tr-run-subtabs`，`grid-template-columns: repeat(3, minmax(0, 1fr))`）提取至滚动容器外部固定展示，仅下方的 `#tr-run-tab-scroll` 承载当前激活的 TAB 内容独立滚动，并消除了训练日志的双层嵌套滚动条。
+
+---
+
+## #227 — 训练项目头部上下分层：右侧按钮仅占「标题+摘要」两行高度，「绑定样本集」与「网络结构」各占独立全宽单行
+- **时间**：2026-12-28
+- **议题**：避免右侧四个操作按钮挤压下方「绑定样本集」与「网络结构」的横向空间导致折行，让右侧按钮仅与「标题 + 摘要」两行并排，下方两项各占全宽独立单行。
+- **核心结论与变更**：
+  1. **项目头部上下两层网格化（`web/index.html` / `web/styles.css` / `web/training.js`）**：上层 `.tr-proj-header-top` 左右并排承载「标题行 + 单行省略号摘要」与右侧 4 个操作按钮；下层 `.tr-proj-resource-rows` 占满 `100%` 全宽，「绑定样本集」（含划分徽标与「浏览切片」）与「网络结构」各自固定为不折行（`flex-wrap: nowrap`）的独立单行。
+
+
+---
+
+## #228 — 落地「动态模型注册 + `model-plugins` 插件目录热扫描 + 按节点能力认领」机制并集成 `YOLO26`（`yolo26m_obb` / `yolo26s_obb` / `yolo26m_hbb`）
+- **时间**：2026-12-28
+- **议题**：打通无需重编译 `cangling-catalog` 或重打 `ib-modules` 镜像即可扩展新神经网络架构的动态插件机制，并原生集成新一代无 NMS 端到端检测模型 `YOLO26`（`yolo26m_obb`、`yolo26s_obb`、`yolo26m_hbb`）。
+- **核心结论与变更**：
+  1. **原生集成 `YOLO26` 三款遥感检测架构（`ib-modules` + `catalog-core`）**：新增 `yolo26m_obb`（无 NMS 端到端有向旋转框主力）、`yolo26s_obb`（轻量极速旋转框普查）与 `yolo26m_hbb`（无 NMS 水平正框检测），升级通用 `resolve_ultralytics_init_model` 按「插件 `weights/` → 共享目录 `pretrained/` → `IB_WEIGHTS_DIR` → Ultralytics 8.4 原生 `yolo26*.yaml` → 内置离线兜底 YAML」多级解析，离线与在线环境均可 100% 稳定初始化训练与推理。
+  2. **`model-plugins/` 双模式插件热扫描机制（`ib_modules/registry.py`）**：自动扫描 `${CATALOG_SHARED_AI_DIR}/model-plugins/`（及 `IB_PLUGINS_DIR`），同时支持**零代码声明式 `models.yaml` / `models.json`**（可直接扩展任意 `Ultralytics` / `SMP` / `timm` 模型变体）与 **`@register_model` Python 自定义网络模块（`*.py`）**，并在训练子进程（`train-run`）与 `:7609` 推理服务（`serve`）中同步热加载。
+  3. **数据库动态架构注册表与按节点能力匹配领任务（迁移 `0035_dynamic_training_architectures.sql`）**：新增 `cc_training_architectures` 表，`ib-modules` Worker 在 `/heartbeat` 与 `/claim` 时自动上报 `architecture_specs` 与 `supported_archs`；`GET /api/v1/training/architectures` 自动归并内置架构、`cc_training_architectures` 动态记录与共享目录 `model-plugins/` 清单；`claim_next_queued_training_run` 增加 `r.arch_id = ANY($4)` 能力匹配过滤，防止旧版节点误领其不支持的新模型任务，并在前端「算力资源」与架构选择弹窗中展示「插件扩展」标识与插件挂载指引。
+
+
+---
+
+## #229 — 集成交互式 SVG 遥感神经网络结构拓扑可视化检视器（动态张量维度推导 + 模块遥感机理检视）
+- **时间**：2026-12-28
+- **议题**：为平台内置的四大类 16 款遥感网络（含 `YOLO26`、`UNet++ 双头`、`SegFormer`、`BIT` 等）、预置通用基座与 `model-plugins` 动态扩展模型提供图形化的网络结构展示。
+- **核心结论与变更**：
+  1. **模块化分层数据流拓扑与实时张量推导引擎（`web/arch_topology.js`）**：按 `INPUT 输入层 → BACKBONE 骨干特征金字塔 → NECK/FUSION 多尺度与跨期融合 → HEAD 解码预测头 → LOSS/OUTPUT 监督与地理输出` 五泳道绘制纯矢量 SVG 拓扑图（Primer 深/浅双主题 CSS 变量、全局 `border-radius: 0` 直角几何、`Iosevka` 等宽张量胶囊），自动代入当前项目绑定样本集或已发布模型契约的真实波段数 `C`、切片尺寸 `H×W` 与类别数 `K`，并支持实时切换规格观察全网络每一层 `[B, C, H, W]` 变化。
+  2. **五处联动触发入口与无级缩放检视弹窗（`web/index.html` / `web/styles.css` / `web/training.js` / `web/app.js`）**：在项目头部「网络结构 → 查看结构图」、单次训练头部架构芯片、「更换网络模型」卡片、「发起新训练」卡片以及「AI 模型库 → 查看网络结构」全面打通；弹窗（`z-index: 74`，支持 `Esc` 逐层关闭）支持鼠标滚轮无级缩放、左键拖拽平移、点击任意功能块高亮出入向动态数据流并在右侧面板查看算子构成与遥感工程设计机理，同时支持在弹窗顶部直接横向对比切换模型并一键选用。
+
+
+---
+
+## #230 — 优化网络结构拓扑可视化对话框顶栏与契约控制条单行紧凑布局
+- **时间**：2026-12-28
+- **议题**：修复网络结构可视化弹窗中 `波段 C` / `切片 H×W` / `目标类 K` 标签因全局表单 `width: 100%` 样式挤压产生两行折行、契约栏掉入第二行以及浅色主题下右上角缩放浮块偏黑的问题。
+- **核心结论与变更**：
+  1. **契约控制条与标题栏单行紧凑化（`web/index.html` / `web/styles.css`）**：显式覆盖全局 `select, input[type="number"] { width: 100% }`，为 `波段 C`（`126px`）、`切片 H×W`（`108px`）、`类别 K`（`54px` 居中数字框）与标题栏 `切换架构`（`246px`）设定紧凑固定宽度，所有前置标签 `white-space: nowrap; flex-shrink: 0` 严禁竖向断行，整条 `.tr-topo-contract-bar` 稳定保持在 `38px` 单行内左右对齐。
+  2. **精简重复文案与跨任务规格状态联动（`web/training.js`）**：移除契约栏左侧与弹窗标题/右侧详情重复的 `· 骨干: ...` 尾缀；当用户在弹窗内切换至其他任务大类的模型时自动将来源徽标由「已代入样本集」切换为「架构推荐规格」（手动修改参数时切换为「手动试算规格」）。
+  3. **画布双主题缩放控件与节点防溢出裁剪（`web/styles.css` / `web/arch_topology.js`）**：将拓扑画布右上角 `.ssb-zoom-hud` 改为引用 Primer 双主题变量（`var(--bg-2)` / `var(--line)` / `var(--text)`），消除浅色主题白底上的突兀黑框，并为 SVG 节点增加 `clipPath` 与加宽泳道间距。
+
+
+---
+
+## #231 — 新增全平台统一 WebSocket 实时消息推送总线（`/api/v1/ws/events`），实现 `ib-modules` 算力上下线、训练曲线与入库流水线零延迟同步
+- **时间**：2026-12-28
+- **议题**：解决 `ib-modules` 算力节点启动上线或离线时前端 UI 未收到实时通知仍停留在旧状态的问题，统一建立服务端 WebSocket 实时事件推送通道。
+- **核心结论与变更**：
+  1. **服务端统一实时事件中枢（`crates/catalog-server/src/realtime_ws.rs` + `GET /api/v1/ws/events`）**：启用 `axum` 原生 `ws` 特性，基于 `tokio::sync::broadcast` 实现带会话身份校验与租户隔离的 `RealtimeEventHub`（公开入库事件对所有连接可见，算力/架构/样本集/模型事件仅向已登录会话推送，`training.run_updated` 严格按项目所有者或管理员过滤投递），内置 `25s` WebSocket Ping 保活。
+  2. **算力上下线与插件目录状态机监控**：`ib-modules` 调用 `/heartbeat` 或 `/claim` 上线、认领任务或变更架构列表时零延迟广播 `training.worker_status` / `training.architectures_updated`；后台 `4s` 守护协程自动检测 `> 45s` 心跳超时的离线节点、`model-plugins/` 插件文件变动与超时僵尸任务，主动推送 `OFFLINE` 状态变更，并同步打通 `ingest.pipeline_updated` 入库流水线进度事件。
+  3. **前端全局 WebSocket 总线与平滑节流更新（`web/app.js` / `web/training.js`）**：浏览器端维护单一自动重连 WebSocket 长连接（登录/登出时自动重握手升级会话身份），收到 `training.worker_status` 时内存即时刷新节点在线徽标与显存条并弹出上下线提示，收到 `training.run_updated` / `ingest.pipeline_updated` 时按 `180ms~350ms` 合并窗口丝滑刷新训练曲线、日志及入库队列。
+
+
+---
+
+## #232 — 模型训练顶部全宽通栏子页签升级与算力资源右侧纵向滚动修复
+
+- **时间**：2026-12-28
+- **议题**：
+  1. 将「模型训练」模块原先挤压在左侧栏内的三项 TAB（`训练项目 | AI 模型库 | 算力资源`）改为横跨整个模型训练工作区顶部的一整行通栏 TAB，选中后在下方双栏区域分别展示对应内容。
+  2. 修复「算力资源」右侧详情与接入说明区域无法显示纵向滚动条、卡片内容被弹性压缩裁切的问题。
+- **核心结论与变更**：
+  1. **顶部全宽三等分通栏子页签（`#tr-top-subtabs` + `.shell.mode-training`）**：将 `#tr-top-subtabs` 提升为 `#app-shell` 的顶行全宽子级（`grid-column: 1 / -1; grid-row: 1; height: 36px; grid-template-columns: repeat(3, minmax(0, 1fr))`，统一 `1px solid var(--line)` 结构分割线与底部 `2px` 激活色条）；下方第二行（`grid-row: 2`）完整承载 `312px` 左侧筛选列表栏与右侧主工作台（选中 `训练项目`、`AI 模型库` 或 `算力资源` 时双栏同步切换展示），底层三维地球 `main.map-stage` 保持隐藏保活不重建。
+  2. **修复算力资源与 AI 模型库右侧面板纵向滚动条（`.tr-model-body > * { flex-shrink: 0 }`）**：由于 `.tr-card` 设置了 `overflow: hidden`，在列向 Flex 容器 `.tr-model-body` 中默认 `min-height: auto` 退化为 `0` 导致卡片被纵向挤压截断而不触发容器溢出滚动；显式为 `.tr-model-body > *` 补充 `flex-shrink: 0` 并规范 `.tr-model-workspace` / `.tr-model-body` 的 `flex: 1 1 0%; min-height: 0; overflow-y: auto;`，使算力指标条、节点详情、启动命令与插件扩展说明卡片保持完整高度并出现顺畅的纵向滚动条。
+
+
+---
+
+## #233 — 模型训练顶部通栏子页签按内容宽度排列与左侧训练项目列表收起/展开按钮
+
+- **时间**：2026-12-28
+- **议题**：
+  1. 模型训练顶部子页签栏占据整行宽度，但每个 TAB 项不做三等分拉伸，按实际内容确定宽度靠左排列。
+  2. 在顶部「训练项目」TAB 右侧紧邻添加「收起 / 展开」按钮，控制左侧 `312px` 训练项目列表栏的收起与展开，使右侧实验记录对比与收敛曲线工作台可铺满全宽。
+- **核心结论与变更**：
+  1. **通栏底条 + 按内容自适应 TAB 宽度（`.tr-top-subtabs`）**：外层 `#tr-top-subtabs` 保持 `grid-column: 1 / -1; width: 100%; border-bottom: 1px solid var(--line)` 占据整行，内部改为 `display: flex; justify-content: flex-start`，各 `.tr-side-subtab` 采用 `width: auto; flex: 0 0 auto; padding: 0 18px; border-right: 1px solid var(--line)` 按实际文字与计数徽标自适应紧凑宽度。
+  2. **左侧训练项目栏一键收起/展开（`#btn-tr-toggle-projects-sidebar` + `.tr-projects-collapsed`）**：紧跟在「训练项目」子 TAB 右侧新增等高分栏收起/展开按钮（配备侧栏开合指示 SVG 图标与 `收起` / `展开` 文案，切换时无水平位移）；收起时 `#app-shell.mode-training.tr-projects-collapsed` 自动隐藏左侧 `312px` 项目列表并将右侧训练工作台扩展至全宽，同时在下一动画帧自适应重绘高分屏 Loss 与验证精度 Canvas 曲线；切换至「AI 模型库」或「算力资源」时自动恢复双栏列表展示，互不干扰。
+
+
+---
+
+## #234 — 修复孤儿训练任务长时间僵死（2h 租约）及回收后缺少 WebSocket 反馈问题
+
+- **时间**：2026-12-29
+- **议题**：检查已运行的 `ib-modules` 训练任务为何停留在 `RUNNING` 状态不再推进且前端无消息反馈。
+- **根因定位**：
+  1. `Run #3`（`211b5dc1-...`）在早期迭代重启 `ib-modules` 进程时被中断成为孤儿任务，但 `TRAIN_LEASE_TTL_SECS` 被硬编码为 `7200` 秒（2 小时），且 `upsert_ai_worker_heartbeat` 未结合同一 `worker_id` 新上报的 `active_run_id = NULL` 即时判定旧任务已死亡，导致孤儿任务在库中僵死 2 小时。
+  2. `upsert_ai_worker_heartbeat` 回收超时任务时未返回受影响行，服务端未向前端广播 `training.run_updated` WebSocket 事件，页面不会自动刷新状态。
+  3. `trainer.py` 在加载样本集与构建预训练骨干期间未通过 `on_event` 推送阶段日志，首轮 Epoch 前前端无进度反馈。
+- **核心修复**：
+  1. **租约与鉴权分离 + 节点重启即时回收（`training_pg.rs` / `training_api.rs` / `realtime_ws.rs`）**：将心跳租约 `TRAIN_HEARTBEAT_LEASE_SECS` 缩短为 `90s`（签名令牌 `TRAIN_TOKEN_TTL_SECS` 保持 `86400s`），每次 5s 节点心跳自动为 `active_run_id` 续期 90s（长 Epoch 永不误判超时）；当同一 `worker_id` 上报空闲或切换任务超过 `15s` 时立即将残留孤儿任务标记为 `FAILED` 并通过 WebSocket 实时推送 `training.run_updated`；后台 4s 巡检协程 `spawn_realtime_watchdog` 同步调用 `reclaim_expired_training_runs()` 兜底回收失联节点任务并广播。
+  2. **训练启动阶段实时回传日志（`ib-modules` `trainer.py` / `worker_daemon.py`）**：在样本集加载完成、模型就绪进入训练循环时即刻通过 `on_event` 推送 `progress_pct` 与日志行；修复 FP16 梯度溢出时 `scheduler.step()` 先于 `optimizer.step()` 的 PyTorch 警告，并在 `worker_daemon.py` 中校验 `/complete` 回调状态码。

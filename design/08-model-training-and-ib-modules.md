@@ -29,18 +29,20 @@ flowchart LR
 
 遥感卫星与航拍影像具有**俯视任意朝向、尺度跨度极大、多光谱/SAR 多模态（8-bit 与 16-bit 并存）、地块紧密相邻易粘连、跨期光照物候伪变化显著**等物理特性。
 
-围绕平台四大核心监督任务范式（与 `cc_sample_projects.task_type` 严格 1:1 对齐）及零样本提示基座，`ib-modules` 建立 **4+1 类共 15 款主流模型体系**（首期优先落地每类标 `★` 的主力工程模型，架构插件化支持无缝扩展其余模型）：
+围绕平台四大核心监督任务范式（与 `cc_sample_projects.task_type` 严格 1:1 对齐）及零样本提示基座，`ib-modules` 建立 **4+1 类共 18 款内置主流模型体系**（并支持通过 `model-plugins/` 插件目录与 Worker 心跳动态注册任意新架构）：
 
 | 模型大类 (`task_type`) | 典型遥感业务场景 | 选定模型架构（`arch_id`） | 核心技术优势与输入/输出特征 | 首期优先级 |
 | --- | --- | --- | --- | --- |
 | **1. 地物语义与地块分割**<br/>`segmentation` | 耕地地块、建筑物、道路水网、林草湿 LULC、光伏/大棚、SAR 水体提取 | ★ **`segformer_b2` / `segformer_b4`** | 分层无位置编码 Transformer，天然适配 `512~1024` 任意尺寸切片，收敛快、显存友好、全局上下文强 | P0（首期内置） |
 | | | ★ **`unetpp_convnext_dual`**<br/>（UNet++ + 边界防粘连双头） | 同时监督 `masks/`（语义类别）与 `boundaries/`（地块轮廓边缘），有效解决密集农田与房屋图斑粘连；原生支持 **3~12 波段 16-bit** 输入 | P0（首期内置） |
 | | | ★ **`upernet_swin_base`** | 多尺度金字塔池化 + Swin Transformer 骨干，复杂城乡混合地物与大范围土地覆被分类精度高 | P0（首期内置） |
-| | | `upernet_prithvi_eo2` | 基于 NASA/IBM `Prithvi-EO-2.0` 多光谱遥感基础大模型微调，小样本（数十个责任格）泛化能力极强 | P1（扩展接入） |
-| **2. 有向旋转框与目标检测**<br/>`detection` | 飞机、舰船（光学与 SAR）、车辆、储罐、桥梁、风机等任意朝向密集目标 | ★ **`yolo11m_obb` / `yolo11s_obb`** | 工业级实时有向旋转框（OBB）检测主力，原生读取平台导出的归一化四顶点 `labels/`，单卡 8GB 显存即可高速微调 | P0（首期内置） |
+| | | `upernet_prithvi_eo2` | 基于 NASA/IBM `Prithvi-EO-2.0` 多光谱遥感基础大模型微调，小样本（数十个责任格）泛化能力极强 | P1（插件扩展） |
+| **2. 有向旋转框与目标检测**<br/>`detection` | 飞机、舰船（光学与 SAR）、车辆、储罐、桥梁、风机等任意朝向密集目标 | ★ **`yolo26m_obb` / `yolo26s_obb`** | 新一代无 NMS 端到端有向旋转框（OBB）检测架构（一对一匹配头 + ProgLoss/STAL 小目标标签分配 + MuSGD 优化），彻底消除密集排列舰船/车辆的后处理重叠误删 | P0（内置主力） |
+| | | ★ **`yolo26m_hbb`** | 新一代无 NMS 端到端水平正框（HBB）检测器，配合 STAL 小目标感知分配策略，储罐/铁塔/光伏设施召回率与导出兼容性俱佳 | P0（内置主力） |
+| | | ★ **`yolo11m_obb` / `yolo11s_obb`** | 经典工业级实时有向旋转框（OBB）检测器，原生读取平台导出的归一化四顶点 `labels/`，单卡 8GB 显存高速微调 | P0（首期内置） |
 | | | ★ **`yolo11m_hbb`** | 标准水平外接框（HBB）快速目标检测，兼容无需方向角的常规设施与地物目标 | P0（首期内置） |
-| | | ★ **`oriented_rcnn_r50`** | 两阶段高精度旋转检测标杆（Midpoint Offset 有向 RPN），针对高分卫片与 SAR 强杂波背景下的舰船/飞机抗虚警能力强 | P1（首期/次期） |
-| | | `rtmdet_rotated_m` | 高精度单阶段动态软标签分配旋转检测器，配合 SAHI 滑窗推理适合超大幅面小目标普查 | P1（扩展接入） |
+| | | ★ **`oriented_rcnn_r50`** | 两阶段高精度旋转检测标杆（Midpoint Offset 有向 RPN），针对高分卫片与 SAR 强杂波背景下的舰船/飞机抗虚警能力强 | P0（首期内置） |
+| | | `rtmdet_rotated_m` | 高精度单阶段动态软标签分配旋转检测器，配合 SAHI 滑窗推理适合超大幅面小目标普查 | P1（插件扩展） |
 | **3. 双时相变化检测**<br/>`change_detection` | 违建新增巡查、耕地非农化/非粮化、矿山越界开采、森林砍伐、灾害损毁评估 | ★ **`bit_resnet34`**<br/>（Bi-temporal Image Transformer） | 将前后两期（`T1/T2`）特征映射为紧凑语义 Token 建模时空关联，极强抑制季节物候与光照差异引起的伪变化 | P0（首期内置） |
 | | | ★ **`changeformer_b2`** | 纯孪生分层 Transformer 编码器 + 多尺度差分解码器，建筑拆建与精细图斑变化边缘锐利 | P0（首期内置） |
 | | | ★ **`snunet_cd`** | 孪生密集跳跃连接网络（Siamese NestedUNet），深层保留高频空间细节，细小违建图斑检出率高 | P0（首期内置） |
@@ -61,7 +63,11 @@ flowchart LR
 
 ```text
 /data/ai-shared/
-├── pretrained/                                 # 预置离线骨干与基座权重 (ResNet, SegFormer, ConvNeXt, YOLO11, SAM2.1...)
+├── pretrained/                                 # 预置离线骨干与基座权重 (ResNet, SegFormer, ConvNeXt, YOLO26, YOLO11, SAM2.1...)
+├── model-plugins/                              # 免编译动态扩展插件目录（YAML/JSON 声明式架构 + @register_model Python 自定义网络 + weights/）
+│   ├── models.yaml                             # 零代码声明新增 Ultralytics / SMP / timm 变体与推荐超参
+│   ├── custom_*.py                             # 使用 @register_model 装饰器注册任意自定义 PyTorch nn.Module 网络
+│   └── weights/                                # 插件架构配套的离线预训练权重 (.pt / .pth)
 ├── sample-sets/                                # 固化样本集目录（训练容器只读挂载 :ro）
 │   └── <sample_set_code>_v<version>/
 │       ├── sample_set_manifest.json            # 自描述清单：任务类型、类别映射、波段规格、GSD、各 split 数量、SHA-256
@@ -186,9 +192,19 @@ flowchart LR
 - `status VARCHAR(24) NOT NULL DEFAULT 'ACTIVE'`（`ACTIVE` | `ARCHIVED`）、`is_public BOOLEAN NOT NULL DEFAULT TRUE`
 - `published_by VARCHAR(100) NOT NULL`、`published_at TIMESTAMPTZ NOT NULL DEFAULT NOW()`
 
+### 4.7 `cc_training_architectures`（动态训练网络架构注册表，迁移 `0035`）
+- `arch_id VARCHAR(96) PRIMARY KEY`（约束 `cc_training_architectures_pkey`）
+- `name VARCHAR(200) NOT NULL`、`family VARCHAR(120) NOT NULL`
+- `task_type VARCHAR(32) NOT NULL`（约束 `cc_training_architectures_task_chk`：`segmentation` | `detection` | `change_detection` | `classification`）
+- `primary_metric VARCHAR(32) NOT NULL`、`engine_kind VARCHAR(32) NOT NULL DEFAULT 'pytorch'`
+- `source_kind VARCHAR(24) NOT NULL DEFAULT 'WORKER'`（约束 `cc_training_architectures_source_chk`：`BUILTIN` | `WORKER` | `PLUGIN`）
+- `supports_multiband_16bit BOOLEAN`、`supports_obb BOOLEAN`
+- `recommended_patch_size INTEGER`、`recommended_batch_size INTEGER`、`recommended_epochs INTEGER`、`recommended_lr DOUBLE PRECISION`、`min_vram_gb DOUBLE PRECISION`
+- `summary TEXT`、`tags JSONB`、`extra_meta JSONB`、`registered_by_worker VARCHAR(128)`、`enabled BOOLEAN`、`sort_order INTEGER`、`last_seen_at TIMESTAMPTZ`
+
 ---
 
-## 5. `cangling-catalog` 与独立训练容器通信协议
+## 5. `cangling-catalog` 与独立训练容器通信协议及插件扩展机制
 
 为兼顾**单机 Docker Compose 部署**、**多机独立 GPU 服务器扩展**以及**企业防火墙零入向端口暴露安全性**，采用与 `cangling-data-worker` 一致的 **「出向 HTTP 租约控制面 + 共享卷零拷贝数据面（支持流式 HTTP 远端回退）+ 可选 MQTT 实时广播」** 协议：
 
@@ -219,6 +235,19 @@ sequenceDiagram
 1. **子进程显存彻底回收与安全急停**：`ib-modules` Worker 守护进程本身不占用 CUDA 上下文，每次认领训练任务时以独立 Python 子进程启动 `trainer`；当用户在前端点击「停止训练」后，下一次心跳（`<= 2s`）返回 `"STOP"`，守护进程向训练子进程发送 `SIGTERM` 保存当前最佳权重并退出，CUDA 显存 100% 干净释放，绝不泄漏。
 2. **租约超时自愈**：若训练容器宿主机意外断电，`lease_expires_at`（如 90 秒无心跳）到期后 `cangling-catalog` 自动将该 Run 标记为异常中断（支持基于 `last.pt` 一键断点续训）。
 3. **跨机无共享目录透明兜底**：若独立 GPU 服务器未挂载 NFS 共享盘，`ib-modules` 检测到本地不存在 `/data/ai-shared/sample-sets/<path>` 时，自动使用 `run_lease_token` 从 `cangling-catalog` 流式拉取样本集归档并在训练结束后回传 `best.pt`，同一镜像无需修改任何代码即可跨机横向扩容。
+4. **动态模型架构注册 + `model-plugins/` 插件目录热扫描 + 按能力匹配认领**：
+   - **免重编译插件目录（`${CATALOG_SHARED_AI_DIR}/model-plugins/`）**：同时支持两类插件扩展：
+     1. **零代码声明式扩展（`models.yaml` / `models.json` / `*.arch.yaml`）**：直接声明新的 `Ultralytics`（如 `YOLO26l-OBB`、自定义 YAML 结构与 `.pt` 预训练权重）、`SMP`（任意 `Unet/UPerNet/Segformer` + 编码器组合）或 `timm` 分类骨干；
+     2. **自定义 PyTorch 网络插件（`*.py` + `@register_model` 装饰器）**：放入任意自定义 `nn.Module` 构建函数，无需重打 Docker 镜像即可同时接入 `train-run` 训练子进程与 `:7609` `serve` 热加载推理引擎。
+   - **Worker 心跳自动上报与持久化**：`ib-modules` 在心跳与认领请求（`POST /api/v1/training/workers/{heartbeat,claim}`）中自动扫描 `model-plugins/` 并携带完整的 `architecture_specs` 与 `supported_archs`，`cangling-catalog` 幂等 Upsert 至 `cc_training_architectures` 并与共享目录插件清单合并返回给前端，无需重新编译 Rust 服务端即可在「更换网络模型」与「发起新训练」面板中立即可选。
+   - **按 `supported_archs` 精准匹配认领**：`claim_next_queued_training_run` 仅允许算力节点认领其 `supported_archs` 包含目标 `r.arch_id` 的排队任务，杜绝多节点异构部署时旧版容器误领新版 `yolo26*` 或私有插件任务。
+5. **全平台统一 WebSocket 实时事件推送总线（`GET /api/v1/ws/events`）**：
+   - 服务端内置基于 `tokio::sync::broadcast` 的多租户权限感知实时事件中枢（`RealtimeEventHub`），前端单页应用建立一条持久 WebSocket 长连接（含指数退避自动重连、登录/退出身份热切换与 `25s` 保活心跳）；
+   - **实时推送主题（Topics）**：
+     - `training.worker_status`：`ib-modules` 算力节点上线（`OFFLINE -> ONLINE` 零延迟推送）、认领/释放任务、显存变化及后台巡检检测到心跳超时下线（`ONLINE -> OFFLINE`）时即时推送到在线用户界面；
+     - `training.architectures_updated`：Worker 上报新插件模型或共享目录 `model-plugins/` 文件变更时实时推送；
+     - `training.run_updated`：实验入队、被认领、逐 Epoch 损失/精度/预览图/日志回传、平滑急停与完成状态按项目归属权限精准推送；
+     - `training.sample_set_updated` / `training.ai_model_updated` / `dataset.ai_inference_completed` / `ingest.pipeline_updated`：跨样本集生成、模型发布与数据入库流水线的统一实时状态同步，彻底替代高频盲轮询。
 
 ---
 

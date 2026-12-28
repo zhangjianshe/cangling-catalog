@@ -12,7 +12,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.15"
+version = "0.2.16"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -39,7 +39,7 @@ gdal = { git = "https://github.com/georust/gdal.git", rev = "c0a6266b987a2c2d44a
 # Async runtime & HTTP / Web
 anyhow = "1"
 argon2 = { version = "0.5", features = ["std"] }
-axum = { version = "0.8", features = ["macros", "multipart"] }
+axum = { version = "0.8", features = ["macros", "multipart", "ws"] }
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["clock", "serde", "std"] }

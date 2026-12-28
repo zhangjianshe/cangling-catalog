@@ -1,10 +1,11 @@
 use catalog_core::{
     AiInferenceJob, AiModelRecord, AiWorkerHeartbeatInput, AiWorkerNode, CatalogError,
     CompleteTrainingRunInput, CreateSampleSetRecordInput, CreateTrainingProjectInput,
-    CreateTrainingRunInput, DatasetLabelClass, SampleSet, SampleSetGrant, TrainingProject,
-    TrainingRun, TrainingRunEventInput, UpdateTrainingProjectInput, UpsertSampleSetGrantInput,
-    default_hyperparams_for_arch, normalize_resource_code, normalize_sample_task_type,
-    primary_metric_for_task,
+    CreateTrainingRunInput, DatasetLabelClass, RemoteSensingModelArchSpec, SampleSet,
+    SampleSetGrant, TrainingProject, TrainingRun, TrainingRunEventInput,
+    UpdateTrainingProjectInput, UpsertSampleSetGrantInput, builtin_remote_sensing_model_catalog,
+    default_hyperparams_for_arch, hyperparams_from_arch_spec, normalize_resource_code,
+    normalize_sample_task_type, primary_metric_for_task,
 };
 use chrono::{DateTime, Duration, Utc};
 use serde_json::{Value, json};
@@ -697,8 +698,13 @@ impl CatalogRepository {
         task_type: Option<&str>,
         viewer_username: Option<&str>,
         is_admin: bool,
+        include_all: bool,
     ) -> Result<Vec<TrainingProject>, CatalogError> {
-        let viewer = viewer_username.unwrap_or("");
+        let viewer = viewer_username.unwrap_or("").trim();
+        let show_all = is_admin && include_all;
+        if !show_all && viewer.is_empty() {
+            return Ok(Vec::new());
+        }
         let rows = sqlx::query(
             r#"
             SELECT tp.*,
@@ -726,7 +732,6 @@ impl CatalogRepository {
             WHERE ($2::text IS NULL OR tp.task_type = $2)
               AND (
                   $3 = TRUE
-                  OR tp.is_public = TRUE
                   OR tp.created_by = $1
                   OR EXISTS(
                       SELECT 1 FROM cc_training_project_members pm
@@ -738,7 +743,7 @@ impl CatalogRepository {
         )
         .bind(viewer)
         .bind(task_type.filter(|t| !t.trim().is_empty() && *t != "all"))
-        .bind(is_admin)
+        .bind(show_all)
         .fetch_all(self.pool())
         .await
         .map_err(|e| db_err("查询模型训练项目列表失败", e))?;
@@ -747,6 +752,26 @@ impl CatalogRepository {
             .iter()
             .map(|r| Self::map_training_project_row(r, viewer_username, is_admin))
             .collect())
+    }
+
+    pub async fn is_training_project_member(
+        &self,
+        training_project_id: Uuid,
+        username: &str,
+    ) -> Result<bool, CatalogError> {
+        let u = username.trim();
+        if u.is_empty() {
+            return Ok(false);
+        }
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM cc_training_project_members WHERE training_project_id = $1 AND username = $2)",
+        )
+        .bind(training_project_id)
+        .bind(u)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|e| db_err("校验训练项目成员权限失败", e))?;
+        Ok(exists)
     }
 
     pub async fn get_training_project(
@@ -832,15 +857,15 @@ impl CatalogRepository {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(match task_type {
-                "detection" => "yolo11m_obb",
+                "detection" => "yolo26m_obb",
                 "change_detection" => "bit_resnet34",
                 "classification" => "convnextv2_tiny",
                 _ => "segformer_b2",
             });
-        let hparams = input
-            .default_hyperparams
-            .clone()
-            .unwrap_or_else(|| default_hyperparams_for_arch(default_arch));
+        let hparams = match input.default_hyperparams.clone() {
+            Some(v) => v,
+            None => self.resolve_hyperparams_for_arch(default_arch).await,
+        };
 
         let id: Uuid = sqlx::query_scalar(
             r#"
@@ -860,7 +885,7 @@ impl CatalogRepository {
         .bind(default_arch)
         .bind(hparams)
         .bind(primary_metric_for_task(task_type))
-        .bind(input.is_public.unwrap_or(false))
+        .bind(false)
         .bind(created_by)
         .fetch_one(self.pool())
         .await
@@ -1026,7 +1051,7 @@ impl CatalogRepository {
             .filter(|s| !s.is_empty())
             .unwrap_or(&proj.default_arch_id);
 
-        let mut hparams = default_hyperparams_for_arch(arch_id);
+        let mut hparams = self.resolve_hyperparams_for_arch(arch_id).await;
         if let (Some(base), Some(proj_hp)) = (hparams.as_object_mut(), proj.default_hyperparams.as_object()) {
             for (k, v) in proj_hp {
                 base.insert(k.clone(), v.clone());
@@ -1212,7 +1237,7 @@ impl CatalogRepository {
     pub async fn upsert_ai_worker_heartbeat(
         &self,
         input: &AiWorkerHeartbeatInput,
-    ) -> Result<(), CatalogError> {
+    ) -> Result<Vec<(Uuid, Uuid, i32, String)>, CatalogError> {
         let caps = serde_json::to_value(
             input
                 .capabilities
@@ -1263,22 +1288,224 @@ impl CatalogRepository {
         .await
         .map_err(|e| db_err("更新 AI Worker 心跳失败", e))?;
 
-        // 自动回收租约过期超过 120s 的僵尸运行中任务
-        let _ = sqlx::query(
+        // 同步持久化 Worker 上报的扩展/插件模型架构元数据至 cc_training_architectures
+        if let Some(ref specs) = input.architecture_specs
+            && !specs.is_empty()
+        {
+            let builtin_ids: std::collections::HashSet<String> =
+                builtin_remote_sensing_model_catalog()
+                    .into_iter()
+                    .map(|m| m.arch_id)
+                    .collect();
+            for (idx, spec) in specs.iter().enumerate() {
+                let aid = spec.arch_id.trim();
+                let ttype = spec.task_type.trim().to_ascii_lowercase();
+                if aid.is_empty()
+                    || !matches!(
+                        ttype.as_str(),
+                        "segmentation" | "detection" | "change_detection" | "classification"
+                    )
+                {
+                    continue;
+                }
+                if builtin_ids.contains(aid) && spec.source_kind != "PLUGIN" {
+                    continue;
+                }
+                let src_kind = if spec.source_kind == "PLUGIN" {
+                    "PLUGIN"
+                } else {
+                    "WORKER"
+                };
+                let tags_val =
+                    serde_json::to_value(&spec.tags).unwrap_or_else(|_| json!(["插件扩展"]));
+                let _ = sqlx::query(
+                    r#"
+                    INSERT INTO cc_training_architectures (
+                        arch_id, name, family, task_type, primary_metric,
+                        engine_kind, source_kind, supports_multiband_16bit, supports_obb,
+                        recommended_patch_size, recommended_batch_size, recommended_epochs,
+                        recommended_lr, min_vram_gb, summary, tags,
+                        registered_by_worker, enabled, sort_order, last_seen_at, updated_at
+                    ) VALUES (
+                        $1, $2, $3, $4, $5,
+                        $6, $7, $8, $9,
+                        $10, $11, $12,
+                        $13, $14, $15, $16,
+                        $17, TRUE, $18, NOW(), NOW()
+                    )
+                    ON CONFLICT (arch_id) DO UPDATE SET
+                        name = EXCLUDED.name,
+                        family = EXCLUDED.family,
+                        task_type = EXCLUDED.task_type,
+                        primary_metric = EXCLUDED.primary_metric,
+                        engine_kind = EXCLUDED.engine_kind,
+                        source_kind = EXCLUDED.source_kind,
+                        supports_multiband_16bit = EXCLUDED.supports_multiband_16bit,
+                        supports_obb = EXCLUDED.supports_obb,
+                        recommended_patch_size = EXCLUDED.recommended_patch_size,
+                        recommended_batch_size = EXCLUDED.recommended_batch_size,
+                        recommended_epochs = EXCLUDED.recommended_epochs,
+                        recommended_lr = EXCLUDED.recommended_lr,
+                        min_vram_gb = EXCLUDED.min_vram_gb,
+                        summary = CASE
+                            WHEN EXCLUDED.summary <> '' THEN EXCLUDED.summary
+                            ELSE cc_training_architectures.summary
+                        END,
+                        tags = EXCLUDED.tags,
+                        registered_by_worker = EXCLUDED.registered_by_worker,
+                        last_seen_at = NOW(),
+                        updated_at = NOW()
+                    "#,
+                )
+                .bind(aid)
+                .bind(if spec.name.trim().is_empty() {
+                    aid
+                } else {
+                    spec.name.trim()
+                })
+                .bind(if spec.family.trim().is_empty() {
+                    "Plugin Architecture"
+                } else {
+                    spec.family.trim()
+                })
+                .bind(&ttype)
+                .bind(if spec.primary_metric.trim().is_empty() {
+                    primary_metric_for_task(&ttype)
+                } else {
+                    spec.primary_metric.trim()
+                })
+                .bind(if spec.engine_kind.trim().is_empty() {
+                    "pytorch"
+                } else {
+                    spec.engine_kind.trim()
+                })
+                .bind(src_kind)
+                .bind(spec.supports_multiband_16bit)
+                .bind(spec.supports_obb)
+                .bind(spec.recommended_patch_size.max(64))
+                .bind(spec.recommended_batch_size.max(1))
+                .bind(spec.recommended_epochs.max(1))
+                .bind(spec.recommended_lr)
+                .bind(spec.min_vram_gb.max(0.0))
+                .bind(spec.summary.trim())
+                .bind(tags_val)
+                .bind(input.worker_id.trim())
+                .bind(100 + (idx as i32))
+                .execute(self.pool())
+                .await;
+            }
+        }
+
+        // 若当前 Worker 正在执行某个训练任务，每次 5s 心跳自动续期 lease_expires_at（90s），保证长 Epoch 永不误判超时
+        if let Some(active_id) = input.active_run_id {
+            let _ = sqlx::query(
+                r#"
+                UPDATE cc_training_runs
+                SET lease_expires_at = NOW() + INTERVAL '90 seconds'
+                WHERE run_id = $1
+                  AND status IN ('RUNNING', 'STOPPING')
+                "#,
+            )
+            .bind(active_id)
+            .execute(self.pool())
+            .await;
+        }
+
+        // 自动回收两类僵尸运行中任务并返回给上层用于 WebSocket 即时广播：
+        // 1. 当前 Worker 已重启/空闲（active_run_id 与库中仍归属该 worker_id 的 RUNNING 任务不一致且超过 15s 未更新）
+        // 2. 任意租约已过期超过 30s 的失联训练任务
+        let rows = sqlx::query(
+            r#"
+            UPDATE cc_training_runs
+            SET status = 'FAILED',
+                error_message = COALESCE(
+                    error_message,
+                    CASE
+                        WHEN worker_id = $1 AND run_id IS DISTINCT FROM $2 THEN '算力节点已重启或训练子进程异常退出'
+                        ELSE '训练容器心跳租约超时中断'
+                    END
+                ),
+                eta_seconds = 0,
+                lease_expires_at = NULL,
+                finished_at = NOW(),
+                updated_at = NOW()
+            WHERE status IN ('RUNNING', 'STOPPING')
+              AND (
+                  (worker_id = $1 AND run_id IS DISTINCT FROM $2 AND updated_at < NOW() - INTERVAL '15 seconds')
+                  OR (lease_expires_at IS NOT NULL AND lease_expires_at < NOW() - INTERVAL '30 seconds')
+              )
+            RETURNING run_id, training_project_id, run_number, created_by
+            "#,
+        )
+        .bind(input.worker_id.trim())
+        .bind(input.active_run_id)
+        .fetch_all(self.pool())
+        .await
+        .unwrap_or_default();
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get::<Uuid, _>("run_id"),
+                    r.get::<Uuid, _>("training_project_id"),
+                    r.get::<i32, _>("run_number"),
+                    r.get::<String, _>("created_by"),
+                )
+            })
+            .collect())
+    }
+
+    pub async fn reclaim_expired_training_runs(
+        &self,
+    ) -> Result<Vec<(Uuid, Uuid, i32, String)>, CatalogError> {
+        let rows = sqlx::query(
             r#"
             UPDATE cc_training_runs
             SET status = 'FAILED',
                 error_message = COALESCE(error_message, '训练容器心跳租约超时中断'),
+                eta_seconds = 0,
+                lease_expires_at = NULL,
                 finished_at = NOW(),
                 updated_at = NOW()
             WHERE status IN ('RUNNING', 'STOPPING')
               AND lease_expires_at IS NOT NULL
               AND lease_expires_at < NOW() - INTERVAL '30 seconds'
+            RETURNING run_id, training_project_id, run_number, created_by
             "#,
         )
-        .execute(self.pool())
-        .await;
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("回收租约超时训练任务失败", e))?;
 
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get::<Uuid, _>("run_id"),
+                    r.get::<Uuid, _>("training_project_id"),
+                    r.get::<i32, _>("run_number"),
+                    r.get::<String, _>("created_by"),
+                )
+            })
+            .collect())
+    }
+
+    pub async fn mark_ai_worker_offline(&self, worker_id: &str) -> Result<(), CatalogError> {
+        sqlx::query(
+            r#"
+            UPDATE cc_ai_workers
+            SET status = 'OFFLINE',
+                active_run_id = NULL,
+                last_heartbeat_at = NOW() - INTERVAL '120 seconds',
+                updated_at = NOW()
+            WHERE worker_id = $1
+            "#,
+        )
+        .bind(worker_id.trim())
+        .execute(self.pool())
+        .await
+        .map_err(|e| db_err("标记 AI Worker 离线状态失败", e))?;
         Ok(())
     }
 
@@ -1312,10 +1539,91 @@ impl CatalogRepository {
             .collect())
     }
 
+    pub async fn list_dynamic_training_architectures(
+        &self,
+    ) -> Result<Vec<RemoteSensingModelArchSpec>, CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT arch_id, name, family, task_type, primary_metric,
+                   engine_kind, source_kind, supports_multiband_16bit, supports_obb,
+                   recommended_patch_size, recommended_batch_size, recommended_epochs,
+                   recommended_lr, min_vram_gb, summary, tags
+            FROM cc_training_architectures
+            WHERE enabled = TRUE
+            ORDER BY sort_order ASC, arch_id ASC
+            "#,
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("查询动态注册训练模型架构列表失败", e))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| RemoteSensingModelArchSpec {
+                arch_id: r.get("arch_id"),
+                name: r.get("name"),
+                family: r.get("family"),
+                task_type: r.get("task_type"),
+                primary_metric: r.get("primary_metric"),
+                engine_kind: r.get("engine_kind"),
+                source_kind: r.get("source_kind"),
+                supports_multiband_16bit: r.get("supports_multiband_16bit"),
+                supports_obb: r.get("supports_obb"),
+                recommended_patch_size: r.get("recommended_patch_size"),
+                recommended_batch_size: r.get("recommended_batch_size"),
+                recommended_epochs: r.get("recommended_epochs"),
+                recommended_lr: r.get("recommended_lr"),
+                min_vram_gb: r.get("min_vram_gb"),
+                summary: r.get("summary"),
+                tags: parse_string_vec_json(r.get("tags")),
+            })
+            .collect())
+    }
+
+    pub async fn resolve_hyperparams_for_arch(&self, arch_id: &str) -> Value {
+        if let Some(spec) = builtin_remote_sensing_model_catalog()
+            .into_iter()
+            .find(|m| m.arch_id == arch_id)
+        {
+            return hyperparams_from_arch_spec(&spec);
+        }
+        if let Ok(Some(row)) = sqlx::query(
+            r#"
+            SELECT recommended_patch_size, recommended_batch_size, recommended_epochs, recommended_lr
+            FROM cc_training_architectures
+            WHERE arch_id = $1
+            "#,
+        )
+        .bind(arch_id)
+        .fetch_optional(self.pool())
+        .await
+        {
+            let patch_sz: i32 = row.get("recommended_patch_size");
+            let batch_sz: i32 = row.get("recommended_batch_size");
+            let epochs: i32 = row.get("recommended_epochs");
+            let lr: f64 = row.get("recommended_lr");
+            return json!({
+                "epochs": epochs,
+                "batch_size": batch_sz,
+                "lr": lr,
+                "img_size": patch_sz,
+                "optimizer": "adamw",
+                "scheduler": "cosine",
+                "weight_decay": 0.01,
+                "amp": true,
+                "early_stop_patience": 10,
+                "augment_preset": "rs_standard",
+                "export_onnx": false
+            });
+        }
+        default_hyperparams_for_arch(arch_id)
+    }
+
     pub async fn claim_next_queued_training_run(
         &self,
         worker_id: &str,
         gpu_info: Option<&str>,
+        supported_archs: &[String],
         lease_seconds: i64,
     ) -> Result<Option<TrainingRun>, CatalogError> {
         let lease_until = Utc::now() + Duration::seconds(lease_seconds.max(60));
@@ -1325,6 +1633,7 @@ impl CatalogRepository {
                 SELECT run_id
                 FROM cc_training_runs
                 WHERE status = 'QUEUED'
+                  AND (cardinality($4::text[]) = 0 OR arch_id = ANY($4))
                 ORDER BY created_at ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
@@ -1344,6 +1653,7 @@ impl CatalogRepository {
         .bind(worker_id)
         .bind(gpu_info)
         .bind(lease_until)
+        .bind(supported_archs)
         .fetch_optional(self.pool())
         .await
         .map_err(|e| db_err("认领训练任务失败", e))?;
@@ -1593,7 +1903,10 @@ impl CatalogRepository {
         &self,
         task_type: Option<&str>,
         include_archived: bool,
+        viewer_username: Option<&str>,
+        is_admin: bool,
     ) -> Result<Vec<AiModelRecord>, CatalogError> {
+        let viewer = viewer_username.unwrap_or("").trim();
         let rows = sqlx::query(
             r#"
             SELECT m.*,
@@ -1604,11 +1917,19 @@ impl CatalogRepository {
             LEFT JOIN cc_training_runs r ON r.run_id = m.training_run_id
             WHERE ($1::text IS NULL OR m.task_type = $1 OR m.task_type = 'foundation')
               AND ($2 = TRUE OR m.status = 'ACTIVE')
+              AND (
+                  m.source_kind = 'BUILTIN'
+                  OR m.is_public = TRUE
+                  OR $3 = TRUE
+                  OR ($4::text <> '' AND m.published_by = $4)
+              )
             ORDER BY CASE m.source_kind WHEN 'TRAINED' THEN 0 ELSE 1 END, m.published_at DESC
             "#,
         )
         .bind(task_type.filter(|t| !t.trim().is_empty() && *t != "all"))
         .bind(include_archived)
+        .bind(is_admin)
+        .bind(viewer)
         .fetch_all(self.pool())
         .await
         .map_err(|e| db_err("查询已发布 AI 模型列表失败", e))?;

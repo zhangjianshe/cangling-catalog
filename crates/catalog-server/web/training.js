@@ -1,22 +1,30 @@
 // =============================================================================
-// ImageBot 遥感 AI 模型训练与样本集授权管理工作台 (training.js)
+// ImageBot 遥感 AI 模型训练工作台与 AI 模型检视中心 (training.js v2)
 // =============================================================================
+
+import {
+  buildArchitectureTopologyBlueprint,
+  renderTopologySvgMarkup,
+} from "/ui/arch_topology.js?v=2";
 
 const TASK_LABELS = {
   segmentation: "地物分割",
   detection: "目标检测",
   change_detection: "变化检测",
   classification: "场景分类",
+  foundation: "通用基座",
 };
 
 const RUN_STATUS_LABELS = {
-  QUEUED: "排队等待容器",
-  RUNNING: "容器训练中",
+  QUEUED: "排队等待",
+  RUNNING: "训练中",
   STOPPING: "正在停止",
-  STOPPED: "已手动停止",
-  COMPLETED: "训练已完成",
-  FAILED: "训练异常失败",
+  STOPPED: "已停止",
+  COMPLETED: "已完成",
+  FAILED: "失败",
 };
+
+const COMPARE_COLORS = ["#a371f7", "#f778ba", "#39c5cf"];
 
 function $(id) {
   return document.getElementById(id);
@@ -37,23 +45,103 @@ export function initModelTrainingModule(ctx) {
 
   const trState = {
     initialized: false,
-    sideSubtab: "projects", // "projects" | "sample-sets" | "models"
-    expTab: "monitor", // "monitor" | "eval" | "launch" | "published"
+    sideSubtab: "projects", // "projects" | "models" | "workers"
+    runSubView: "metrics", // "metrics" | "previews" | "logs"
     architectures: [],
+    sharedAiDir: "",
+    pluginDir: "",
     workers: [],
+    selectedWorkerId: null,
     projects: [],
     sampleSets: [],
     aiModels: [],
     activeProjectId: null,
     activeProjectDetail: null, // { project, sample_set, runs, published_models }
     selectedRunId: null,
+    compareRunIds: [], // 最多勾选 3 个历史 Run 叠加对比曲线
+    hoverEpochLoss: null,
+    hoverEpochMetric: null,
+    selectedModelId: null,
     selectedArchId: null,
+    archPickerSelectedId: null,
+    cloningFromRun: null,
     editingProject: null,
     ssPickerTarget: "active-project", // "active-project" | "project-form"
     ssPickerTaskFilter: "",
     activeGrantSampleSet: null,
+    activeSampleSetGrants: [],
+    userSuggestItems: [],
+    userSuggestIndex: -1,
+    userSuggestTimer: null,
     pollTimer: null,
+    wsConnected: false,
+    wsCoalesceTimer: null,
+    wsRefreshQueued: false,
+    refreshInFlight: false,
+    loadedForUser: null,
+    projectScope: "mine", // "mine" (当前登录用户专属) | "all" (仅管理员可切换查看全部用户)
+    projectsSidebarCollapsed: false,
+    pvZoom: 1,
+    pvPanX: 0,
+    pvPanY: 0,
+    topoArchSpec: null,
+    topoCallerMode: null, // null | "arch-picker" | "launch-run" | "project"
+    topoDefaultSpec: {
+      inChannels: 3,
+      imgSize: 512,
+      numFgClasses: 4,
+      sourceLabel: "架构推荐规格",
+      sourceTaskType: null,
+      bitDepthLabel: "",
+    },
+    topoLiveSpec: { inChannels: 3, imgSize: 512, numFgClasses: 4, bitDepthLabel: "", customized: false },
+    topoBlueprint: null,
+    topoSelectedNodeId: null,
+    topoZoom: 1,
+    topoPanX: 0,
+    topoPanY: 0,
   };
+
+  function resetTrainingWorkspaceState() {
+    if (trState.pollTimer) {
+      clearInterval(trState.pollTimer);
+      trState.pollTimer = null;
+    }
+    if (trState.wsCoalesceTimer) {
+      clearTimeout(trState.wsCoalesceTimer);
+      trState.wsCoalesceTimer = null;
+    }
+    trState.wsRefreshQueued = false;
+    trState.projects = [];
+    trState.sampleSets = [];
+    trState.aiModels = [];
+    trState.workers = [];
+    trState.selectedWorkerId = null;
+    trState.activeProjectId = null;
+    trState.activeProjectDetail = null;
+    trState.selectedRunId = null;
+    trState.compareRunIds = [];
+    trState.hoverEpochLoss = null;
+    trState.hoverEpochMetric = null;
+    trState.selectedModelId = null;
+    trState.editingProject = null;
+    trState.cloningFromRun = null;
+    trState.activeSampleSetGrants = [];
+    trState.userSuggestItems = [];
+    trState.userSuggestIndex = -1;
+    trState.loadedForUser = null;
+    trState.projectScope = "mine";
+    trState.projectsSidebarCollapsed = false;
+    document.querySelectorAll(".tr-scope-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.trScope === "mine");
+    });
+    updateTopNavBadge();
+    renderProjectsList();
+    renderAiModelsList();
+    renderWorkersList();
+    syncTrainingSidebarCollapseState();
+    syncRightMainStageVisibility();
+  }
 
   function requireLogin() {
     if (!state.authenticated) {
@@ -97,6 +185,44 @@ export function initModelTrainingModule(ctx) {
     return data;
   }
 
+  // 暴露给全局「浏览样本集」对话框复用的钩子（统一收口样本集管理入口）
+  window.trCreateProjectFromSampleSet = (ss) => {
+    if (!ss) return;
+    closeModal("modal-sample-set-browser");
+    switchSideSubtab("projects");
+    openTrainingProjectModal("create", null, ss);
+  };
+
+  window.trOpenSampleSetGrants = (ss) => {
+    if (!ss) return;
+    openSampleSetGrantsModal(ss);
+  };
+
+  window.trDeleteSampleSet = async (ss) => {
+    if (!ss || !requireLogin()) return false;
+    const ok = await showConfirmDialog({
+      title: "删除样本集",
+      targetHtml: `<strong>${escapeHtml(ss.name)}</strong> <code translate="no">${escapeHtml(
+        ss.code
+      )}_v${ss.version || 1}</code>`,
+      message: "将同时清理服务器共享目录下的样本切片文件与所有关联授权记录，不影响原样本工程图斑。",
+      confirmLabel: "确认删除",
+      danger: true,
+    });
+    if (!ok) return false;
+    try {
+      await apiJson(`/api/v1/model/sample-sets/${encodeURIComponent(ss.sample_set_id)}`, {
+        method: "DELETE",
+      });
+      showToast("已删除样本集");
+      await refreshTrainingWorkspace({ silent: true });
+      return true;
+    } catch (err) {
+      showToast(err.message);
+      return false;
+    }
+  };
+
   // ---------------------------------------------------------------------------
   // 1. 数据加载与定时轮询
   // ---------------------------------------------------------------------------
@@ -105,18 +231,35 @@ export function initModelTrainingModule(ctx) {
     try {
       const data = await apiJson("/api/v1/training/architectures");
       trState.architectures = Array.isArray(data.architectures) ? data.architectures : [];
+      if (typeof data.shared_ai_dir === "string" && data.shared_ai_dir.trim()) {
+        trState.sharedAiDir = data.shared_ai_dir.trim();
+      }
+      if (typeof data.plugin_dir === "string" && data.plugin_dir.trim()) {
+        trState.pluginDir = data.plugin_dir.trim();
+      }
     } catch {
       // ignore offline startup
     }
   }
 
   async function refreshTrainingWorkspace({ silent = false } = {}) {
-    if (trState.architectures.length === 0) {
-      await loadArchitectures();
+    if (!state.authenticated) {
+      resetTrainingWorkspaceState();
+      return;
     }
+    if (trState.refreshInFlight) {
+      trState.wsRefreshQueued = true;
+      return;
+    }
+    trState.refreshInFlight = true;
     try {
+      await loadArchitectures();
+      const effectiveScope =
+        state.role === "admin" && trState.projectScope === "all" ? "all" : "mine";
       const [projData, ssData, modelData, workerData] = await Promise.all([
-        apiJson("/api/v1/training/projects").catch(() => ({ projects: [] })),
+        apiJson(`/api/v1/training/projects?scope=${encodeURIComponent(effectiveScope)}`).catch(
+          () => ({ projects: [] })
+        ),
         apiJson("/api/v1/model/sample-sets").catch(() => ({ sample_sets: [] })),
         apiJson("/api/v1/ai-models?include_archived=true").catch(() => ({ models: [] })),
         apiJson("/api/v1/training/workers").catch(() => ({ workers: [] })),
@@ -127,22 +270,80 @@ export function initModelTrainingModule(ctx) {
       trState.aiModels = Array.isArray(modelData.models) ? modelData.models : [];
       trState.workers = Array.isArray(workerData.workers) ? workerData.workers : [];
 
+      if (
+        (!trState.selectedModelId ||
+          !trState.aiModels.some((m) => m.model_id === trState.selectedModelId)) &&
+        trState.aiModels.length > 0
+      ) {
+        const firstTrained =
+          trState.aiModels.find((m) => m.source_kind === "TRAINED") || trState.aiModels[0];
+        trState.selectedModelId = firstTrained.model_id;
+      }
+
+      if (
+        (!trState.selectedWorkerId ||
+          !trState.workers.some((w) => w.worker_id === trState.selectedWorkerId)) &&
+        trState.workers.length > 0
+      ) {
+        const firstOnline = trState.workers.find((w) => w.is_online) || trState.workers[0];
+        trState.selectedWorkerId = firstOnline.worker_id;
+      }
+
       updateTopNavBadge();
-      renderWorkerStatusBar();
       renderProjectsList();
-      renderSampleSetsList();
       renderAiModelsList();
+      renderWorkersList();
+      syncLaunchModalWorkerHint();
+
+      if (
+        trState.activeProjectId &&
+        !trState.projects.some((p) => p.training_project_id === trState.activeProjectId)
+      ) {
+        trState.activeProjectId = null;
+        trState.activeProjectDetail = null;
+        trState.selectedRunId = null;
+      }
 
       if (!trState.activeProjectId && trState.projects.length > 0 && !silent) {
         await selectTrainingProject(trState.projects[0].training_project_id, { silent: true });
       } else if (trState.activeProjectId) {
         await selectTrainingProject(trState.activeProjectId, { silent: true });
       } else {
-        renderProjectMainStage();
+        syncRightMainStageVisibility();
+      }
+      if (trState.sideSubtab === "models") {
+        renderAiModelInspectorStage();
+      } else if (trState.sideSubtab === "workers") {
+        renderWorkerInspectorStage();
       }
     } catch (err) {
       if (!silent) showToast(`刷新模型训练工作台失败: ${err.message}`);
+    } finally {
+      trState.refreshInFlight = false;
+      if (trState.wsRefreshQueued) {
+        trState.wsRefreshQueued = false;
+        scheduleCoalescedRefresh(140);
+      }
     }
+  }
+
+  function scheduleCoalescedRefresh(delayMs = 180) {
+    if (!state.authenticated) return;
+    if (trState.wsCoalesceTimer) return;
+    trState.wsCoalesceTimer = setTimeout(() => {
+      trState.wsCoalesceTimer = null;
+      refreshTrainingWorkspace({ silent: true });
+    }, delayMs);
+  }
+
+  function syncLaunchModalWorkerHint() {
+    const hintEl = $("tr-launch-worker-hint");
+    if (!hintEl) return;
+    const onlineCnt = trState.workers.filter((w) => w.is_online).length;
+    hintEl.textContent =
+      onlineCnt > 0
+        ? `🟢 ${onlineCnt} 个算力节点在线，提交后立即启动训练`
+        : "⚪ 当前无在线算力容器，提交后进入队列（启动 ib-modules 后自动认领）";
   }
 
   function updateTopNavBadge() {
@@ -164,60 +365,467 @@ export function initModelTrainingModule(ctx) {
     }
     if (isTrainingTabActive) {
       refreshTrainingWorkspace({ silent: false });
+      // 主消息流由 /api/v1/ws/events WebSocket 实时推送，仅当 WS 临时中断时每 8s 兜底刷新
       trState.pollTimer = setInterval(() => {
-        const hasActiveRun =
-          trState.projects.some((p) => {
-            const st = p.active_run_status || p.latest_run_status;
-            return st === "RUNNING" || st === "QUEUED" || st === "STOPPING";
-          }) ||
-          trState.sampleSets.some((s) => s.status === "GENERATING");
-        if (hasActiveRun || document.querySelector(".tab.active")?.dataset.tab === "training") {
+        if (!trState.wsConnected) {
           refreshTrainingWorkspace({ silent: true });
         }
-      }, 2500);
+      }, 8000);
+    }
+  }
+
+  function handleRealtimeEvent(msg) {
+    if (!state.authenticated || !msg || typeof msg.topic !== "string") return;
+    const topic = msg.topic;
+    const p = msg.payload || {};
+
+    if (topic === "system.resync") {
+      scheduleCoalescedRefresh(80);
+      return;
+    }
+
+    if (topic === "training.worker_status" && p.worker_id) {
+      const idx = trState.workers.findIndex((w) => w.worker_id === p.worker_id);
+      const wasOnline = idx >= 0 ? Boolean(trState.workers[idx].is_online) : false;
+      const isOnline = Boolean(p.is_online);
+      const nextNode = {
+        ...(idx >= 0 ? trState.workers[idx] : {}),
+        worker_id: p.worker_id,
+        hostname: p.hostname ?? trState.workers[idx]?.hostname ?? null,
+        capabilities: Array.isArray(p.capabilities)
+          ? p.capabilities
+          : trState.workers[idx]?.capabilities || ["train", "infer"],
+        device_kind: p.device_kind || trState.workers[idx]?.device_kind || "CUDA",
+        gpu_name: p.gpu_name ?? trState.workers[idx]?.gpu_name ?? null,
+        vram_total_mb: p.vram_total_mb ?? trState.workers[idx]?.vram_total_mb ?? null,
+        vram_free_mb: p.vram_free_mb ?? trState.workers[idx]?.vram_free_mb ?? null,
+        supported_archs: Array.isArray(p.supported_archs)
+          ? p.supported_archs
+          : trState.workers[idx]?.supported_archs || [],
+        active_run_id: p.active_run_id ?? null,
+        status: isOnline ? "ONLINE" : "OFFLINE",
+        version: p.version ?? trState.workers[idx]?.version ?? null,
+        last_heartbeat_at:
+          p.last_heartbeat_at || trState.workers[idx]?.last_heartbeat_at || new Date().toISOString(),
+        is_online: isOnline,
+      };
+      if (idx >= 0) {
+        trState.workers[idx] = nextNode;
+      } else {
+        trState.workers.unshift(nextNode);
+      }
+      if (!trState.selectedWorkerId && isOnline) {
+        trState.selectedWorkerId = p.worker_id;
+      }
+      renderWorkersList();
+      syncLaunchModalWorkerHint();
+      if (trState.sideSubtab === "workers") {
+        renderWorkerInspectorStage();
+      }
+      const inTrainingTab = document.querySelector(".tab.active")?.dataset.tab === "training";
+      if (inTrainingTab) {
+        if (!wasOnline && isOnline) {
+          showToast(
+            `算力节点 ${p.worker_id} 已上线 (${p.gpu_name || p.device_kind || "Ready"})`
+          );
+        } else if (wasOnline && !isOnline) {
+          showToast(`算力节点 ${p.worker_id} 已离线`);
+        }
+      }
+      return;
+    }
+
+    if (topic === "training.architectures_updated") {
+      loadArchitectures().then(() => {
+        if (trState.sideSubtab === "workers") {
+          renderWorkerInspectorStage();
+        }
+        if (!$("modal-tr-launch-run")?.classList.contains("hidden")) {
+          renderLaunchArchCards();
+        }
+        if (!$("modal-tr-arch-picker")?.classList.contains("hidden")) {
+          renderProjectArchPickerCards();
+        }
+      });
+      return;
+    }
+
+    if (topic === "training.run_updated" || topic === "training.sample_set_updated") {
+      scheduleCoalescedRefresh(180);
+      return;
+    }
+
+    if (topic === "training.ai_model_updated") {
+      scheduleCoalescedRefresh(180);
+      refreshPublishedModelsInSampleExtractSelect();
     }
   }
 
   // ---------------------------------------------------------------------------
-  // 2. 左侧栏渲染：模型项目 | 样本集库 | 已发布模型 | 算力节点状态
+  // 2. 左侧栏与右侧主舞台严格双向联动（训练项目 | AI 模型库 | 算力资源）
   // ---------------------------------------------------------------------------
 
-  function renderWorkerStatusBar() {
-    const dot = $("tr-worker-dot");
-    const sum = $("tr-worker-summary");
-    const meta = $("tr-worker-gpu-meta");
-    if (!sum || !meta) return;
+  function syncTrainingSidebarCollapseState() {
+    const shell = $("app-shell");
+    const isTrainingMode = Boolean(shell?.classList.contains("mode-training"));
+    const collapsed =
+      isTrainingMode &&
+      trState.sideSubtab === "projects" &&
+      Boolean(trState.projectsSidebarCollapsed);
+    shell?.classList.toggle("tr-projects-collapsed", collapsed);
 
-    const online = trState.workers.filter((w) => w.is_online);
-    if (online.length === 0) {
-      dot?.classList.remove("is-local");
-      sum.textContent = "暂无在线 ib-modules 训练容器";
-      meta.textContent = "提交训练任务后将进入队列，容器上线自动认领";
-      return;
+    const btn = $("btn-tr-toggle-projects-sidebar");
+    const lbl = $("tr-toggle-projects-label");
+    const chev = $("tr-collapse-chevron-path");
+    if (btn) {
+      const isCollapsedPref = Boolean(trState.projectsSidebarCollapsed);
+      btn.classList.toggle("is-collapsed", isCollapsedPref);
+      btn.setAttribute("aria-expanded", isCollapsedPref ? "false" : "true");
+      btn.title = isCollapsedPref ? "展开左侧训练项目列表" : "收起左侧训练项目列表";
+      if (lbl) lbl.textContent = isCollapsedPref ? "展开" : "收起";
+      if (chev) {
+        chev.setAttribute(
+          "d",
+          isCollapsedPref ? "M8.75 6 11 8l-2.25 2" : "M10.75 6 8.5 8l2.25 2"
+        );
+      }
     }
-    dot?.classList.add("is-local");
-    const w0 = online[0];
-    const busyCnt = online.filter((w) => w.active_run_id).length;
-    sum.textContent = `训练容器在线 ${online.length} 节点${
-      busyCnt > 0 ? ` · ${busyCnt} 个执行中` : " · 空闲就绪"
-    }`;
-    const vramStr =
-      w0.vram_total_mb && w0.vram_free_mb != null
-        ? ` · 显存可用 ${(w0.vram_free_mb / 1024).toFixed(1)}/${(w0.vram_total_mb / 1024).toFixed(1)} GB`
-        : "";
-    meta.textContent = `${w0.gpu_name || w0.device_kind || "GPU"}${vramStr}`;
+  }
+
+  function redrawActiveProjectCharts() {
+    const detail = trState.activeProjectDetail;
+    if (!detail || !Array.isArray(detail.runs) || detail.runs.length === 0) return;
+    const run =
+      detail.runs.find((r) => r.run_id === trState.selectedRunId) || detail.runs[0];
+    if (!run) return;
+    const hist = Array.isArray(run.metrics_history) ? run.metrics_history : [];
+    const compareRuns = buildOverlayCompareRuns(run, detail.runs);
+    drawInteractiveLossCanvas($("tr-canvas-loss"), run, hist, compareRuns);
+    drawInteractiveMetricCanvas($("tr-canvas-metric"), run, hist, compareRuns);
   }
 
   function switchSideSubtab(subtab) {
-    trState.sideSubtab = subtab;
+    const next =
+      subtab === "models" ? "models" : subtab === "workers" ? "workers" : "projects";
+    trState.sideSubtab = next;
     document.querySelectorAll("[data-tr-subtab]").forEach((btn) => {
-      const on = btn.dataset.trSubtab === subtab;
+      const on = btn.dataset.trSubtab === next;
       btn.classList.toggle("active", on);
       btn.setAttribute("aria-selected", on ? "true" : "false");
     });
-    $("tr-side-pane-projects") && ($("tr-side-pane-projects").hidden = subtab !== "projects");
-    $("tr-side-pane-sample-sets") && ($("tr-side-pane-sample-sets").hidden = subtab !== "sample-sets");
-    $("tr-side-pane-models") && ($("tr-side-pane-models").hidden = subtab !== "models");
+    if ($("tr-side-pane-projects")) $("tr-side-pane-projects").hidden = next !== "projects";
+    if ($("tr-side-pane-models")) $("tr-side-pane-models").hidden = next !== "models";
+    if ($("tr-side-pane-workers")) $("tr-side-pane-workers").hidden = next !== "workers";
+    syncTrainingSidebarCollapseState();
+    syncRightMainStageVisibility();
+    if (next === "projects") {
+      requestAnimationFrame(() => redrawActiveProjectCharts());
+    }
+  }
+
+  function syncRightMainStageVisibility() {
+    const welcome = $("tr-empty-welcome");
+    const projWs = $("tr-project-workspace");
+    const modelWs = $("tr-model-workspace");
+    const workerWs = $("tr-worker-workspace");
+    if (trState.sideSubtab === "models") {
+      welcome?.classList.add("hidden");
+      projWs?.classList.add("hidden");
+      workerWs?.classList.add("hidden");
+      modelWs?.classList.remove("hidden");
+      renderAiModelInspectorStage();
+      return;
+    }
+    if (trState.sideSubtab === "workers") {
+      welcome?.classList.add("hidden");
+      projWs?.classList.add("hidden");
+      modelWs?.classList.add("hidden");
+      workerWs?.classList.remove("hidden");
+      renderWorkerInspectorStage();
+      return;
+    }
+    modelWs?.classList.add("hidden");
+    workerWs?.classList.add("hidden");
+    const hasProj = Boolean(trState.activeProjectDetail?.project);
+    welcome?.classList.toggle("hidden", hasProj);
+    projWs?.classList.toggle("hidden", !hasProj);
+  }
+
+  function renderWorkersList() {
+    const onlineCnt = trState.workers.filter((w) => w.is_online).length;
+    const countEl = $("tr-count-workers");
+    if (countEl) {
+      countEl.textContent =
+        trState.workers.length > 0 ? `${onlineCnt}/${trState.workers.length}` : "0";
+    }
+    const listEl = $("tr-workers-list");
+    if (!listEl) return;
+
+    const q = ($("inp-tr-worker-search")?.value || "").trim().toLowerCase();
+    const sf = $("sel-tr-worker-status")?.value || "";
+    const filtered = trState.workers.filter((w) => {
+      if (sf === "online" && !w.is_online) return false;
+      if (sf === "offline" && w.is_online) return false;
+      if (
+        q &&
+        !`${w.worker_id} ${w.hostname || ""} ${w.gpu_name || ""} ${w.device_kind || ""}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    if (trState.workers.length === 0) {
+      listEl.innerHTML = `
+        <div class="tr-side-item active">
+          <div class="tr-side-item-head">
+            <span class="tr-badge is-warn">待接入</span>
+            <span class="tr-side-item-title">尚无注册的算力节点</span>
+          </div>
+          <div class="tr-side-item-meta">
+            <span>可在右侧查看 ib-modules GPU 容器启动命令；无在线节点时仍可先行提交训练任务排队</span>
+          </div>
+        </div>
+      `;
+      return;
+    }
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="empty-hint" style="padding:18px 14px">没有符合筛选条件的算力节点。</div>`;
+      return;
+    }
+
+    listEl.innerHTML = filtered
+      .map((w) => {
+        const isAct = w.worker_id === trState.selectedWorkerId;
+        const stBadge = w.is_online
+          ? w.active_run_id
+            ? `<span class="tr-badge is-running">训练中</span>`
+            : `<span class="tr-badge is-ok">在线空闲</span>`
+          : `<span class="tr-badge">离线</span>`;
+        const vramTxt =
+          w.vram_total_mb != null
+            ? `显存 ${((w.vram_free_mb ?? w.vram_total_mb) / 1024).toFixed(1)}/${(
+                w.vram_total_mb / 1024
+              ).toFixed(1)} GB`
+            : "共享内存";
+        return `
+          <div class="tr-side-item ${isAct ? "active" : ""}" data-worker-id="${escapeHtml(
+            w.worker_id
+          )}">
+            <div class="tr-side-item-head">
+              ${stBadge}
+              <span class="tr-side-item-title mono-text" title="${escapeHtml(
+                w.worker_id
+              )}">${escapeHtml(w.worker_id)}</span>
+            </div>
+            <div class="tr-side-item-meta">
+              <span>${escapeHtml(w.gpu_name || w.device_kind || "GPU Node")}</span>
+              <span>·</span>
+              <span class="mono-text">${escapeHtml(vramTxt)}</span>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+
+    listEl.querySelectorAll("[data-worker-id]").forEach((row) => {
+      row.addEventListener("click", () => {
+        trState.selectedWorkerId = row.dataset.workerId;
+        renderWorkersList();
+        renderWorkerInspectorStage();
+      });
+    });
+  }
+
+  function renderWorkerInspectorStage() {
+    const ws = $("tr-worker-workspace");
+    if (!ws || trState.sideSubtab !== "workers") return;
+
+    const online = trState.workers.filter((w) => w.is_online);
+    const busy = online.filter((w) => w.active_run_id);
+    const queuedProjs = trState.projects.filter(
+      (p) => (p.active_run_status || p.latest_run_status) === "QUEUED"
+    ).length;
+    const sharedDir = trState.sharedAiDir || "<CATALOG_SHARED_AI_DIR>";
+    const pluginDir = trState.pluginDir || `${sharedDir}/model-plugins`;
+    const pluginArchCnt = trState.architectures.filter(
+      (a) => a.source_kind === "PLUGIN" || a.source_kind === "WORKER"
+    ).length;
+    const cliCmd = `ib-modules all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
+    const dockerCmd = `docker run -d --name ib-modules-worker --gpus all --network host \\\n  -v "${sharedDir}:${sharedDir}" \\\n  -e CATALOG_AUTH_TOKEN="<CATALOG_AUTH_TOKEN>" \\\n  imagebot/ib-modules:latest all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
+
+    const sel =
+      trState.workers.find((w) => w.worker_id === trState.selectedWorkerId) ||
+      trState.workers[0] ||
+      null;
+
+    let nodeDetailHtml = "";
+    if (sel) {
+      const totalMb = Number(sel.vram_total_mb) || 0;
+      const freeMb = sel.vram_free_mb != null ? Number(sel.vram_free_mb) : totalMb;
+      const usedMb = Math.max(0, totalMb - freeMb);
+      const usedPct = totalMb > 0 ? Math.min(100, (usedMb / totalMb) * 100) : 0;
+      const hbStr = sel.last_heartbeat_at
+        ? new Date(sel.last_heartbeat_at).toLocaleString("zh-CN", { hour12: false })
+        : "--";
+      const caps = Array.isArray(sel.capabilities) && sel.capabilities.length > 0
+        ? sel.capabilities.join(" / ")
+        : "train / infer";
+      const archs = Array.isArray(sel.supported_archs) && sel.supported_archs.length > 0
+        ? sel.supported_archs.map((a) => `<code class="tr-hp-chip" translate="no">${escapeHtml(a)}</code>`).join(" ")
+        : `<span class="muted-text">支持平台全部内置遥感训练与推理架构</span>`;
+
+      nodeDetailHtml = `
+        <div class="tr-card">
+          <div class="tr-card-head">
+            <strong>选中算力节点详情 · <code class="mono-text" translate="no">${escapeHtml(
+              sel.worker_id
+            )}</code></strong>
+            <span class="tr-badge ${
+              sel.is_online ? (sel.active_run_id ? "is-running" : "is-ok") : ""
+            }">${sel.is_online ? (sel.active_run_id ? "正在执行训练" : "在线空闲") : "已离线"}</span>
+          </div>
+          <div class="tr-spec-kv">
+            <span class="tr-spec-k">计算设备 / GPU</span>
+            <span class="tr-spec-v">${escapeHtml(
+              sel.gpu_name || sel.device_kind || "CUDA / CPU Worker"
+            )}</span>
+            <span class="tr-spec-k">所在主机与版本</span>
+            <span class="tr-spec-v">${escapeHtml(sel.hostname || "--")} · v${escapeHtml(
+              sel.version || "1.0"
+            )}</span>
+            <span class="tr-spec-k">显存实时占用</span>
+            <span class="tr-spec-v">
+              ${
+                totalMb > 0
+                  ? `<div style="display:flex;flex-direction:column;gap:5px;max-width:360px">
+                       <span>已用 ${(usedMb / 1024).toFixed(2)} GB / 总计 ${(
+                         totalMb / 1024
+                       ).toFixed(2)} GB（空闲 ${(freeMb / 1024).toFixed(2)} GB）</span>
+                       <div class="tr-vram-bar"><div class="tr-vram-fill" style="width:${usedPct.toFixed(
+                         1
+                       )}%"></div></div>
+                     </div>`
+                  : "未上报独立显存容量"
+              }
+            </span>
+            <span class="tr-spec-k">节点服务职责</span>
+            <span class="tr-spec-v">${escapeHtml(caps)}</span>
+            <span class="tr-spec-k">当前执行任务</span>
+            <span class="tr-spec-v">${
+              sel.active_run_id
+                ? `<code translate="no">${escapeHtml(sel.active_run_id)}</code>`
+                : "空闲待命（随时认领新训练队列）"
+            }</span>
+            <span class="tr-spec-k">最近心跳时间</span>
+            <span class="tr-spec-v">${escapeHtml(hbStr)}</span>
+            <span class="tr-spec-k">支持模型架构</span>
+            <span class="tr-spec-v" style="display:flex;flex-wrap:wrap;gap:5px">${archs}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    ws.innerHTML = `
+      <div class="tr-proj-header">
+        <div class="tr-proj-header-main">
+          <div class="tr-proj-title-line">
+            <span class="tr-badge ${online.length > 0 ? "is-ok" : "is-warn"}">${
+              online.length > 0 ? `算力集群在线 (${online.length})` : "暂无在线算力节点"
+            }</span>
+            <h2>训练与推理解译算力资源 (ib-modules)</h2>
+          </div>
+          <div class="tr-proj-desc">独立 GPU 容器通过租约拉取训练队列、共享目录零拷贝读取样本集切片，并实时回传 Epoch 指标、验证集预测对比图与最优模型权重。</div>
+        </div>
+        <div class="tr-proj-header-actions">
+          <button type="button" id="btn-tr-worker-stage-refresh" class="btn">刷新节点状态</button>
+        </div>
+      </div>
+
+      <div class="tr-model-body">
+        <div class="tr-kpi-strip" style="grid-template-columns: repeat(4, minmax(0, 1fr))">
+          <div class="tr-kpi-cell">
+            <span class="tr-kpi-label">在线节点 / 已注册</span>
+            <strong class="tr-kpi-highlight">${online.length} / ${trState.workers.length}</strong>
+            <small>${online.length > 0 ? "心跳正常 (≤ 45s)" : "等待算力容器接入"}</small>
+          </div>
+          <div class="tr-kpi-cell">
+            <span class="tr-kpi-label">正在执行训练</span>
+            <strong class="mono-text">${busy.length} 节点</strong>
+            <small>${online.length - busy.length} 个空闲可用节点</small>
+          </div>
+          <div class="tr-kpi-cell">
+            <span class="tr-kpi-label">我的排队待认领项目</span>
+            <strong class="mono-text">${queuedProjs}</strong>
+            <small>节点上线后自动按序认领</small>
+          </div>
+          <div class="tr-kpi-cell">
+            <span class="tr-kpi-label">AI 共享存储目录</span>
+            <strong class="mono-text" title="${escapeHtml(sharedDir)}" translate="no">${escapeHtml(
+              sharedDir
+            )}</strong>
+            <small>样本集与权重共享挂载根路径</small>
+          </div>
+        </div>
+
+        ${nodeDetailHtml}
+
+        <div class="tr-card">
+          <div class="tr-card-head">
+            <strong>接入新 GPU 算力节点（支持本机或远程 Docker 容器横向扩容）</strong>
+            <div style="display:flex;gap:6px">
+              <button type="button" id="btn-tr-copy-cli-cmd" class="btn btn-xs">复制本地启动命令</button>
+              <button type="button" id="btn-tr-copy-docker-cmd" class="btn btn-xs">复制 Docker 容器命令</button>
+            </div>
+          </div>
+          <div style="padding:12px 14px;display:flex;flex-direction:column;gap:10px">
+            <div>
+              <div class="muted-text" style="font-size:11.5px;margin-bottom:4px">方式一：本地 Python / Conda GPU 环境直接启动 Worker + 推理服务</div>
+              <pre class="tr-worker-cmd-pre" translate="no">${escapeHtml(cliCmd)}</pre>
+            </div>
+            <div>
+              <div class="muted-text" style="font-size:11.5px;margin-bottom:4px">方式二：Docker GPU 容器化守护启动（挂载共享目录）</div>
+              <pre class="tr-worker-cmd-pre" translate="no">${escapeHtml(dockerCmd)}</pre>
+            </div>
+          </div>
+        </div>
+
+        <div class="tr-card">
+          <div class="tr-card-head">
+            <strong>动态模型架构插件目录（免重编译热扩展 · 当前内置 ${
+              trState.architectures.length - pluginArchCnt
+            } 款 / 插件扩展 ${pluginArchCnt} 款）</strong>
+            <button type="button" id="btn-tr-copy-plugin-dir" class="btn btn-xs">复制插件目录路径</button>
+          </div>
+          <div style="padding:12px 14px;display:flex;flex-direction:column;gap:8px;font-size:12.5px">
+            <div>插件挂载路径：<code class="mono-text" translate="no">${escapeHtml(pluginDir)}</code></div>
+            <div class="muted-text" style="line-height:1.6">
+              1. <strong>零代码声明扩展</strong>：在目录中新建 <code translate="no">models.yaml</code> 或 <code translate="no">*.arch.json</code>（可复制同目录 <code translate="no">models.yaml.example</code>），即可直接扩展任意 Ultralytics（如 YOLO26l-OBB + <code translate="no">weights/*.pt</code>）、SMP 分割组合或 timm 分类骨干。<br/>
+              2. <strong>自定义 PyTorch 网络</strong>：放入带 <code translate="no">@register_model(...)</code> 装饰器的 <code translate="no">*.py</code> 模块（可参考 <code translate="no">custom_rs_net.py.example</code>），算力节点心跳时自动上报注册并按 <code translate="no">supported_archs</code> 能力精准认领训练任务。
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    $("btn-tr-worker-stage-refresh")?.addEventListener("click", () => {
+      refreshTrainingWorkspace({ silent: false });
+    });
+    $("btn-tr-copy-plugin-dir")?.addEventListener("click", async () => {
+      await navigator.clipboard?.writeText(pluginDir);
+      showToast("已复制动态模型插件目录路径");
+    });
+    $("btn-tr-copy-cli-cmd")?.addEventListener("click", async () => {
+      await navigator.clipboard?.writeText(cliCmd);
+      showToast("已复制 ib-modules 本地算力启动命令");
+    });
+    $("btn-tr-copy-docker-cmd")?.addEventListener("click", async () => {
+      await navigator.clipboard?.writeText(dockerCmd);
+      showToast("已复制 ib-modules Docker GPU 容器启动命令");
+    });
   }
 
   function renderProjectsList() {
@@ -230,73 +838,9 @@ export function initModelTrainingModule(ctx) {
     const tf = $("sel-tr-proj-task")?.value || "";
     const filtered = trState.projects.filter((p) => {
       if (tf && p.task_type !== tf) return false;
-      if (q && !`${p.name} ${p.code} ${p.description || ""}`.toLowerCase().includes(q)) return false;
-      return true;
-    });
-
-    if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="empty-hint">${
-        trState.projects.length === 0
-          ? "暂无模型训练项目，点击右上角「+ 新建」创建项目。"
-          : "没有符合筛选条件的模型训练项目。"
-      }</div>`;
-      return;
-    }
-
-    listEl.innerHTML = filtered
-      .map((p) => {
-        const isActive = p.training_project_id === trState.activeProjectId;
-        const bestStr =
-          p.best_metric_value != null
-            ? `<span class="tr-badge is-ok">${escapeHtml(p.best_metric_name || "Metric")} ${Number(
-                p.best_metric_value
-              ).toFixed(1)}%</span>`
-            : "";
-        const runSt = p.active_run_status || p.latest_run_status;
-        const stStr = runSt ? runStatusBadgeHtml(runSt) : "";
-        const ssStr = p.sample_set_name
-          ? `样本集: ${escapeHtml(p.sample_set_name)} (v${p.sample_set_version || 1})`
-          : "未绑定样本集";
-        return `
-          <div class="tr-side-item ${isActive ? "active" : ""}" data-proj-id="${escapeHtml(
-            p.training_project_id
-          )}">
-            <div class="tr-side-item-head">
-              ${taskBadgeHtml(p.task_type)}
-              <span class="tr-side-item-title">${escapeHtml(p.name)}</span>
-              ${bestStr}
-            </div>
-            <div class="tr-side-item-meta">
-              <code translate="no">${escapeHtml(p.code)}</code>
-              <span>${ssStr}</span>
-              <span>实验 ${p.run_count || 0} 次</span>
-              ${stStr}
-            </div>
-          </div>
-        `;
-      })
-      .join("");
-
-    listEl.querySelectorAll("[data-proj-id]").forEach((row) => {
-      row.addEventListener("click", () => {
-        selectTrainingProject(row.dataset.projId, { silent: false });
-      });
-    });
-  }
-
-  function renderSampleSetsList() {
-    const countEl = $("tr-count-sample-sets");
-    if (countEl) countEl.textContent = String(trState.sampleSets.length);
-    const listEl = $("tr-sample-sets-list");
-    if (!listEl) return;
-
-    const q = ($("inp-tr-ss-search")?.value || "").trim().toLowerCase();
-    const tf = $("sel-tr-ss-task")?.value || "";
-    const filtered = trState.sampleSets.filter((s) => {
-      if (tf && s.task_type !== tf) return false;
       if (
         q &&
-        !`${s.name} ${s.code} ${s.storage_path} ${s.source_project_code || ""}`
+        !`${p.name} ${p.code} ${p.created_by || ""} ${p.description || ""}`
           .toLowerCase()
           .includes(q)
       ) {
@@ -306,132 +850,63 @@ export function initModelTrainingModule(ctx) {
     });
 
     if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="empty-hint">暂无样本集，可在「样本工程 → 生成样本集」中落盘生成共享训练样本集。</div>`;
+      listEl.innerHTML = `<div class="empty-hint" style="padding:18px 14px">${
+        trState.projects.length === 0
+          ? "暂无模型训练项目，点击上方「+ 新建」或从「样本集」创建。"
+          : "没有符合筛选条件的训练项目。"
+      }</div>`;
       return;
     }
 
     listEl.innerHTML = filtered
-      .map((s) => {
-        const chLabel =
-          s.channel_mode === "multiband_16bit"
-            ? `16-bit ${s.band_count}波段 TIF`
-            : "8-bit RGB PNG";
-        const authBadge = s.is_public
-          ? `<span class="tr-badge is-ok">公开共享</span>`
-          : s.can_reference
-            ? `<span class="tr-badge is-running">私有 · 已授权(${s.grant_count || 0})</span>`
-            : `<span class="tr-badge is-warn">私有 · 需申请授权</span>`;
-        const stBadge =
-          s.status === "GENERATING"
-            ? `<span class="tr-badge is-running">生成中 ${Math.round(s.progress_pct || 0)}%</span>`
-            : s.status === "FAILED"
-              ? `<span class="tr-badge is-err">生成失败</span>`
-              : "";
-        const trCnt = s.split_counts?.train ?? 0;
-        const valCnt = s.split_counts?.val ?? 0;
+      .map((p) => {
+        const isActive = p.training_project_id === trState.activeProjectId;
+        const runSt = p.active_run_status || p.latest_run_status;
+        const stStr =
+          runSt === "RUNNING" || runSt === "QUEUED" ? runStatusBadgeHtml(runSt) : "";
+        const creator = p.created_by ? `@${p.created_by}` : "";
+        let createdDate = "";
+        if (p.created_at) {
+          const dt = new Date(p.created_at);
+          if (!Number.isNaN(dt.getTime())) {
+            const yyyy = dt.getFullYear();
+            const mm = String(dt.getMonth() + 1).padStart(2, "0");
+            const dd = String(dt.getDate()).padStart(2, "0");
+            createdDate = `${yyyy}-${mm}-${dd}`;
+          }
+        }
+        const summaryParts = [];
+        if (creator) summaryParts.push(`<span class="tr-meta-item">${escapeHtml(creator)}</span>`);
+        if (createdDate) {
+          summaryParts.push(`<span class="tr-meta-item">${escapeHtml(createdDate)}</span>`);
+        }
+        summaryParts.push(`<span class="tr-meta-item">实验 ${p.run_count || 0} 次</span>`);
 
         return `
-          <div class="tr-side-item" data-ss-row="${escapeHtml(s.sample_set_id)}">
+          <div class="tr-side-item ${isActive ? "active" : ""}" data-proj-id="${escapeHtml(
+            p.training_project_id
+          )}">
             <div class="tr-side-item-head">
-              ${taskBadgeHtml(s.task_type)}
-              <span class="tr-side-item-title">${escapeHtml(s.name)}</span>
-              <code translate="no">v${s.version}</code>
+              ${taskBadgeHtml(p.task_type)}
+              <span class="tr-side-item-title" title="${escapeHtml(p.name)}">${escapeHtml(
+                p.name
+              )}</span>
+              ${stStr}
             </div>
             <div class="tr-side-item-meta">
-              ${authBadge}
-              ${stBadge}
-              <span class="tr-badge">${escapeHtml(chLabel)}</span>
-              <span>${s.patch_count} 切片 (Train ${trCnt} / Val ${valCnt})</span>
-              <span>${escapeHtml(formatBytes(s.total_size_bytes ?? s.total_bytes))}</span>
-            </div>
-            <div class="tr-side-item-path" title="服务器 AI 共享目录存储地址">共享路径: ${escapeHtml(
-              s.storage_path
-            )}</div>
-            <div class="tr-side-item-actions">
-              ${
-                s.can_manage
-                  ? `<button type="button" class="btn btn-xs btn-ss-grants" data-ss-id="${escapeHtml(
-                      s.sample_set_id
-                    )}">授权管理</button>`
-                  : ""
-              }
-              ${
-                s.can_reference && s.status === "READY"
-                  ? `<button type="button" class="btn btn-xs primary btn-ss-create-proj" data-ss-id="${escapeHtml(
-                      s.sample_set_id
-                    )}">以此新建训练项目</button>`
-                  : ""
-              }
-              ${
-                s.can_download && s.status === "READY"
-                  ? `<button type="button" class="btn btn-xs btn-ss-dl" data-ss-id="${escapeHtml(
-                      s.sample_set_id
-                    )}">下载 ZIP</button>`
-                  : ""
-              }
-              ${
-                s.can_manage
-                  ? `<button type="button" class="btn btn-xs danger-outline btn-ss-del" data-ss-id="${escapeHtml(
-                      s.sample_set_id
-                    )}">删除</button>`
-                  : ""
-              }
+              ${summaryParts.join('<i class="tr-meta-sep" aria-hidden="true"></i>')}
             </div>
           </div>
         `;
       })
       .join("");
 
-    const byId = new Map(trState.sampleSets.map((s) => [s.sample_set_id, s]));
-    listEl.querySelectorAll(".btn-ss-grants").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const ss = byId.get(b.dataset.ssId);
-        if (ss) openSampleSetGrantsModal(ss);
-      });
-    });
-    listEl.querySelectorAll(".btn-ss-create-proj").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const ss = byId.get(b.dataset.ssId);
-        if (ss) openTrainingProjectModal("create", null, ss);
-      });
-    });
-    listEl.querySelectorAll(".btn-ss-dl").forEach((b) => {
-      b.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const ss = byId.get(b.dataset.ssId);
-        if (!ss) return;
-        const a = document.createElement("a");
-        a.href = `/api/v1/model/sample-sets/${encodeURIComponent(ss.sample_set_id)}/download.zip`;
-        a.download = `${ss.code}_v${ss.version}.zip`;
-        a.click();
-      });
-    });
-    listEl.querySelectorAll(".btn-ss-del").forEach((b) => {
-      b.addEventListener("click", async (e) => {
-        e.stopPropagation();
-        const ss = byId.get(b.dataset.ssId);
-        if (!ss || !requireLogin()) return;
-        const ok = await showConfirmDialog({
-          title: "删除样本集",
-          targetHtml: `<strong>${escapeHtml(ss.name)}</strong> <code translate="no">${escapeHtml(
-            ss.code
-          )}_v${ss.version}</code>`,
-          message: "将同时清理服务器共享目录下的样本切片文件与所有关联授权记录，不影响原样本工程图斑。",
-          confirmLabel: "确认删除",
-          danger: true,
-        });
-        if (!ok) return;
-        try {
-          await apiJson(`/api/v1/model/sample-sets/${encodeURIComponent(ss.sample_set_id)}`, {
-            method: "DELETE",
-          });
-          showToast("已删除样本集");
-          refreshTrainingWorkspace({ silent: true });
-        } catch (err) {
-          showToast(err.message);
+    listEl.querySelectorAll("[data-proj-id]").forEach((row) => {
+      row.addEventListener("click", () => {
+        if (trState.sideSubtab !== "projects") {
+          switchSideSubtab("projects");
         }
+        selectTrainingProject(row.dataset.projId, { silent: false });
       });
     });
   }
@@ -451,122 +926,88 @@ export function initModelTrainingModule(ctx) {
     });
 
     if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="empty-hint">暂无匹配的已发布 AI 模型。</div>`;
+      listEl.innerHTML = `<div class="empty-hint" style="padding:18px 14px">暂无匹配的 AI 模型。</div>`;
       return;
     }
 
     listEl.innerHTML = filtered
       .map((m) => {
+        const isAct = m.model_id === trState.selectedModelId;
         const srcBadge =
           m.source_kind === "BUILTIN"
             ? `<span class="tr-badge">预置基座</span>`
             : `<span class="tr-badge is-running">训练发布</span>`;
         const stBadge =
           m.status === "ACTIVE"
-            ? `<span class="tr-badge is-ok">启用中</span>`
-            : `<span class="tr-badge is-warn">已归档</span>`;
+            ? `<span class="tr-badge is-ok">启用</span>`
+            : `<span class="tr-badge is-warn">归档</span>`;
         const bestVal = m.metrics_summary?.best_metric_value;
-        const bestName = m.metrics_summary?.primary_metric_name || "";
         const metricHtml =
           bestVal != null
-            ? `<span class="tr-badge is-ok">${escapeHtml(bestName)} ${Number(bestVal).toFixed(
-                1
-              )}%</span>`
+            ? `<span class="tr-badge is-ok">${Number(bestVal).toFixed(1)}%</span>`
             : "";
-        const canManage =
-          state.authenticated && (state.role === "admin" || m.published_by === state.username);
 
         return `
-          <div class="tr-side-item">
+          <div class="tr-side-item ${isAct ? "active" : ""}" data-aim-id="${escapeHtml(
+            m.model_id
+          )}">
             <div class="tr-side-item-head">
               ${taskBadgeHtml(m.task_type)}
-              <span class="tr-side-item-title">${escapeHtml(m.name)}</span>
-              <code translate="no">${escapeHtml(m.version)}</code>
+              <span class="tr-side-item-title" title="${escapeHtml(m.name)}">${escapeHtml(
+                m.name
+              )}</span>
+              <code class="mono-text" style="font-size:11px;color:var(--muted)" translate="no">${escapeHtml(
+                m.version
+              )}</code>
             </div>
             <div class="tr-side-item-meta">
               ${srcBadge}
               ${stBadge}
               ${metricHtml}
-              <code translate="no">${escapeHtml(m.arch_id)}</code>
+              <code class="mono-text" translate="no">${escapeHtml(m.arch_id)}</code>
             </div>
-            <div class="tr-side-item-path">权重: ${escapeHtml(m.weights_path)}</div>
-            ${
-              canManage
-                ? `<div class="tr-side-item-actions">
-                    <button type="button" class="btn btn-xs btn-aim-toggle" data-mid="${escapeHtml(
-                      m.model_id
-                    )}">${m.status === "ACTIVE" ? "停用归档" : "重新启用"}</button>
-                    ${
-                      m.source_kind !== "BUILTIN"
-                        ? `<button type="button" class="btn btn-xs danger-outline btn-aim-del" data-mid="${escapeHtml(
-                            m.model_id
-                          )}">删除</button>`
-                        : ""
-                    }
-                  </div>`
-                : ""
-            }
           </div>
         `;
       })
       .join("");
 
-    const byId = new Map(trState.aiModels.map((m) => [m.model_id, m]));
-    listEl.querySelectorAll(".btn-aim-toggle").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const m = byId.get(b.dataset.mid);
-        if (!m || !requireLogin()) return;
-        const nextStatus = m.status === "ACTIVE" ? "ARCHIVED" : "ACTIVE";
-        try {
-          await apiJson(`/api/v1/ai-models/${encodeURIComponent(m.model_id)}`, {
-            method: "PATCH",
-            body: { status: nextStatus },
-          });
-          showToast(nextStatus === "ACTIVE" ? "模型已启用" : "模型已归档停用");
-          refreshTrainingWorkspace({ silent: true });
-        } catch (err) {
-          showToast(err.message);
-        }
-      });
-    });
-    listEl.querySelectorAll(".btn-aim-del").forEach((b) => {
-      b.addEventListener("click", async () => {
-        const m = byId.get(b.dataset.mid);
-        if (!m || !requireLogin()) return;
-        const ok = await showConfirmDialog({
-          title: "删除已发布 AI 模型",
-          targetHtml: `<strong>${escapeHtml(m.name)}</strong> <code translate="no">${escapeHtml(
-            m.code
-          )}:${escapeHtml(m.version)}</code>`,
-          message: "删除后该模型权重包将从共享目录移除，无法再用于辅助标注与全图解译。",
-          confirmLabel: "确认删除",
-          danger: true,
-        });
-        if (!ok) return;
-        try {
-          await apiJson(`/api/v1/ai-models/${encodeURIComponent(m.model_id)}`, { method: "DELETE" });
-          showToast("已删除 AI 模型");
-          refreshTrainingWorkspace({ silent: true });
-        } catch (err) {
-          showToast(err.message);
+    listEl.querySelectorAll("[data-aim-id]").forEach((row) => {
+      row.addEventListener("click", () => {
+        trState.selectedModelId = row.dataset.aimId;
+        if (trState.sideSubtab !== "models") {
+          switchSideSubtab("models");
+        } else {
+          renderAiModelsList();
+          renderAiModelInspectorStage();
         }
       });
     });
   }
 
   // ---------------------------------------------------------------------------
-  // 3. 右侧主实验台：项目详情、Run 实时曲线与验证对比图、架构卡片矩阵
+  // 3. 视图 A：训练项目实验工作台（项目头 + 左实验对比列 + 右单次训练详情台）
   // ---------------------------------------------------------------------------
 
-  async function selectTrainingProject(projectId, { silent = false } = {}) {
+  async function selectTrainingProject(projectId, { silent = false, preferRunId = null } = {}) {
+    const switchingProject = trState.activeProjectId !== projectId;
     trState.activeProjectId = projectId;
+    if (switchingProject) {
+      trState.compareRunIds = [];
+      trState.hoverEpochLoss = null;
+      trState.hoverEpochMetric = null;
+    }
     try {
       const detail = await apiJson(`/api/v1/training/projects/${encodeURIComponent(projectId)}`);
       trState.activeProjectDetail = detail;
       const runs = Array.isArray(detail.runs) ? detail.runs : [];
-      if (!trState.selectedRunId || !runs.some((r) => r.run_id === trState.selectedRunId)) {
+      if (preferRunId && runs.some((r) => r.run_id === preferRunId)) {
+        trState.selectedRunId = preferRunId;
+      } else if (!trState.selectedRunId || !runs.some((r) => r.run_id === trState.selectedRunId)) {
         trState.selectedRunId = runs.length > 0 ? runs[0].run_id : null;
       }
+      trState.compareRunIds = trState.compareRunIds.filter((id) =>
+        runs.some((r) => r.run_id === id)
+      );
       renderProjectsList();
       renderProjectMainStage();
     } catch (err) {
@@ -574,39 +1015,44 @@ export function initModelTrainingModule(ctx) {
     }
   }
 
-  function switchExpTab(tab) {
-    trState.expTab = tab;
-    document.querySelectorAll("[data-tr-exp-tab]").forEach((btn) => {
-      const on = btn.dataset.trExpTab === tab;
-      btn.classList.toggle("active", on);
-      btn.setAttribute("aria-selected", on ? "true" : "false");
-    });
-    ["monitor", "eval", "launch", "published"].forEach((k) => {
-      const pane = $(`tr-exp-pane-${k}`);
-      if (pane) pane.hidden = k !== tab;
-    });
-    if (tab === "launch") {
-      renderLaunchArchCards();
-    } else if (tab === "monitor") {
-      renderSelectedRunMonitor();
-    } else if (tab === "eval") {
-      renderSelectedRunEvalTable();
-    } else if (tab === "published") {
-      renderProjectPublishedModels();
+  function getSelectedRun() {
+    const runs = trState.activeProjectDetail?.runs || [];
+    return runs.find((r) => r.run_id === trState.selectedRunId) || runs[0] || null;
+  }
+
+  function extractCustomRunNote(run) {
+    let s = String(run?.run_name || "").trim();
+    if (!s) return "";
+    s = s.replace(new RegExp(`^run\\s*#?${run.run_number}\\s*[·\\-:|]?\\s*`, "i"), "").trim();
+    if (!s || s.toLowerCase() === String(run?.arch_id || "").toLowerCase()) {
+      return "";
     }
+    return s;
+  }
+
+  function buildOverlayCompareRuns(primaryRun, runs) {
+    if (!primaryRun || !Array.isArray(runs)) return [];
+    const others = trState.compareRunIds.filter((id) => id !== primaryRun.run_id);
+    return others
+      .map((id, idx) => {
+        const r = runs.find((x) => x.run_id === id);
+        return r
+          ? {
+              run: r,
+              color: COMPARE_COLORS[idx % COMPARE_COLORS.length],
+              history: Array.isArray(r.metrics_history) ? r.metrics_history : [],
+            }
+          : null;
+      })
+      .filter(Boolean);
   }
 
   function renderProjectMainStage() {
-    const welcome = $("tr-empty-welcome");
-    const ws = $("tr-project-workspace");
+    syncRightMainStageVisibility();
+    if (trState.sideSubtab !== "projects") return;
+
     const detail = trState.activeProjectDetail;
-    if (!detail || !detail.project) {
-      welcome?.classList.remove("hidden");
-      ws?.classList.add("hidden");
-      return;
-    }
-    welcome?.classList.add("hidden");
-    ws?.classList.remove("hidden");
+    if (!detail || !detail.project) return;
 
     const proj = detail.project;
     const ss = detail.sample_set;
@@ -620,118 +1066,285 @@ export function initModelTrainingModule(ctx) {
     }
     if ($("tr-proj-title")) $("tr-proj-title").textContent = proj.name;
     if ($("tr-proj-code")) $("tr-proj-code").textContent = proj.code;
-    if ($("tr-proj-desc")) $("tr-proj-desc").textContent = proj.description || "";
+    if ($("tr-proj-desc")) {
+      $("tr-proj-desc").textContent = proj.description || "";
+      $("tr-proj-desc").title = proj.description || "";
+    }
+    const canEditProj = proj.can_edit !== false;
+    $("btn-tr-edit-project")?.classList.toggle("hidden", !canEditProj);
+    $("btn-tr-bind-sample-set")?.classList.toggle("hidden", !canEditProj);
+    $("btn-tr-change-arch")?.classList.toggle("hidden", !canEditProj);
+    $("btn-tr-open-launch-modal")?.classList.toggle("hidden", !canEditProj);
 
-    const bestPill = $("tr-proj-best-pill");
-    if (bestPill) {
-      if (proj.best_metric_value != null) {
-        bestPill.textContent = `最佳 ${proj.best_metric_name || "精度"}: ${Number(
-          proj.best_metric_value
-        ).toFixed(2)}%`;
-        bestPill.classList.remove("hidden");
-      } else {
-        bestPill.classList.add("hidden");
-      }
+    const archInfoEl = $("tr-bound-arch-info");
+    if (archInfoEl) {
+      const archSpec = trState.architectures.find((a) => a.arch_id === proj.default_arch_id);
+      const archTxt = archSpec
+        ? `${archSpec.name} (${proj.default_arch_id})`
+        : proj.default_arch_id || "--";
+      archInfoEl.textContent = archTxt;
+      archInfoEl.title = archTxt;
     }
 
     const ssInfo = $("tr-bound-ss-info");
-    if (ssInfo) {
-      if (ss) {
-        const ch =
-          ss.channel_mode === "multiband_16bit"
-            ? `16-bit ${ss.band_count}波段`
-            : "8-bit RGB";
-        ssInfo.textContent = `${ss.name} (${ss.code} · v${ss.version} · ${ss.patch_count} 切片 · ${ch} · ${ss.storage_path})`;
-      } else {
-        ssInfo.textContent = "未绑定样本集（请点击右侧按钮绑定已授权样本集）";
+    const ssSplits = $("tr-bound-ss-splits");
+    const previewBtn = $("btn-tr-preview-bound-ss");
+    if (ss) {
+      const ch =
+        ss.channel_mode === "multiband_16bit"
+          ? `${ss.band_count || 4}B 16-bit`
+          : "RGB 8-bit";
+      const gsd =
+        Number.isFinite(Number(ss.target_gsd_m)) && Number(ss.target_gsd_m) > 0
+          ? ` · ${Number(ss.target_gsd_m).toFixed(2)}m`
+          : "";
+      if (ssInfo) {
+        const ssTxt = `${ss.name} (v${ss.version || 1} · ${ss.patch_count}张 · ${
+          ss.patch_size || 512
+        }px${gsd} · ${ch})`;
+        ssInfo.textContent = ssTxt;
+        ssInfo.title = ssTxt;
       }
+      if (ssSplits) {
+        const trC = ss.split_counts?.train ?? 0;
+        const valC = ss.split_counts?.val ?? 0;
+        const testC = ss.split_counts?.test ?? 0;
+        ssSplits.innerHTML =
+          `<span class="ds-badge-mini is-split-train">训练 ${trC}</span>` +
+          `<span class="ds-badge-mini is-split-val">验证 ${valC}</span>` +
+          (testC > 0 ? `<span class="ds-badge-mini is-split-test">测试 ${testC}</span>` : "");
+      }
+      previewBtn?.classList.remove("hidden");
+    } else {
+      if (ssInfo) ssInfo.textContent = "未绑定样本集（请点击右上角「更换样本集」）";
+      if (ssSplits) ssSplits.innerHTML = "";
+      previewBtn?.classList.add("hidden");
     }
 
-    if ($("tr-exp-pub-count")) $("tr-exp-pub-count").textContent = String(pubModels.length);
-
-    const curRun = runs.find((r) => r.run_id === trState.selectedRunId) || runs[0] || null;
-    const isRunning =
-      curRun && (curRun.status === "RUNNING" || curRun.status === "QUEUED" || curRun.status === "STOPPING");
-    $("btn-tr-stop-run")?.classList.toggle("hidden", !isRunning);
-    if ($("btn-tr-stop-run")) {
-      $("btn-tr-stop-run").disabled = curRun?.status === "STOPPING";
-    }
-    if ($("btn-tr-open-publish")) {
-      const canPub = Boolean(curRun && (curRun.best_checkpoint_path || curRun.last_checkpoint_path));
-      $("btn-tr-open-publish").disabled = !canPub;
-    }
-
-    renderRunsStrip(runs);
-    if (trState.expTab === "monitor") renderSelectedRunMonitor();
-    else if (trState.expTab === "eval") renderSelectedRunEvalTable();
-    else if (trState.expTab === "launch") renderLaunchArchCards();
-    else if (trState.expTab === "published") renderProjectPublishedModels();
-  }
-
-  function renderRunsStrip(runs) {
-    const strip = $("tr-runs-strip");
-    if (!strip) return;
+    const emptyStage = $("tr-runs-empty-stage");
+    const studio = $("tr-runs-studio");
     if (runs.length === 0) {
-      strip.innerHTML = "";
+      emptyStage?.classList.remove("hidden");
+      studio?.classList.add("hidden");
+      $("btn-tr-empty-pick-ss")?.classList.toggle("hidden", Boolean(ss));
       return;
     }
-    strip.innerHTML = runs
+    emptyStage?.classList.add("hidden");
+    studio?.classList.remove("hidden");
+
+    renderRunsComparisonColumn(proj, runs, pubModels);
+    renderSelectedRunInspector(proj, runs, pubModels);
+  }
+
+  function renderRunsComparisonColumn(proj, runs, pubModels) {
+    const countEl = $("tr-runs-col-count");
+    if (countEl) countEl.textContent = `训练记录 (${runs.length})`;
+    const cmpCnt = trState.compareRunIds.length;
+    const hasCompare = cmpCnt > 0;
+    const clearBtn = $("btn-tr-clear-compare");
+    if (clearBtn) {
+      clearBtn.textContent = cmpCnt > 0 ? `清除对比 (${cmpCnt})` : "清除对比";
+      clearBtn.classList.toggle("hidden", !hasCompare);
+    }
+    $("tr-runs-compare-hint")?.classList.toggle("hidden", hasCompare);
+
+    const listEl = $("tr-runs-list");
+    if (!listEl) return;
+
+    const pubByRunId = new Map();
+    for (const m of pubModels) {
+      if (m.training_run_id) pubByRunId.set(m.training_run_id, m);
+    }
+
+    const primaryRun = getSelectedRun();
+    const overlayList = buildOverlayCompareRuns(primaryRun, runs);
+    const overlayColorByRunId = new Map(overlayList.map((c) => [c.run.run_id, c.color]));
+
+    listEl.innerHTML = runs
       .map((r) => {
-        const on = r.run_id === trState.selectedRunId;
-        const mStr =
-          r.best_metric_value != null ? ` · ${r.primary_metric_name} ${r.best_metric_value.toFixed(1)}%` : "";
+        const isSel = r.run_id === trState.selectedRunId;
+        const isCmp = trState.compareRunIds.includes(r.run_id);
+        const cmpColor = isCmp
+          ? isSel
+            ? overlayList.length > 0
+              ? "#2da44e"
+              : null
+            : overlayColorByRunId.get(r.run_id) || COMPARE_COLORS[0]
+          : null;
+        const isBest = proj.best_run_id && r.run_id === proj.best_run_id;
+        const pubModel = pubByRunId.get(r.run_id);
+        const hp = r.hyperparams || {};
+        const epTxt = hp.epochs ? `${hp.epochs}轮` : `${r.total_epochs || "--"}轮`;
+        const bsTxt = hp.batch_size ? `bs=${hp.batch_size}` : "";
+        const lrTxt = hp.lr != null ? `lr=${hp.lr}` : "";
+        const szTxt = hp.img_size ? `${hp.img_size}px` : "";
+        const ssVer = r.sample_set_code_ver
+          ? r.sample_set_code_ver.replace(/^.*_v/, "v")
+          : "";
+        const metricTxt =
+          r.best_metric_value != null ? `${Number(r.best_metric_value).toFixed(1)}%` : "--";
+        const customNote = extractCustomRunNote(r);
+        const noteTxt = customNote ? ` · ${customNote}` : "";
+
         return `
-          <button type="button" class="tr-run-pill ${on ? "active" : ""}" data-run-id="${escapeHtml(
+          <div class="tr-run-row ${isSel ? "is-selected" : ""}" data-select-run="${escapeHtml(
             r.run_id
           )}">
-            <span>Run #${r.run_number}</span>
-            <code translate="no">${escapeHtml(r.arch_id)}</code>
-            ${runStatusBadgeHtml(r.status)}
-            <span>${escapeHtml(mStr)}</span>
-          </button>
+            <div class="tr-run-row-top">
+              <label class="tr-run-check-hit" title="勾选多条训练记录叠加对比收敛曲线">
+                <input
+                  type="checkbox"
+                  class="chk-tr-run-compare"
+                  data-cmp-run="${escapeHtml(r.run_id)}"
+                  ${isCmp ? "checked" : ""}
+                />
+              </label>
+              ${
+                cmpColor
+                  ? `<i class="tr-compare-swatch" style="background:${cmpColor}" title="对比曲线颜色"></i>`
+                  : ""
+              }
+              <span class="tr-run-num">Run #${r.run_number}</span>
+              ${isBest ? `<span class="tr-run-best-star">★最佳</span>` : ""}
+              <span style="margin-left:auto">${runStatusBadgeHtml(r.status)}</span>
+            </div>
+            <div class="tr-run-row-mid">
+              <span class="tr-run-arch-text" title="${escapeHtml(
+                `${r.arch_id}${noteTxt}`
+              )}">${escapeHtml(r.arch_id)}${escapeHtml(noteTxt)}</span>
+              <span class="tr-run-metric-val">${escapeHtml(metricTxt)}</span>
+            </div>
+            <div class="tr-run-row-sub">
+              ${ssVer ? `<span>${escapeHtml(ssVer)}</span>` : ""}
+              <span>${escapeHtml(epTxt)}</span>
+              ${bsTxt ? `<span>${escapeHtml(bsTxt)}</span>` : ""}
+              ${lrTxt ? `<span>${escapeHtml(lrTxt)}</span>` : ""}
+              ${szTxt ? `<span>${escapeHtml(szTxt)}</span>` : ""}
+              ${
+                pubModel
+                  ? `<span class="tr-badge is-running" style="height:15px;font-size:9.5px">已发布 ${escapeHtml(
+                      pubModel.version
+                    )}</span>`
+                  : ""
+              }
+            </div>
+          </div>
         `;
       })
       .join("");
 
-    strip.querySelectorAll("[data-run-id]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        trState.selectedRunId = btn.dataset.runId;
+    listEl.querySelectorAll(".tr-run-check-hit").forEach((lbl) => {
+      lbl.addEventListener("click", (e) => e.stopPropagation());
+    });
+
+    listEl.querySelectorAll("[data-select-run]").forEach((row) => {
+      row.addEventListener("click", (e) => {
+        if (e.target.closest(".tr-run-check-hit") || e.target.closest(".chk-tr-run-compare")) {
+          return;
+        }
+        const rid = row.dataset.selectRun;
+        if (!rid || rid === trState.selectedRunId) return;
+        trState.selectedRunId = rid;
+        trState.hoverEpochLoss = null;
+        trState.hoverEpochMetric = null;
+        renderProjectMainStage();
+      });
+    });
+
+    listEl.querySelectorAll(".chk-tr-run-compare").forEach((chk) => {
+      chk.addEventListener("change", (e) => {
+        e.stopPropagation();
+        const rid = chk.dataset.cmpRun;
+        if (!rid) return;
+        if (chk.checked) {
+          if (trState.compareRunIds.length >= 4) {
+            chk.checked = false;
+            showToast("最多可同时勾选 4 条训练记录叠加对比曲线");
+            return;
+          }
+          if (!trState.compareRunIds.includes(rid)) {
+            trState.compareRunIds.push(rid);
+          }
+          if (trState.runSubView !== "metrics" && (trState.compareRunIds.length >= 2 || rid !== trState.selectedRunId)) {
+            trState.runSubView = "metrics";
+          }
+        } else {
+          trState.compareRunIds = trState.compareRunIds.filter((x) => x !== rid);
+        }
         renderProjectMainStage();
       });
     });
   }
 
-  function getSelectedRun() {
-    const runs = trState.activeProjectDetail?.runs || [];
-    return runs.find((r) => r.run_id === trState.selectedRunId) || runs[0] || null;
-  }
-
-  function renderSelectedRunMonitor() {
+  function renderSelectedRunInspector(proj, runs, pubModels) {
     const run = getSelectedRun();
-    const emptyEl = $("tr-monitor-empty");
-    const contentEl = $("tr-monitor-content");
-    if (!run) {
-      emptyEl?.classList.remove("hidden");
-      contentEl?.classList.add("hidden");
-      return;
-    }
-    emptyEl?.classList.add("hidden");
-    contentEl?.classList.remove("hidden");
+    if (!run) return;
 
-    $("tr-kpi-status") && ($("tr-kpi-status").textContent = RUN_STATUS_LABELS[run.status] || run.status);
-    $("tr-kpi-arch") &&
-      ($("tr-kpi-arch").textContent = `${run.arch_id} · ${run.sample_set_code_ver || "样本集"}`);
-    $("tr-kpi-epoch") && ($("tr-kpi-epoch").textContent = `${run.current_epoch} / ${run.total_epochs} Epochs`);
+    const isBest = Boolean(proj.best_run_id && run.run_id === proj.best_run_id);
+    const pubFromThisRun = pubModels.filter((m) => m.training_run_id === run.run_id);
+    const customNote = extractCustomRunNote(run);
+
+    if ($("tr-run-heading")) {
+      const headingTxt = customNote
+        ? `Run #${run.run_number} · ${customNote}`
+        : `Run #${run.run_number}`;
+      $("tr-run-heading").textContent = headingTxt;
+      $("tr-run-heading").title = headingTxt;
+    }
+    if ($("tr-run-arch-badge")) $("tr-run-arch-badge").textContent = run.arch_id;
+    if ($("tr-run-status-wrap")) $("tr-run-status-wrap").innerHTML = runStatusBadgeHtml(run.status);
+    $("tr-run-best-flag")?.classList.toggle("hidden", !isBest);
+
+    const pubFlag = $("tr-run-pub-flag");
+    if (pubFlag) {
+      if (pubFromThisRun.length > 0) {
+        pubFlag.textContent = `已发布为模型 ${pubFromThisRun.map((m) => m.version).join(", ")}`;
+        pubFlag.classList.remove("hidden");
+      } else {
+        pubFlag.classList.add("hidden");
+      }
+    }
+
+    const hp = run.hyperparams || {};
+    const hpChips = [];
+    if (run.sample_set_code_ver) hpChips.push(`样本集 ${run.sample_set_code_ver}`);
+    hpChips.push(`Epochs ${hp.epochs || run.total_epochs || "--"}`);
+    if (hp.batch_size) hpChips.push(`Batch ${hp.batch_size}`);
+    if (hp.lr != null) hpChips.push(`LR ${hp.lr}`);
+    if (hp.img_size) hpChips.push(`${hp.img_size}px`);
+    if (hp.optimizer) hpChips.push(String(hp.optimizer).toUpperCase());
+    if (hp.amp != null) hpChips.push(hp.amp ? "FP16" : "FP32");
+    if ($("tr-run-hparams-line")) {
+      $("tr-run-hparams-line").innerHTML = hpChips
+        .map((c) => `<span class="tr-hp-chip">${escapeHtml(c)}</span>`)
+        .join("");
+    }
+
+    const isRunning =
+      run.status === "RUNNING" || run.status === "QUEUED" || run.status === "STOPPING";
+    $("btn-tr-stop-run")?.classList.toggle("hidden", !isRunning);
+    if ($("btn-tr-stop-run")) {
+      $("btn-tr-stop-run").disabled = run.status === "STOPPING";
+    }
+    if ($("btn-tr-open-publish")) {
+      const canPub = Boolean(run.best_checkpoint_path || run.last_checkpoint_path);
+      $("btn-tr-open-publish").disabled = !canPub;
+    }
+
+    const pct = Math.max(0, Math.min(100, Number(run.progress_pct) || 0));
+
+    $("tr-kpi-epoch") &&
+      ($("tr-kpi-epoch").textContent = `${run.current_epoch} / ${run.total_epochs} 轮`);
 
     let etaText = "--";
-    if (run.status === "QUEUED") etaText = "排队等待 ib-modules 容器认领…";
+    if (run.status === "QUEUED") etaText = "排队等待 ib-modules 认领…";
     else if (run.status === "RUNNING" && run.eta_seconds != null) {
       const m = Math.floor(run.eta_seconds / 60);
       const s = run.eta_seconds % 60;
       etaText = `预计剩余 ${m > 0 ? `${m}分` : ""}${s}秒`;
-    } else if (run.status === "COMPLETED") etaText = "训练已完成，权重已落盘";
-    else if (run.status === "STOPPED") etaText = "已响应停止指令";
-    else if (run.status === "FAILED") etaText = "运行失败";
+    } else if (run.status === "COMPLETED") etaText = "训练已完成，最优权重已保存";
+    else if (run.status === "STOPPED") etaText = "已手动停止";
+    else if (run.status === "FAILED") etaText = "运行异常中止";
     $("tr-kpi-eta") && ($("tr-kpi-eta").textContent = etaText);
 
     $("tr-kpi-metric-label") &&
@@ -740,22 +1353,24 @@ export function initModelTrainingModule(ctx) {
       ($("tr-kpi-metric").textContent =
         run.best_metric_value != null ? `${Number(run.best_metric_value).toFixed(2)}%` : "--");
     $("tr-kpi-best-ep") &&
-      ($("tr-kpi-best-ep").textContent = run.best_epoch ? `出现在第 ${run.best_epoch} 轮` : "--");
+      ($("tr-kpi-best-ep").textContent = run.best_epoch ? `第 ${run.best_epoch} 轮取得` : "--");
 
     const tl = run.latest_train_loss != null ? Number(run.latest_train_loss).toFixed(4) : "--";
     const vl = run.latest_val_loss != null ? Number(run.latest_val_loss).toFixed(4) : "--";
     $("tr-kpi-loss") && ($("tr-kpi-loss").textContent = `${tl} / ${vl}`);
+    $("tr-kpi-progress-pct") && ($("tr-kpi-progress-pct").textContent = `总进度 ${pct.toFixed(1)}%`);
+
     const hist = Array.isArray(run.metrics_history) ? run.metrics_history : [];
-    const lastLr = hist.length > 0 ? hist[hist.length - 1].lr : run.hyperparams?.lr;
-    $("tr-kpi-lr") && ($("tr-kpi-lr").textContent = `LR: ${lastLr != null ? lastLr : "--"}`);
+    const lastLr = hist.length > 0 ? hist[hist.length - 1].lr : hp.lr;
+    $("tr-kpi-lr") && ($("tr-kpi-lr").textContent = lastLr != null ? String(lastLr) : "--");
+    $("tr-kpi-opt") &&
+      ($("tr-kpi-opt").textContent = `${String(hp.optimizer || "adamw").toUpperCase()} · ${
+        hp.augment_preset === "none" ? "无增强" : "遥感增强"
+      }`);
 
     $("tr-kpi-worker") && ($("tr-kpi-worker").textContent = run.worker_id || "待分配容器");
     const vramTxt = run.vram_used_mb ? `峰值显存 ${run.vram_used_mb} MiB` : run.gpu_info || "--";
     $("tr-kpi-vram") && ($("tr-kpi-vram").textContent = vramTxt);
-
-    const pct = Math.max(0, Math.min(100, Number(run.progress_pct) || 0));
-    if ($("tr-progress-fill")) $("tr-progress-fill").style.width = `${pct}%`;
-    if ($("tr-progress-text")) $("tr-progress-text").textContent = `${pct.toFixed(1)}%`;
 
     const errBanner = $("tr-run-error-banner");
     if (errBanner) {
@@ -767,38 +1382,73 @@ export function initModelTrainingModule(ctx) {
       }
     }
 
-    $("tr-chart-metric-title") &&
-      ($("tr-chart-metric-title").textContent = `验证集 ${run.primary_metric_name} 收敛曲线`);
-    $("tr-chart-metric-legend") &&
-      ($("tr-chart-metric-legend").innerHTML = `<i class="lg-metric"></i>${escapeHtml(
-        run.primary_metric_name
-      )} (%)`);
+    // 准备对比实验数据并绘制双交互图表
+    const compareRuns = buildOverlayCompareRuns(run, runs);
 
-    drawLossCanvas($("tr-canvas-loss"), hist, run.total_epochs);
-    drawMetricCanvas($("tr-canvas-metric"), hist, run.total_epochs, run.primary_metric_name);
+    const cmpLegendHtml = compareRuns
+      .map(
+        (c) =>
+          `<span style="display:inline-flex;align-items:center"><i style="background:${
+            c.color
+          }"></i>对比 #${c.run.run_number}</span>`
+      )
+      .join(" ");
 
-    // Previews Gallery
+    if ($("tr-legend-loss")) {
+      $("tr-legend-loss").innerHTML =
+        `<i class="lg-train"></i>训练 <i class="lg-val"></i>验证` +
+        (cmpLegendHtml ? ` ${cmpLegendHtml}` : "");
+    }
+    if ($("tr-chart-metric-title")) {
+      $("tr-chart-metric-title").textContent = `验证集 ${run.primary_metric_name} 收敛曲线`;
+    }
+    if ($("tr-chart-metric-legend")) {
+      $("tr-chart-metric-legend").innerHTML =
+        `<i class="lg-metric"></i>#${run.run_number} ${escapeHtml(run.primary_metric_name)}` +
+        (cmpLegendHtml ? ` ${cmpLegendHtml}` : "");
+    }
+
+    syncRunSubViewPanes();
+    drawInteractiveLossCanvas($("tr-canvas-loss"), run, hist, compareRuns);
+    drawInteractiveMetricCanvas($("tr-canvas-metric"), run, hist, compareRuns);
+    renderSelectedRunEvalTable(run);
+
+    // 验证集预测对比图（包含最佳权重 best.webp 与各轮中间测试对比 epoch_XXX.webp，支持滚轮缩放平移）
+    const rawFiles = Array.isArray(run.preview_images) ? [...run.preview_images] : [];
+    rawFiles.sort((a, b) => {
+      if (a === "best.webp") return -1;
+      if (b === "best.webp") return 1;
+      return String(a).localeCompare(String(b));
+    });
+    if ($("tr-run-previews-count")) {
+      $("tr-run-previews-count").textContent = String(rawFiles.length);
+    }
     const gal = $("tr-previews-gallery");
     if (gal) {
-      const files = Array.isArray(run.preview_images) ? run.preview_images : [];
-      if (files.length === 0) {
-        gal.innerHTML = `<div class="muted-text" style="padding: 8px 0">等待首轮验证完成后生成对比预览图…</div>`;
+      if (rawFiles.length === 0) {
+        gal.innerHTML = `<div class="muted-text" style="padding: 14px 4px">等待验证轮次完成后生成中间测试与最佳权重对比预览图…</div>`;
       } else {
         const cacheKey = run.current_epoch || 0;
-        gal.innerHTML = files
+        gal.innerHTML = rawFiles
           .map((fn) => {
             const url = `/api/v1/training/runs/${encodeURIComponent(
               run.run_id
             )}/previews/${encodeURIComponent(fn)}?ep=${cacheKey}`;
-            const tag = fn === "best.webp" ? "最佳权重预测对比 (best.webp)" : fn;
+            const epMatch = /^epoch_0*(\d+)\./i.exec(fn);
+            const tag =
+              fn === "best.webp"
+                ? "★ 最佳权重预测对比 (best.webp)"
+                : epMatch
+                  ? `第 ${epMatch[1]} 轮中间验证对比 (${fn})`
+                  : fn;
             return `
               <div class="tr-preview-item" data-zoom-url="${escapeHtml(url)}" data-zoom-title="${escapeHtml(
-                tag
+                `Run #${run.run_number} · ${tag}`
               )}">
                 <img src="${escapeHtml(url)}" alt="${escapeHtml(tag)}" loading="lazy" />
                 <div class="tr-preview-caption">
                   <span>${escapeHtml(tag)}</span>
-                  <span>点击放大</span>
+                  <span>滚轮缩放检视 ↗</span>
                 </div>
               </div>
             `;
@@ -806,28 +1456,87 @@ export function initModelTrainingModule(ctx) {
           .join("");
         gal.querySelectorAll(".tr-preview-item").forEach((card) => {
           card.addEventListener("click", () => {
-            if ($("img-tr-preview-zoom")) $("img-tr-preview-zoom").src = card.dataset.zoomUrl;
-            if ($("modal-tr-preview-zoom-title")) {
-              $("modal-tr-preview-zoom-title").textContent = `验证集对比预览 — ${card.dataset.zoomTitle}`;
-            }
-            openModal("modal-tr-preview-zoom");
+            openPreviewZoomModal(card.dataset.zoomUrl, card.dataset.zoomTitle);
           });
         });
       }
     }
 
+    // 训练容器实时日志面板
+    const logMeta = $("tr-log-meta");
     const logEl = $("tr-log-terminal");
+    const rawLog = run.log_tail || "";
+    const lineCnt = rawLog ? rawLog.trim().split("\n").length : 0;
+    if ($("tr-run-logs-count")) {
+      $("tr-run-logs-count").textContent = lineCnt > 0 ? `${lineCnt}行` : "0";
+    }
+    if (logMeta) {
+      logMeta.textContent = lineCnt > 0 ? `共 ${lineCnt} 行输出` : "等待容器日志流输出";
+    }
     if (logEl) {
-      logEl.textContent = run.log_tail || "等待训练容器输出日志…";
-      logEl.scrollTop = logEl.scrollHeight;
+      logEl.textContent = rawLog || "等待训练容器输出日志…";
+      if (
+        trState.runSubView === "logs" &&
+        (run.status === "RUNNING" || run.status === "QUEUED")
+      ) {
+        const sc = $("tr-run-tab-scroll");
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      }
     }
   }
 
-  function drawLossCanvas(canvas, history, totalEpochs) {
+  function syncRunSubViewPanes() {
+    const cur =
+      trState.runSubView === "previews" || trState.runSubView === "logs"
+        ? trState.runSubView
+        : "metrics";
+    document.querySelectorAll("[data-run-view]").forEach((btn) => {
+      const on = btn.dataset.runView === cur;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-selected", on ? "true" : "false");
+    });
+    $("tr-run-pane-metrics")?.classList.toggle("hidden", cur !== "metrics");
+    $("tr-run-pane-previews")?.classList.toggle("hidden", cur !== "previews");
+    $("tr-run-pane-logs")?.classList.toggle("hidden", cur !== "logs");
+  }
+
+  function switchRunSubView(view) {
+    trState.runSubView =
+      view === "previews" || view === "logs" ? view : "metrics";
+    syncRunSubViewPanes();
+    const sc = $("tr-run-tab-scroll");
+    if (trState.runSubView === "metrics") {
+      if (sc) sc.scrollTop = 0;
+      requestAnimationFrame(() => renderProjectMainStage());
+    } else if (trState.runSubView === "previews") {
+      if (sc) sc.scrollTop = 0;
+    } else if (trState.runSubView === "logs") {
+      if (sc) sc.scrollTop = sc.scrollHeight;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // 4. 交互式悬停读数 + 多实验叠加对比 Canvas 曲线
+  // ---------------------------------------------------------------------------
+
+  function computeChartMaxEpoch(run, history, compareRuns) {
+    let m = Math.max(run.total_epochs || 1, 2);
+    if (history.length > 0) {
+      m = Math.max(m, history[history.length - 1].epoch || 1);
+    }
+    for (const c of compareRuns) {
+      if (c.history.length > 0) {
+        m = Math.max(m, c.history[c.history.length - 1].epoch || 1);
+      }
+    }
+    return m;
+  }
+
+  function drawInteractiveLossCanvas(canvas, run, history, compareRuns) {
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 520;
-    const h = canvas.clientHeight || 200;
+    const w = canvas.clientWidth || 500;
+    const h = canvas.clientHeight || 175;
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
     const g = canvas.getContext("2d");
@@ -837,32 +1546,40 @@ export function initModelTrainingModule(ctx) {
     const isLight = document.documentElement.getAttribute("data-theme") === "light";
     const gridCol = isLight ? "rgba(31, 35, 40, 0.1)" : "rgba(240, 246, 252, 0.1)";
     const txtCol = isLight ? "#59636e" : "#8b949e";
+    const crossCol = isLight ? "rgba(9, 105, 218, 0.45)" : "rgba(88, 166, 255, 0.5)";
 
-    const padL = 44;
+    const padL = 42;
     const padR = 14;
-    const padT = 14;
-    const padB = 26;
+    const padT = 12;
+    const padB = 22;
     const pw = Math.max(20, w - padL - padR);
     const ph = Math.max(20, h - padT - padB);
 
-    if (!history || history.length === 0) {
+    const hasAny =
+      (history && history.length > 0) || compareRuns.some((c) => c.history.length > 0);
+    if (!hasAny) {
       g.fillStyle = txtCol;
-      g.font = '12px "ImageBotIosevka", "Iosevka Term", "PingFang SC", "Noto Sans CJK SC", sans-serif';
-      g.fillText("等待首个 Epoch 完成后绘制收敛曲线…", padL + 20, padT + ph / 2);
+      g.font = '12px "ImageBotIosevka", "Iosevka Term", "PingFang SC", sans-serif';
+      g.fillText("等待首个 Epoch 完成后绘制收敛曲线…", padL + 16, padT + ph / 2);
       return;
     }
 
     const vals = [];
-    history.forEach((pt) => {
-      if (Number.isFinite(pt.train_loss)) vals.push(pt.train_loss);
-      if (Number.isFinite(pt.val_loss)) vals.push(pt.val_loss);
-    });
-    const maxV = Math.max(0.1, ...(vals.length ? vals : [1.0])) * 1.1;
-    const maxEp = Math.max(totalEpochs || 1, history[history.length - 1].epoch || 1, 2);
+    const pushLossVals = (arr) =>
+      arr.forEach((pt) => {
+        if (Number.isFinite(pt.train_loss)) vals.push(pt.train_loss);
+        if (Number.isFinite(pt.val_loss)) vals.push(pt.val_loss);
+      });
+    pushLossVals(history);
+    compareRuns.forEach((c) => pushLossVals(c.history));
+
+    const maxV = Math.max(0.08, ...(vals.length ? vals : [1.0])) * 1.12;
+    const maxEp = computeChartMaxEpoch(run, history, compareRuns);
+    canvas._chartGeom = { padL, pw, maxEp };
 
     g.strokeStyle = gridCol;
     g.lineWidth = 1;
-    g.font = '10.5px "ImageBotIosevka", "Iosevka Term", ui-monospace, monospace';
+    g.font = '10px "ImageBotIosevka", "Iosevka Term", ui-monospace, monospace';
     g.fillStyle = txtCol;
     for (let i = 0; i <= 4; i++) {
       const y = padT + (ph * i) / 4;
@@ -870,22 +1587,27 @@ export function initModelTrainingModule(ctx) {
       g.moveTo(padL, y);
       g.lineTo(padL + pw, y);
       g.stroke();
-      const v = maxV * (1 - i / 4);
-      g.fillText(v.toFixed(2), 4, y + 3.5);
+      g.fillText((maxV * (1 - i / 4)).toFixed(2), 4, y + 3.5);
     }
-    g.fillText("Ep 1", padL, h - 6);
-    g.fillText(`Ep ${maxEp}`, padL + pw - 34, h - 6);
+    g.fillText("Ep 1", padL, h - 5);
+    g.fillText(`Ep ${maxEp}`, padL + pw - 34, h - 5);
 
-    const plotLine = (key, color) => {
+    const epToX = (ep) => padL + ((ep - 1) / Math.max(1, maxEp - 1)) * pw;
+    const valToY = (v) => padT + ph - (Math.min(maxV, Math.max(0, v)) / maxV) * ph;
+
+    const plotSeries = (arr, key, color, dashed = false) => {
+      if (!arr || arr.length === 0) return;
+      g.save();
+      if (dashed) g.setLineDash([4, 3]);
       g.strokeStyle = color;
-      g.lineWidth = 2;
+      g.lineWidth = dashed ? 1.5 : 2;
       g.beginPath();
       let started = false;
-      history.forEach((pt) => {
+      arr.forEach((pt) => {
         const val = Number(pt[key]);
         if (!Number.isFinite(val)) return;
-        const x = padL + ((pt.epoch - 1) / Math.max(1, maxEp - 1)) * pw;
-        const y = padT + ph - (Math.min(maxV, Math.max(0, val)) / maxV) * ph;
+        const x = epToX(pt.epoch);
+        const y = valToY(val);
         if (!started) {
           g.moveTo(x, y);
           started = true;
@@ -894,25 +1616,41 @@ export function initModelTrainingModule(ctx) {
         }
       });
       g.stroke();
-      g.fillStyle = color;
-      history.forEach((pt) => {
-        const val = Number(pt[key]);
-        if (!Number.isFinite(val)) return;
-        const x = padL + ((pt.epoch - 1) / Math.max(1, maxEp - 1)) * pw;
-        const y = padT + ph - (Math.min(maxV, Math.max(0, val)) / maxV) * ph;
-        g.fillRect(x - 2, y - 2, 4, 4);
-      });
+      g.restore();
+      if (!dashed) {
+        g.fillStyle = color;
+        arr.forEach((pt) => {
+          const val = Number(pt[key]);
+          if (!Number.isFinite(val)) return;
+          g.fillRect(epToX(pt.epoch) - 2, valToY(val) - 2, 4, 4);
+        });
+      }
     };
 
-    plotLine("train_loss", "#2f81f7");
-    plotLine("val_loss", "#d29922");
+    for (const c of compareRuns) {
+      plotSeries(c.history, "val_loss", c.color, true);
+    }
+    plotSeries(history, "train_loss", "#2f81f7", false);
+    plotSeries(history, "val_loss", "#d29922", false);
+
+    if (trState.hoverEpochLoss != null) {
+      const hx = epToX(trState.hoverEpochLoss);
+      g.save();
+      g.strokeStyle = crossCol;
+      g.setLineDash([3, 3]);
+      g.beginPath();
+      g.moveTo(hx, padT);
+      g.lineTo(hx, padT + ph);
+      g.stroke();
+      g.restore();
+    }
   }
 
-  function drawMetricCanvas(canvas, history, totalEpochs, metricName) {
+  function drawInteractiveMetricCanvas(canvas, run, history, compareRuns) {
     if (!canvas) return;
     const dpr = window.devicePixelRatio || 1;
-    const w = canvas.clientWidth || 520;
-    const h = canvas.clientHeight || 200;
+    const w = canvas.clientWidth || 500;
+    const h = canvas.clientHeight || 175;
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
     const g = canvas.getContext("2d");
@@ -922,25 +1660,30 @@ export function initModelTrainingModule(ctx) {
     const isLight = document.documentElement.getAttribute("data-theme") === "light";
     const gridCol = isLight ? "rgba(31, 35, 40, 0.1)" : "rgba(240, 246, 252, 0.1)";
     const txtCol = isLight ? "#59636e" : "#8b949e";
+    const crossCol = isLight ? "rgba(26, 127, 55, 0.45)" : "rgba(45, 164, 78, 0.55)";
 
-    const padL = 44;
+    const padL = 42;
     const padR = 14;
-    const padT = 14;
-    const padB = 26;
+    const padT = 12;
+    const padB = 22;
     const pw = Math.max(20, w - padL - padR);
     const ph = Math.max(20, h - padT - padB);
 
-    if (!history || history.length === 0) {
+    const hasAny =
+      (history && history.length > 0) || compareRuns.some((c) => c.history.length > 0);
+    if (!hasAny) {
       g.fillStyle = txtCol;
-      g.font = '12px "ImageBotIosevka", "Iosevka Term", "PingFang SC", "Noto Sans CJK SC", sans-serif';
-      g.fillText(`等待首个 Epoch 评估 ${metricName || "精度"}…`, padL + 20, padT + ph / 2);
+      g.font = '12px "ImageBotIosevka", "Iosevka Term", "PingFang SC", sans-serif';
+      g.fillText(`等待首个 Epoch 评估 ${run.primary_metric_name || "精度"}…`, padL + 16, padT + ph / 2);
       return;
     }
 
-    const maxEp = Math.max(totalEpochs || 1, history[history.length - 1].epoch || 1, 2);
+    const maxEp = computeChartMaxEpoch(run, history, compareRuns);
+    canvas._chartGeom = { padL, pw, maxEp };
+
     g.strokeStyle = gridCol;
     g.lineWidth = 1;
-    g.font = '10.5px "ImageBotIosevka", "Iosevka Term", ui-monospace, monospace';
+    g.font = '10px "ImageBotIosevka", "Iosevka Term", ui-monospace, monospace';
     g.fillStyle = txtCol;
     for (let i = 0; i <= 4; i++) {
       const y = padT + (ph * i) / 4;
@@ -950,38 +1693,132 @@ export function initModelTrainingModule(ctx) {
       g.stroke();
       g.fillText(`${100 - i * 25}%`, 4, y + 3.5);
     }
-    g.fillText("Ep 1", padL, h - 6);
-    g.fillText(`Ep ${maxEp}`, padL + pw - 34, h - 6);
+    g.fillText("Ep 1", padL, h - 5);
+    g.fillText(`Ep ${maxEp}`, padL + pw - 34, h - 5);
 
-    g.strokeStyle = "#2da44e";
-    g.lineWidth = 2.2;
-    g.beginPath();
-    let started = false;
-    history.forEach((pt) => {
-      const val = Number(pt.metric);
-      if (!Number.isFinite(val)) return;
-      const x = padL + ((pt.epoch - 1) / Math.max(1, maxEp - 1)) * pw;
-      const y = padT + ph - (Math.min(100, Math.max(0, val)) / 100) * ph;
-      if (!started) {
-        g.moveTo(x, y);
-        started = true;
+    const epToX = (ep) => padL + ((ep - 1) / Math.max(1, maxEp - 1)) * pw;
+    const valToY = (v) => padT + ph - (Math.min(100, Math.max(0, v)) / 100) * ph;
+
+    const plotMetric = (arr, color, dashed = false) => {
+      if (!arr || arr.length === 0) return;
+      g.save();
+      if (dashed) g.setLineDash([4, 3]);
+      g.strokeStyle = color;
+      g.lineWidth = dashed ? 1.6 : 2.2;
+      g.beginPath();
+      let started = false;
+      arr.forEach((pt) => {
+        const val = Number(pt.metric);
+        if (!Number.isFinite(val)) return;
+        const x = epToX(pt.epoch);
+        const y = valToY(val);
+        if (!started) {
+          g.moveTo(x, y);
+          started = true;
+        } else {
+          g.lineTo(x, y);
+        }
+      });
+      g.stroke();
+      g.restore();
+      if (!dashed) {
+        g.fillStyle = color;
+        arr.forEach((pt) => {
+          const val = Number(pt.metric);
+          if (!Number.isFinite(val)) return;
+          g.fillRect(epToX(pt.epoch) - 2.5, valToY(val) - 2.5, 5, 5);
+        });
+      }
+    };
+
+    for (const c of compareRuns) {
+      plotMetric(c.history, c.color, true);
+    }
+    plotMetric(history, "#2da44e", false);
+
+    if (trState.hoverEpochMetric != null) {
+      const hx = epToX(trState.hoverEpochMetric);
+      g.save();
+      g.strokeStyle = crossCol;
+      g.setLineDash([3, 3]);
+      g.beginPath();
+      g.moveTo(hx, padT);
+      g.lineTo(hx, padT + ph);
+      g.stroke();
+      g.restore();
+    }
+  }
+
+  function bindChartHoverInteraction(canvasId, kind) {
+    const canvas = $(canvasId);
+    if (!canvas) return;
+    canvas.addEventListener("mousemove", (e) => {
+      const geom = canvas._chartGeom;
+      const run = getSelectedRun();
+      if (!geom || !run) return;
+      const rect = canvas.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const ratio = Math.max(0, Math.min(1, (mx - geom.padL) / Math.max(1, geom.pw)));
+      const ep = Math.max(1, Math.min(geom.maxEp, Math.round(1 + ratio * (geom.maxEp - 1))));
+
+      const hist = Array.isArray(run.metrics_history) ? run.metrics_history : [];
+      const pt = hist.find((x) => x.epoch === ep);
+      const runs = trState.activeProjectDetail?.runs || [];
+      const compareRuns = buildOverlayCompareRuns(run, runs);
+
+      if (kind === "loss") {
+        trState.hoverEpochLoss = ep;
+        const readout = $("tr-hover-loss");
+        if (readout) {
+          readout.textContent = pt
+            ? `Ep ${ep}: Train ${Number(pt.train_loss ?? 0).toFixed(4)} / Val ${Number(
+                pt.val_loss ?? 0
+              ).toFixed(4)}`
+            : `Ep ${ep}`;
+        }
+        drawInteractiveLossCanvas(canvas, run, hist, compareRuns);
       } else {
-        g.lineTo(x, y);
+        trState.hoverEpochMetric = ep;
+        const readout = $("tr-hover-metric");
+        if (readout) {
+          const cmpParts = compareRuns
+            .map((c) => {
+              const cp = c.history.find((x) => x.epoch === ep);
+              return cp && Number.isFinite(Number(cp.metric))
+                ? `#${c.run.run_number} ${Number(cp.metric).toFixed(1)}%`
+                : null;
+            })
+            .filter(Boolean);
+          const baseTxt =
+            pt && Number.isFinite(Number(pt.metric))
+              ? `Ep ${ep}: ${Number(pt.metric).toFixed(2)}%`
+              : `Ep ${ep}`;
+          readout.textContent =
+            cmpParts.length > 0 ? `${baseTxt} (${cmpParts.join(" | ")})` : baseTxt;
+        }
+        drawInteractiveMetricCanvas(canvas, run, hist, compareRuns);
       }
     });
-    g.stroke();
-    g.fillStyle = "#2da44e";
-    history.forEach((pt) => {
-      const val = Number(pt.metric);
-      if (!Number.isFinite(val)) return;
-      const x = padL + ((pt.epoch - 1) / Math.max(1, maxEp - 1)) * pw;
-      const y = padT + ph - (Math.min(100, Math.max(0, val)) / 100) * ph;
-      g.fillRect(x - 2.5, y - 2.5, 5, 5);
+
+    canvas.addEventListener("mouseleave", () => {
+      const run = getSelectedRun();
+      if (!run) return;
+      const hist = Array.isArray(run.metrics_history) ? run.metrics_history : [];
+      const runs = trState.activeProjectDetail?.runs || [];
+      const compareRuns = buildOverlayCompareRuns(run, runs);
+      if (kind === "loss") {
+        trState.hoverEpochLoss = null;
+        if ($("tr-hover-loss")) $("tr-hover-loss").textContent = "";
+        drawInteractiveLossCanvas(canvas, run, hist, compareRuns);
+      } else {
+        trState.hoverEpochMetric = null;
+        if ($("tr-hover-metric")) $("tr-hover-metric").textContent = "";
+        drawInteractiveMetricCanvas(canvas, run, hist, compareRuns);
+      }
     });
   }
 
-  function renderSelectedRunEvalTable() {
-    const run = getSelectedRun();
+  function renderSelectedRunEvalTable(run) {
     const wrap = $("tr-eval-table-wrap");
     const sum = $("tr-eval-summary");
     if (!wrap) return;
@@ -989,13 +1826,13 @@ export function initModelTrainingModule(ctx) {
     const rows = Array.isArray(rep?.per_class) ? rep.per_class : [];
     if (!run || rows.length === 0) {
       if (sum) sum.textContent = "";
-      wrap.innerHTML = `<div class="empty-hint">待训练实验产生验证评估报告后在此展示逐类 IoU / F1 / AP50 明细。</div>`;
+      wrap.innerHTML = `<div class="empty-hint" style="padding:28px 14px">待本次训练产生最佳验证结果后展示逐类精度明细。</div>`;
       return;
     }
     if (sum) {
-      sum.textContent = `Run #${run.run_number} (${run.arch_id}) · ${run.primary_metric_name}: ${
+      sum.textContent = `${run.primary_metric_name} ${
         rep.primary_value ?? run.best_metric_value ?? "--"
-      }%${rep.oa != null ? ` · 总体精度 OA: ${rep.oa}%` : ""}`;
+      }%${rep.oa != null ? ` · OA ${rep.oa}%` : ""}`;
     }
 
     const isDet = run.task_type === "detection";
@@ -1005,85 +1842,403 @@ export function initModelTrainingModule(ctx) {
       <table class="tr-eval-table">
         <thead>
           <tr>
-            <th>训练索引</th>
-            <th>遥感类别名称</th>
-            ${isDet ? "<th>AP@0.50 (%)</th>" : isCls ? "" : "<th>IoU (%)</th>"}
-            <th>Precision (%)</th>
-            <th>Recall (%)</th>
-            ${isDet ? "<th>真值目标数</th>" : "<th>F1 (%)</th>"}
-            ${!isDet ? `<th>${isCls ? "验证切片数" : "验证像素数"}</th>` : ""}
+            <th>类别</th>
+            <th>${isDet ? "AP50" : isCls ? "F1" : "IoU"}</th>
+            <th>Prec</th>
+            <th>Recall</th>
           </tr>
         </thead>
         <tbody>
           ${rows
-            .map(
-              (r) => `
-            <tr>
-              <td class="mono-text">#${r.train_index} (ID:${r.class_id ?? r.train_index})</td>
-              <td><span class="tr-color-swatch" style="background:${escapeHtml(
-                r.color || "#1f6feb"
-              )}"></span><strong>${escapeHtml(r.name)}</strong></td>
-              ${
-                isDet
-                  ? `<td class="mono-text">${r.ap50 ?? "--"}%</td>`
-                  : isCls
-                    ? ""
-                    : `<td class="mono-text">${r.iou ?? "--"}%</td>`
-              }
-              <td class="mono-text">${r.precision ?? "--"}%</td>
-              <td class="mono-text">${r.recall ?? "--"}%</td>
-              ${
-                isDet
-                  ? `<td class="mono-text">${r.gt_instances ?? "--"}</td>`
-                  : `<td class="mono-text">${r.f1 ?? "--"}%</td>`
-              }
-              ${
-                !isDet
-                  ? `<td class="mono-text">${r.support ?? r.support_pixels ?? "--"}</td>`
-                  : ""
-              }
-            </tr>
-          `
-            )
+            .map((r) => {
+              const mainMetric = Number(isDet ? r.ap50 : isCls ? r.f1 : r.iou) || 0;
+              const barPct = Math.max(0, Math.min(100, mainMetric));
+              return `
+                <tr>
+                  <td>
+                    <span class="tr-color-swatch" style="background:${escapeHtml(
+                      r.color || "#1f6feb"
+                    )}"></span><strong>${escapeHtml(r.name)}</strong>
+                  </td>
+                  <td class="mono-text">
+                    <div class="tr-eval-bar-cell">
+                      <div class="tr-eval-mini-bar"><div class="tr-eval-mini-fill" style="width:${barPct}%"></div></div>
+                      <span>${mainMetric ? `${mainMetric.toFixed(1)}%` : "--"}</span>
+                    </div>
+                  </td>
+                  <td class="mono-text">${r.precision != null ? `${r.precision}%` : "--"}</td>
+                  <td class="mono-text">${r.recall != null ? `${r.recall}%` : "--"}</td>
+                </tr>
+              `;
+            })
             .join("")}
         </tbody>
       </table>
     `;
   }
 
-  function renderLaunchArchCards() {
+  // ---------------------------------------------------------------------------
+  // 5. 视图 B：AI 模型库右侧规格与溯源检视台 (#tr-model-workspace)
+  // ---------------------------------------------------------------------------
+
+  function renderAiModelInspectorStage() {
+    const ws = $("tr-model-workspace");
+    if (!ws || trState.sideSubtab !== "models") return;
+
+    const m =
+      trState.aiModels.find((x) => x.model_id === trState.selectedModelId) ||
+      trState.aiModels[0] ||
+      null;
+    if (!m) {
+      ws.innerHTML = `<div class="tr-empty-welcome"><div class="empty-hint">暂无已发布 AI 模型。完成训练实验后点击「★ 发布本次为 AI 模型」即可上线。</div></div>`;
+      return;
+    }
+
+    const spec = m.input_spec || {};
+    const gsdVal = Number(spec.target_gsd_m ?? spec.gsd_m);
+    const gsdStr =
+      Number.isFinite(gsdVal) && gsdVal > 0
+        ? `${gsdVal.toFixed(2)} m/px（建议使用相近分辨率影像解译）`
+        : "自适应空间分辨率（预置通用基座）";
+    const bandCnt = spec.band_count || 3;
+    const bandNames = Array.isArray(spec.band_names) ? spec.band_names.join(" / ") : "R / G / B";
+    const bitDepth =
+      spec.channel_mode === "multiband_16bit" ? "16-bit 原始反射率 GeoTIFF" : "8-bit 标准拉伸 RGB";
+    const patchSz = spec.patch_size || spec.img_size || 512;
+    const thresh = spec.default_threshold ?? 0.5;
+    const bestVal = m.metrics_summary?.best_metric_value;
+    const bestName = m.metrics_summary?.primary_metric_name || "验证精度";
+    const canManage =
+      state.authenticated && (state.role === "admin" || m.published_by === state.username);
+    const classes = Array.isArray(m.label_classes) ? m.label_classes.filter((c) => c.id > 0) : [];
+
+    ws.innerHTML = `
+      <div class="tr-proj-header">
+        <div class="tr-proj-header-main">
+          <div class="tr-proj-title-line">
+            ${taskBadgeHtml(m.task_type)}
+            <h2>${escapeHtml(m.name)}</h2>
+            <code class="mono-text" translate="no">${escapeHtml(m.code)}:${escapeHtml(
+              m.version
+            )}</code>
+            <span class="tr-badge ${m.source_kind === "BUILTIN" ? "" : "is-running"}">${
+              m.source_kind === "BUILTIN" ? "预置基座模型" : "训练发布模型"
+            }</span>
+            <span class="tr-badge ${m.status === "ACTIVE" ? "is-ok" : "is-warn"}">${
+              m.status === "ACTIVE" ? "在线启用中" : "已归档停用"
+            }</span>
+            ${
+              bestVal != null
+                ? `<span class="tr-metric-pill">★ ${escapeHtml(bestName)} ${Number(bestVal).toFixed(
+                    2
+                  )}%</span>`
+                : ""
+            }
+          </div>
+          ${
+            m.description
+              ? `<div class="tr-proj-desc">${escapeHtml(m.description)}</div>`
+              : ""
+          }
+        </div>
+        <div class="tr-proj-header-actions">
+          <button type="button" id="btn-aim-view-arch-topo" class="btn" title="打开交互式网络结构拓扑图与输入输出张量流视图">查看网络结构</button>
+          ${
+            m.training_project_id
+              ? `<button type="button" id="btn-aim-jump-source-run" class="btn" title="跳转回产出该模型的训练项目与对应实验记录">查看来源训练实验</button>`
+              : ""
+          }
+          ${
+            canManage
+              ? `<button type="button" id="btn-aim-stage-toggle" class="btn">${
+                  m.status === "ACTIVE" ? "停用归档" : "重新启用"
+                }</button>`
+              : ""
+          }
+          ${
+            canManage && m.source_kind !== "BUILTIN"
+              ? `<button type="button" id="btn-aim-stage-delete" class="btn danger-outline">删除模型</button>`
+              : ""
+          }
+          ${
+            m.status === "ACTIVE" && m.task_type !== "foundation"
+              ? `<button type="button" id="btn-aim-goto-dataset-infer" class="btn primary">去数据集执行解译</button>`
+              : ""
+          }
+        </div>
+      </div>
+
+      <div class="tr-model-body">
+        <div class="tr-model-spec-grid">
+          <div class="tr-card">
+            <div class="tr-card-head">
+              <strong>适用影像与推理输入契约</strong>
+              <span class="muted-text">解译底图需与训练样本传感器/分辨率保持一致</span>
+            </div>
+            <div class="tr-spec-kv">
+              <span class="tr-spec-k">建议影像分辨率</span>
+              <span class="tr-spec-v">${escapeHtml(gsdStr)}</span>
+              <span class="tr-spec-k">输入波段与位深</span>
+              <span class="tr-spec-v">${bandCnt} 波段 (${escapeHtml(bandNames)}) · ${escapeHtml(
+                bitDepth
+              )}</span>
+              <span class="tr-spec-k">推理滑窗尺寸</span>
+              <span class="tr-spec-v">${patchSz} × ${patchSz} px</span>
+              <span class="tr-spec-k">默认置信度阈值</span>
+              <span class="tr-spec-v">${thresh}</span>
+              <span class="tr-spec-k">深度学习架构</span>
+              <span class="tr-spec-v" translate="no">${escapeHtml(m.arch_id)}</span>
+            </div>
+          </div>
+
+          <div class="tr-card">
+            <div class="tr-card-head">
+              <strong>训练溯源与权重包信息</strong>
+              <span class="muted-text">由 ib-modules 推理引擎按需热加载</span>
+            </div>
+            <div class="tr-spec-kv">
+              <span class="tr-spec-k">来源训练项目</span>
+              <span class="tr-spec-v">${escapeHtml(
+                m.training_project_code || (m.source_kind === "BUILTIN" ? "系统内置预训练库" : "--")
+              )}</span>
+              <span class="tr-spec-k">来源训练实验</span>
+              <span class="tr-spec-v">${
+                m.training_run_number ? `Run #${m.training_run_number}` : "--"
+              }</span>
+              <span class="tr-spec-k">共享权重路径</span>
+              <span class="tr-spec-v" translate="no">${escapeHtml(m.weights_path)}</span>
+              <span class="tr-spec-k">权重 SHA256</span>
+              <span class="tr-spec-v" translate="no">${escapeHtml(
+                m.weights_sha256 ? `${m.weights_sha256.slice(0, 20)}…` : "--"
+              )}</span>
+              <span class="tr-spec-k">发布信息</span>
+              <span class="tr-spec-v">@${escapeHtml(m.published_by || "system")} · ${new Date(
+                m.published_at
+              ).toLocaleString("zh-CN", { hour12: false })}</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="tr-card">
+          <div class="tr-card-head">
+            <strong>输出解译类别体系 (${classes.length || "通用"} 类)</strong>
+            <span class="muted-text">同时可供「样本工程 → ✨ AI 责任格提取」与「数据集 → 全图 AI 解译」直接调用</span>
+          </div>
+          <div class="tr-model-classes-wrap">
+            ${
+              classes.length > 0
+                ? classes
+                    .map(
+                      (c) =>
+                        `<span class="ds-cls-scene-tag" style="--scene-col:${escapeHtml(
+                          c.color || "#38bdf8"
+                        )};max-width:none;height:22px;padding:0 9px"><i class="ds-cls-scene-dot" aria-hidden="true"></i>#${
+                          c.id
+                        } ${escapeHtml(c.name)} <code class="mono-text" style="opacity:0.75" translate="no">(${escapeHtml(
+                          c.key
+                        )})</code></span>`
+                    )
+                    .join("")
+                : `<span class="muted-text">通用开放类别提示（根据当前样本工程选中类别自适应提取）</span>`
+            }
+          </div>
+        </div>
+      </div>
+    `;
+
+    $("btn-aim-view-arch-topo")?.addEventListener("click", () => {
+      const fgCnt = classes.length > 0 ? classes.length : 4;
+      openArchitectureTopologyModal(m.arch_id, {
+        fallbackSpec: {
+          arch_id: m.arch_id,
+          name: m.name,
+          family: m.source_kind === "BUILTIN" ? "Foundation Model" : "Published Model",
+          task_type: m.task_type || "segmentation",
+          primary_metric: bestName,
+          supports_multiband_16bit: spec.channel_mode === "multiband_16bit" || bandCnt > 3,
+          supports_obb: String(m.arch_id || "").includes("obb"),
+          recommended_patch_size: patchSz,
+        },
+        inChannels: bandCnt,
+        imgSize: patchSz,
+        numFgClasses: fgCnt,
+        bitDepthLabel: `${bandCnt}B ${spec.channel_mode === "multiband_16bit" ? "16-bit" : "8-bit"}`,
+        sourceLabel: `模型输入契约: ${m.name}`,
+      });
+    });
+
+    $("btn-aim-jump-source-run")?.addEventListener("click", async () => {
+      if (!m.training_project_id) return;
+      switchSideSubtab("projects");
+      await selectTrainingProject(m.training_project_id, {
+        silent: false,
+        preferRunId: m.training_run_id || null,
+      });
+    });
+
+    $("btn-aim-stage-toggle")?.addEventListener("click", async () => {
+      if (!requireLogin()) return;
+      const nextStatus = m.status === "ACTIVE" ? "ARCHIVED" : "ACTIVE";
+      try {
+        await apiJson(`/api/v1/ai-models/${encodeURIComponent(m.model_id)}`, {
+          method: "PATCH",
+          body: { status: nextStatus },
+        });
+        showToast(nextStatus === "ACTIVE" ? "模型已重新启用" : "模型已归档停用");
+        await refreshTrainingWorkspace({ silent: true });
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("btn-aim-stage-delete")?.addEventListener("click", async () => {
+      if (!requireLogin()) return;
+      const ok = await showConfirmDialog({
+        title: "删除已发布 AI 模型",
+        targetHtml: `<strong>${escapeHtml(m.name)}</strong> <code translate="no">${escapeHtml(
+          m.code
+        )}:${escapeHtml(m.version)}</code>`,
+        message: "删除后该模型权重包将从共享目录移除，无法再用于辅助标注与全图解译。",
+        confirmLabel: "确认删除",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        await apiJson(`/api/v1/ai-models/${encodeURIComponent(m.model_id)}`, { method: "DELETE" });
+        trState.selectedModelId = null;
+        showToast("已删除 AI 模型");
+        await refreshTrainingWorkspace({ silent: true });
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("btn-aim-goto-dataset-infer")?.addEventListener("click", async () => {
+      switchTab("datasets");
+      if (state.activeMosaicDatasetCode) {
+        await openDatasetAiInferModal(m.model_id);
+      } else {
+        openModal("modal-dataset-picker");
+        showToast(`请先打开要使用「${m.name}」解译的目标数据集`);
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. 发起新训练实验对话框（含「克隆调参重训」）与验证对比图滚轮缩放模态框
+  // ---------------------------------------------------------------------------
+
+  async function openLaunchRunModal({ cloneFromRun = null } = {}) {
+    if (!requireLogin()) return;
     const proj = trState.activeProjectDetail?.project;
     const ss = trState.activeProjectDetail?.sample_set;
+    if (!proj) return;
+    if (!proj.sample_set_id || !ss) {
+      showToast("请先为当前训练项目绑定一个已授权的样本集");
+      openAuthorizedSampleSetPicker("active-project", proj.task_type);
+      return;
+    }
+    if (trState.architectures.length === 0) {
+      await loadArchitectures();
+    }
+
+    trState.cloningFromRun = cloneFromRun;
+    const runs = trState.activeProjectDetail?.runs || [];
+    const nextRunNum =
+      runs.reduce((mx, r) => Math.max(mx, Number(r.run_number) || 0), 0) + 1;
+
+    if ($("modal-tr-launch-title")) {
+      $("modal-tr-launch-title").textContent = cloneFromRun
+        ? `克隆 Run #${cloneFromRun.run_number} 调参发起第 ${nextRunNum} 次训练`
+        : `发起第 ${nextRunNum} 次训练实验 (Run #${nextRunNum})`;
+    }
+
+    const ctxBox = $("tr-launch-context-box");
+    if (ctxBox) {
+      const ch =
+        ss.channel_mode === "multiband_16bit"
+          ? `${ss.band_count || 4}B 16-bit GeoTIFF`
+          : "RGB 8-bit PNG";
+      ctxBox.innerHTML =
+        `<div>${taskBadgeHtml(proj.task_type)} <strong style="margin-left:6px">${escapeHtml(
+          proj.name
+        )}</strong>` +
+        (cloneFromRun
+          ? ` <span class="tr-badge is-running" style="margin-left:6px">克隆自 Run #${cloneFromRun.run_number} (${escapeHtml(
+              cloneFromRun.arch_id
+            )})</span>`
+          : "") +
+        `</div>` +
+        `<div class="mono-text muted-text" style="margin-top:4px;font-size:11.5px">训练样本集：${escapeHtml(
+          ss.name
+        )} (v${ss.version || 1} · ${ss.patch_count} 切片 · ${escapeHtml(ch)})</div>`;
+    }
+
+    const matching = trState.architectures.filter((a) => a.task_type === proj.task_type);
+    if (cloneFromRun && matching.some((a) => a.arch_id === cloneFromRun.arch_id)) {
+      trState.selectedArchId = cloneFromRun.arch_id;
+    } else if (!trState.selectedArchId || !matching.some((a) => a.arch_id === trState.selectedArchId)) {
+      const defArch =
+        matching.find((a) => a.arch_id === proj.default_arch_id) || matching[0] || null;
+      trState.selectedArchId = defArch ? defArch.arch_id : null;
+      if (defArch) applyArchRecommendedHyperparams(defArch);
+    } else if (!cloneFromRun) {
+      const curSpec = matching.find((a) => a.arch_id === trState.selectedArchId);
+      if (curSpec) applyArchRecommendedHyperparams(curSpec);
+    }
+
+    if (cloneFromRun) {
+      const hp = cloneFromRun.hyperparams || {};
+      if ($("inp-tr-hp-epochs"))
+        $("inp-tr-hp-epochs").value = String(hp.epochs || cloneFromRun.total_epochs || 30);
+      if ($("inp-tr-hp-batch")) $("inp-tr-hp-batch").value = String(hp.batch_size || 8);
+      if ($("inp-tr-hp-lr")) $("inp-tr-hp-lr").value = String(hp.lr ?? 0.0005);
+      if ($("sel-tr-hp-imgsize") && hp.img_size) {
+        $("sel-tr-hp-imgsize").value = String(hp.img_size);
+      }
+      if ($("sel-tr-hp-opt") && hp.optimizer) $("sel-tr-hp-opt").value = hp.optimizer;
+      if ($("inp-tr-hp-patience") && hp.early_stop_patience) {
+        $("inp-tr-hp-patience").value = String(hp.early_stop_patience);
+      }
+      if ($("sel-tr-hp-aug") && hp.augment_preset) $("sel-tr-hp-aug").value = hp.augment_preset;
+      if ($("sel-tr-hp-amp") && hp.amp != null) {
+        $("sel-tr-hp-amp").value = hp.amp ? "true" : "false";
+      }
+      if ($("inp-tr-run-note")) {
+        $("inp-tr-run-note").value = `基于 Run #${cloneFromRun.run_number} 调参`;
+      }
+    } else if ($("inp-tr-run-note")) {
+      $("inp-tr-run-note").value = "";
+    }
+
+    const onlineCnt = trState.workers.filter((w) => w.is_online).length;
+    if ($("tr-launch-worker-hint")) {
+      $("tr-launch-worker-hint").textContent =
+        onlineCnt > 0
+          ? `🟢 ${onlineCnt} 个算力节点在线，提交后立即启动训练`
+          : "⚪ 当前无在线算力容器，提交后进入队列（启动 ib-modules 后自动认领）";
+    }
+
+    renderLaunchArchCards();
+    openModal("modal-tr-launch-run");
+  }
+
+  function renderLaunchArchCards() {
+    const proj = trState.activeProjectDetail?.project;
     const grid = $("tr-arch-cards-grid");
     if (!proj || !grid) return;
 
     const matching = trState.architectures.filter((a) => a.task_type === proj.task_type);
-    if (!trState.selectedArchId || !matching.some((a) => a.arch_id === trState.selectedArchId)) {
-      const defArch =
-        matching.find((a) => a.arch_id === proj.default_arch_id) || matching[0] || null;
-      if (defArch) {
-        trState.selectedArchId = defArch.arch_id;
-        applyArchRecommendedHyperparams(defArch);
-      }
-    }
-
     if ($("tr-arch-match-hint")) {
-      $("tr-arch-match-hint").textContent = `当前任务分类：${
+      $("tr-arch-match-hint").textContent = `匹配「${
         TASK_LABELS[proj.task_type] || proj.task_type
-      }（共 ${matching.length} 款主流遥感模型架构）`;
-    }
-
-    if ($("tr-launch-ss-check")) {
-      $("tr-launch-ss-check").textContent = ss
-        ? `将使用已授权样本集：${ss.name} (v${ss.version} · ${ss.patch_count} 切片 · ${
-            ss.channel_mode === "multiband_16bit" ? `16-bit ${ss.band_count}波段` : "8-bit RGB"
-          })`
-        : "⚠ 当前项目尚未绑定训练样本集，请先点击顶部「选择 / 更换样本集」";
+      }」共 ${matching.length} 款模型架构`;
     }
 
     grid.innerHTML = matching
       .map((a) => {
         const sel = a.arch_id === trState.selectedArchId;
+        const isPlugin = a.source_kind === "PLUGIN" || a.source_kind === "WORKER";
         const tags = (a.tags || [])
           .map((t) => `<span class="tr-badge">${escapeHtml(t)}</span>`)
           .join("");
@@ -1091,12 +2246,18 @@ export function initModelTrainingModule(ctx) {
           <div class="tr-arch-card ${sel ? "selected" : ""}" data-arch-id="${escapeHtml(a.arch_id)}">
             <div class="tr-arch-card-head">
               <strong>${escapeHtml(a.name)}</strong>
-              <code class="mono-text" translate="no">${escapeHtml(a.arch_id)}</code>
+              <div style="display:inline-flex;align-items:center;gap:6px">
+                ${isPlugin ? `<span class="tr-badge is-running">插件扩展</span>` : ""}
+                <code class="mono-text" translate="no">${escapeHtml(a.arch_id)}</code>
+                <button type="button" class="btn btn-xs tr-arch-topo-link" data-topo-launch-arch="${escapeHtml(
+                  a.arch_id
+                )}" title="查看该模型的分层网络结构拓扑图">结构图</button>
+              </div>
             </div>
             <div class="tr-arch-tags">
               ${tags}
               <span class="tr-badge">显存 ≥ ${a.min_vram_gb} GB</span>
-              <span class="tr-badge">指标: ${escapeHtml(a.primary_metric)}</span>
+              <span class="tr-badge">评价指标: ${escapeHtml(a.primary_metric)}</span>
             </div>
             <p class="tr-arch-desc">${escapeHtml(a.summary)}</p>
           </div>
@@ -1105,6 +2266,12 @@ export function initModelTrainingModule(ctx) {
       .join("");
 
     const byId = new Map(matching.map((a) => [a.arch_id, a]));
+    grid.querySelectorAll("[data-topo-launch-arch]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openArchitectureTopologyForActiveProject(btn.dataset.topoLaunchArch, "launch-run");
+      });
+    });
     grid.querySelectorAll("[data-arch-id]").forEach((card) => {
       card.addEventListener("click", () => {
         const spec = byId.get(card.dataset.archId);
@@ -1130,46 +2297,62 @@ export function initModelTrainingModule(ctx) {
     }
   }
 
-  function renderProjectPublishedModels() {
-    const wrap = $("tr-proj-published-list");
-    if (!wrap) return;
-    const models = trState.activeProjectDetail?.published_models || [];
-    if (models.length === 0) {
-      wrap.innerHTML = `<div class="empty-hint">本项目暂未发布 AI 模型版本。在实验完成后点击右上角「发布为 AI 模型」即可固化上线。</div>`;
-      return;
+  function applyPreviewZoomTransform() {
+    const stage = $("tr-preview-zoom-stage");
+    const content = $("tr-preview-zoom-content");
+    if (!stage || !content) return;
+    const z = Math.max(1, Math.min(10, Number(trState.pvZoom) || 1));
+    const rect = stage.getBoundingClientRect();
+    const w = rect.width || 900;
+    const h = rect.height || 600;
+    const tx = z <= 1.001 ? 0 : Math.min(0, Math.max(w * (1 - z), Number(trState.pvPanX) || 0));
+    const ty = z <= 1.001 ? 0 : Math.min(0, Math.max(h * (1 - z), Number(trState.pvPanY) || 0));
+    trState.pvZoom = z;
+    trState.pvPanX = tx;
+    trState.pvPanY = ty;
+    content.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${z.toFixed(
+      4
+    )})`;
+    stage.classList.toggle("is-zoomed", z > 1.01);
+    stage.classList.toggle("is-pixelated", z >= 2.4);
+    if ($("btn-tr-pv-zoom-reset")) {
+      $("btn-tr-pv-zoom-reset").textContent = `${Math.round(z * 100)}%`;
     }
-    wrap.innerHTML = models
-      .map((m) => {
-        const bestVal = m.metrics_summary?.best_metric_value;
-        const bestName = m.metrics_summary?.primary_metric_name || "精度";
-        return `
-          <div class="tr-side-item" style="cursor: default">
-            <div class="tr-side-item-head">
-              ${taskBadgeHtml(m.task_type)}
-              <span class="tr-side-item-title">${escapeHtml(m.name)}</span>
-              <code translate="no">${escapeHtml(m.code)}:${escapeHtml(m.version)}</code>
-              ${
-                bestVal != null
-                  ? `<span class="tr-badge is-ok">${escapeHtml(bestName)} ${Number(bestVal).toFixed(
-                      2
-                    )}%</span>`
-                  : ""
-              }
-            </div>
-            <div class="tr-side-item-meta">
-              <span>架构: <code translate="no">${escapeHtml(m.arch_id)}</code></span>
-              <span>来源实验: Run #${m.training_run_number || "-"}</span>
-              <span>状态: ${m.status === "ACTIVE" ? "在线可用" : "已归档"}</span>
-            </div>
-            <div class="tr-side-item-path">共享模型包: ${escapeHtml(m.weights_path)}</div>
-          </div>
-        `;
-      })
-      .join("");
+  }
+
+  function zoomPreviewModalAt(nextZoomRaw, anchorX = null, anchorY = null) {
+    const stage = $("tr-preview-zoom-stage");
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const w = rect.width || 900;
+    const h = rect.height || 600;
+    const prevZ = Math.max(1, Number(trState.pvZoom) || 1);
+    let nextZ = Math.max(1, Math.min(10, nextZoomRaw));
+    if (nextZ < 1.015) nextZ = 1;
+    const mx = anchorX == null ? w * 0.5 : Math.max(0, Math.min(w, anchorX));
+    const my = anchorY == null ? h * 0.5 : Math.max(0, Math.min(h, anchorY));
+    const ix = (mx - (Number(trState.pvPanX) || 0)) / prevZ;
+    const iy = (my - (Number(trState.pvPanY) || 0)) / prevZ;
+    trState.pvZoom = nextZ;
+    trState.pvPanX = nextZ <= 1 ? 0 : mx - ix * nextZ;
+    trState.pvPanY = nextZ <= 1 ? 0 : my - iy * nextZ;
+    applyPreviewZoomTransform();
+  }
+
+  function openPreviewZoomModal(url, title) {
+    if ($("img-tr-preview-zoom")) $("img-tr-preview-zoom").src = url || "";
+    if ($("modal-tr-preview-zoom-title")) {
+      $("modal-tr-preview-zoom-title").textContent = `验证集预测对比 — ${title || ""}`;
+    }
+    trState.pvZoom = 1;
+    trState.pvPanX = 0;
+    trState.pvPanY = 0;
+    openModal("modal-tr-preview-zoom");
+    requestAnimationFrame(applyPreviewZoomTransform);
   }
 
   // ---------------------------------------------------------------------------
-  // 4. 模态框交互：新建/编辑模型项目、带搜索的已授权样本集选择、样本集授权管理、发布模型
+  // 7. 新建/编辑项目、样本集选择、样本集授权、发布模型、全图解译
   // ---------------------------------------------------------------------------
 
   function populateFormArchOptions(taskType, preferredArchId) {
@@ -1209,8 +2392,10 @@ export function initModelTrainingModule(ctx) {
         ? `${proj.sample_set_name} (v${proj.sample_set_version || 1})`
         : "";
       $("inp-tr-proj-desc").value = proj.description || "";
-      $("chk-tr-proj-public").checked = Boolean(proj.is_public);
-      $("btn-tr-proj-delete")?.classList.remove("hidden");
+      $("btn-tr-proj-delete")?.classList.toggle(
+        "hidden",
+        !(state.role === "admin" || proj.created_by === state.username)
+      );
     } else {
       const initTask = prebindSampleSet?.task_type || "segmentation";
       $("inp-tr-proj-name").value = prebindSampleSet ? `${prebindSampleSet.name} 训练项目` : "";
@@ -1221,17 +2406,17 @@ export function initModelTrainingModule(ctx) {
       populateFormArchOptions(initTask, null);
       $("inp-tr-proj-ss-id").value = prebindSampleSet ? prebindSampleSet.sample_set_id : "";
       $("inp-tr-proj-ss-display").value = prebindSampleSet
-        ? `${prebindSampleSet.name} (${prebindSampleSet.code} · v${prebindSampleSet.version})`
+        ? `${prebindSampleSet.name} (${prebindSampleSet.code} · v${prebindSampleSet.version || 1})`
         : "";
       $("inp-tr-proj-desc").value = "";
-      $("chk-tr-proj-public").checked = true;
       $("btn-tr-proj-delete")?.classList.add("hidden");
     }
 
-    openModal("modal-tr-project");
     if (document.querySelector(".tab.active")?.dataset.tab !== "training") {
       switchTab("training");
     }
+    switchSideSubtab("projects");
+    openModal("modal-tr-project");
   }
 
   function openAuthorizedSampleSetPicker(targetMode, taskType) {
@@ -1277,6 +2462,15 @@ export function initModelTrainingModule(ctx) {
           s.channel_mode === "multiband_16bit"
             ? `16-bit ${s.band_count}波段 TIF`
             : "8-bit RGB PNG";
+        const pTr = s.split_counts?.train ?? 0;
+        const pVal = s.split_counts?.val ?? 0;
+        const pTest = s.split_counts?.test ?? 0;
+        const pickerSplitHtml =
+          s.split_counts != null
+            ? `<span class="ds-badge-mini is-split-train">训练 ${pTr}</span>` +
+              `<span class="ds-badge-mini is-split-val">验证 ${pVal}</span>` +
+              (pTest > 0 ? `<span class="ds-badge-mini is-split-test">测试 ${pTest}</span>` : "")
+            : "";
         return `
           <div class="tr-side-item ${authorized ? "" : "is-disabled"}" data-pick-ss="${escapeHtml(
             s.sample_set_id
@@ -1296,10 +2490,9 @@ export function initModelTrainingModule(ctx) {
             <div class="tr-side-item-meta">
               <span>${escapeHtml(ch)}</span>
               <span>${s.patch_count} 切片</span>
+              ${pickerSplitHtml}
               <span>${escapeHtml(formatBytes(s.total_size_bytes ?? s.total_bytes))}</span>
-              <span>创建人: ${escapeHtml(s.created_by)}</span>
             </div>
-            <div class="tr-side-item-path">共享目录: ${escapeHtml(s.storage_path)}</div>
           </div>
         `;
       })
@@ -1311,7 +2504,7 @@ export function initModelTrainingModule(ctx) {
         const ss = byId.get(row.dataset.pickSs);
         if (!ss) return;
         if (!ss.is_public && !ss.can_reference) {
-          showToast(`样本集「${ss.name}」为私有，请联系创建人 (${ss.created_by}) 在样本集授权管理中授予引用权限`);
+          showToast(`样本集「${ss.name}」为私有，请联系创建人 (${ss.created_by}) 授予引用权限`);
           return;
         }
         closeModal("modal-tr-sample-set-picker");
@@ -1324,7 +2517,7 @@ export function initModelTrainingModule(ctx) {
               method: "PATCH",
               body: { sample_set_id: ss.sample_set_id },
             });
-            showToast(`已绑定训练样本集：${ss.name} (v${ss.version})`);
+            showToast(`已切换绑定样本集：${ss.name} (v${ss.version})`);
             await refreshTrainingWorkspace({ silent: true });
           } catch (err) {
             showToast(err.message);
@@ -1334,17 +2527,231 @@ export function initModelTrainingModule(ctx) {
     });
   }
 
+  async function openProjectArchPickerModal() {
+    if (!requireLogin()) return;
+    const proj = trState.activeProjectDetail?.project;
+    if (!proj) return;
+    if (trState.architectures.length === 0) {
+      await loadArchitectures();
+    }
+    trState.archPickerSelectedId = proj.default_arch_id;
+    const curSpec = trState.architectures.find((a) => a.arch_id === proj.default_arch_id);
+    if ($("tr-arch-picker-summary")) {
+      $("tr-arch-picker-summary").innerHTML =
+        `<div>${taskBadgeHtml(proj.task_type)} <strong style="margin-left:6px">${escapeHtml(
+          proj.name
+        )}</strong></div>` +
+        `<div class="mono-text muted-text" style="margin-top:4px;font-size:11.5px">当前默认网络模型：${escapeHtml(
+          curSpec ? `${curSpec.name} (${proj.default_arch_id})` : proj.default_arch_id || "--"
+        )}</div>`;
+    }
+    renderProjectArchPickerCards();
+    openModal("modal-tr-arch-picker");
+  }
+
+  function renderProjectArchPickerCards() {
+    const proj = trState.activeProjectDetail?.project;
+    const grid = $("tr-arch-picker-grid");
+    if (!proj || !grid) return;
+    const matching = trState.architectures.filter((a) => a.task_type === proj.task_type);
+    grid.innerHTML = matching
+      .map((a) => {
+        const sel = a.arch_id === trState.archPickerSelectedId;
+        const isCurrent = a.arch_id === proj.default_arch_id;
+        const isPlugin = a.source_kind === "PLUGIN" || a.source_kind === "WORKER";
+        const tags = (a.tags || [])
+          .map((t) => `<span class="tr-badge">${escapeHtml(t)}</span>`)
+          .join("");
+        return `
+          <div class="tr-arch-card ${sel ? "selected" : ""}" data-pick-arch="${escapeHtml(
+            a.arch_id
+          )}">
+            <div class="tr-arch-card-head">
+              <strong>${escapeHtml(a.name)}</strong>
+              <div style="display:inline-flex;align-items:center;gap:6px">
+                ${isPlugin ? `<span class="tr-badge is-running">插件扩展</span>` : ""}
+                ${isCurrent ? `<span class="tr-badge is-ok">当前默认</span>` : ""}
+                <code class="mono-text" translate="no">${escapeHtml(a.arch_id)}</code>
+                <button type="button" class="btn btn-xs tr-arch-topo-link" data-topo-pick-arch="${escapeHtml(
+                  a.arch_id
+                )}" title="查看该模型的分层网络结构拓扑图">结构图</button>
+              </div>
+            </div>
+            <div class="tr-arch-tags">
+              ${tags}
+              <span class="tr-badge">显存 ≥ ${a.min_vram_gb} GB</span>
+              <span class="tr-badge">指标 ${escapeHtml(a.primary_metric)}</span>
+              <span class="tr-badge">${a.recommended_patch_size || 512}px · ${
+                a.recommended_epochs || 30
+              }轮 · lr=${a.recommended_lr || 0.0005}</span>
+            </div>
+            <p class="tr-arch-desc">${escapeHtml(a.summary)}</p>
+          </div>
+        `;
+      })
+      .join("");
+
+    grid.querySelectorAll("[data-topo-pick-arch]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openArchitectureTopologyForActiveProject(btn.dataset.topoPickArch, "arch-picker");
+      });
+    });
+    grid.querySelectorAll("[data-pick-arch]").forEach((card) => {
+      card.addEventListener("click", () => {
+        trState.archPickerSelectedId = card.dataset.pickArch;
+        renderProjectArchPickerCards();
+      });
+    });
+  }
+
+  async function saveProjectDefaultArch() {
+    if (!requireLogin()) return;
+    const proj = trState.activeProjectDetail?.project;
+    const chosen = trState.archPickerSelectedId;
+    if (!proj || !chosen) return;
+    if (chosen === proj.default_arch_id) {
+      closeModal("modal-tr-arch-picker");
+      return;
+    }
+    try {
+      await apiJson(`/api/v1/training/projects/${encodeURIComponent(proj.training_project_id)}`, {
+        method: "PATCH",
+        body: { default_arch_id: chosen },
+      });
+      trState.selectedArchId = chosen;
+      closeModal("modal-tr-arch-picker");
+      const spec = trState.architectures.find((a) => a.arch_id === chosen);
+      showToast(`已更换默认网络模型为：${spec ? spec.name : chosen}`);
+      await refreshTrainingWorkspace({ silent: true });
+    } catch (err) {
+      showToast(`更换网络模型失败: ${err.message}`);
+    }
+  }
+
+  function hideGrantUserSuggestions() {
+    $("ss-grant-user-suggest")?.classList.add("hidden");
+    trState.userSuggestItems = [];
+    trState.userSuggestIndex = -1;
+  }
+
+  function selectGrantUserSuggestion(username) {
+    if (!username) return;
+    const inp = $("inp-ss-grant-user");
+    if (inp) inp.value = username;
+    hideGrantUserSuggestions();
+  }
+
+  function highlightGrantUserSuggestion() {
+    const pop = $("ss-grant-user-suggest");
+    if (!pop) return;
+    pop.querySelectorAll("[data-sug-idx]").forEach((el) => {
+      const on = Number(el.dataset.sugIdx) === trState.userSuggestIndex;
+      el.classList.toggle("is-active", on);
+      if (on) el.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  async function fetchAndRenderGrantUserSuggestions(rawQuery) {
+    const pop = $("ss-grant-user-suggest");
+    const ss = trState.activeGrantSampleSet;
+    if (!pop || !ss || $("ss-grant-user-wrap")?.classList.contains("hidden")) return;
+
+    const q = String(rawQuery || "").trim();
+    const url = q
+      ? `/api/v1/users/directory?q=${encodeURIComponent(q)}`
+      : "/api/v1/users/directory";
+    try {
+      const resp = await fetch(url);
+      const list = resp.ok ? await resp.json() : [];
+      const users = Array.isArray(list) ? list.slice(0, 15) : [];
+      if (users.length === 0) {
+        trState.userSuggestItems = [];
+        trState.userSuggestIndex = -1;
+        pop.innerHTML = `<div class="tr-user-suggest-empty">未匹配到平台用户</div>`;
+        pop.classList.remove("hidden");
+        return;
+      }
+
+      const grantedSet = new Set(
+        (trState.activeSampleSetGrants || [])
+          .filter((g) => (g.grant_type || g.grantee_type) === "USER")
+          .map((g) => g.grantee_username || g.grantee_ref)
+          .filter(Boolean)
+      );
+
+      const selectable = [];
+      pop.innerHTML = users
+        .map((u) => {
+          const isOwner = u.username === ss.created_by;
+          const isGranted = grantedSet.has(u.username);
+          const disabled = isOwner || isGranted;
+          let sugIdxAttr = "";
+          if (!disabled) {
+            const idx = selectable.length;
+            selectable.push(u.username);
+            sugIdxAttr = `data-sug-idx="${idx}" data-sug-user="${escapeHtml(u.username)}"`;
+          }
+          const titleLabel =
+            u.display_name && u.display_name !== u.username
+              ? `${escapeHtml(u.display_name)} <code class="mono-text" translate="no">@${escapeHtml(
+                  u.username
+                )}</code>`
+              : `<strong class="mono-text" translate="no">@${escapeHtml(u.username)}</strong>`;
+          const rightTag = isOwner
+            ? `<span class="tr-badge">创建人</span>`
+            : isGranted
+              ? `<span class="tr-badge is-ok">已授权</span>`
+              : u.email
+                ? `<span class="muted-text mono-text" style="font-size:11px">${escapeHtml(
+                    u.email
+                  )}</span>`
+                : "";
+          return `
+            <button type="button" class="tr-user-suggest-item ${
+              disabled ? "is-disabled" : ""
+            }" ${disabled ? "disabled" : ""} ${sugIdxAttr}>
+              <span class="tr-user-suggest-main">${titleLabel}</span>
+              ${rightTag}
+            </button>
+          `;
+        })
+        .join("");
+
+      trState.userSuggestItems = selectable;
+      trState.userSuggestIndex = selectable.length > 0 ? 0 : -1;
+      pop.classList.remove("hidden");
+      highlightGrantUserSuggestion();
+
+      pop.querySelectorAll("[data-sug-user]").forEach((btn) => {
+        btn.addEventListener("mousedown", (ev) => {
+          ev.preventDefault();
+          selectGrantUserSuggestion(btn.dataset.sugUser);
+        });
+      });
+    } catch {
+      hideGrantUserSuggestions();
+    }
+  }
+
   async function openSampleSetGrantsModal(ss) {
     if (!requireLogin()) return;
     trState.activeGrantSampleSet = ss;
+    hideGrantUserSuggestions();
+    if ($("inp-ss-grant-user")) $("inp-ss-grant-user").value = "";
+    const isUserMode = $("sel-ss-grant-type")?.value === "USER";
+    $("sel-ss-grant-project")?.classList.toggle("hidden", isUserMode);
+    $("ss-grant-user-wrap")?.classList.toggle("hidden", !isUserMode);
     if ($("ss-grants-summary")) {
       $("ss-grants-summary").innerHTML =
         `<div>${taskBadgeHtml(ss.task_type)} <strong style="margin-left:6px">${escapeHtml(
           ss.name
-        )}</strong> <code translate="no">${escapeHtml(ss.code)}_v${ss.version}</code></div>` +
+        )}</strong> <code translate="no">${escapeHtml(ss.code)}_v${ss.version || 1}</code></div>` +
         `<div class="mono-text muted-text" style="margin-top:4px;font-size:11.5px">服务器共享存储路径: ${escapeHtml(
           ss.storage_path
-        )} (${ss.patch_count} 切片 · ${escapeHtml(formatBytes(ss.total_size_bytes ?? ss.total_bytes))})</div>`;
+        )} (${ss.patch_count} 切片 · ${escapeHtml(
+          formatBytes(ss.total_size_bytes ?? ss.total_bytes)
+        )})</div>`;
     }
     if ($("chk-ss-grant-public")) $("chk-ss-grant-public").checked = Boolean(ss.is_public);
 
@@ -1356,9 +2763,9 @@ export function initModelTrainingModule(ctx) {
           ? sameTaskProjs
               .map(
                 (p) =>
-                  `<option value="${escapeHtml(p.training_project_id)}">${escapeHtml(p.name)} (${escapeHtml(
-                    p.code
-                  )})</option>`
+                  `<option value="${escapeHtml(p.training_project_id)}">${escapeHtml(
+                    p.name
+                  )} (${escapeHtml(p.code)})</option>`
               )
               .join("")
           : `<option value="">暂无同任务类型的模型训练项目</option>`;
@@ -1376,6 +2783,7 @@ export function initModelTrainingModule(ctx) {
         `/api/v1/model/sample-sets/${encodeURIComponent(sampleSetId)}/grants`
       );
       const grants = Array.isArray(data.grants) ? data.grants : [];
+      trState.activeSampleSetGrants = grants;
       if (grants.length === 0) {
         wrap.innerHTML = `<div class="empty-hint" style="padding:14px">暂无单独授权记录（仅创建人与管理员可直接引用）。</div>`;
         return;
@@ -1385,7 +2793,9 @@ export function initModelTrainingModule(ctx) {
           const gType = g.grant_type || g.grantee_type;
           const who =
             gType === "TRAINING_PROJECT"
-              ? `训练项目：${escapeHtml(g.grantee_project_name || g.grantee_project_code || g.grantee_project_id || "")}`
+              ? `训练项目：${escapeHtml(
+                  g.grantee_project_name || g.grantee_project_code || g.grantee_project_id || ""
+                )}`
               : `平台用户：${escapeHtml(g.grantee_username || g.grantee_ref || "")}`;
           return `
             <div class="tr-grant-row">
@@ -1451,15 +2861,11 @@ export function initModelTrainingModule(ctx) {
     openModal("modal-tr-publish-model");
   }
 
-  // ---------------------------------------------------------------------------
-  // 5. 样本工程 -> 生成样本集 (落盘共享目录) & 动态注入已发布 AI 模型列表
-  // ---------------------------------------------------------------------------
-
   async function generateSampleSetFromActiveSampleProject() {
     if (!requireLogin()) return;
     const proj = state.activeSampleProject;
     if (!proj) {
-      showToast("请先在「样本工程」视图中打开一个样本工程后再生成持久样本集（单数据集可直接点击左侧仅下载临时 ZIP）");
+      showToast("请先在「样本工程」视图中打开一个样本工程后再生成持久样本集");
       return;
     }
     const btn = $("btn-ss-generate-confirm");
@@ -1504,12 +2910,13 @@ export function initModelTrainingModule(ctx) {
       const ss = res.sample_set;
       showToast(
         ss?.status === "READY"
-          ? `样本集「${ss.name} (v${ss.version})」已写入共享目录，共 ${ss.patch_count} 组切片！`
-          : `样本集「${name}」已提交后台切分生成，请在「模型训练 → 样本集库」查看进度`
+          ? `样本集「${ss.name} (v${ss.version})」已生成，共 ${ss.patch_count} 张切片！`
+          : `样本集「${name}」已提交后台切分生成`
       );
-      switchTab("training");
-      switchSideSubtab("sample-sets");
       await refreshTrainingWorkspace({ silent: true });
+      if (ss?.sample_set_id && typeof window.openSampleSetBrowserModal === "function") {
+        window.openSampleSetBrowserModal(ss.sample_set_id);
+      }
     } catch (err) {
       showToast(`生成样本集失败: ${err.message}`);
     } finally {
@@ -1527,7 +2934,10 @@ export function initModelTrainingModule(ctx) {
     try {
       const data = await apiJson("/api/v1/ai-models");
       const models = (Array.isArray(data.models) ? data.models : []).filter(
-        (m) => m.status === "ACTIVE" && m.source_kind === "TRAINED" && (!taskType || m.task_type === taskType)
+        (m) =>
+          m.status === "ACTIVE" &&
+          m.source_kind === "TRAINED" &&
+          (!taskType || m.task_type === taskType)
       );
       sel.querySelectorAll("optgroup[data-dynamic-trained]").forEach((g) => g.remove());
       if (models.length > 0) {
@@ -1554,11 +2964,7 @@ export function initModelTrainingModule(ctx) {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // 6. 数据集「AI 全图解译」模态框
-  // ---------------------------------------------------------------------------
-
-  async function openDatasetAiInferModal() {
+  async function openDatasetAiInferModal(preferModelId = null) {
     if (!requireLogin()) return;
     const dsCode = state.activeMosaicDatasetCode;
     if (!dsCode) {
@@ -1577,9 +2983,9 @@ export function initModelTrainingModule(ctx) {
       const activeModels = (Array.isArray(data.models) ? data.models : []).filter(
         (m) => m.status === "ACTIVE"
       );
-      // Put user-trained models first!
-      activeModels.sort((a, b) => (a.source_kind === "TRAINED" ? -1 : 1) - (b.source_kind === "TRAINED" ? -1 : 1));
-      trState.aiModels = activeModels;
+      activeModels.sort(
+        (a, b) => (a.source_kind === "TRAINED" ? -1 : 1) - (b.source_kind === "TRAINED" ? -1 : 1)
+      );
       const sel = $("sel-ds-ai-infer-model");
       if (sel) {
         sel.innerHTML = activeModels
@@ -1592,6 +2998,9 @@ export function initModelTrainingModule(ctx) {
             )} (${escapeHtml(m.version)})</option>`;
           })
           .join("");
+        if (preferModelId && Array.from(sel.options).some((o) => o.value === preferModelId)) {
+          sel.value = preferModelId;
+        }
       }
 
       const t2Sel = $("sel-ds-ai-infer-t2");
@@ -1600,7 +3009,10 @@ export function initModelTrainingModule(ctx) {
         t2Sel.innerHTML = allDs
           .filter((d) => d.code !== dsCode)
           .map(
-            (d) => `<option value="${escapeHtml(d.code)}">${escapeHtml(d.name)} (${escapeHtml(d.code)})</option>`
+            (d) =>
+              `<option value="${escapeHtml(d.code)}">${escapeHtml(d.name)} (${escapeHtml(
+                d.code
+              )})</option>`
           )
           .join("");
       }
@@ -1619,8 +3031,631 @@ export function initModelTrainingModule(ctx) {
   }
 
   // ---------------------------------------------------------------------------
-  // 7. 事件绑定
+  // 8. 事件绑定
   // ---------------------------------------------------------------------------
+
+  function bindPreviewModalZoomEvents() {
+    const stage = $("tr-preview-zoom-stage");
+    if (!stage) return;
+
+    stage.addEventListener(
+      "wheel",
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const rect = stage.getBoundingClientRect();
+        const rawDelta = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaY;
+        const factor = Math.exp(-Math.max(-180, Math.min(180, rawDelta)) * 0.0022);
+        zoomPreviewModalAt(
+          (Number(trState.pvZoom) || 1) * factor,
+          e.clientX - rect.left,
+          e.clientY - rect.top
+        );
+      },
+      { passive: false }
+    );
+
+    stage.addEventListener("dblclick", (e) => {
+      if (e.target.closest(".ssb-zoom-hud")) return;
+      e.preventDefault();
+      if ((Number(trState.pvZoom) || 1) > 1.02) {
+        trState.pvZoom = 1;
+        trState.pvPanX = 0;
+        trState.pvPanY = 0;
+        applyPreviewZoomTransform();
+      } else {
+        const rect = stage.getBoundingClientRect();
+        zoomPreviewModalAt(2.5, e.clientX - rect.left, e.clientY - rect.top);
+      }
+    });
+
+    let drag = null;
+    stage.addEventListener("pointerdown", (e) => {
+      if (e.button !== 0 || e.target.closest(".ssb-zoom-hud")) return;
+      if ((Number(trState.pvZoom) || 1) <= 1.01) return;
+      e.preventDefault();
+      drag = {
+        id: e.pointerId,
+        sx: e.clientX,
+        sy: e.clientY,
+        ox: Number(trState.pvPanX) || 0,
+        oy: Number(trState.pvPanY) || 0,
+      };
+      stage.classList.add("is-panning");
+      try {
+        stage.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    });
+    stage.addEventListener("pointermove", (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      e.preventDefault();
+      trState.pvPanX = drag.ox + (e.clientX - drag.sx);
+      trState.pvPanY = drag.oy + (e.clientY - drag.sy);
+      applyPreviewZoomTransform();
+    });
+    const endDrag = (e) => {
+      if (!drag || (e && e.pointerId != null && e.pointerId !== drag.id)) return;
+      const pid = drag.id;
+      drag = null;
+      stage.classList.remove("is-panning");
+      try {
+        if (stage.hasPointerCapture(pid)) stage.releasePointerCapture(pid);
+      } catch {
+        // ignore
+      }
+    };
+    stage.addEventListener("pointerup", endDrag);
+    stage.addEventListener("pointercancel", endDrag);
+
+    $("btn-tr-pv-zoom-in")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      zoomPreviewModalAt((Number(trState.pvZoom) || 1) * 1.35);
+    });
+    $("btn-tr-pv-zoom-out")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      zoomPreviewModalAt((Number(trState.pvZoom) || 1) / 1.35);
+    });
+    $("btn-tr-pv-zoom-reset")?.addEventListener("click", (e) => {
+      e.stopPropagation();
+      trState.pvZoom = 1;
+      trState.pvPanX = 0;
+      trState.pvPanY = 0;
+      applyPreviewZoomTransform();
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. 交互式神经网络结构拓扑图检视器 (SVG 无级缩放 + 样本集实时张量维度推导)
+  // ---------------------------------------------------------------------------
+
+  function openArchitectureTopologyForActiveProject(archId, callerMode = "project", overrideImgSize = null) {
+    const proj = trState.activeProjectDetail?.project;
+    const ss = trState.activeProjectDetail?.sample_set;
+    const fgClasses = Array.isArray(ss?.label_classes)
+      ? ss.label_classes.filter((c) => Number(c.id) > 0).length
+      : 0;
+    const inCh = Number(ss?.band_count) || 3;
+    const imgSz =
+      Number(overrideImgSize) ||
+      Number(ss?.patch_size) ||
+      Number(
+        trState.architectures.find((a) => a.arch_id === archId)?.recommended_patch_size
+      ) ||
+      512;
+    const bitDepthLabel = ss
+      ? `${inCh}B ${ss.channel_mode === "multiband_16bit" ? "16-bit GeoTIFF" : "8-bit RGB"}`
+      : "";
+    openArchitectureTopologyModal(archId || proj?.default_arch_id || "segformer_b2", {
+      callerMode,
+      taskFilter: proj?.task_type || null,
+      sourceTaskType: ss ? ss.task_type || proj?.task_type || null : null,
+      inChannels: inCh,
+      imgSize: imgSz,
+      numFgClasses: fgClasses > 0 ? fgClasses : 4,
+      bitDepthLabel,
+      sourceLabel: ss ? `已代入样本集: ${ss.name}` : "架构推荐规格",
+    });
+  }
+
+  async function openArchitectureTopologyModal(archId, opts = {}) {
+    if (trState.architectures.length === 0 && state.authenticated) {
+      await loadArchitectures();
+    }
+    const spec =
+      trState.architectures.find((a) => a.arch_id === archId) ||
+      opts.fallbackSpec ||
+      trState.architectures[0];
+    if (!spec) return;
+
+    trState.topoArchSpec = spec;
+    trState.topoCallerMode = opts.callerMode || null;
+
+    const defCh = spec.supports_multiband_16bit ? Math.max(1, Number(opts.inChannels) || 3) : 3;
+    const defSz = Math.max(128, Number(opts.imgSize) || Number(spec.recommended_patch_size) || 512);
+    const defK = Math.max(1, Number(opts.numFgClasses) || 4);
+    trState.topoDefaultSpec = {
+      inChannels: defCh,
+      imgSize: defSz,
+      numFgClasses: defK,
+      bitDepthLabel: opts.bitDepthLabel || "",
+      sourceLabel: opts.sourceLabel || "架构推荐规格",
+      sourceTaskType: opts.sourceTaskType || spec.task_type || null,
+    };
+    trState.topoLiveSpec = { ...trState.topoDefaultSpec, customized: false };
+
+    // 构建顶部架构对比下拉框（按四大任务分组，方便一键横向对比不同网络）
+    const archSel = $("sel-tr-topo-arch");
+    if (archSel) {
+      const pool = [...trState.architectures];
+      if (!pool.some((a) => a.arch_id === spec.arch_id)) {
+        pool.unshift(spec);
+      }
+      const groups = new Map();
+      for (const item of pool) {
+        const gKey = item.task_type || "segmentation";
+        if (!groups.has(gKey)) groups.set(gKey, []);
+        groups.get(gKey).push(item);
+      }
+      const orderedKeys = opts.taskFilter
+        ? [opts.taskFilter, ...Array.from(groups.keys()).filter((k) => k !== opts.taskFilter)]
+        : Array.from(groups.keys());
+      archSel.innerHTML = orderedKeys
+        .filter((k) => groups.has(k))
+        .map(
+          (k) =>
+            `<optgroup label="${escapeHtml(TASK_LABELS[k] || k)}">` +
+            groups
+              .get(k)
+              .map(
+                (a) =>
+                  `<option value="${escapeHtml(a.arch_id)}">${escapeHtml(a.name)} (${escapeHtml(
+                    a.arch_id
+                  )})</option>`
+              )
+              .join("") +
+            `</optgroup>`
+        )
+        .join("");
+      archSel.value = spec.arch_id;
+    }
+
+    syncTopologyToolbarControls();
+    openModal("modal-tr-arch-topology");
+    requestAnimationFrame(() => {
+      rebuildAndRenderTopologyGraph({ fitToStage: true });
+    });
+  }
+
+  function syncTopologyToolbarControls() {
+    const spec = trState.topoArchSpec;
+    if (!spec) return;
+    const badge = $("tr-topo-task-badge");
+    if (badge) {
+      badge.className = `ds-proj-task-badge is-${spec.task_type || "segmentation"}`;
+      badge.textContent = TASK_LABELS[spec.task_type] || spec.task_type;
+    }
+    if ($("modal-tr-topo-title")) {
+      $("modal-tr-topo-title").textContent = spec.name || spec.arch_id;
+    }
+    if ($("tr-topo-arch-code")) {
+      $("tr-topo-arch-code").textContent = spec.arch_id;
+    }
+    const ctxEl = $("tr-topo-ctx-source");
+    if (ctxEl) {
+      const def = trState.topoDefaultSpec;
+      const taskMatched = !def.sourceTaskType || def.sourceTaskType === spec.task_type;
+      let txt = "架构推荐规格";
+      if (trState.topoLiveSpec.customized) {
+        txt = "手动试算规格";
+      } else if (taskMatched && def.sourceLabel) {
+        txt = def.sourceLabel;
+      }
+      ctxEl.textContent = txt;
+      ctxEl.title = txt;
+    }
+
+    const applyBtn = $("btn-tr-topo-apply-arch");
+    if (applyBtn) {
+      const proj = trState.activeProjectDetail?.project;
+      const sameTask = proj && proj.task_type === spec.task_type;
+      const canApply =
+        Boolean(sameTask) &&
+        (trState.topoCallerMode === "arch-picker" ||
+          trState.topoCallerMode === "launch-run" ||
+          (trState.topoCallerMode === "project" && proj.default_arch_id !== spec.arch_id));
+      applyBtn.classList.toggle("hidden", !canApply);
+    }
+
+    const bandSel = $("sel-tr-topo-bands");
+    if (bandSel) {
+      const targetCh = spec.supports_multiband_16bit ? trState.topoLiveSpec.inChannels : 3;
+      if (!Array.from(bandSel.options).some((o) => Number(o.value) === targetCh)) {
+        const opt = document.createElement("option");
+        opt.value = String(targetCh);
+        opt.textContent = `${targetCh} 波段 (样本集)`;
+        bandSel.appendChild(opt);
+      }
+      bandSel.value = String(targetCh);
+      bandSel.disabled = !spec.supports_multiband_16bit;
+      bandSel.title = spec.supports_multiband_16bit
+        ? "支持任意 1~12 波段多光谱/SAR 输入，切换可实时观察首层卷积张量变化"
+        : "该检测架构固定采用 3 通道标准拉伸 RGB 输入";
+    }
+
+    const szSel = $("sel-tr-topo-imgsize");
+    if (szSel) {
+      const targetSz = trState.topoLiveSpec.imgSize;
+      if (!Array.from(szSel.options).some((o) => Number(o.value) === targetSz)) {
+        const opt = document.createElement("option");
+        opt.value = String(targetSz);
+        opt.textContent = `${targetSz} × ${targetSz}`;
+        szSel.appendChild(opt);
+      }
+      szSel.value = String(targetSz);
+    }
+
+    const clsInp = $("inp-tr-topo-classes");
+    if (clsInp) {
+      clsInp.value = String(trState.topoLiveSpec.numFgClasses || 4);
+    }
+  }
+
+  function applyTopologyZoomTransform() {
+    const content = $("tr-topo-svg-content");
+    if (!content) return;
+    const z = Math.max(0.45, Math.min(3.0, Number(trState.topoZoom) || 1));
+    const tx = Number(trState.topoPanX) || 0;
+    const ty = Number(trState.topoPanY) || 0;
+    trState.topoZoom = z;
+    content.style.transform = `translate3d(${tx.toFixed(1)}px, ${ty.toFixed(1)}px, 0) scale(${z.toFixed(
+      4
+    )})`;
+    if ($("btn-tr-topo-zoom-reset")) {
+      $("btn-tr-topo-zoom-reset").textContent = `${Math.round(z * 100)}%`;
+    }
+  }
+
+  function fitTopologyToStage() {
+    const stage = $("tr-topo-svg-stage");
+    const svg = stage?.querySelector("svg.tr-topo-svg");
+    if (!stage || !svg) return;
+    const rect = stage.getBoundingClientRect();
+    const availW = Math.max(320, rect.width - 28);
+    const availH = Math.max(240, rect.height - 52); // 留出底部 28px 图例栏与顶部间距
+    const svgW = Number(svg.getAttribute("width")) || 1282;
+    const svgH = Number(svg.getAttribute("height")) || 520;
+    const scale = Math.min(1.06, availW / svgW, availH / svgH);
+    trState.topoZoom = Math.max(0.45, scale);
+    trState.topoPanX = (rect.width - svgW * trState.topoZoom) * 0.5;
+    trState.topoPanY = Math.max(10, (rect.height - 28 - svgH * trState.topoZoom) * 0.5);
+    applyTopologyZoomTransform();
+  }
+
+  function zoomTopologyAt(nextZoomRaw, anchorX = null, anchorY = null) {
+    const stage = $("tr-topo-svg-stage");
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    const prevZ = Math.max(0.45, Number(trState.topoZoom) || 1);
+    const nextZ = Math.max(0.45, Math.min(3.0, nextZoomRaw));
+    const mx = anchorX == null ? rect.width * 0.5 : anchorX;
+    const my = anchorY == null ? (rect.height - 28) * 0.5 : anchorY;
+    const ix = (mx - (Number(trState.topoPanX) || 0)) / prevZ;
+    const iy = (my - (Number(trState.topoPanY) || 0)) / prevZ;
+    trState.topoZoom = nextZ;
+    trState.topoPanX = mx - ix * nextZ;
+    trState.topoPanY = my - iy * nextZ;
+    applyTopologyZoomTransform();
+  }
+
+  function rebuildAndRenderTopologyGraph({ fitToStage = false } = {}) {
+    const spec = trState.topoArchSpec;
+    if (!spec) return;
+    const bp = buildArchitectureTopologyBlueprint(spec, trState.topoLiveSpec);
+    trState.topoBlueprint = bp;
+
+    const nodes = bp.nodes || [];
+    if (!trState.topoSelectedNodeId || !nodes.some((n) => n.id === trState.topoSelectedNodeId)) {
+      const preferred =
+        nodes.find((n) => n.kind === "head") ||
+        nodes.find((n) => n.kind === "neck") ||
+        nodes[0] ||
+        null;
+      trState.topoSelectedNodeId = preferred ? preferred.id : null;
+    }
+
+    if ($("tr-topo-summary-metrics")) {
+      const vram = spec.min_vram_gb ? ` · 显存 ≥ ${spec.min_vram_gb} GB` : "";
+      const mTxt = `参数量 ~${bp.paramsEst} · 计算量 ~${bp.flopsEst}${vram}`;
+      $("tr-topo-summary-metrics").textContent = mTxt;
+      $("tr-topo-summary-metrics").title = `${mTxt} · 骨干: ${bp.backboneName}`;
+    }
+
+    const wrap = $("tr-topo-svg-content");
+    if (wrap) {
+      wrap.innerHTML = renderTopologySvgMarkup(bp, trState.topoSelectedNodeId);
+      wrap.querySelectorAll(".topo-node").forEach((g) => {
+        g.addEventListener("click", (e) => {
+          e.stopPropagation();
+          selectTopologyNode(g.dataset.nodeId);
+        });
+      });
+    }
+
+    renderTopologyNodeInspector();
+    if (fitToStage) {
+      fitTopologyToStage();
+    } else {
+      applyTopologyZoomTransform();
+    }
+  }
+
+  function selectTopologyNode(nodeId) {
+    if (!nodeId || !trState.topoBlueprint) return;
+    trState.topoSelectedNodeId = nodeId;
+    const wrap = $("tr-topo-svg-content");
+    if (wrap) {
+      wrap.querySelectorAll(".topo-node").forEach((g) => {
+        g.classList.toggle("is-selected", g.dataset.nodeId === nodeId);
+      });
+      wrap.querySelectorAll(".topo-edge-g").forEach((eg) => {
+        const isHi = eg.dataset.from === nodeId || eg.dataset.to === nodeId;
+        const p = eg.querySelector(".topo-edge");
+        const lbl = eg.querySelector(".topo-edge-label");
+        if (p) {
+          p.classList.toggle("is-hi", isHi);
+          p.setAttribute("marker-end", isHi ? "url(#topo-arrow-hi)" : "url(#topo-arrow)");
+        }
+        if (lbl) lbl.classList.toggle("is-hi", isHi);
+      });
+    }
+    renderTopologyNodeInspector();
+  }
+
+  function renderTopologyNodeInspector() {
+    const pane = $("tr-topo-inspector");
+    const bp = trState.topoBlueprint;
+    const spec = trState.topoArchSpec;
+    if (!pane || !bp || !spec) return;
+
+    const kindLabels = {
+      input: "输入层 (Input)",
+      backbone: "骨干特征层 (Backbone)",
+      neck: "融合与交互层 (Neck / Fusion)",
+      head: "任务解码头 (Prediction Head)",
+      output: "损失与输出 (Loss & GeoJSON)",
+    };
+    const node =
+      (bp.nodes || []).find((n) => n.id === trState.topoSelectedNodeId) || bp.nodes?.[0] || null;
+
+    const nodeCardHtml = node
+      ? `
+        <div class="tr-topo-insp-sec">
+          <div class="tr-topo-insp-title">
+            <span>${escapeHtml(node.title)}</span>
+            <span class="tr-badge">${escapeHtml(kindLabels[node.kind] || node.kind)}</span>
+          </div>
+          <div class="tr-topo-kv">
+            <span class="tr-topo-k">输出张量</span>
+            <span class="tr-topo-v mono-text"><strong>${escapeHtml(node.shape)}</strong></span>
+            <span class="tr-topo-k">空间尺度</span>
+            <span class="tr-topo-v mono-text">${escapeHtml(node.stride || "--")}</span>
+            <span class="tr-topo-k">核心算子</span>
+            <span class="tr-topo-v mono-text">${escapeHtml(node.ops || node.sub || "--")}</span>
+          </div>
+          <div class="tr-topo-role-note">${escapeHtml(node.role || "")}</div>
+        </div>
+      `
+      : "";
+
+    const highlightsHtml = (bp.highlights || [])
+      .map((h) => `<li>${escapeHtml(h)}</li>`)
+      .join("");
+
+    pane.innerHTML = `
+      ${nodeCardHtml}
+      <div class="tr-topo-insp-sec">
+        <div class="tr-topo-insp-title">
+          <span>网络整体规格摘要</span>
+          <code class="mono-text" style="font-size:11px;color:var(--muted)" translate="no">${escapeHtml(
+            spec.primary_metric || "mIoU"
+          )}</code>
+        </div>
+        <div class="tr-topo-kv">
+          <span class="tr-topo-k">骨干结构</span>
+          <span class="tr-topo-v">${escapeHtml(bp.backboneName)}</span>
+          <span class="tr-topo-k">解码预测头</span>
+          <span class="tr-topo-v">${escapeHtml(bp.headName)}</span>
+          <span class="tr-topo-k">监督损失</span>
+          <span class="tr-topo-v mono-text">${escapeHtml(bp.lossSummary)}</span>
+          <span class="tr-topo-k">执行引擎</span>
+          <span class="tr-topo-v mono-text">${escapeHtml(spec.engine_kind || "pytorch")}</span>
+        </div>
+      </div>
+      <div class="tr-topo-insp-sec">
+        <div class="tr-topo-insp-title"><span>遥感场景架构设计亮点</span></div>
+        <ul class="tr-topo-highlights">${highlightsHtml}</ul>
+      </div>
+    `;
+  }
+
+  function bindTopologyModalEvents() {
+    $("btn-tr-view-bound-arch")?.addEventListener("click", () => {
+      const proj = trState.activeProjectDetail?.project;
+      if (proj) {
+        openArchitectureTopologyForActiveProject(proj.default_arch_id, "project");
+      }
+    });
+
+    $("tr-run-arch-badge")?.addEventListener("click", () => {
+      const run = getSelectedRun();
+      if (run) {
+        openArchitectureTopologyForActiveProject(
+          run.arch_id,
+          "project",
+          run.hyperparams?.img_size || null
+        );
+      }
+    });
+
+    $("sel-tr-topo-arch")?.addEventListener("change", (e) => {
+      const nextSpec = trState.architectures.find((a) => a.arch_id === e.target.value);
+      if (!nextSpec) return;
+      trState.topoArchSpec = nextSpec;
+      trState.topoSelectedNodeId = null;
+      const def = trState.topoDefaultSpec;
+      const sameTask = def.sourceTaskType && def.sourceTaskType === nextSpec.task_type;
+      trState.topoLiveSpec.inChannels = nextSpec.supports_multiband_16bit
+        ? sameTask
+          ? def.inChannels || 3
+          : 3
+        : 3;
+      trState.topoLiveSpec.imgSize = sameTask
+        ? def.imgSize || nextSpec.recommended_patch_size || 512
+        : nextSpec.recommended_patch_size || 512;
+      trState.topoLiveSpec.bitDepthLabel = sameTask ? def.bitDepthLabel || "" : "";
+      trState.topoLiveSpec.customized = false;
+      syncTopologyToolbarControls();
+      rebuildAndRenderTopologyGraph({ fitToStage: true });
+    });
+
+    $("sel-tr-topo-bands")?.addEventListener("change", (e) => {
+      trState.topoLiveSpec.inChannels = Math.max(1, Number(e.target.value) || 3);
+      trState.topoLiveSpec.bitDepthLabel = "";
+      trState.topoLiveSpec.customized = true;
+      syncTopologyToolbarControls();
+      rebuildAndRenderTopologyGraph({ fitToStage: false });
+    });
+
+    $("sel-tr-topo-imgsize")?.addEventListener("change", (e) => {
+      trState.topoLiveSpec.imgSize = Math.max(128, Number(e.target.value) || 512);
+      trState.topoLiveSpec.customized = true;
+      syncTopologyToolbarControls();
+      rebuildAndRenderTopologyGraph({ fitToStage: false });
+    });
+
+    $("inp-tr-topo-classes")?.addEventListener("input", (e) => {
+      trState.topoLiveSpec.numFgClasses = Math.max(1, Math.min(128, Number(e.target.value) || 1));
+      trState.topoLiveSpec.customized = true;
+      syncTopologyToolbarControls();
+      rebuildAndRenderTopologyGraph({ fitToStage: false });
+    });
+
+    $("btn-tr-topo-reset-spec")?.addEventListener("click", () => {
+      const spec = trState.topoArchSpec;
+      const def = trState.topoDefaultSpec;
+      const sameTask = !def.sourceTaskType || def.sourceTaskType === spec?.task_type;
+      trState.topoLiveSpec = {
+        ...def,
+        inChannels: spec?.supports_multiband_16bit ? (sameTask ? def.inChannels : 3) : 3,
+        imgSize: sameTask ? def.imgSize : spec?.recommended_patch_size || 512,
+        bitDepthLabel: sameTask ? def.bitDepthLabel || "" : "",
+        customized: false,
+      };
+      syncTopologyToolbarControls();
+      rebuildAndRenderTopologyGraph({ fitToStage: true });
+    });
+
+    $("btn-tr-topo-apply-arch")?.addEventListener("click", async () => {
+      const spec = trState.topoArchSpec;
+      if (!spec) return;
+      if (trState.topoCallerMode === "arch-picker") {
+        trState.archPickerSelectedId = spec.arch_id;
+        renderProjectArchPickerCards();
+        closeModal("modal-tr-arch-topology");
+        showToast(`已在模型选择器中选中：${spec.name}`);
+        return;
+      }
+      if (trState.topoCallerMode === "launch-run") {
+        trState.selectedArchId = spec.arch_id;
+        applyArchRecommendedHyperparams(spec);
+        renderLaunchArchCards();
+        closeModal("modal-tr-arch-topology");
+        showToast(`已切换本次训练网络结构为：${spec.name}`);
+        return;
+      }
+      if (trState.topoCallerMode === "project") {
+        trState.archPickerSelectedId = spec.arch_id;
+        closeModal("modal-tr-arch-topology");
+        await saveProjectDefaultArch();
+      }
+    });
+
+    const stage = $("tr-topo-svg-stage");
+    if (!stage) return;
+
+    $("btn-tr-topo-zoom-in")?.addEventListener("click", () =>
+      zoomTopologyAt((Number(trState.topoZoom) || 1) * 1.2)
+    );
+    $("btn-tr-topo-zoom-out")?.addEventListener("click", () =>
+      zoomTopologyAt((Number(trState.topoZoom) || 1) / 1.2)
+    );
+    $("btn-tr-topo-zoom-reset")?.addEventListener("click", () => fitTopologyToStage());
+
+    stage.addEventListener(
+      "wheel",
+      (ev) => {
+        ev.preventDefault();
+        const rect = stage.getBoundingClientRect();
+        const factor = ev.deltaY < 0 ? 1.12 : 1 / 1.12;
+        zoomTopologyAt(
+          (Number(trState.topoZoom) || 1) * factor,
+          ev.clientX - rect.left,
+          ev.clientY - rect.top
+        );
+      },
+      { passive: false }
+    );
+
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let originPanX = 0;
+    let originPanY = 0;
+
+    stage.addEventListener("pointerdown", (ev) => {
+      if (
+        ev.button !== 0 ||
+        ev.target.closest(".ssb-zoom-hud") ||
+        ev.target.closest(".tr-topo-legend-bar") ||
+        ev.target.closest(".topo-node")
+      ) {
+        return;
+      }
+      dragging = true;
+      startX = ev.clientX;
+      startY = ev.clientY;
+      originPanX = Number(trState.topoPanX) || 0;
+      originPanY = Number(trState.topoPanY) || 0;
+      stage.classList.add("is-panning");
+      try {
+        stage.setPointerCapture(ev.pointerId);
+      } catch {}
+    });
+
+    stage.addEventListener("pointermove", (ev) => {
+      if (!dragging) return;
+      trState.topoPanX = originPanX + (ev.clientX - startX);
+      trState.topoPanY = originPanY + (ev.clientY - startY);
+      applyTopologyZoomTransform();
+    });
+
+    const endDrag = (ev) => {
+      if (!dragging) return;
+      dragging = false;
+      stage.classList.remove("is-panning");
+      try {
+        stage.releasePointerCapture(ev.pointerId);
+      } catch {}
+    };
+    stage.addEventListener("pointerup", endDrag);
+    stage.addEventListener("pointercancel", endDrag);
+    stage.addEventListener("dblclick", (ev) => {
+      if (ev.target.closest(".ssb-zoom-hud") || ev.target.closest(".topo-node")) return;
+      fitTopologyToStage();
+    });
+  }
 
   function bindTrainingEvents() {
     if (trState.initialized) return;
@@ -1629,19 +3664,85 @@ export function initModelTrainingModule(ctx) {
     document.querySelectorAll("[data-tr-subtab]").forEach((btn) => {
       btn.addEventListener("click", () => switchSideSubtab(btn.dataset.trSubtab));
     });
-    document.querySelectorAll("[data-tr-exp-tab]").forEach((btn) => {
-      btn.addEventListener("click", () => switchExpTab(btn.dataset.trExpTab));
+
+    $("btn-tr-toggle-projects-sidebar")?.addEventListener("click", () => {
+      if (trState.sideSubtab !== "projects") {
+        trState.projectsSidebarCollapsed = false;
+        switchSideSubtab("projects");
+        return;
+      }
+      trState.projectsSidebarCollapsed = !trState.projectsSidebarCollapsed;
+      syncTrainingSidebarCollapseState();
+      requestAnimationFrame(() => redrawActiveProjectCharts());
+    });
+
+    window.addEventListener("resize", () => {
+      if (
+        $("app-shell")?.classList.contains("mode-training") &&
+        trState.sideSubtab === "projects"
+      ) {
+        redrawActiveProjectCharts();
+      }
+    });
+
+    document.querySelectorAll("[data-run-view]").forEach((btn) => {
+      btn.addEventListener("click", () => switchRunSubView(btn.dataset.runView));
+    });
+
+    $("btn-tr-copy-log")?.addEventListener("click", async () => {
+      const run = getSelectedRun();
+      const raw = run?.log_tail || "";
+      if (!raw) {
+        showToast("当前暂无可复制的训练日志");
+        return;
+      }
+      await navigator.clipboard?.writeText(raw);
+      showToast("已复制本次训练实时日志");
     });
 
     $("inp-tr-proj-search")?.addEventListener("input", renderProjectsList);
     $("sel-tr-proj-task")?.addEventListener("change", renderProjectsList);
-    $("inp-tr-ss-search")?.addEventListener("input", renderSampleSetsList);
-    $("sel-tr-ss-task")?.addEventListener("change", renderSampleSetsList);
+    document.querySelectorAll(".tr-scope-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextScope = btn.dataset.trScope === "all" ? "all" : "mine";
+        if (trState.projectScope === nextScope) return;
+        trState.projectScope = nextScope;
+        document.querySelectorAll(".tr-scope-btn").forEach((b) => {
+          b.classList.toggle("active", b.dataset.trScope === nextScope);
+        });
+        trState.activeProjectId = null;
+        trState.activeProjectDetail = null;
+        trState.selectedRunId = null;
+        refreshTrainingWorkspace({ silent: false });
+      });
+    });
     $("inp-tr-model-search")?.addEventListener("input", renderAiModelsList);
     $("sel-tr-model-task")?.addEventListener("change", renderAiModelsList);
+    $("inp-tr-worker-search")?.addEventListener("input", renderWorkersList);
+    $("sel-tr-worker-status")?.addEventListener("change", renderWorkersList);
+    $("btn-tr-refresh-workers")?.addEventListener("click", () =>
+      refreshTrainingWorkspace({ silent: false })
+    );
 
-    $("btn-tr-refresh-ss")?.addEventListener("click", () => refreshTrainingWorkspace({ silent: false }));
-    $("btn-tr-refresh-models")?.addEventListener("click", () => refreshTrainingWorkspace({ silent: false }));
+    $("btn-tr-welcome-ss")?.addEventListener("click", () => {
+      window.openSampleSetBrowserModal?.();
+    });
+    $("btn-tr-preview-bound-ss")?.addEventListener("click", () => {
+      const ss = trState.activeProjectDetail?.sample_set;
+      if (ss) window.openSampleSetBrowserModal?.(ss.sample_set_id);
+    });
+    $("btn-tr-change-arch")?.addEventListener("click", openProjectArchPickerModal);
+    $("btn-tr-arch-picker-save")?.addEventListener("click", saveProjectDefaultArch);
+
+    $("btn-tr-proj-pub-pill")?.addEventListener("click", () => {
+      const pubModels = trState.activeProjectDetail?.published_models || [];
+      if (pubModels.length > 0) {
+        trState.selectedModelId = pubModels[0].model_id;
+      }
+      switchSideSubtab("models");
+      renderAiModelsList();
+      renderAiModelInspectorStage();
+    });
 
     $("btn-tr-new-project")?.addEventListener("click", () => openTrainingProjectModal("create"));
     $("btn-tr-welcome-create")?.addEventListener("click", () => openTrainingProjectModal("create"));
@@ -1660,13 +3761,36 @@ export function initModelTrainingModule(ctx) {
       const t = $("sel-tr-proj-form-task")?.value || "segmentation";
       openAuthorizedSampleSetPicker("project-form", t);
     });
-
     $("btn-tr-bind-sample-set")?.addEventListener("click", () => {
       const p = trState.activeProjectDetail?.project;
       if (p) openAuthorizedSampleSetPicker("active-project", p.task_type);
     });
-
+    $("btn-tr-empty-pick-ss")?.addEventListener("click", () => {
+      const p = trState.activeProjectDetail?.project;
+      if (p) openAuthorizedSampleSetPicker("active-project", p.task_type);
+    });
     $("inp-tr-ss-picker-query")?.addEventListener("input", renderAuthorizedSampleSetPickerList);
+
+    $("btn-tr-open-launch-modal")?.addEventListener("click", () =>
+      openLaunchRunModal({ cloneFromRun: null })
+    );
+    $("btn-tr-empty-launch")?.addEventListener("click", () =>
+      openLaunchRunModal({ cloneFromRun: null })
+    );
+    $("btn-tr-clone-run")?.addEventListener("click", () => {
+      const cur = getSelectedRun();
+      openLaunchRunModal({ cloneFromRun: cur });
+    });
+
+    $("btn-tr-clear-compare")?.addEventListener("click", () => {
+      trState.compareRunIds = [];
+      renderProjectMainStage();
+    });
+
+    bindChartHoverInteraction("tr-canvas-loss", "loss");
+    bindChartHoverInteraction("tr-canvas-metric", "metric");
+    bindPreviewModalZoomEvents();
+    bindTopologyModalEvents();
 
     $("form-tr-project")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1680,7 +3804,6 @@ export function initModelTrainingModule(ctx) {
         const archId = $("sel-tr-proj-form-arch").value;
         const ssId = $("inp-tr-proj-ss-id").value.trim() || null;
         const desc = $("inp-tr-proj-desc").value.trim() || null;
-        const isPublic = $("chk-tr-proj-public").checked;
 
         if (trState.editingProject) {
           await apiJson(
@@ -1694,7 +3817,7 @@ export function initModelTrainingModule(ctx) {
                 default_arch_id: archId,
                 sample_set_id: ssId,
                 description: desc,
-                is_public: isPublic,
+                is_public: false,
               },
             }
           );
@@ -1709,11 +3832,11 @@ export function initModelTrainingModule(ctx) {
               default_arch_id: archId,
               sample_set_id: ssId,
               description: desc,
-              is_public: isPublic,
+              is_public: false,
             },
           });
           trState.activeProjectId = res.project?.training_project_id || null;
-          showToast(`已创建模型训练项目「${name}」`);
+          showToast(`已创建训练项目「${name}」`);
         }
         closeModal("modal-tr-project");
         await refreshTrainingWorkspace({ silent: true });
@@ -1754,18 +3877,15 @@ export function initModelTrainingModule(ctx) {
       }
     });
 
-    $("btn-tr-goto-launch")?.addEventListener("click", () => switchExpTab("launch"));
-
     $("btn-tr-submit-run")?.addEventListener("click", async () => {
       if (!requireLogin()) return;
       const proj = trState.activeProjectDetail?.project;
-      if (!proj) return;
-      if (!proj.sample_set_id) {
-        showToast("请先为当前模型训练项目绑定一个已授权的样本集");
-        openAuthorizedSampleSetPicker("active-project", proj.task_type);
+      if (!proj || !proj.sample_set_id) {
+        showToast("请先为当前训练项目绑定一个已授权的样本集");
         return;
       }
       const archId = trState.selectedArchId || proj.default_arch_id;
+      const runName = ($("inp-tr-run-note")?.value || "").trim() || undefined;
       const hyperparams = {
         epochs: Math.max(1, Number($("inp-tr-hp-epochs")?.value) || 30),
         batch_size: Math.max(1, Number($("inp-tr-hp-batch")?.value) || 8),
@@ -1782,15 +3902,16 @@ export function initModelTrainingModule(ctx) {
           {
             method: "POST",
             body: {
+              run_name: runName,
               arch_id: archId,
               sample_set_id: proj.sample_set_id,
               hyperparams,
             },
           }
         );
+        closeModal("modal-tr-launch-run");
         trState.selectedRunId = res.run?.run_id || null;
-        showToast(`训练任务 Run #${res.run?.run_number || ""} 已入队，等待 ib-modules 容器执行`);
-        switchExpTab("monitor");
+        showToast(`第 ${res.run?.run_number || ""} 次训练已入队，等待 ib-modules 算力节点执行`);
         await refreshTrainingWorkspace({ silent: true });
       } catch (err) {
         showToast(`启动训练失败: ${err.message}`);
@@ -1805,7 +3926,7 @@ export function initModelTrainingModule(ctx) {
         await apiJson(`/api/v1/training/runs/${encodeURIComponent(run.run_id)}/stop`, {
           method: "POST",
         });
-        showToast("已向训练容器下发平滑停止指令，将保存最新权重后退出");
+        showToast("已下发平滑停止指令，容器保存最新权重后退出");
         await refreshTrainingWorkspace({ silent: true });
       } catch (err) {
         showToast(err.message);
@@ -1817,11 +3938,11 @@ export function initModelTrainingModule(ctx) {
       const run = getSelectedRun();
       if (!run) return;
       const ok = await showConfirmDialog({
-        title: "删除训练实验记录",
+        title: "删除本次训练记录",
         targetHtml: `<strong>Run #${run.run_number}</strong> <code translate="no">${escapeHtml(
           run.arch_id
         )}</code>`,
-        message: "将删除该次训练实验的工作目录、中间权重与验证预览图。",
+        message: "将删除本次训练的工作目录、中间权重与验证预览图。",
         confirmLabel: "确认删除",
         danger: true,
       });
@@ -1831,7 +3952,7 @@ export function initModelTrainingModule(ctx) {
           method: "DELETE",
         });
         trState.selectedRunId = null;
-        showToast("已删除训练实验记录");
+        showToast("已删除该次训练记录");
         await refreshTrainingWorkspace({ silent: true });
       } catch (err) {
         showToast(err.message);
@@ -1863,8 +3984,10 @@ export function initModelTrainingModule(ctx) {
           }
         );
         closeModal("modal-tr-publish-model");
-        showToast(`已成功发布 AI 模型「${res.model?.name} (${res.model?.version})」！`);
-        switchExpTab("published");
+        showToast(`已将 Run #${run.run_number} 固化发布为 AI 模型「${res.model?.name} (${res.model?.version})」！`);
+        if (res.model?.model_id) {
+          trState.selectedModelId = res.model.model_id;
+        }
         await refreshTrainingWorkspace({ silent: true });
       } catch (err) {
         if (errEl) {
@@ -1874,21 +3997,78 @@ export function initModelTrainingModule(ctx) {
       }
     });
 
-    // Sample Set Grants Modal events
+    // 样本集授权管理对话框事件（含用户名实时联想搜索下拉框）
     $("sel-ss-grant-type")?.addEventListener("change", (e) => {
       const isUser = e.target.value === "USER";
       $("sel-ss-grant-project")?.classList.toggle("hidden", isUser);
-      $("inp-ss-grant-user")?.classList.toggle("hidden", !isUser);
+      $("ss-grant-user-wrap")?.classList.toggle("hidden", !isUser);
+      if (isUser) {
+        $("inp-ss-grant-user")?.focus();
+        fetchAndRenderGrantUserSuggestions($("inp-ss-grant-user")?.value || "");
+      } else {
+        hideGrantUserSuggestions();
+      }
+    });
+
+    $("inp-ss-grant-user")?.addEventListener("focus", (e) => {
+      fetchAndRenderGrantUserSuggestions(e.target.value);
+    });
+
+    $("inp-ss-grant-user")?.addEventListener("input", (e) => {
+      if (trState.userSuggestTimer) clearTimeout(trState.userSuggestTimer);
+      const val = e.target.value;
+      trState.userSuggestTimer = setTimeout(() => {
+        fetchAndRenderGrantUserSuggestions(val);
+      }, 130);
+    });
+
+    $("inp-ss-grant-user")?.addEventListener("keydown", (e) => {
+      const pop = $("ss-grant-user-suggest");
+      const open = pop && !pop.classList.contains("hidden");
+      const len = trState.userSuggestItems.length;
+      if (open && len > 0) {
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          trState.userSuggestIndex = (trState.userSuggestIndex + 1) % len;
+          highlightGrantUserSuggestion();
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          e.preventDefault();
+          trState.userSuggestIndex = (trState.userSuggestIndex - 1 + len) % len;
+          highlightGrantUserSuggestion();
+          return;
+        }
+        if (e.key === "Enter" && trState.userSuggestIndex >= 0) {
+          e.preventDefault();
+          selectGrantUserSuggestion(trState.userSuggestItems[trState.userSuggestIndex]);
+          return;
+        }
+      }
+      if (e.key === "Enter") {
+        e.preventDefault();
+        $("btn-ss-grant-add")?.click();
+      }
+    });
+
+    document.addEventListener("mousedown", (ev) => {
+      const wrap = $("ss-grant-user-wrap");
+      if (wrap && !wrap.contains(ev.target)) {
+        hideGrantUserSuggestions();
+      }
     });
 
     $("chk-ss-grant-public")?.addEventListener("change", async (e) => {
       const ss = trState.activeGrantSampleSet;
       if (!ss) return;
       try {
-        const res = await apiJson(`/api/v1/model/sample-sets/${encodeURIComponent(ss.sample_set_id)}`, {
-          method: "PATCH",
-          body: { is_public: e.target.checked },
-        });
+        const res = await apiJson(
+          `/api/v1/model/sample-sets/${encodeURIComponent(ss.sample_set_id)}`,
+          {
+            method: "PATCH",
+            body: { is_public: e.target.checked },
+          }
+        );
         trState.activeGrantSampleSet = res.sample_set;
         showToast(e.target.checked ? "已设为公开共享样本集" : "已设为私有需授权样本集");
         refreshTrainingWorkspace({ silent: true });
@@ -1921,6 +4101,7 @@ export function initModelTrainingModule(ctx) {
           },
         });
         if ($("inp-ss-grant-user")) $("inp-ss-grant-user").value = "";
+        hideGrantUserSuggestions();
         showToast("已添加样本集引用授权");
         await reloadSampleSetGrantsList(ss.sample_set_id);
         refreshTrainingWorkspace({ silent: true });
@@ -1929,11 +4110,8 @@ export function initModelTrainingModule(ctx) {
       }
     });
 
-    // Sample Project -> Generate Sample Set
     $("btn-ss-generate-confirm")?.addEventListener("click", generateSampleSetFromActiveSampleProject);
-
-    // Dataset -> AI Whole Mosaic Inference
-    $("btn-ds-ai-infer-open")?.addEventListener("click", openDatasetAiInferModal);
+    $("btn-ds-ai-infer-open")?.addEventListener("click", () => openDatasetAiInferModal(null));
     $("sel-ds-ai-infer-model")?.addEventListener("change", syncDatasetInferT2Visibility);
 
     $("form-ds-ai-infer")?.addEventListener("submit", async (e) => {
@@ -1987,10 +4165,29 @@ export function initModelTrainingModule(ctx) {
   bindTrainingEvents();
 
   return {
+    onAuthChanged(isAuthenticated, username, isAdmin) {
+      $("tr-admin-scope-bar")?.classList.toggle("hidden", !(isAuthenticated && isAdmin));
+      if (!isAuthenticated) {
+        $("tr-top-subtabs")?.classList.add("hidden");
+        resetTrainingWorkspaceState();
+        return;
+      }
+      if (trState.loadedForUser !== username) {
+        resetTrainingWorkspaceState();
+        trState.loadedForUser = username;
+        $("tr-admin-scope-bar")?.classList.toggle("hidden", !isAdmin);
+        refreshTrainingWorkspace({ silent: true });
+      }
+    },
     onTabSwitched(tabName) {
-      const isTraining = tabName === "training";
+      const isTraining = tabName === "training" && state.authenticated;
       $("app-shell")?.classList.toggle("mode-training", isTraining);
+      $("tr-top-subtabs")?.classList.toggle("hidden", !isTraining);
       $("training-main-stage")?.classList.toggle("hidden", !isTraining);
+      syncTrainingSidebarCollapseState();
+      if (isTraining && trState.sideSubtab === "projects") {
+        requestAnimationFrame(() => redrawActiveProjectCharts());
+      }
       syncTrainingPolling(isTraining);
     },
     onOpenSampleSetExportModal(proj, fallbackCode) {
@@ -2013,5 +4210,12 @@ export function initModelTrainingModule(ctx) {
     },
     refreshPublishedModelsInSampleExtractSelect,
     refreshTrainingWorkspace,
+    onRealtimeEvent: handleRealtimeEvent,
+    onRealtimeWsStateChanged(isConnected, isReconnect) {
+      trState.wsConnected = Boolean(isConnected);
+      if (isConnected && isReconnect && state.authenticated) {
+        scheduleCoalescedRefresh(100);
+      }
+    },
   };
 }

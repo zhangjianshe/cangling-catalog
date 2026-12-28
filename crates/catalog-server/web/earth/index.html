@@ -204,10 +204,43 @@
     </div>
     <script type="module" src="./catalog-bridge.js?v=16"></script>
     <script type="module">
+      const swallowedEarthKeyCodes = new Set();
       window.addEventListener(
         "keydown",
         (event) => {
+          if (
+            typeof window.__catalogInterceptEarthKeyDown === "function" &&
+            window.__catalogInterceptEarthKeyDown(event)
+          ) {
+            swallowedEarthKeyCodes.add(event.code || event.key);
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            return;
+          }
           if (event.key === "F1") event.preventDefault();
+        },
+        { capture: true }
+      );
+      window.addEventListener(
+        "keyup",
+        (event) => {
+          const kCode = event.code || event.key;
+          if (swallowedEarthKeyCodes.has(kCode)) {
+            swallowedEarthKeyCodes.delete(kCode);
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            return;
+          }
+          if (
+            typeof window.__catalogInterceptEarthKeyUp === "function" &&
+            window.__catalogInterceptEarthKeyUp(event)
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+          }
         },
         { capture: true }
       );

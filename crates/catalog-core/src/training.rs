@@ -1,26 +1,79 @@
+use std::path::Path;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use crate::{CatalogError, DatasetLabelClass};
+
+fn default_arch_family() -> String {
+    "Custom Architecture".into()
+}
+
+fn default_arch_metric() -> String {
+    "mIoU".into()
+}
+
+fn default_arch_engine_kind() -> String {
+    "pytorch".into()
+}
+
+fn default_arch_source_kind() -> String {
+    "BUILTIN".into()
+}
+
+fn default_arch_patch_size() -> i32 {
+    512
+}
+
+fn default_arch_batch_size() -> i32 {
+    8
+}
+
+fn default_arch_epochs() -> i32 {
+    30
+}
+
+fn default_arch_lr() -> f64 {
+    5e-4
+}
+
+fn default_arch_vram_gb() -> f64 {
+    4.0
+}
 
 /// 遥感主流 AI 模型架构描述元数据（由 `cangling-catalog` 与 `ib-modules` 共享统一的 `arch_id` 命名契约）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteSensingModelArchSpec {
     pub arch_id: String,
     pub name: String,
+    #[serde(default = "default_arch_family")]
     pub family: String,
     pub task_type: String,
+    #[serde(default = "default_arch_metric")]
     pub primary_metric: String,
+    #[serde(default = "default_arch_engine_kind")]
+    pub engine_kind: String,
+    #[serde(default = "default_arch_source_kind")]
+    pub source_kind: String,
+    #[serde(default)]
     pub supports_multiband_16bit: bool,
+    #[serde(default)]
     pub supports_obb: bool,
+    #[serde(default = "default_arch_patch_size")]
     pub recommended_patch_size: i32,
+    #[serde(default = "default_arch_batch_size")]
     pub recommended_batch_size: i32,
+    #[serde(default = "default_arch_epochs")]
     pub recommended_epochs: i32,
+    #[serde(default = "default_arch_lr")]
     pub recommended_lr: f64,
+    #[serde(default = "default_arch_vram_gb")]
     pub min_vram_gb: f64,
+    #[serde(default)]
     pub summary: String,
+    #[serde(default)]
     pub tags: Vec<String>,
 }
 
@@ -43,6 +96,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Transformer Segmentation".into(),
             task_type: "segmentation".into(),
             primary_metric: "mIoU".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 512,
@@ -59,6 +114,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Boundary-Aware CNN".into(),
             task_type: "segmentation".into(),
             primary_metric: "mIoU".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 512,
@@ -75,6 +132,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Hierarchical Vision Transformer".into(),
             task_type: "segmentation".into(),
             primary_metric: "mIoU".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 512,
@@ -91,6 +150,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Atrous Spatial Pyramid".into(),
             task_type: "segmentation".into(),
             primary_metric: "mIoU".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 512,
@@ -101,13 +162,69 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             summary: "经典 ASPP 多采样率空洞卷积 + 浅层细节融合解码器，适合水体、洪涝淹没区、光伏板与大棚等规整区域快速训练与边缘部署。".into(),
             tags: vec!["经典稳健".into(), "ONNX 友好".into(), "SAR/光学通用".into()],
         },
-        // 2. 有向旋转框与密集小目标检测 (detection)
+        // 2. 有向旋转框与密集小目标检测 (detection) — 含新一代无 NMS 端到端 YOLO26 与经典 YOLO11 / Oriented R-CNN
+        RemoteSensingModelArchSpec {
+            arch_id: "yolo26m_obb".into(),
+            name: "YOLO26m-OBB (无 NMS 端到端有向旋转框检测)".into(),
+            family: "End-to-End NMS-Free Oriented Detector".into(),
+            task_type: "detection".into(),
+            primary_metric: "mAP50".into(),
+            engine_kind: "ultralytics_obb".into(),
+            source_kind: "BUILTIN".into(),
+            supports_multiband_16bit: false,
+            supports_obb: true,
+            recommended_patch_size: 640,
+            recommended_batch_size: 8,
+            recommended_epochs: 50,
+            recommended_lr: 1e-3,
+            min_vram_gb: 4.5,
+            summary: "Ultralytics 新一代端到端无 NMS 有向旋转框架构（一对一匹配头 + ProgLoss/STAL 小目标标签分配 + MuSGD 混合优化），彻底消除密集排列舰船、飞机与车辆的后处理重叠框误删。".into(),
+            tags: vec!["新一代主力".into(), "无 NMS 端到端".into(), "旋转框 OBB".into(), "小目标增强".into()],
+        },
+        RemoteSensingModelArchSpec {
+            arch_id: "yolo26s_obb".into(),
+            name: "YOLO26s-OBB (轻量无 NMS 极速旋转框检测)".into(),
+            family: "Lightweight NMS-Free Oriented Detector".into(),
+            task_type: "detection".into(),
+            primary_metric: "mAP50".into(),
+            engine_kind: "ultralytics_obb".into(),
+            source_kind: "BUILTIN".into(),
+            supports_multiband_16bit: false,
+            supports_obb: true,
+            recommended_patch_size: 640,
+            recommended_batch_size: 16,
+            recommended_epochs: 50,
+            recommended_lr: 1.5e-3,
+            min_vram_gb: 3.0,
+            summary: "移除 DFL 分布焦点分支并采用无 NMS 端到端直接解码，边缘与单卡滑窗推理吞吐率大幅提升，适合省域/港区海量切片快速旋转目标普查。".into(),
+            tags: vec!["轻量极速".into(), "无 NMS 端到端".into(), "旋转框 OBB".into()],
+        },
+        RemoteSensingModelArchSpec {
+            arch_id: "yolo26m_hbb".into(),
+            name: "YOLO26m-HBB (无 NMS 端到端水平正框目标检测)".into(),
+            family: "End-to-End Horizontal Detector".into(),
+            task_type: "detection".into(),
+            primary_metric: "mAP50".into(),
+            engine_kind: "ultralytics_hbb".into(),
+            source_kind: "BUILTIN".into(),
+            supports_multiband_16bit: false,
+            supports_obb: false,
+            recommended_patch_size: 640,
+            recommended_batch_size: 8,
+            recommended_epochs: 50,
+            recommended_lr: 1e-3,
+            min_vram_gb: 4.0,
+            summary: "新一代无 NMS 端到端水平正框检测器，配合 STAL 小目标感知分配策略，在油气储罐、铁塔、变电站、光伏阵区等密集设施检测中召回率与导出兼容性俱佳。".into(),
+            tags: vec!["新一代主力".into(), "无 NMS 端到端".into(), "水平正框 HBB".into()],
+        },
         RemoteSensingModelArchSpec {
             arch_id: "yolo11m_obb".into(),
             name: "YOLO11m-OBB (有向旋转框实时检测)".into(),
             family: "Single-Stage Oriented Detector".into(),
             task_type: "detection".into(),
             primary_metric: "mAP50".into(),
+            engine_kind: "ultralytics_obb".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: false,
             supports_obb: true,
             recommended_patch_size: 640,
@@ -116,7 +233,7 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             recommended_lr: 1e-3,
             min_vram_gb: 4.5,
             summary: "原生读取归一化四顶点旋转框标签，带角度分支与 ProbIoU 旋转损失，专为港口舰船、机场飞机、密集车辆、桥梁等任意朝向遥感目标设计。".into(),
-            tags: vec!["推荐主力".into(), "旋转框 OBB".into(), "高速收敛".into()],
+            tags: vec!["经典主力".into(), "旋转框 OBB".into(), "高速收敛".into()],
         },
         RemoteSensingModelArchSpec {
             arch_id: "yolo11s_obb".into(),
@@ -124,6 +241,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Lightweight Oriented Detector".into(),
             task_type: "detection".into(),
             primary_metric: "mAP50".into(),
+            engine_kind: "ultralytics_obb".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: false,
             supports_obb: true,
             recommended_patch_size: 640,
@@ -140,6 +259,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Horizontal Object Detector".into(),
             task_type: "detection".into(),
             primary_metric: "mAP50".into(),
+            engine_kind: "ultralytics_hbb".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: false,
             supports_obb: false,
             recommended_patch_size: 640,
@@ -156,6 +277,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Two-Stage Oriented RPN".into(),
             task_type: "detection".into(),
             primary_metric: "mAP50".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: false,
             supports_obb: true,
             recommended_patch_size: 800,
@@ -173,6 +296,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Bi-Temporal Image Transformer".into(),
             task_type: "change_detection".into(),
             primary_metric: "F1_change".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 512,
@@ -189,6 +314,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Siamese Transformer".into(),
             task_type: "change_detection".into(),
             primary_metric: "F1_change".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 512,
@@ -205,6 +332,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Dense Siamese UNet".into(),
             task_type: "change_detection".into(),
             primary_metric: "F1_change".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 512,
@@ -222,6 +351,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Modern Pure ConvNet".into(),
             task_type: "classification".into(),
             primary_metric: "Top1_Acc".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 256,
@@ -238,6 +369,8 @@ pub fn builtin_remote_sensing_model_catalog() -> Vec<RemoteSensingModelArchSpec>
             family: "Window Self-Attention".into(),
             task_type: "classification".into(),
             primary_metric: "Top1_Acc".into(),
+            engine_kind: "pytorch".into(),
+            source_kind: "BUILTIN".into(),
             supports_multiband_16bit: true,
             supports_obb: false,
             recommended_patch_size: 256,
@@ -514,6 +647,8 @@ pub struct AiWorkerHeartbeatInput {
     pub vram_total_mb: Option<i32>,
     pub vram_free_mb: Option<i32>,
     pub supported_archs: Option<Vec<String>>,
+    #[serde(default)]
+    pub architecture_specs: Option<Vec<RemoteSensingModelArchSpec>>,
     pub active_run_id: Option<Uuid>,
     pub version: Option<String>,
 }
@@ -610,24 +745,28 @@ pub fn normalize_resource_code(raw: &str, prefix_fallback: &str) -> Result<Strin
     Ok(clean)
 }
 
+pub fn hyperparams_from_arch_spec(spec: &RemoteSensingModelArchSpec) -> Value {
+    json!({
+        "epochs": spec.recommended_epochs,
+        "batch_size": spec.recommended_batch_size,
+        "lr": spec.recommended_lr,
+        "img_size": spec.recommended_patch_size,
+        "optimizer": "adamw",
+        "scheduler": "cosine",
+        "weight_decay": 0.01,
+        "amp": true,
+        "early_stop_patience": 10,
+        "augment_preset": "rs_standard",
+        "export_onnx": false
+    })
+}
+
 pub fn default_hyperparams_for_arch(arch_id: &str) -> Value {
     if let Some(spec) = builtin_remote_sensing_model_catalog()
         .into_iter()
         .find(|m| m.arch_id == arch_id)
     {
-        json!({
-            "epochs": spec.recommended_epochs,
-            "batch_size": spec.recommended_batch_size,
-            "lr": spec.recommended_lr,
-            "img_size": spec.recommended_patch_size,
-            "optimizer": "adamw",
-            "scheduler": "cosine",
-            "weight_decay": 0.01,
-            "amp": true,
-            "early_stop_patience": 10,
-            "augment_preset": "rs_standard",
-            "export_onnx": false
-        })
+        hyperparams_from_arch_spec(&spec)
     } else {
         json!({
             "epochs": 30,
@@ -643,4 +782,294 @@ pub fn default_hyperparams_for_arch(arch_id: &str) -> Value {
             "export_onnx": false
         })
     }
+}
+
+fn normalize_dynamic_arch_spec(
+    mut spec: RemoteSensingModelArchSpec,
+    default_source: &str,
+) -> Option<RemoteSensingModelArchSpec> {
+    spec.arch_id = spec.arch_id.trim().to_string();
+    spec.task_type = spec.task_type.trim().to_ascii_lowercase();
+    if spec.arch_id.is_empty()
+        || !matches!(
+            spec.task_type.as_str(),
+            "segmentation" | "detection" | "change_detection" | "classification"
+        )
+    {
+        return None;
+    }
+    if spec.name.trim().is_empty() {
+        spec.name = spec.arch_id.clone();
+    }
+    if spec.family.trim().is_empty() {
+        spec.family = "Plugin Architecture".into();
+    }
+    if spec.primary_metric.trim().is_empty()
+        || (spec.task_type != "segmentation" && spec.primary_metric == "mIoU")
+    {
+        spec.primary_metric = primary_metric_for_task(&spec.task_type).into();
+    }
+    if spec.engine_kind.trim().is_empty() {
+        spec.engine_kind = if spec.task_type == "detection" && spec.supports_obb {
+            "ultralytics_obb".into()
+        } else {
+            "pytorch".into()
+        };
+    }
+    spec.source_kind = default_source.into();
+    if spec.summary.trim().is_empty() {
+        spec.summary = format!(
+            "通过 model-plugins 动态扩展注册的遥感 {} 模型架构 ({})。",
+            spec.task_type, spec.arch_id
+        );
+    }
+    if spec.tags.is_empty() {
+        spec.tags = vec!["插件扩展".into()];
+    }
+    Some(spec)
+}
+
+fn parse_yaml_scalar_value(raw: &str) -> Value {
+    let s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("null") || s == "~" {
+        return Value::Null;
+    }
+    if (s.starts_with('"') && s.ends_with('"') && s.len() >= 2)
+        || (s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2)
+    {
+        return Value::String(s[1..s.len() - 1].to_string());
+    }
+    if s.starts_with('[') && s.ends_with(']') {
+        if let Ok(arr) = serde_json::from_str::<Value>(s) {
+            return arr;
+        }
+        let inner = &s[1..s.len() - 1];
+        let items: Vec<Value> = inner
+            .split(',')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .map(|part| parse_yaml_scalar_value(part))
+            .collect();
+        return Value::Array(items);
+    }
+    if s.eq_ignore_ascii_case("true") {
+        return Value::Bool(true);
+    }
+    if s.eq_ignore_ascii_case("false") {
+        return Value::Bool(false);
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return Value::from(i);
+    }
+    if let Ok(f) = s.parse::<f64>() {
+        return json!(f);
+    }
+    Value::String(s.to_string())
+}
+
+fn strip_unquoted_yaml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double => {
+                if i == 0 || bytes[i - 1].is_ascii_whitespace() {
+                    return &line[..i];
+                }
+            }
+            _ => {}
+        }
+    }
+    line
+}
+
+/// 轻量无第三方依赖的声明式 `models.yaml` 解析器（支持 `architectures:` / `models:` 列表或顶层 `- arch_id: ...` 列表）
+fn parse_declarative_yaml_architectures(content: &str) -> Vec<RemoteSensingModelArchSpec> {
+    let mut objects: Vec<Map<String, Value>> = Vec::new();
+    let mut current: Option<Map<String, Value>> = None;
+    let mut active_list_key: Option<String> = None;
+
+    for raw_line in content.lines() {
+        let cleaned = strip_unquoted_yaml_comment(raw_line).trim_end();
+        let trimmed = cleaned.trim_start();
+        if trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        let indent = cleaned.len() - trimmed.len();
+        if matches!(trimmed, "architectures:" | "models:") && indent == 0 {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            let rest = rest.trim();
+            if let Some((k, v)) = rest.split_once(':') {
+                let key = k.trim();
+                if key == "arch_id" || current.is_none() || indent <= 4 {
+                    if let Some(fin) = current.take() {
+                        objects.push(fin);
+                    }
+                    let mut map = Map::new();
+                    map.insert(key.to_string(), parse_yaml_scalar_value(v));
+                    current = Some(map);
+                    active_list_key = None;
+                    continue;
+                }
+            }
+            if let (Some(map), Some(lk)) = (current.as_mut(), active_list_key.as_deref()) {
+                let entry = map
+                    .entry(lk.to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Some(arr) = entry.as_array_mut() {
+                    arr.push(parse_yaml_scalar_value(rest));
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            let key = k.trim().to_string();
+            let val_str = v.trim();
+            if current.is_none() {
+                current = Some(Map::new());
+            }
+            if let Some(map) = current.as_mut() {
+                if val_str.is_empty() {
+                    map.insert(key.clone(), Value::Array(Vec::new()));
+                    active_list_key = Some(key);
+                } else {
+                    map.insert(key, parse_yaml_scalar_value(val_str));
+                    active_list_key = None;
+                }
+            }
+        }
+    }
+    if let Some(fin) = current.take() {
+        objects.push(fin);
+    }
+
+    objects
+        .into_iter()
+        .filter_map(|m| serde_json::from_value::<RemoteSensingModelArchSpec>(Value::Object(m)).ok())
+        .filter_map(|s| normalize_dynamic_arch_spec(s, "PLUGIN"))
+        .collect()
+}
+
+fn extract_specs_from_json_value(val: Value) -> Vec<RemoteSensingModelArchSpec> {
+    let items: Vec<Value> = match val {
+        Value::Array(arr) => arr,
+        Value::Object(mut map) => {
+            if let Some(Value::Array(arr)) = map.remove("architectures") {
+                arr
+            } else if let Some(Value::Array(arr)) = map.remove("models") {
+                arr
+            } else if map.contains_key("arch_id") {
+                vec![Value::Object(map)]
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    items
+        .into_iter()
+        .filter_map(|v| serde_json::from_value::<RemoteSensingModelArchSpec>(v).ok())
+        .filter_map(|s| normalize_dynamic_arch_spec(s, "PLUGIN"))
+        .collect()
+}
+
+/// 扫描共享目录 `${CATALOG_SHARED_AI_DIR}/model-plugins/` 下的声明式 `.yaml`/`.json` 与 `ib-modules` 生成的 `.discovered_architectures.json`
+pub fn scan_shared_model_plugin_specs(shared_ai_dir: &Path) -> Vec<RemoteSensingModelArchSpec> {
+    let plugin_dir = shared_ai_dir.join("model-plugins");
+    if !plugin_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut by_id: Vec<RemoteSensingModelArchSpec> = Vec::new();
+    let mut upsert = |spec: RemoteSensingModelArchSpec| {
+        if let Some(pos) = by_id.iter().position(|x| x.arch_id == spec.arch_id) {
+            by_id[pos] = spec;
+        } else {
+            by_id.push(spec);
+        }
+    };
+
+    // 1. 先读取 ib-modules 扫描写入的 .discovered_architectures.json（覆盖 Python @register_model 插件）
+    let discovered_path = plugin_dir.join(".discovered_architectures.json");
+    if discovered_path.is_file()
+        && let Ok(txt) = std::fs::read_to_string(&discovered_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&txt)
+    {
+        for s in extract_specs_from_json_value(val) {
+            upsert(s);
+        }
+    }
+
+    // 2. 直接扫描目录内用户放置的 models.yaml / models.json / *.arch.yaml（即便 Worker 尚未启动也立即可见）
+    if let Ok(entries) = std::fs::read_dir(&plugin_dir) {
+        let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for p in paths {
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if fname.starts_with('.') || fname.starts_with('_') || fname.contains(".example") {
+                continue;
+            }
+            let low = fname.to_ascii_lowercase();
+            if low.ends_with(".json") {
+                if let Ok(txt) = std::fs::read_to_string(&p)
+                    && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                {
+                    for s in extract_specs_from_json_value(val) {
+                        upsert(s);
+                    }
+                }
+            } else if (low.ends_with(".yaml") || low.ends_with(".yml"))
+                && let Ok(txt) = std::fs::read_to_string(&p)
+            {
+                for s in parse_declarative_yaml_architectures(&txt) {
+                    upsert(s);
+                }
+            }
+        }
+    }
+    by_id
+}
+
+/// 归并平台内置模型架构、`cc_training_architectures` 动态上报记录与共享目录 `model-plugins/` 插件清单
+pub fn merge_remote_sensing_architectures(
+    db_specs: Vec<RemoteSensingModelArchSpec>,
+    fs_plugin_specs: Vec<RemoteSensingModelArchSpec>,
+) -> Vec<RemoteSensingModelArchSpec> {
+    let mut merged = builtin_remote_sensing_model_catalog();
+    let builtin_ids: std::collections::HashSet<String> =
+        merged.iter().map(|m| m.arch_id.clone()).collect();
+
+    for mut s in db_specs {
+        if builtin_ids.contains(&s.arch_id) && s.source_kind != "PLUGIN" {
+            // 保留内置架构精心撰写的中文摘要与默认排序
+            continue;
+        }
+        if s.source_kind.trim().is_empty() || s.source_kind == "BUILTIN" {
+            s.source_kind = "WORKER".into();
+        }
+        if let Some(pos) = merged.iter().position(|m| m.arch_id == s.arch_id) {
+            merged[pos] = s;
+        } else {
+            merged.push(s);
+        }
+    }
+
+    for mut s in fs_plugin_specs {
+        s.source_kind = "PLUGIN".into();
+        if let Some(pos) = merged.iter().position(|m| m.arch_id == s.arch_id) {
+            merged[pos] = s;
+        } else {
+            merged.push(s);
+        }
+    }
+    merged
 }

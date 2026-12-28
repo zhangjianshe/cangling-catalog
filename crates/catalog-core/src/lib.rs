@@ -1017,6 +1017,10 @@ pub struct DatasetGridCell {
     pub project_id: Option<Uuid>,
     #[serde(default)]
     pub source_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_name: Option<String>,
     #[serde(default)]
     pub class_ids: Vec<i32>,
     #[serde(default)]

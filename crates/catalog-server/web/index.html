@@ -16,7 +16,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=231" />
+  <link rel="stylesheet" href="/ui/styles.css?v=249" />
 </head>
 <body>
   <div class="app">
@@ -33,7 +33,7 @@
           </svg>
           <div class="brand-copy">
             <h1>数据资产</h1>
-            <span id="app-ver" class="app-ver">v0.2.11</span>
+            <span id="app-ver" class="app-ver">v0.2.16</span>
           </div>
         </a>
 
@@ -72,7 +72,7 @@
             </svg>
             样本工程
           </button>
-          <button type="button" class="btn tab" data-tab="training" title="遥感 AI 模型训练项目管理、授权样本集引用、独立容器训练监控与模型发布">
+          <button type="button" id="nav-tab-training" class="btn tab hidden" data-tab="training" title="遥感 AI 模型训练项目管理、授权样本集引用、独立容器训练监控与模型发布">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="5" y="5" width="14" height="14" />
               <rect x="9" y="9" width="6" height="6" />
@@ -305,6 +305,35 @@
           <div id="daily-selected-summary" class="daily-selected-summary">点击或悬停上方柱条查看当日任务明细</div>
         </div>
       </section>
+
+      <!-- 模型训练专属顶部全宽通栏子页签（按内容自适应宽度 + 训练项目右侧收起/展开左栏按钮） -->
+      <div id="tr-top-subtabs" class="tr-top-subtabs hidden" role="tablist" aria-label="模型训练视图切换">
+        <div class="tr-subtab-group">
+          <button type="button" class="tr-side-subtab active" role="tab" aria-selected="true" data-tr-subtab="projects">
+            训练项目<span id="tr-count-projects" class="tr-subtab-count">0</span>
+          </button>
+          <button
+            type="button"
+            id="btn-tr-toggle-projects-sidebar"
+            class="tr-subtab-collapse-btn"
+            aria-expanded="true"
+            title="收起左侧训练项目列表"
+          >
+            <svg class="tr-collapse-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="1.5" y="2.25" width="13" height="11.5" />
+              <path d="M5.75 2.25v11.5" />
+              <path id="tr-collapse-chevron-path" d="M10.75 6 8.5 8l2.25 2" />
+            </svg>
+            <span id="tr-toggle-projects-label">收起</span>
+          </button>
+        </div>
+        <button type="button" class="tr-side-subtab" role="tab" aria-selected="false" data-tr-subtab="models">
+          AI 模型库<span id="tr-count-models" class="tr-subtab-count">0</span>
+        </button>
+        <button type="button" class="tr-side-subtab" role="tab" aria-selected="false" data-tr-subtab="workers">
+          算力资源<span id="tr-count-workers" class="tr-subtab-count">0</span>
+        </button>
+      </div>
 
       <!-- 左侧多标签业务工作面板 -->
       <aside class="sidebar">
@@ -573,81 +602,65 @@
         <!-- Tab 3b: 样本工程（全幅地球模式，打开工程直接进入交互样本工作台） -->
         <section id="tab-sample-projects" class="tab-pane" aria-hidden="true"></section>
 
-        <!-- Tab 3c: 模型训练左侧导航栏（模型项目 | 样本集库 | 已发布模型 + 底部容器算力节点状态） -->
+        <!-- Tab 3c: 模型训练左侧列表导航栏（由顶部全宽通栏 #tr-top-subtabs 切换：训练项目 | AI 模型库 | 算力资源） -->
         <section id="tab-training" class="tab-pane tr-sidebar-pane">
-          <div class="tr-side-subtabs" role="tablist" aria-label="模型训练资源切换">
-            <button type="button" class="tr-side-subtab active" role="tab" aria-selected="true" data-tr-subtab="projects">
-              模型项目<span id="tr-count-projects" class="tr-subtab-count">0</span>
-            </button>
-            <button type="button" class="tr-side-subtab" role="tab" aria-selected="false" data-tr-subtab="sample-sets">
-              样本集库<span id="tr-count-sample-sets" class="tr-subtab-count">0</span>
-            </button>
-            <button type="button" class="tr-side-subtab" role="tab" aria-selected="false" data-tr-subtab="models">
-              已发布模型<span id="tr-count-models" class="tr-subtab-count">0</span>
-            </button>
-          </div>
-
           <!-- 左栏子页 1：模型训练项目列表 -->
           <div id="tr-side-pane-projects" class="tr-side-subpane active" role="tabpanel">
             <div class="tr-side-toolbar">
-              <input id="inp-tr-proj-search" type="search" placeholder="搜索项目名称 / 标识码…" autocomplete="off" spellcheck="false" />
+              <input id="inp-tr-proj-search" type="search" placeholder="搜索训练项目…" autocomplete="off" spellcheck="false" />
               <select id="sel-tr-proj-task" aria-label="按遥感任务分类筛选">
-                <option value="">全部任务</option>
-                <option value="segmentation">地物分割</option>
-                <option value="detection">目标检测</option>
-                <option value="change_detection">变化检测</option>
-                <option value="classification">场景分类</option>
+                <option value="">全部</option>
+                <option value="segmentation">分割</option>
+                <option value="detection">检测</option>
+                <option value="change_detection">变化</option>
+                <option value="classification">分类</option>
               </select>
               <button type="button" id="btn-tr-new-project" class="btn btn-xs primary" title="创建一个新的遥感模型训练项目">+ 新建</button>
+            </div>
+            <div id="tr-admin-scope-bar" class="tr-admin-scope-bar hidden" role="tablist" aria-label="训练项目归属范围">
+              <span class="muted-text">项目归属</span>
+              <div class="days-range-tabs">
+                <button type="button" class="day-range-btn tr-scope-btn active" data-tr-scope="mine" title="仅显示当前登录账号创建或参与的训练项目">我的项目</button>
+                <button type="button" class="day-range-btn tr-scope-btn" data-tr-scope="all" title="管理员查看平台所有用户的训练项目">全部用户</button>
+              </div>
             </div>
             <div id="tr-projects-list" class="tr-side-list">
               <div class="empty-hint">加载模型训练项目中…</div>
             </div>
           </div>
 
-          <!-- 左栏子页 2：样本集库（共享目录存储 + 授权管理） -->
-          <div id="tr-side-pane-sample-sets" class="tr-side-subpane" role="tabpanel" hidden>
-            <div class="tr-side-toolbar">
-              <input id="inp-tr-ss-search" type="search" placeholder="搜索样本集 / 存储路径…" autocomplete="off" spellcheck="false" />
-              <select id="sel-tr-ss-task" aria-label="按样本集任务筛选">
-                <option value="">全部任务</option>
-                <option value="segmentation">地物分割</option>
-                <option value="detection">目标检测</option>
-                <option value="change_detection">变化检测</option>
-                <option value="classification">场景分类</option>
-              </select>
-              <button type="button" id="btn-tr-refresh-ss" class="btn btn-xs" title="刷新样本集列表">刷新</button>
-            </div>
-            <div id="tr-sample-sets-list" class="tr-side-list">
-              <div class="empty-hint">暂无样本集，可在「样本工程 → 生成样本集」中落盘创建。</div>
-            </div>
-          </div>
-
-          <!-- 左栏子页 3：已发布 AI 模型仓库 -->
+          <!-- 左栏子页 2：已发布 AI 模型仓库（点击与右侧模型详情检视台严格联动） -->
           <div id="tr-side-pane-models" class="tr-side-subpane" role="tabpanel" hidden>
             <div class="tr-side-toolbar">
               <input id="inp-tr-model-search" type="search" placeholder="搜索模型名称 / 架构…" autocomplete="off" spellcheck="false" />
               <select id="sel-tr-model-task" aria-label="按模型任务筛选">
-                <option value="">全部任务</option>
-                <option value="segmentation">地物分割</option>
-                <option value="detection">目标检测</option>
-                <option value="change_detection">变化检测</option>
-                <option value="classification">场景分类</option>
+                <option value="">全部</option>
+                <option value="segmentation">分割</option>
+                <option value="detection">检测</option>
+                <option value="change_detection">变化</option>
+                <option value="classification">分类</option>
+                <option value="foundation">基座</option>
               </select>
-              <button type="button" id="btn-tr-refresh-models" class="btn btn-xs" title="刷新已发布模型">刷新</button>
             </div>
             <div id="tr-models-list" class="tr-side-list">
               <div class="empty-hint">加载 AI 模型库中…</div>
             </div>
           </div>
 
-          <!-- 底部固定：ib-modules 独立训练容器节点与 GPU 显存状态栏 -->
-          <div id="tr-worker-status-bar" class="tr-worker-status-bar">
-            <div class="tr-worker-row">
-              <span id="tr-worker-dot" class="insp-dot"></span>
-              <span id="tr-worker-summary" class="tr-worker-summary">训练容器探测中…</span>
+          <!-- 左栏子页 3：ib-modules 算力资源节点列表（与右侧算力节点详情与接入检视台严格联动） -->
+          <div id="tr-side-pane-workers" class="tr-side-subpane" role="tabpanel" hidden>
+            <div class="tr-side-toolbar">
+              <input id="inp-tr-worker-search" type="search" placeholder="搜索节点 / GPU / 主机…" autocomplete="off" spellcheck="false" />
+              <select id="sel-tr-worker-status" aria-label="按节点在线状态筛选">
+                <option value="">全部</option>
+                <option value="online">在线</option>
+                <option value="offline">离线</option>
+              </select>
+              <button type="button" id="btn-tr-refresh-workers" class="btn btn-xs" title="立即探测算力节点最新心跳状态">探测</button>
             </div>
-            <div id="tr-worker-gpu-meta" class="tr-worker-gpu-meta">ib-modules 统一训练与解译镜像</div>
+            <div id="tr-workers-list" class="tr-side-list">
+              <div class="empty-hint">探测算力节点中…</div>
+            </div>
           </div>
         </section>
 
@@ -702,13 +715,22 @@
                 <rect x="1.9" y="9" width="5" height="5" rx="0.9" />
                 <path d="m9.2 11.6 1.6 1.6 3.3-3.4" />
               </svg>
-              <span>打开样本工程</span>
+              <span>打开</span>
             </button>
             <button id="btn-sp-create-new" type="button" class="btn btn-xs primary hud-ds-action-btn" title="创建新的多任务样本工程（地物分割 / 目标检测 / 变化检测 / 场景分类）">
               <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
                 <path d="M8 3v10M3 8h10" />
               </svg>
-              <span>创建样本工程</span>
+              <span>创建</span>
+            </button>
+            <button id="btn-open-sample-set-browser" type="button" class="btn btn-xs hud-ds-action-btn" title="浏览自己可访问的样本集：查看切片原图、语义掩膜、旋转检测框、双时相卷帘与场景标签">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="1.8" y="2.4" width="10.2" height="9.4" />
+                <path d="M4.2 14h9.8V4.6" />
+                <circle cx="5.1" cy="5.5" r="1" />
+                <path d="m2.3 10.2 2.8-2.5 2.2 1.9 1.9-1.6 2.5 2.2" />
+              </svg>
+              <span>浏览样本集</span>
             </button>
           </div>
           <span id="hud-datasets-div" class="hud-divider hidden" aria-hidden="true"></span>
@@ -950,7 +972,7 @@
         <!-- 三维地球画布与悬浮浮层容器 -->
         <div class="map-canvas-area">
           <div id="map" class="ol-map-canvas earth-stage-wrap">
-            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=20" title="ImageBot 三维地球"></iframe>
+            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=21" title="ImageBot 三维地球"></iframe>
             <svg id="map-measure-live-svg" class="map-measure-live-svg hidden" aria-hidden="true">
               <polygon id="measure-svg-poly" class="measure-svg-poly hidden" points="" />
               <polyline id="measure-svg-rubber" class="measure-svg-rubber" points="" />
@@ -1072,7 +1094,7 @@
                     <path d="M3.6 2.2 12.6 8.2 8.4 9.2 6.6 13.5 3.6 2.2Z" />
                   </svg>
                 </button>
-                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="box-select" data-task-modes="segmentation,detection,change_detection" disabled aria-label="拉框选择目标 (X)" data-tip="拉框选择：拖拽框选多个目标（Shift+拉框追加 · Alt+拉框仅选全包含 · X）">
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="box-select" data-task-modes="segmentation,detection,change_detection" disabled aria-label="拉框选择目标 (R)" data-tip="拉框选择：拖拽框选多个目标（Shift+拉框追加 · Alt+拉框仅选全包含 · R）">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M2.2 5V3.1a.9.9 0 0 1 .9-.9H5M8.2 2.2h1.9M12.1 2.2h.8a.9.9 0 0 1 .9.9V5M2.2 8.2v1.9M2.2 12.1v.8a.9.9 0 0 0 .9.9H5" />
                     <path d="M8.8 8.4 14.2 11.7l-2.3.6-.8 2.2-2.3-6.1Z" fill="currentColor" fill-opacity="0.28" />
@@ -1179,7 +1201,13 @@
 
                 <!-- 几何编辑与拓扑规整组 -->
                 <span class="ds-float-sep" data-task-modes="segmentation,detection,change_detection" aria-hidden="true"></span>
-                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="modify" data-task-modes="segmentation,detection,change_detection" aria-label="编辑顶点 (6)" data-tip="编辑顶点：拖拽节点修边、拖边插点、右键节点删点 (6)">
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="move" data-task-modes="segmentation,detection,change_detection" aria-label="移动目标 (M)" data-tip="移动目标：按住左键拖拽平移一个或多个已选目标 (M)">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 1.8v12.4M1.8 8h12.4" />
+                    <path d="M6.1 3.7 8 1.8l1.9 1.9M6.1 12.3 8 14.2l1.9-1.9M3.7 6.1 1.8 8l1.9 1.9M12.3 6.1 14.2 8l-1.9 1.9" />
+                  </svg>
+                </button>
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="modify" data-task-modes="segmentation,detection,change_detection" aria-label="编辑顶点 (E)" data-tip="编辑顶点：拖拽节点修边、拖边插点、右键节点删点 (E)">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M2.3 12.2 6.8 4.4l6.7 3.3" />
                     <rect x="5.1" y="2.7" width="3.4" height="3.4" rx="0.5" fill="var(--bg-2)" />
@@ -1193,7 +1221,7 @@
                     <line x1="1.8" y1="13.6" x2="14.2" y2="2.4" stroke-width="1.55" stroke-dasharray="2.1 1.6" />
                   </svg>
                 </button>
-                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="erase" data-task-modes="segmentation,change_detection" aria-label="挖洞擦除 (8 / E)" data-tip="挖洞擦除：拉框或画多边形镂空挖洞、裁除局部边角 (8 / E)">
+                <button type="button" class="ds-tool-btn ds-float-icon-btn" data-sample-tool="erase" data-task-modes="segmentation,change_detection" aria-label="挖洞擦除 (8)" data-tip="挖洞擦除：拉框或画多边形镂空挖洞、裁除局部边角 (8)">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <rect x="2.2" y="2.4" width="11.6" height="11.2" rx="1" />
                     <rect x="5.4" y="5.5" width="5.2" height="5" rx="0.5" stroke-dasharray="1.7 1.4" />
@@ -1236,7 +1264,7 @@
                     <circle cx="8" cy="11.3" r="0.75" fill="currentColor" stroke="none" />
                   </svg>
                 </button>
-                <button type="button" id="btn-ds-sample-delete-selected" class="ds-tool-btn ds-float-icon-btn is-action-btn is-danger-hover" data-task-modes="segmentation,detection,change_detection" disabled aria-label="删除选中对象 (Delete)" data-tip="删除选中对象（支持 Shift 多选批量删除，Delete / Backspace）">
+                <button type="button" id="btn-ds-sample-delete-selected" class="ds-tool-btn ds-float-icon-btn is-action-btn is-danger-hover" data-task-modes="segmentation,detection,change_detection" disabled aria-label="删除选中对象 (X / Delete)" data-tip="删除选中对象（支持 Shift 多选批量删除，X / Delete / Backspace）">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M2.8 4.2h10.4M6.2 4.2V2.9a.7.7 0 0 1 .7-.7h2.2a.7.7 0 0 1 .7.7v1.3M4.3 4.2l.6 8.6a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.6-8.6" />
                   </svg>
@@ -1244,7 +1272,7 @@
 
                 <!-- 磁吸、防重叠拓扑避让与撤销组 -->
                 <span class="ds-float-sep" data-task-modes="segmentation,detection,change_detection" aria-hidden="true"></span>
-                <button type="button" id="btn-ds-snap-toggle" class="ds-sort-pill ds-float-icon-btn active" data-task-modes="segmentation,detection,change_detection" aria-label="自动磁吸 (M)" data-tip="自动磁吸：已开启 · 吸附顶点/边线与责任格（按住 Alt 临时跳过，快捷键 M）">
+                <button type="button" id="btn-ds-snap-toggle" class="ds-sort-pill ds-float-icon-btn active" data-task-modes="segmentation,detection,change_detection" aria-label="自动磁吸 (N)" data-tip="自动磁吸：已开启 · 吸附顶点/边线与责任格（按住 Alt 临时跳过，快捷键 N）">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M3.6 3v4.6a4.4 4.4 0 0 0 8.8 0V3" />
                     <path d="M2.5 3h2.3M11.2 3h2.3M3.6 5.5h2M10.4 5.5h2" />
@@ -1807,10 +1835,13 @@
           <div class="tr-welcome-card">
             <div class="tr-welcome-head">
               <div>
-                <h2>遥感 AI 模型训练与发布中心</h2>
-                <p>按项目管理从「样本集授权引用 → 独立 GPU 容器训练 (`ib-modules`) → 实时收敛监控 → 发布为新 AI 模型」的全链路闭环。</p>
+                <h2>遥感 AI 模型训练与发布工作台</h2>
+                <p>按「一个训练项目 → 多次实验调优对比（Run #1, #2…）→ 择优固化发布为 AI 模型」组织全链路训练飞轮。</p>
               </div>
-              <button type="button" id="btn-tr-welcome-create" class="btn primary">+ 新建模型训练项目</button>
+              <div style="display:flex;gap:8px;flex-shrink:0">
+                <button type="button" id="btn-tr-welcome-ss" class="btn">浏览样本集</button>
+                <button type="button" id="btn-tr-welcome-create" class="btn primary">+ 新建训练项目</button>
+              </div>
             </div>
             <div class="tr-family-grid">
               <div class="tr-family-card">
@@ -1820,8 +1851,8 @@
               </div>
               <div class="tr-family-card">
                 <div class="tr-family-top"><span class="ds-proj-task-badge is-detection">目标检测</span><code>mAP50</code></div>
-                <strong>YOLO11m-OBB · YOLO11s-OBB · YOLO11m-HBB · Oriented R-CNN</strong>
-                <p>原生适配任意朝向的舰船、飞机、车辆与桥梁归一化四顶点旋转框标签，抗海岸线与复杂杂波虚警。</p>
+                <strong>YOLO26m-OBB · YOLO26s-OBB · YOLO11-OBB · Oriented R-CNN</strong>
+                <p>原生集成新一代无 NMS 端到端旋转框架构，适配舰船、飞机、车辆与设施目标，并支持 model-plugins 插件目录免编译动态扩展。</p>
               </div>
               <div class="tr-family-card">
                 <div class="tr-family-top"><span class="ds-proj-task-badge is-change_detection">变化检测</span><code>F1_change</code></div>
@@ -1837,224 +1868,202 @@
           </div>
         </div>
 
-        <!-- 选中模型项目后的主实验工作台 -->
+        <!-- 视图 A：选中训练项目后的「项目头部 + 左实验对比列 + 右单次训练详情台」 -->
         <div id="tr-project-workspace" class="tr-project-workspace hidden">
-          <div class="tr-proj-header">
-            <div class="tr-proj-header-main">
-              <div class="tr-proj-title-line">
-                <span id="tr-proj-task-badge" class="ds-proj-task-badge is-segmentation">地物分割</span>
-                <h2 id="tr-proj-title">模型训练项目</h2>
-                <code id="tr-proj-code" class="mono-text" translate="no"></code>
-                <span id="tr-proj-best-pill" class="tr-metric-pill hidden"></span>
+          <div class="tr-proj-header is-project-head">
+            <div class="tr-proj-header-top">
+              <div class="tr-proj-header-main">
+                <div class="tr-proj-title-line">
+                  <span id="tr-proj-task-badge" class="ds-proj-task-badge is-segmentation">地物分割</span>
+                  <h2 id="tr-proj-title">模型训练项目</h2>
+                  <code id="tr-proj-code" class="mono-text" translate="no"></code>
+                </div>
+                <div id="tr-proj-desc" class="tr-proj-desc"></div>
               </div>
-              <div id="tr-proj-desc" class="tr-proj-desc"></div>
+              <div class="tr-proj-header-actions">
+                <button type="button" id="btn-tr-edit-project" class="btn">编辑项目</button>
+                <button type="button" id="btn-tr-bind-sample-set" class="btn" title="选择或升级更换该项目关联的已授权样本集">更换样本集</button>
+                <button type="button" id="btn-tr-change-arch" class="btn" title="更换该项目默认采用的网络模型架构">更换网络模型</button>
+                <button type="button" id="btn-tr-open-launch-modal" class="btn primary">+ 发起新训练</button>
+              </div>
+            </div>
+            <div class="tr-proj-resource-rows">
               <div class="tr-bound-ss-bar">
-                <span class="tr-bound-ss-label">引用样本集：</span>
+                <span class="tr-bound-ss-label">绑定样本集</span>
                 <span id="tr-bound-ss-info" class="tr-bound-ss-info">尚未绑定训练样本集</span>
-                <button type="button" id="btn-tr-bind-sample-set" class="btn btn-xs" title="从已授权或公开的样本集库中检索并绑定训练样本集">选择 / 更换样本集</button>
+                <span id="tr-bound-ss-splits" class="tr-bound-ss-splits"></span>
+                <button type="button" id="btn-tr-preview-bound-ss" class="btn btn-xs hidden" title="打开样本集浏览器检视当前绑定样本集的切片与掩膜">浏览切片</button>
               </div>
-            </div>
-            <div class="tr-proj-header-actions">
-              <button type="button" id="btn-tr-edit-project" class="btn">编辑项目</button>
-              <button type="button" id="btn-tr-stop-run" class="btn danger-outline hidden">停止训练</button>
-              <button type="button" id="btn-tr-open-publish" class="btn accent" disabled title="先完成一次训练实验生成 best.pt 权重后即可发布为新 AI 模型">发布为 AI 模型</button>
-              <button type="button" id="btn-tr-goto-launch" class="btn primary">+ 新建训练实验</button>
+              <div class="tr-bound-ss-bar">
+                <span class="tr-bound-ss-label">网络结构</span>
+                <span id="tr-bound-arch-info" class="tr-bound-ss-info" translate="no">--</span>
+                <button type="button" id="btn-tr-view-bound-arch" class="btn btn-xs" title="打开交互式网络结构拓扑图，结合当前绑定样本集动态推导各阶段张量维度">查看结构图</button>
+              </div>
             </div>
           </div>
 
-          <div class="tr-exp-tabbar" role="tablist" aria-label="模型实验详情标签页">
-            <button type="button" class="tr-exp-tab active" role="tab" aria-selected="true" data-tr-exp-tab="monitor">训练监控与曲线</button>
-            <button type="button" class="tr-exp-tab" role="tab" aria-selected="false" data-tr-exp-tab="eval">逐类精度评估</button>
-            <button type="button" class="tr-exp-tab" role="tab" aria-selected="false" data-tr-exp-tab="launch">新建训练 (架构与超参)</button>
-            <button type="button" class="tr-exp-tab" role="tab" aria-selected="false" data-tr-exp-tab="published">已发布版本<span id="tr-exp-pub-count" class="tr-subtab-count">0</span></button>
+          <!-- 项目尚无任何训练记录时的引导面板 -->
+          <div id="tr-runs-empty-stage" class="tr-runs-empty-stage hidden">
+            <div class="tr-runs-empty-card">
+              <h3>该项目尚未发起过训练实验</h3>
+              <p id="tr-runs-empty-hint">确认绑定训练样本集后，点击下方按钮选择模型架构与超参数，即可向 <code>ib-modules</code> 算力容器提交第 1 次训练（Run #1）。</p>
+              <div style="display:flex;gap:10px;justify-content:center;margin-top:8px">
+                <button type="button" id="btn-tr-empty-pick-ss" class="btn">选择训练样本集</button>
+                <button type="button" id="btn-tr-empty-launch" class="btn primary">+ 发起第 1 次训练</button>
+              </div>
+            </div>
           </div>
 
-          <div class="tr-exp-body">
-            <!-- 实验子页 1：训练监控与曲线 -->
-            <div id="tr-exp-pane-monitor" class="tr-exp-pane active" role="tabpanel">
-              <div id="tr-runs-strip" class="tr-runs-strip"></div>
+          <!-- 项目已有训练记录时的双栏实验工作台：左「实验记录对比列」+ 右「单次训练详情台」 -->
+          <div id="tr-runs-studio" class="tr-runs-studio hidden">
+            <aside class="tr-runs-col" aria-label="项目历史训练记录列表">
+              <div class="tr-runs-col-head">
+                <span id="tr-runs-col-count" class="tr-runs-col-title">训练记录</span>
+                <button type="button" id="btn-tr-clear-compare" class="tr-link-btn hidden">清除对比</button>
+                <span id="tr-runs-compare-hint" class="tr-runs-compare-hint">勾选可对比曲线</span>
+              </div>
+              <div id="tr-runs-list" class="tr-runs-list" role="listbox" aria-label="训练实验列表"></div>
+            </aside>
 
-              <div id="tr-monitor-empty" class="tr-panel-empty hidden">
-                当前项目尚无训练实验记录。请先绑定一个已授权的样本集，然后点击「+ 新建训练实验」选择模型架构并启动独立容器训练。
+            <div class="tr-run-inspector">
+              <!-- 单次训练专属头部：明确归属 Run #k 的身份、超参快照与操作按钮 -->
+              <div class="tr-run-topbar">
+                <div class="tr-run-topbar-left">
+                  <div class="tr-run-title-row">
+                    <strong id="tr-run-heading" class="tr-run-heading">Run #1</strong>
+                    <code id="tr-run-arch-badge" class="tr-run-arch-badge is-clickable" translate="no" title="点击查看本次训练采用的网络结构拓扑图与张量流">--</code>
+                    <span id="tr-run-status-wrap"></span>
+                    <span id="tr-run-best-flag" class="tr-metric-pill hidden">★ 项目最佳</span>
+                    <span id="tr-run-pub-flag" class="tr-badge is-running hidden"></span>
+                  </div>
+                  <div id="tr-run-hparams-line" class="tr-run-hparams-line"></div>
+                </div>
+                <div class="tr-run-topbar-actions">
+                  <button type="button" id="btn-tr-clone-run" class="btn btn-xs" title="以本次训练的架构与超参数为模板微调并再跑一次新训练">克隆调参重训</button>
+                  <button type="button" id="btn-tr-stop-run" class="btn btn-xs danger-outline hidden" title="向训练容器发送平滑停止信号并保留最新权重">停止本次训练</button>
+                  <button type="button" id="btn-tr-open-publish" class="btn btn-xs primary" disabled title="将本次训练产出的最优权重 (best.pt) 固化发布为正式 AI 模型">★ 发布本次为 AI 模型</button>
+                  <button type="button" id="btn-tr-delete-run" class="btn btn-xs danger-outline" title="删除本次训练记录及中间权重目录">删除</button>
+                </div>
               </div>
 
-              <div id="tr-monitor-content" class="tr-monitor-content hidden">
-                <div class="tr-kpi-grid">
-                  <div class="tr-kpi-box">
-                    <span class="tr-kpi-label">实验状态 / 架构</span>
-                    <strong id="tr-kpi-status">--</strong>
-                    <small id="tr-kpi-arch" class="mono-text">--</small>
+              <!-- 固定上部：五格实时遥测状态条与异常横幅（不随下方页签内容滚动） -->
+              <div class="tr-run-fixed-kpis">
+                <div class="tr-kpi-strip">
+                  <div class="tr-kpi-cell">
+                    <span class="tr-kpi-label">轮次进度</span>
+                    <strong id="tr-kpi-epoch" class="mono-text">0 / 0</strong>
+                    <small id="tr-kpi-eta">--</small>
                   </div>
-                  <div class="tr-kpi-box">
-                    <span class="tr-kpi-label">训练轮次与剩余时间</span>
-                    <strong id="tr-kpi-epoch">0 / 0</strong>
-                    <small id="tr-kpi-eta">等待容器认领…</small>
-                  </div>
-                  <div class="tr-kpi-box">
+                  <div class="tr-kpi-cell">
                     <span id="tr-kpi-metric-label" class="tr-kpi-label">最佳验证精度</span>
                     <strong id="tr-kpi-metric" class="tr-kpi-highlight">--</strong>
                     <small id="tr-kpi-best-ep">--</small>
                   </div>
-                  <div class="tr-kpi-box">
-                    <span class="tr-kpi-label">最新损失 (Train / Val)</span>
+                  <div class="tr-kpi-cell">
+                    <span class="tr-kpi-label">损失 (训练 / 验证)</span>
                     <strong id="tr-kpi-loss" class="mono-text">-- / --</strong>
-                    <small id="tr-kpi-lr" class="mono-text">LR: --</small>
+                    <small id="tr-kpi-progress-pct" class="mono-text">进度 0%</small>
                   </div>
-                  <div class="tr-kpi-box">
-                    <span class="tr-kpi-label">执行容器与峰值显存</span>
+                  <div class="tr-kpi-cell">
+                    <span class="tr-kpi-label">学习率与优化策略</span>
+                    <strong id="tr-kpi-lr" class="mono-text">--</strong>
+                    <small id="tr-kpi-opt" class="mono-text">--</small>
+                  </div>
+                  <div class="tr-kpi-cell">
+                    <span class="tr-kpi-label">执行节点与显存</span>
                     <strong id="tr-kpi-worker" class="mono-text">--</strong>
                     <small id="tr-kpi-vram">--</small>
                   </div>
                 </div>
 
-                <div class="tr-progress-wrap">
-                  <div class="tr-progress-track">
-                    <div id="tr-progress-fill" class="tr-progress-fill" style="width: 0%"></div>
-                  </div>
-                  <span id="tr-progress-text" class="mono-text">0%</span>
-                </div>
-
                 <div id="tr-run-error-banner" class="flash err hidden"></div>
+              </div>
 
-                <div class="tr-charts-grid">
-                  <div class="tr-card">
-                    <div class="tr-card-head">
-                      <strong>Loss 收敛曲线</strong>
-                      <span class="tr-chart-legend"><i class="lg-train"></i>Train Loss <i class="lg-val"></i>Val Loss</span>
+              <!-- 充满整行三等分的固定子页签栏：收敛曲线与精度 | 验证预测对比图 | 训练实时日志 -->
+              <div class="tr-run-subtabs" role="tablist" aria-label="单次训练结果检视切换">
+                <button type="button" class="tr-run-subtab active" role="tab" aria-selected="true" data-run-view="metrics">
+                  收敛曲线与精度
+                </button>
+                <button type="button" class="tr-run-subtab" role="tab" aria-selected="false" data-run-view="previews">
+                  验证预测对比图<span id="tr-run-previews-count" class="tr-subtab-count">0</span>
+                </button>
+                <button type="button" class="tr-run-subtab" role="tab" aria-selected="false" data-run-view="logs">
+                  训练实时日志<span id="tr-run-logs-count" class="tr-subtab-count">0</span>
+                </button>
+              </div>
+
+              <!-- 仅下方的当前激活 TAB 内容区独立滚动 -->
+              <div id="tr-run-tab-scroll" class="tr-run-scroll">
+
+                <!-- 子视图 1：同屏并排 左「交互悬停+多实验叠加收敛曲线」 + 右「逐类精度评估表」 -->
+                <div id="tr-run-pane-metrics" class="tr-analytics-grid">
+                  <div class="tr-charts-col">
+                    <div class="tr-card">
+                      <div class="tr-card-head">
+                        <strong>Loss 收敛曲线</strong>
+                        <span id="tr-hover-loss" class="tr-chart-hover-readout"></span>
+                        <span id="tr-legend-loss" class="tr-chart-legend"><i class="lg-train"></i>训练 <i class="lg-val"></i>验证</span>
+                      </div>
+                      <div class="tr-canvas-box">
+                        <canvas id="tr-canvas-loss" width="520" height="175"></canvas>
+                      </div>
                     </div>
-                    <div class="tr-canvas-box">
-                      <canvas id="tr-canvas-loss" width="540" height="210"></canvas>
+
+                    <div class="tr-card">
+                      <div class="tr-card-head">
+                        <strong id="tr-chart-metric-title">验证集精度曲线</strong>
+                        <span id="tr-hover-metric" class="tr-chart-hover-readout"></span>
+                        <span id="tr-chart-metric-legend" class="tr-chart-legend"><i class="lg-metric"></i>精度 (%)</span>
+                      </div>
+                      <div class="tr-canvas-box">
+                        <canvas id="tr-canvas-metric" width="520" height="175"></canvas>
+                      </div>
                     </div>
                   </div>
-                  <div class="tr-card">
+
+                  <div class="tr-card tr-eval-card">
                     <div class="tr-card-head">
-                      <strong id="tr-chart-metric-title">验证集精度曲线</strong>
-                      <span id="tr-chart-metric-legend" class="tr-chart-legend"><i class="lg-metric"></i>Primary Metric (%)</span>
+                      <strong>逐类验证精度明细</strong>
+                      <span id="tr-eval-summary" class="muted-text mono-text"></span>
                     </div>
-                    <div class="tr-canvas-box">
-                      <canvas id="tr-canvas-metric" width="540" height="210"></canvas>
+                    <div id="tr-eval-table-wrap" class="tr-table-wrap">
+                      <div class="empty-hint">待训练产生最佳验证结果后展示逐类精度表。</div>
                     </div>
                   </div>
                 </div>
 
-                <div class="tr-card">
+                <!-- 子视图 2：中间轮次与最佳权重验证预测对比预览（点击支持滚轮无级缩放与拖拽平移） -->
+                <div id="tr-run-pane-previews" class="tr-card hidden">
                   <div class="tr-card-head">
-                    <strong>验证集预测视觉对比（影像原图 | 标注真值 | 模型预测）</strong>
-                    <span id="tr-previews-meta" class="muted-text">每轮最佳权重自动渲染对比切片</span>
+                    <strong>验证集预测视觉对比（影像原图 | 标注真值 | 模型预测，含各轮中间测试对比与最佳权重）</strong>
+                    <span id="tr-previews-meta" class="muted-text">点击任意对比图支持鼠标滚轮无级放大核查边缘</span>
                   </div>
                   <div id="tr-previews-gallery" class="tr-previews-gallery">
                     <div class="muted-text" style="padding: 8px 0">等待首轮验证完成后生成对比预览图…</div>
                   </div>
                 </div>
 
-                <div class="tr-card">
+                <!-- 子视图 3：训练容器实时日志终端 -->
+                <div id="tr-run-pane-logs" class="tr-card tr-log-card hidden">
                   <div class="tr-card-head">
                     <strong>训练容器实时日志 (<code>train.log</code>)</strong>
-                    <button type="button" id="btn-tr-delete-run" class="btn btn-xs danger-outline">删除此实验</button>
+                    <div style="display:flex;align-items:center;gap:8px">
+                      <span id="tr-log-meta" class="muted-text mono-text"></span>
+                      <button type="button" id="btn-tr-copy-log" class="btn btn-xs">复制日志</button>
+                    </div>
                   </div>
                   <pre id="tr-log-terminal" class="tr-log-terminal">等待训练容器输出日志…</pre>
                 </div>
               </div>
             </div>
-
-            <!-- 实验子页 2：逐类精度评估 -->
-            <div id="tr-exp-pane-eval" class="tr-exp-pane" role="tabpanel" hidden>
-              <div class="tr-card">
-                <div class="tr-card-head">
-                  <strong>验证集最佳权重逐类精度评估明细</strong>
-                  <span id="tr-eval-summary" class="muted-text"></span>
-                </div>
-                <div id="tr-eval-table-wrap" class="tr-table-wrap">
-                  <div class="empty-hint">待训练产生最佳验证结果后展示逐类精度表。</div>
-                </div>
-              </div>
-            </div>
-
-            <!-- 实验子页 3：新建训练（模型架构卡片矩阵 + 超参数配置） -->
-            <div id="tr-exp-pane-launch" class="tr-exp-pane" role="tabpanel" hidden>
-              <div class="tr-card">
-                <div class="tr-card-head">
-                  <strong>1. 选择遥感深度学习模型架构（已按项目任务分类自动匹配）</strong>
-                  <span id="tr-arch-match-hint" class="muted-text"></span>
-                </div>
-                <div id="tr-arch-cards-grid" class="tr-arch-cards-grid"></div>
-              </div>
-
-              <div class="tr-card">
-                <div class="tr-card-head">
-                  <strong>2. 训练超参数与遥感增强策略</strong>
-                  <span class="muted-text">切换架构时自动填入推荐默认值，支持按样本规模微调</span>
-                </div>
-                <div class="tr-hparams-grid">
-                  <label class="field">
-                    <span>训练总轮数 (Epochs)</span>
-                    <input id="inp-tr-hp-epochs" type="number" min="1" max="500" value="30" />
-                  </label>
-                  <label class="field">
-                    <span>批次大小 (Batch Size)</span>
-                    <input id="inp-tr-hp-batch" type="number" min="1" max="64" value="8" />
-                  </label>
-                  <label class="field">
-                    <span>初始学习率 (Learning Rate)</span>
-                    <input id="inp-tr-hp-lr" type="number" step="0.00005" min="0.000001" max="0.1" value="0.0005" />
-                  </label>
-                  <label class="field">
-                    <span>训练输入尺寸 (px)</span>
-                    <select id="sel-tr-hp-imgsize">
-                      <option value="256">256 × 256 px</option>
-                      <option value="512" selected>512 × 512 px</option>
-                      <option value="640">640 × 640 px</option>
-                      <option value="800">800 × 800 px</option>
-                      <option value="1024">1024 × 1024 px</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>优化器</span>
-                    <select id="sel-tr-hp-opt">
-                      <option value="adamw" selected>AdamW (余弦退火 Cosine)</option>
-                      <option value="sgd">SGD + Momentum (0.9)</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>早停耐心轮数 (Patience)</span>
-                    <input id="inp-tr-hp-patience" type="number" min="3" max="100" value="10" />
-                  </label>
-                  <label class="field">
-                    <span>遥感空间与辐射数据增强</span>
-                    <select id="sel-tr-hp-aug">
-                      <option value="rs_standard" selected>标准遥感增强 (8向旋转翻转 + 辐射增益抖动)</option>
-                      <option value="none">关闭数据增强</option>
-                    </select>
-                  </label>
-                  <label class="field">
-                    <span>混合精度加速 (AMP)</span>
-                    <select id="sel-tr-hp-amp">
-                      <option value="true" selected>开启 FP16 混合精度 (推荐，省显存提速)</option>
-                      <option value="false">FP32 全精度</option>
-                    </select>
-                  </label>
-                </div>
-                <div class="tr-launch-foot">
-                  <span id="tr-launch-ss-check" class="muted-text"></span>
-                  <button type="button" id="btn-tr-submit-run" class="btn primary">提交至 ib-modules 容器启动训练</button>
-                </div>
-              </div>
-            </div>
-
-            <!-- 实验子页 4：已发布模型版本 -->
-            <div id="tr-exp-pane-published" class="tr-exp-pane" role="tabpanel" hidden>
-              <div class="tr-card">
-                <div class="tr-card-head">
-                  <strong>本项目已发布的 AI 模型版本</strong>
-                  <span class="muted-text">发布后的模型自动热加载至样本工程 ✨ AI 责任格提取器与数据集全图解译服务</span>
-                </div>
-                <div id="tr-proj-published-list" class="tr-proj-published-list">
-                  <div class="empty-hint">本项目暂未发布 AI 模型版本。</div>
-                </div>
-              </div>
-            </div>
           </div>
         </div>
+
+        <!-- 视图 B：左栏切换到「AI 模型库」时同步联动的模型规格与溯源检视台 -->
+        <div id="tr-model-workspace" class="tr-model-workspace hidden"></div>
+
+        <!-- 视图 C：左栏切换到「算力资源」时同步联动的 GPU / 容器节点监控与接入工作台 -->
+        <div id="tr-worker-workspace" class="tr-model-workspace hidden"></div>
       </section>
     </div>
   </div>
@@ -4119,7 +4128,7 @@
           </div>
         </div>
 
-        <div id="ds-export-estimate-hint" class="sp-export-estimate-box">将对已完成责任格按指定步长重叠滑窗切分并落盘至服务器 AI 共享目录（自动按 80% Train / 20% Val 划分验证集）</div>
+        <div id="ds-export-estimate-hint" class="sp-export-estimate-box">将对已完成责任格按指定步长重叠滑窗切分并落盘至服务器 AI 共享目录（自动按 80% 训练 / 20% 验证 划分验证集）</div>
       </div>
       <div class="modal-foot">
         <button type="button" id="btn-ds-export-confirm" class="btn" style="margin-right: auto" title="不持久化样本集，仅直接打包下载临时 ZIP">仅下载临时 ZIP</button>
@@ -4170,7 +4179,7 @@
           <input id="inp-ds-grid-target-objs" type="number" min="5" max="200" value="20" />
         </label>
 
-        <div id="sp-batch-grid-hint" class="sp-export-estimate-box">新添加的责任格初始均为<strong>未分配</strong>状态（自动按空间分块标记 train/val/test）；添加后可点击「分配责任格」选择作业人执行平均分配。</div>
+        <div id="sp-batch-grid-hint" class="sp-export-estimate-box">新添加的责任格初始均为<strong>未分配</strong>状态（自动按空间分块标记 训练/验证/测试）；添加后可点击「分配责任格」选择作业人执行平均分配。</div>
       </div>
       <div class="modal-foot">
         <button type="button" id="btn-ds-grid-clear" class="btn danger-outline" style="margin-right: auto" title="清空当前采区尚未完成锁定的责任格">清空全部网格</button>
@@ -4516,10 +4525,9 @@
             <span>项目说明（可选）</span>
             <input id="inp-tr-proj-desc" type="text" maxlength="240" placeholder="适用卫星传感器、目标分辨率 GSD 或业务解译场景说明…" />
           </label>
-          <label class="checkbox-inline">
-            <input id="chk-tr-proj-public" type="checkbox" checked />
-            <span>公开展示该模型训练项目实验进展</span>
-          </label>
+          <div class="muted-text" style="font-size: 11.5px; line-height: 1.5">
+            训练项目与当前登录账号绑定隔离；训练完成后固化发布为 AI 模型时，可单独设置全平台公开共享或仅个人可用。
+          </div>
           <div id="tr-proj-modal-err" class="flash err hidden"></div>
         </div>
         <div class="modal-foot">
@@ -4552,6 +4560,27 @@
     </div>
   </div>
 
+  <!-- 模态框：更换训练项目默认网络模型架构 -->
+  <div id="modal-tr-arch-picker" class="overlay hidden" style="z-index: 68" role="dialog" aria-modal="true" aria-labelledby="modal-tr-arch-picker-title">
+    <div class="modal modal-md" style="width: min(760px, calc(100vw - 32px))">
+      <div class="modal-head">
+        <h3 id="modal-tr-arch-picker-title">更换项目默认网络模型</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-tr-arch-picker" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad">
+        <div id="tr-arch-picker-summary" class="pull-summary-box"></div>
+        <div id="tr-arch-picker-grid" class="tr-arch-cards-grid"></div>
+      </div>
+      <div class="modal-foot">
+        <span class="muted-text" style="margin-right:auto;font-size:11.5px">更换后将作为该项目下一次发起训练的默认网络架构与推荐超参</span>
+        <button type="button" class="btn" data-close-modal="modal-tr-arch-picker">取消</button>
+        <button type="button" id="btn-tr-arch-picker-save" class="btn primary">确认更换网络模型</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 模态框：样本集共享目录信息与引用授权管理 -->
   <div id="modal-sample-set-grants" class="overlay hidden" style="z-index: 66" role="dialog" aria-modal="true" aria-labelledby="modal-ss-grants-title">
     <div class="modal modal-md" style="width: min(620px, 100%)">
@@ -4577,7 +4606,10 @@
               <option value="USER">授权给平台用户</option>
             </select>
             <select id="sel-ss-grant-project" style="flex: 1"></select>
-            <input id="inp-ss-grant-user" type="text" class="hidden" style="flex: 1" placeholder="输入被授权用户名 (如 researcher)" />
+            <div id="ss-grant-user-wrap" class="tr-user-suggest-wrap hidden">
+              <input id="inp-ss-grant-user" type="text" autocomplete="off" spellcheck="false" placeholder="输入用户名、姓名或邮箱搜索用户…" />
+              <div id="ss-grant-user-suggest" class="tr-user-suggest-popover hidden" role="listbox" aria-label="匹配用户候选列表"></div>
+            </div>
             <button type="button" id="btn-ss-grant-add" class="btn primary" style="flex-shrink: 0">添加授权</button>
           </div>
           <label class="checkbox-inline" style="margin-top: 6px">
@@ -4694,23 +4726,281 @@
     </div>
   </div>
 
-  <!-- 模态框：验证集对比图放大查看 -->
+  <!-- 模态框：发起新训练实验（架构选择 + 超参数微调 / 克隆重训） -->
+  <div id="modal-tr-launch-run" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-tr-launch-title">
+    <div class="modal modal-md tr-launch-modal">
+      <div class="modal-head">
+        <h3 id="modal-tr-launch-title">发起新训练实验</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-tr-launch-run" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="tr-launch-modal-body">
+        <div id="tr-launch-context-box" class="pull-summary-box"></div>
+
+        <div class="tr-launch-section">
+          <div class="tr-launch-sec-head">
+            <strong>1. 选择遥感模型架构</strong>
+            <span id="tr-arch-match-hint" class="muted-text"></span>
+          </div>
+          <div id="tr-arch-cards-grid" class="tr-arch-cards-grid"></div>
+        </div>
+
+        <div class="tr-launch-section">
+          <div class="tr-launch-sec-head">
+            <strong>2. 训练超参数与遥感增强策略</strong>
+            <span class="muted-text">切换架构自动填入推荐值，也可基于前次实验微调对比</span>
+          </div>
+          <div class="tr-hparams-grid">
+            <label class="field">
+              <span>训练总轮数 (Epochs)</span>
+              <input id="inp-tr-hp-epochs" type="number" min="1" max="500" value="30" />
+            </label>
+            <label class="field">
+              <span>批次大小 (Batch Size)</span>
+              <input id="inp-tr-hp-batch" type="number" min="1" max="64" value="8" />
+            </label>
+            <label class="field">
+              <span>初始学习率 (Learning Rate)</span>
+              <input id="inp-tr-hp-lr" type="number" step="0.00005" min="0.000001" max="0.1" value="0.0005" />
+            </label>
+            <label class="field">
+              <span>训练输入尺寸 (px)</span>
+              <select id="sel-tr-hp-imgsize">
+                <option value="256">256 × 256 px</option>
+                <option value="512" selected>512 × 512 px</option>
+                <option value="640">640 × 640 px</option>
+                <option value="800">800 × 800 px</option>
+                <option value="1024">1024 × 1024 px</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>优化器</span>
+              <select id="sel-tr-hp-opt">
+                <option value="adamw" selected>AdamW (余弦退火 Cosine)</option>
+                <option value="sgd">SGD + Momentum (0.9)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>早停耐心轮数 (Patience)</span>
+              <input id="inp-tr-hp-patience" type="number" min="3" max="100" value="10" />
+            </label>
+            <label class="field">
+              <span>遥感空间与辐射增强</span>
+              <select id="sel-tr-hp-aug">
+                <option value="rs_standard" selected>标准遥感增强 (8向旋转翻转+辐射抖动)</option>
+                <option value="none">关闭数据增强</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>混合精度加速 (AMP)</span>
+              <select id="sel-tr-hp-amp">
+                <option value="true" selected>FP16 混合精度 (推荐)</option>
+                <option value="false">FP32 全精度</option>
+              </select>
+            </label>
+          </div>
+          <label class="field" style="margin-top: 8px">
+            <span>本次实验备注（可选，方便在实验列表中区分调参意图）</span>
+            <input id="inp-tr-run-note" type="text" maxlength="80" placeholder="如：基线实验 / 调小 lr=3e-4 + 开启边界防粘连…" />
+          </label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span id="tr-launch-worker-hint" class="muted-text" style="margin-right:auto;font-size:12px"></span>
+        <button type="button" class="btn" data-close-modal="modal-tr-launch-run">取消</button>
+        <button type="button" id="btn-tr-submit-run" class="btn primary">启动本次训练</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：验证集对比图放大查看（支持鼠标滚轮无级缩放与拖拽平移） -->
   <div id="modal-tr-preview-zoom" class="overlay hidden" style="z-index: 72" role="dialog" aria-modal="true" aria-labelledby="modal-tr-preview-zoom-title">
-    <div class="modal modal-md" style="width: min(920px, 96vw)">
+    <div class="modal modal-md" style="width: min(1020px, 96vw)">
       <div class="modal-head">
         <h3 id="modal-tr-preview-zoom-title">验证集预测视觉对比预览</h3>
         <button type="button" class="close-btn" data-close-modal="modal-tr-preview-zoom" aria-label="关闭" title="关闭">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
         </button>
       </div>
-      <div class="modal-body-pad" style="align-items: center; overflow: auto; max-height: 80vh">
-        <img id="img-tr-preview-zoom" src="" alt="验证集对比预览" style="max-width: 100%; height: auto; border: 1px solid var(--line)" />
+      <div id="tr-preview-zoom-stage" class="tr-preview-zoom-stage">
+        <div id="tr-preview-zoom-content" class="tr-preview-zoom-content">
+          <img id="img-tr-preview-zoom" draggable="false" src="" alt="验证集对比预览" />
+        </div>
+        <div class="ssb-zoom-hud" title="鼠标滚轮缩放 (100%~1000%) · 放大后左键拖拽平移 · 双击或点击百分比复位">
+          <button type="button" class="ssb-zoom-btn" id="btn-tr-pv-zoom-out" aria-label="缩小">−</button>
+          <button type="button" class="ssb-zoom-readout" id="btn-tr-pv-zoom-reset">100%</button>
+          <button type="button" class="ssb-zoom-btn" id="btn-tr-pv-zoom-in" aria-label="放大">+</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：遥感神经网络交互式结构拓扑图与动态张量维度检视器 -->
+  <div id="modal-tr-arch-topology" class="overlay hidden" style="z-index: 74" role="dialog" aria-modal="true" aria-labelledby="modal-tr-topo-title">
+    <div class="modal tr-topo-modal">
+      <div class="modal-head tr-topo-modal-head">
+        <div class="tr-topo-title-wrap">
+          <span id="tr-topo-task-badge" class="ds-proj-task-badge is-segmentation">地物分割</span>
+          <h3 id="modal-tr-topo-title">网络结构拓扑可视化</h3>
+          <code id="tr-topo-arch-code" class="mono-text tr-topo-arch-code" translate="no"></code>
+        </div>
+        <div class="tr-topo-head-controls">
+          <span class="tr-topo-head-label">切换架构</span>
+          <select id="sel-tr-topo-arch" class="tr-topo-compact-select tr-topo-arch-select" aria-label="切换预览同类别或其他遥感网络架构"></select>
+          <button type="button" id="btn-tr-topo-apply-arch" class="btn primary tr-topo-compact-btn hidden">选用此架构</button>
+          <button type="button" class="close-btn" data-close-modal="modal-tr-arch-topology" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- 顶部实时张量契约与交互推导控制条（单行紧凑对齐，严格 26px 等高） -->
+      <div class="tr-topo-contract-bar">
+        <div class="tr-topo-contract-left">
+          <span id="tr-topo-ctx-source" class="tr-badge is-running">架构推荐规格</span>
+          <span id="tr-topo-summary-metrics" class="tr-topo-summary-metrics mono-text"></span>
+        </div>
+        <div class="tr-topo-contract-controls">
+          <div class="tr-topo-ctrl-item">
+            <span class="tr-topo-ctrl-label">波段 C</span>
+            <select id="sel-tr-topo-bands" class="tr-topo-compact-select tr-topo-bands-select" aria-label="输入波段数 C">
+              <option value="1">1 波段 (SAR)</option>
+              <option value="3" selected>3 波段 (RGB)</option>
+              <option value="4">4 波段 (RGB+NIR)</option>
+              <option value="6">6 波段 (多光谱)</option>
+              <option value="8">8 波段 (高分)</option>
+              <option value="12">12 波段 (S2)</option>
+            </select>
+          </div>
+          <div class="tr-topo-ctrl-item">
+            <span class="tr-topo-ctrl-label">切片 H×W</span>
+            <select id="sel-tr-topo-imgsize" class="tr-topo-compact-select tr-topo-size-select" aria-label="输入切片尺寸 H×W">
+              <option value="256">256 × 256</option>
+              <option value="512" selected>512 × 512</option>
+              <option value="640">640 × 640</option>
+              <option value="800">800 × 800</option>
+              <option value="1024">1024 × 1024</option>
+            </select>
+          </div>
+          <div class="tr-topo-ctrl-item">
+            <span class="tr-topo-ctrl-label">类别 K</span>
+            <input id="inp-tr-topo-classes" type="number" min="1" max="128" value="4" class="tr-topo-compact-input mono-text" aria-label="目标前景类别数 K" />
+          </div>
+          <button type="button" id="btn-tr-topo-reset-spec" class="btn tr-topo-compact-btn" title="恢复为当前样本集或模型默认输入规格">复位</button>
+        </div>
+      </div>
+
+      <!-- 主体双栏：左「可无级缩放拖拽 SVG 分层拓扑画布」 + 右「选中功能块算子与遥感物理机制解析」 -->
+      <div class="tr-topo-workspace">
+        <div id="tr-topo-svg-stage" class="tr-topo-svg-stage" aria-label="神经网络数据流拓扑画布">
+          <div id="tr-topo-svg-content" class="tr-topo-svg-content"></div>
+          <div class="ssb-zoom-hud" title="鼠标滚轮无级缩放 · 按住左键拖拽平移 · 点击模块查看算子与张量流说明">
+            <button type="button" class="ssb-zoom-btn" id="btn-tr-topo-zoom-out" aria-label="缩小">−</button>
+            <button type="button" class="ssb-zoom-readout" id="btn-tr-topo-zoom-reset">100%</button>
+            <button type="button" class="ssb-zoom-btn" id="btn-tr-topo-zoom-in" aria-label="放大">+</button>
+          </div>
+          <div class="tr-topo-legend-bar">
+            <span><i class="topo-dot is-input"></i>输入层</span>
+            <span><i class="topo-dot is-backbone"></i>骨干特征提取</span>
+            <span><i class="topo-dot is-neck"></i>多尺度/跨期融合</span>
+            <span><i class="topo-dot is-head"></i>解码预测头</span>
+            <span><i class="topo-dot is-output"></i>监督损失与地理输出</span>
+            <span class="muted-text" style="margin-left:auto">点击任意模块查看张量推导与遥感机理 · 滚轮缩放 · 左键拖拽</span>
+          </div>
+        </div>
+
+        <aside id="tr-topo-inspector" class="tr-topo-inspector" aria-label="选中网络层详情与架构核心优势"></aside>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框：双栏浏览样本集与多任务切片检视器 -->
+  <div id="modal-sample-set-browser" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="modal-ssb-title">
+    <div class="modal ssb-modal">
+      <div class="modal-head">
+        <div class="ssb-modal-title-wrap">
+          <h3 id="modal-ssb-title">浏览样本集</h3>
+          <span id="ssb-accessible-count" class="ssb-head-sub"></span>
+        </div>
+        <div class="sp-picker-head-actions">
+          <button type="button" class="close-btn" data-close-modal="modal-sample-set-browser" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="ssb-layout">
+        <!-- 左栏：当前用户可打开的样本集列表 -->
+        <aside class="ssb-sidebar" aria-label="可打开的样本集列表">
+          <div class="ssb-side-filter">
+            <div class="ds-search-wrap ssb-search-wrap">
+              <svg class="ds-search-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="7" cy="7" r="4.8" />
+                <path d="m10.6 10.6 3.2 3.2" />
+              </svg>
+              <input id="ssb-set-query" type="text" placeholder="检索样本集名称、编码或工程…" autocomplete="off" spellcheck="false" aria-label="检索样本集" />
+              <button type="button" id="btn-ssb-set-query-clear" class="ds-query-clear hidden" title="清空检索" aria-label="清空检索">
+                <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+              </button>
+            </div>
+            <div id="ssb-set-task-tabs" class="days-range-tabs ssb-task-tabs" role="tablist" aria-label="按样本集任务类型筛选">
+              <button type="button" class="day-range-btn ssb-set-task-btn active" data-ssb-task="all">全部</button>
+              <button type="button" class="day-range-btn ssb-set-task-btn" data-ssb-task="segmentation">分割</button>
+              <button type="button" class="day-range-btn ssb-set-task-btn" data-ssb-task="detection">检测</button>
+              <button type="button" class="day-range-btn ssb-set-task-btn" data-ssb-task="change_detection">变化</button>
+              <button type="button" class="day-range-btn ssb-set-task-btn" data-ssb-task="classification">分类</button>
+            </div>
+          </div>
+          <div id="ssb-set-list" class="ssb-set-list" role="listbox" aria-label="样本集列表">
+            <div class="empty-hint">加载中...</div>
+          </div>
+        </aside>
+
+        <!-- 右栏：多任务自适应样本切片检视工作区 -->
+        <section class="ssb-viewer" aria-label="样本集切片查看器">
+          <div id="ssb-empty-state" class="ssb-empty-state">
+            <div class="ssb-empty-title">请从左侧选择一个可访问的样本集</div>
+            <div class="ssb-empty-sub">在样本工程中完成责任格标绘并点击「生成样本集」后，即可在此浏览图像切片、彩色语义掩膜、旋转检测框、双时相变化对比及场景标签分布。</div>
+          </div>
+
+          <div id="ssb-active-wrap" class="ssb-active-wrap hidden">
+            <div id="ssb-meta-bar" class="ssb-meta-bar"></div>
+            <div class="ssb-toolbar">
+              <div class="ssb-toolbar-row">
+                <div id="ssb-split-tabs" class="days-range-tabs ssb-split-tabs" role="tablist" aria-label="按训练划分筛选"></div>
+                <div class="ds-search-wrap ssb-patch-search-wrap">
+                  <svg class="ds-search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="7" cy="7" r="4.8" />
+                    <path d="m10.6 10.6 3.2 3.2" />
+                  </svg>
+                  <input id="ssb-patch-query" type="text" placeholder="按切片编号或底图过滤…" autocomplete="off" spellcheck="false" aria-label="过滤切片" />
+                </div>
+                <div id="ssb-visual-controls" class="ssb-visual-controls"></div>
+              </div>
+              <div id="ssb-class-chips-bar" class="ssb-class-chips-bar hidden"></div>
+            </div>
+
+            <div class="ssb-body">
+              <div class="ssb-gallery-col">
+                <div id="ssb-patch-grid" class="ssb-patch-grid"></div>
+                <div id="ssb-pagination-bar" class="ssb-pagination-bar">
+                  <span id="ssb-page-summary" class="ssb-page-summary"></span>
+                  <div class="ssb-page-btns">
+                    <button type="button" id="btn-ssb-page-prev" class="btn btn-xs">上一页</button>
+                    <button type="button" id="btn-ssb-page-next" class="btn btn-xs">下一页</button>
+                  </div>
+                </div>
+              </div>
+              <aside id="ssb-detail-pane" class="ssb-detail-pane hidden" aria-label="单张样本切片详情检视"></aside>
+            </div>
+          </div>
+        </section>
       </div>
     </div>
   </div>
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=231"></script>
+  <script type="module" src="/ui/app.js?v=252"></script>
 </body>
 </html>

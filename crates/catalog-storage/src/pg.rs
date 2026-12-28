@@ -9409,6 +9409,16 @@ impl CatalogRepository {
         let total_cols = ((east - west) / core_lon_step).ceil().clamp(1.0, 2_500.0) as i32;
         let total_rows = ((north - south) / core_lat_step).ceil().clamp(1.0, 2_500.0) as i32;
         let total_virtual_cells = i64::from(total_rows) * i64::from(total_cols);
+        let origin_west = if total_cols == 1 && core_lon_step > (east - west) {
+            0.5 * (west + east - core_lon_step)
+        } else {
+            west
+        };
+        let origin_north = if total_rows == 1 && core_lat_step > (north - south) {
+            0.5 * (north + south + core_lat_step)
+        } else {
+            north
+        };
 
         Ok((
             ds,
@@ -9422,8 +9432,8 @@ impl CatalogRepository {
                 core_span_m: (core_span_m * 100.0).round() / 100.0,
                 patch_span_m: (patch_span_m * 100.0).round() / 100.0,
                 extent_bbox: extent,
-                origin_west: west,
-                origin_north: north,
+                origin_west,
+                origin_north,
                 core_lon_step,
                 core_lat_step,
                 pad_lon,
@@ -9487,6 +9497,65 @@ impl CatalogRepository {
         rows.into_iter().map(map_dataset_grid_cell_row).collect()
     }
 
+    /// 列出样本工程下所有已挂载底图采区的全部已激活责任格（附带所属 `source_id`、`dataset_code` 与 `source_name`）。
+    pub async fn list_sample_project_grid_cells(
+        &self,
+        project_id: Uuid,
+    ) -> Result<Vec<DatasetGridCell>, CatalogError> {
+        let rows = sqlx::query(
+            "SELECT gc.cell_id, gc.dataset_id, gc.project_id,
+                    COALESCE(src.source_id, gc.source_id) AS source_id,
+                    md.code AS dataset_code,
+                    NULLIF(BTRIM(COALESCE(NULLIF(BTRIM(src.source_name), ''), md.name)), '') AS source_name,
+                    gc.class_ids,
+                    gc.quad_level, gc.grid_row, gc.grid_col, gc.cell_code,
+                    gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
+                    gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
+                    gc.reviewed_by, gc.reviewed_at, gc.notes, gc.estimated_targets,
+                    gc.created_at,
+                    GREATEST(gc.updated_at, COALESCE(ss.latest_sample_at, gc.updated_at)) AS updated_at,
+                    GREATEST(
+                        COALESCE(cardinality(gc.class_ids), 0)::bigint,
+                        COALESCE(ss.sample_cnt, 0)::bigint
+                    ) AS annotation_count
+             FROM cc_dataset_grid_cells gc
+             LEFT JOIN cc_model_datasets md ON md.dataset_id = gc.dataset_id
+             LEFT JOIN LATERAL (
+                 SELECT ps.source_id, ps.source_name, ps.sort_order
+                 FROM cc_sample_project_sources ps
+                 WHERE ps.project_id = gc.project_id
+                   AND (
+                       (gc.source_id IS NOT NULL AND ps.source_id = gc.source_id)
+                       OR (gc.source_id IS NULL AND ps.dataset_id = gc.dataset_id)
+                   )
+                 ORDER BY CASE WHEN ps.source_id = gc.source_id THEN 0 ELSE 1 END,
+                          ps.sort_order ASC
+                 LIMIT 1
+             ) src ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT COUNT(*)::bigint AS sample_cnt,
+                        MAX(s.updated_at) AS latest_sample_at
+                 FROM cc_dataset_samples s
+                 WHERE s.dataset_id = gc.dataset_id
+                   AND (gc.project_id IS NULL OR s.project_id = gc.project_id)
+                   AND s.feature_kind = 'ANNOTATION'
+                   AND ST_Intersects(s.geom, gc.core_geom)
+             ) ss ON TRUE
+             WHERE gc.project_id = $1
+             ORDER BY GREATEST(gc.updated_at, COALESCE(ss.latest_sample_at, gc.updated_at)) DESC,
+                      COALESCE(src.sort_order, 999999) ASC,
+                      gc.created_at DESC,
+                      gc.quad_level ASC,
+                      gc.grid_row ASC,
+                      gc.grid_col ASC",
+        )
+        .bind(project_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("查询样本工程全采区责任格列表失败: {e}")))?;
+
+        rows.into_iter().map(map_dataset_grid_cell_row).collect()
+    }
     /// 在数据集有效影像与行政区划交集范围内筛选尚未与同工程已激活格重叠的根节点行列号 `(grid_row, grid_col)`。
     pub async fn filter_valid_coverage_grid_coords(
         &self,
@@ -9524,6 +9593,15 @@ impl CatalogRepository {
              CROSS JOIN generate_series(0, $3 - 1) AS c(c_idx)
              CROSS JOIN ds
              CROSS JOIN cov
+             CROSS JOIN LATERAL (
+                 SELECT ST_MakeEnvelope(
+                     $4 + c.c_idx * $6,
+                     $5 - (r.r_idx + 1) * $7,
+                     $4 + (c.c_idx + 1) * $6,
+                     $5 - r.r_idx * $7,
+                     4326
+                 ) AS cell_env
+             ) ce
              WHERE NOT EXISTS (
                  SELECT 1 FROM cc_dataset_grid_cells ex
                  WHERE ex.dataset_id = $1
@@ -9542,28 +9620,14 @@ impl CatalogRepository {
              )
                AND (
                    ds.aoi_geom IS NULL
-                   OR ST_Intersects(
-                       ds.aoi_geom,
-                       ST_MakeEnvelope(
-                           $4 + c.c_idx * $6,
-                           $5 - (r.r_idx + 1) * $7,
-                           $4 + (c.c_idx + 1) * $6,
-                           $5 - r.r_idx * $7,
-                           4326
-                       )
-                   )
+                   OR ST_Intersects(ds.aoi_geom, ce.cell_env)
                )
                AND (
                    cov.img_geom IS NULL
-                   OR ST_Intersects(
-                       cov.img_geom,
-                       ST_MakeEnvelope(
-                           $4 + c.c_idx * $6,
-                           $5 - (r.r_idx + 1) * $7,
-                           $4 + (c.c_idx + 1) * $6,
-                           $5 - r.r_idx * $7,
-                           4326
-                       )
+                   OR (
+                       ST_Intersects(cov.img_geom, ce.cell_env)
+                       AND ST_Area(ST_Intersection(cov.img_geom, ce.cell_env))
+                           >= LEAST(($6 * $7) * 0.15, ST_Area(cov.img_geom) * 0.50)
                    )
                )
              ORDER BY r.r_idx ASC, c.c_idx ASC
@@ -9817,10 +9881,9 @@ impl CatalogRepository {
         let mut updated = Vec::with_capacity(cell_ids.len());
         for cid in cell_ids {
             let cur = sqlx::query(
-                "SELECT assignee, status, sample_split, class_ids FROM cc_dataset_grid_cells
-                 WHERE dataset_id = $1
+                "SELECT dataset_id, assignee, status, sample_split, class_ids FROM cc_dataset_grid_cells
+                 WHERE (($3::uuid IS NOT NULL AND project_id = $3) OR dataset_id = $1)
                    AND cell_id = $2
-                   AND ($3::uuid IS NULL OR project_id = $3)
                  FOR UPDATE",
             )
             .bind(dataset_id)
@@ -9831,6 +9894,7 @@ impl CatalogRepository {
             .map_err(|e| CatalogError::Internal(format!("锁定查询网格任务失败: {e}")))?;
 
             let Some(cur_row) = cur else { continue };
+            let cell_dataset_id: Uuid = cur_row.get("dataset_id");
             let cur_assignee: Option<String> = cur_row.get("assignee");
             let cur_status: String = cur_row.get("status");
             let cur_split: String = cur_row.get("sample_split");
@@ -9912,7 +9976,9 @@ impl CatalogRepository {
                      END,
                      updated_at = NOW()
                  WHERE gc.dataset_id = $1 AND gc.cell_id = $2
-                 RETURNING gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id, gc.class_ids,
+                 RETURNING gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id,
+                           (SELECT md.code FROM cc_model_datasets md WHERE md.dataset_id = gc.dataset_id) AS dataset_code,
+                           gc.class_ids,
                            gc.quad_level, gc.grid_row, gc.grid_col, gc.cell_code,
                            gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
                            gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
@@ -9929,7 +9995,7 @@ impl CatalogRepository {
                                )
                            ) AS annotation_count",
             )
-            .bind(dataset_id)
+            .bind(cell_dataset_id)
             .bind(cid)
             .bind(final_assignee)
             .bind(&final_status)
@@ -9981,13 +10047,25 @@ impl CatalogRepository {
             .map_err(|e| CatalogError::Internal(format!("开启责任格平均分配事务失败: {e}")))?;
 
         let unassigned_rows = sqlx::query(
-            "SELECT cell_id
-             FROM cc_dataset_grid_cells
-             WHERE dataset_id = $1
-               AND ($2::uuid IS NULL OR project_id = $2)
-               AND ($3::uuid IS NULL OR source_id = $3 OR source_id IS NULL)
-               AND (assignee IS NULL OR BTRIM(assignee) = '')
-             ORDER BY quad_level ASC, grid_row ASC, grid_col ASC, cell_code ASC
+            "SELECT gc.cell_id, gc.dataset_id
+             FROM cc_dataset_grid_cells gc
+             LEFT JOIN LATERAL (
+                 SELECT ps.sort_order
+                 FROM cc_sample_project_sources ps
+                 WHERE ps.project_id = gc.project_id
+                   AND (
+                       (gc.source_id IS NOT NULL AND ps.source_id = gc.source_id)
+                       OR (gc.source_id IS NULL AND ps.dataset_id = gc.dataset_id)
+                   )
+                 ORDER BY CASE WHEN ps.source_id = gc.source_id THEN 0 ELSE 1 END,
+                          ps.sort_order ASC
+                 LIMIT 1
+             ) src ON TRUE
+             WHERE (($2::uuid IS NOT NULL AND gc.project_id = $2) OR gc.dataset_id = $1)
+               AND ($3::uuid IS NULL OR gc.source_id = $3 OR gc.source_id IS NULL)
+               AND (gc.assignee IS NULL OR BTRIM(gc.assignee) = '')
+             ORDER BY COALESCE(src.sort_order, 999999) ASC,
+                      gc.quad_level ASC, gc.grid_row ASC, gc.grid_col ASC, gc.cell_code ASC
              FOR UPDATE",
         )
         .bind(dataset_id)
@@ -10008,6 +10086,7 @@ impl CatalogRepository {
 
         for (idx, r) in unassigned_rows.into_iter().enumerate() {
             let cid: Uuid = r.get("cell_id");
+            let cell_dataset_id: Uuid = r.get("dataset_id");
             let target_user = &clean_users[(idx * k) / n];
             let row = sqlx::query(
                 "UPDATE cc_dataset_grid_cells gc
@@ -10015,7 +10094,9 @@ impl CatalogRepository {
                      assigned_by = $4,
                      updated_at = NOW()
                  WHERE gc.dataset_id = $1 AND gc.cell_id = $2
-                 RETURNING gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id, gc.class_ids,
+                 RETURNING gc.cell_id, gc.dataset_id, gc.project_id, gc.source_id,
+                           (SELECT md.code FROM cc_model_datasets md WHERE md.dataset_id = gc.dataset_id) AS dataset_code,
+                           gc.class_ids,
                            gc.quad_level, gc.grid_row, gc.grid_col, gc.cell_code,
                            gc.block_px, gc.core_bbox, gc.patch_bbox, gc.status, gc.sample_split,
                            gc.assignee, gc.assigned_by, gc.completed_by, gc.completed_at,
@@ -10032,7 +10113,7 @@ impl CatalogRepository {
                                )
                            ) AS annotation_count",
             )
-            .bind(dataset_id)
+            .bind(cell_dataset_id)
             .bind(cid)
             .bind(target_user)
             .bind(actor)
@@ -10864,6 +10945,8 @@ fn map_dataset_grid_cell_row(
         dataset_id: row.get("dataset_id"),
         project_id: row.try_get("project_id").ok().flatten(),
         source_id: row.try_get("source_id").ok().flatten(),
+        dataset_code: row.try_get::<Option<String>, _>("dataset_code").ok().flatten(),
+        source_name: row.try_get::<Option<String>, _>("source_name").ok().flatten(),
         class_ids: row.try_get::<Vec<i32>, _>("class_ids").unwrap_or_default(),
         quad_level: row.try_get("quad_level").unwrap_or(0),
         grid_row: row.get("grid_row"),

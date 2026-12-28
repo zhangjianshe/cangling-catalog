@@ -989,3 +989,47 @@ ON CONFLICT (code) DO UPDATE SET
 - **`cc_training_runs`**：模型训练实验运行表，管理每次训练的候选模型架构（`arch_id`）、超参数快照、独立容器认领租约（`worker_id` / `lease_expires_at`）、状态机（`QUEUED -> RUNNING -> STOPPING -> STOPPED / COMPLETED / FAILED`）、逐 Epoch `metrics_history`、验证集预测对比图与最佳权重路径。
 - **`cc_ai_models`**：平台 AI 模型注册表，统一纳管内置基座模型（`BUILTIN`）与训练项目正式发布的业务模型（`TRAINED`），供样本工程 `✨AI` 辅助提取与数据集全图批量解译（**`cc_ai_inference_jobs`**）直接调用。
 - **`cc_ai_workers`**：独立 `ib-modules` GPU/CPU 容器算力节点心跳与设备显存状态表。
+
+
+### 10.1 动态训练网络架构注册表（`0035_dynamic_training_architectures.sql`）
+
+```sql
+CREATE TABLE IF NOT EXISTS cc_training_architectures (
+    arch_id                     VARCHAR(96)
+                                CONSTRAINT cc_training_architectures_pkey PRIMARY KEY,
+    name                        VARCHAR(200) NOT NULL,
+    family                      VARCHAR(120) NOT NULL DEFAULT 'Custom Architecture',
+    task_type                   VARCHAR(32) NOT NULL
+                                CONSTRAINT cc_training_architectures_task_chk
+                                CHECK (task_type IN ('segmentation', 'detection', 'change_detection', 'classification')),
+    primary_metric              VARCHAR(32) NOT NULL DEFAULT 'mIoU',
+    engine_kind                 VARCHAR(32) NOT NULL DEFAULT 'pytorch',
+    source_kind                 VARCHAR(24) NOT NULL DEFAULT 'WORKER'
+                                CONSTRAINT cc_training_architectures_source_chk
+                                CHECK (source_kind IN ('BUILTIN', 'WORKER', 'PLUGIN')),
+    supports_multiband_16bit    BOOLEAN NOT NULL DEFAULT FALSE,
+    supports_obb                BOOLEAN NOT NULL DEFAULT FALSE,
+    recommended_patch_size      INTEGER NOT NULL DEFAULT 512,
+    recommended_batch_size      INTEGER NOT NULL DEFAULT 8,
+    recommended_epochs          INTEGER NOT NULL DEFAULT 30,
+    recommended_lr              DOUBLE PRECISION NOT NULL DEFAULT 0.0005,
+    min_vram_gb                 DOUBLE PRECISION NOT NULL DEFAULT 4.0
+                                CONSTRAINT cc_training_architectures_vram_chk CHECK (min_vram_gb >= 0.0),
+    summary                     TEXT NOT NULL DEFAULT '',
+    tags                        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    extra_meta                  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    registered_by_worker        VARCHAR(128),
+    enabled                     BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order                  INTEGER NOT NULL DEFAULT 100,
+    last_seen_at                TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_cc_training_archs_task_order
+    ON cc_training_architectures (task_type ASC, sort_order ASC, arch_id ASC);
+CREATE INDEX IF NOT EXISTS idx_cc_training_archs_enabled
+    ON cc_training_architectures (enabled, updated_at DESC);
+```
+
+- **设计职责**：持久化记录由 `ib-modules` 算力节点心跳上报或共享目录 `model-plugins/` 插件扫描发现的扩展深度学习网络架构元数据及推荐超参数，与内置的 16 款遥感主力架构（含 `YOLO26` 系列 `yolo26m_obb` / `yolo26s_obb` / `yolo26m_hbb`）自动归并；同时配合 `cc_ai_workers.supported_archs` 在 `claim_next_queued_training_run` 阶段执行按节点架构能力过滤认领。

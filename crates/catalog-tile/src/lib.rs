@@ -3872,6 +3872,146 @@ pub fn render_raw_multiband_geotiff_patch(
     Ok((target_bands, band_names))
 }
 
+/// 将 16-bit / 多波段 GeoTIFF 样本切片（`*.tif`）自动按 2%~98% 分位数线性拉伸渲染为浏览器可直读的 8-bit RGB PNG。
+pub fn render_tiff_patch_preview_png(file_path: &Path) -> Result<Vec<u8>, CatalogError> {
+    let ds = Dataset::open(file_path)
+        .map_err(|e| CatalogError::Internal(format!("打开 TIF 样本切片失败: {e}")))?;
+    let (w, h) = ds.raster_size();
+    let n_bands = ds.raster_count();
+    if w == 0 || h == 0 || n_bands == 0 {
+        return Err(CatalogError::InvalidInput("TIF 样本切片尺寸或波段为空".into()));
+    }
+    let band_indices: [usize; 3] = if n_bands >= 3 { [1, 2, 3] } else { [1, 1, 1] };
+    let mut stretched_channels: Vec<Vec<u8>> = Vec::with_capacity(3);
+
+    for (ci, &b_idx) in band_indices.iter().enumerate() {
+        if ci > 0 && b_idx == band_indices[0] {
+            let cloned = stretched_channels[0].clone();
+            stretched_channels.push(cloned);
+            continue;
+        }
+        let rb = ds
+            .rasterband(b_idx)
+            .map_err(|e| CatalogError::Internal(format!("读取样本切片波段 {b_idx} 失败: {e}")))?;
+        let nodata = rb.no_data_value();
+        let buf = rb
+            .read_as::<f64>((0, 0), (w, h), (w, h), None)
+            .map_err(|e| CatalogError::Internal(format!("解码样本切片像素失败: {e}")))?;
+        let raw = buf.data();
+
+        let mut samples: Vec<f64> = Vec::with_capacity(raw.len() / 4 + 1);
+        let step = (raw.len() / 16_384).max(1);
+        for (i, &v) in raw.iter().enumerate() {
+            if i % step != 0 || !v.is_finite() {
+                continue;
+            }
+            if let Some(nd) = nodata
+                && (v - nd).abs() < 1e-6
+            {
+                continue;
+            }
+            if v == 0.0 {
+                continue;
+            }
+            samples.push(v);
+        }
+        let (lo, hi) = if samples.len() >= 16 {
+            samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let p02 = samples[(samples.len() * 2) / 100];
+            let p98 = samples[(samples.len() * 98) / 100];
+            if (p98 - p02).abs() > 1e-6 {
+                (p02, p98)
+            } else {
+                (samples[0], samples[samples.len() - 1].max(samples[0] + 1.0))
+            }
+        } else {
+            (0.0, 255.0)
+        };
+        let inv = 255.0 / (hi - lo).max(1e-6);
+        let mut ch = Vec::with_capacity(raw.len());
+        for &v in raw {
+            if !v.is_finite()
+                || v == 0.0
+                || nodata.is_some_and(|nd| (v - nd).abs() < 1e-6)
+            {
+                ch.push(0);
+            } else {
+                let norm = ((v - lo) * inv).clamp(1.0, 255.0) as u8;
+                ch.push(norm);
+            }
+        }
+        stretched_channels.push(ch);
+    }
+
+    let mut rgb = image::RgbImage::new(w as u32, h as u32);
+    let r_ch = &stretched_channels[0];
+    let g_ch = &stretched_channels[1];
+    let b_ch = &stretched_channels[2];
+    for (idx, px) in rgb.pixels_mut().enumerate() {
+        *px = image::Rgb([r_ch[idx], g_ch[idx], b_ch[idx]]);
+    }
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgb8(rgb)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| CatalogError::Internal(format!("编码 TIF 预览 PNG 失败: {e}")))?;
+    Ok(out)
+}
+
+/// 将单通道类别索引掩膜 PNG 按 256 色查找表着色为透明 RGBA PNG（可选自动增强 1px 矢量级高亮轮廓线）。
+pub fn colorize_sample_mask_png(
+    raw_png_bytes: &[u8],
+    color_lut: &[[u8; 4]; 256],
+    draw_contour: bool,
+) -> Result<Vec<u8>, CatalogError> {
+    let luma = image::load_from_memory(raw_png_bytes)
+        .map_err(|e| CatalogError::Internal(format!("解码掩膜 PNG 失败: {e}")))?
+        .to_luma8();
+    let (w, h) = luma.dimensions();
+    let raw = luma.as_raw();
+    let w_us = w as usize;
+    let h_us = h as usize;
+    let mut rgba = image::RgbaImage::new(w, h);
+
+    for y in 0..h_us {
+        let row_off = y * w_us;
+        for x in 0..w_us {
+            let v = raw[row_off + x];
+            let mut col = color_lut[v as usize];
+            if draw_contour && v > 0 && v != 255 && col[3] > 0 {
+                let is_edge = (x > 0 && raw[row_off + x - 1] != v)
+                    || (x + 1 < w_us && raw[row_off + x + 1] != v)
+                    || (y > 0 && raw[(y - 1) * w_us + x] != v)
+                    || (y + 1 < h_us && raw[(y + 1) * w_us + x] != v);
+                if is_edge {
+                    col[0] = col[0].saturating_add(42);
+                    col[1] = col[1].saturating_add(42);
+                    col[2] = col[2].saturating_add(42);
+                    col[3] = 255;
+                }
+            }
+            rgba.put_pixel(x as u32, y as u32, image::Rgba(col));
+        }
+    }
+
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .map_err(|e| CatalogError::Internal(format!("编码彩色掩膜 PNG 失败: {e}")))?;
+    Ok(out)
+}
+
+/// 快速检测单通道掩膜 PNG 是否包含指定像素索引值（用于多类别语义分割按类别过滤切片）。
+pub fn mask_png_contains_index(raw_png_bytes: &[u8], target_indices: &[u8]) -> bool {
+    if target_indices.is_empty() {
+        return false;
+    }
+    let Ok(img) = image::load_from_memory(raw_png_bytes) else {
+        return false;
+    };
+    let luma = img.to_luma8();
+    luma.as_raw().iter().any(|v| target_indices.contains(v))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

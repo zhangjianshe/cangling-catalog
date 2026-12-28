@@ -16,13 +16,14 @@ use catalog_core::{
     AiWorkerHeartbeatInput, CatalogError, CompleteTrainingRunInput, CreateSampleSetRecordInput,
     CreateTrainingProjectInput, CreateTrainingRunInput, DatasetGridCell, DatasetLabelClass,
     DatasetSampleFeature, PublishTrainingRunInput, SampleSet, TrainingRunEventInput,
-    UpdateTrainingProjectInput, UpsertDatasetAssetInput, UpsertSampleSetGrantInput,
-    builtin_remote_sensing_model_catalog, hex_encode, normalize_resource_code,
+    UpdateTrainingProjectInput, UpsertDatasetAssetInput, UpsertSampleSetGrantInput, hex_encode,
+    merge_remote_sensing_architectures, normalize_resource_code, scan_shared_model_plugin_specs,
 };
 use catalog_tile::{
-    OutputTileFormat, RasterStyleSpec, rasterize_grid_patch_boundary_mask_png,
-    rasterize_grid_patch_mask_png, render_mosaic_window_in_process,
-    render_raw_multiband_geotiff_patch,
+    OutputTileFormat, RasterStyleSpec, colorize_sample_mask_png, mask_png_contains_index,
+    rasterize_grid_patch_boundary_mask_png, rasterize_grid_patch_mask_png,
+    render_mosaic_window_in_process, render_raw_multiband_geotiff_patch,
+    render_tiff_patch_preview_png,
 };
 use chrono::Utc;
 use serde::Deserialize;
@@ -36,7 +37,8 @@ use crate::{
     try_resolve_request_principal, verify_authenticated_write_user, verify_machine_or_admin,
 };
 
-const TRAIN_LEASE_TTL_SECS: i64 = 7200;
+const TRAIN_HEARTBEAT_LEASE_SECS: i64 = 90;
+const TRAIN_TOKEN_TTL_SECS: i64 = 86400;
 
 pub(crate) fn build_training_routes() -> Router<AppState> {
     let weights_upload_route = Router::new()
@@ -55,6 +57,10 @@ pub(crate) fn build_training_routes() -> Router<AppState> {
         .route(
             "/api/v1/training/workers/heartbeat",
             post(api_ai_worker_heartbeat),
+        )
+        .route(
+            "/api/v1/training/workers/offline",
+            post(api_ai_worker_offline),
         )
         .route(
             "/api/v1/training/workers/claim",
@@ -83,6 +89,14 @@ pub(crate) fn build_training_routes() -> Router<AppState> {
         .route(
             "/api/v1/model/sample-sets/{id_or_code}/download.zip",
             get(api_download_sample_set_zip),
+        )
+        .route(
+            "/api/v1/model/sample-sets/{id_or_code}/browse",
+            get(api_browse_sample_set),
+        )
+        .route(
+            "/api/v1/model/sample-sets/{id_or_code}/file",
+            get(api_get_sample_set_file),
         )
         // 模型训练项目与实验运行
         .route(
@@ -214,18 +228,61 @@ fn verify_worker_or_run_lease(
     ))
 }
 
+async fn require_authenticated_training_user(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<crate::Principal, CatalogError> {
+    try_resolve_request_principal(headers, state)
+        .await?
+        .ok_or_else(|| CatalogError::Unauthorized("模型训练模块需登录账号后方可访问".into()))
+}
+
+async fn load_authorized_training_project(
+    repo: &catalog_storage::CatalogRepository,
+    code_or_id: &str,
+    principal: &crate::Principal,
+) -> Result<catalog_core::TrainingProject, CatalogError> {
+    let proj = repo
+        .get_training_project(code_or_id, Some(&principal.username), principal.is_admin())
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到模型训练项目: {code_or_id}")))?;
+    if !principal.is_admin() && proj.created_by != principal.username && !proj.can_edit {
+        let is_member = repo
+            .is_training_project_member(proj.training_project_id, &principal.username)
+            .await?;
+        if !is_member {
+            return Err(CatalogError::Forbidden("无权访问其他用户的模型训练项目".into()));
+        }
+    }
+    Ok(proj)
+}
+
 async fn api_list_training_architectures(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    require_authenticated_training_user(&headers, &state).await?;
+    let db_specs = if let Ok(repo) = require_repo(&state) {
+        repo.list_dynamic_training_architectures()
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let fs_plugin_specs = scan_shared_model_plugin_specs(&state.ai_shared_dir);
+    let architectures = merge_remote_sensing_architectures(db_specs, fs_plugin_specs);
     Ok(Json(json!({
-        "architectures": builtin_remote_sensing_model_catalog(),
+        "architectures": architectures,
         "shared_ai_dir": state.ai_shared_dir.display().to_string(),
+        "plugin_dir": state.ai_shared_dir.join("model-plugins").display().to_string(),
     })))
 }
 
 async fn api_list_ai_workers(
     State(state): State<AppState>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    require_authenticated_training_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let workers = repo.list_ai_workers().await?;
     let online_count = workers.iter().filter(|w| w.is_online).count();
@@ -246,7 +303,23 @@ async fn api_ai_worker_heartbeat(
     if req.worker_id.trim().is_empty() {
         return Err(CatalogError::InvalidInput("worker_id 不能为空".into()).into());
     }
-    repo.upsert_ai_worker_heartbeat(&req).await?;
+    let reclaimed = repo.upsert_ai_worker_heartbeat(&req).await?;
+    for (rid, pid, rnum, owner) in reclaimed {
+        state.realtime.emit_owner_or_admin(
+            "training.run_updated",
+            &owner,
+            json!({
+                "run_id": rid,
+                "training_project_id": pid,
+                "run_number": rnum,
+                "status": "FAILED",
+                "action": "reclaimed",
+            }),
+        );
+    }
+    state
+        .realtime
+        .notify_ai_worker_heartbeat(&req, req.active_run_id);
     let mut command = "IDLE";
     if let Some(active_id) = req.active_run_id
         && let Some(run) = repo.get_training_run(active_id).await?
@@ -262,6 +335,27 @@ async fn api_ai_worker_heartbeat(
         "command": command,
         "shared_ai_dir": state.ai_shared_dir.display().to_string(),
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AiWorkerOfflinePayload {
+    worker_id: String,
+}
+
+async fn api_ai_worker_offline(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<AiWorkerOfflinePayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let wid = req.worker_id.trim();
+    if wid.is_empty() {
+        return Err(CatalogError::InvalidInput("worker_id 不能为空".into()).into());
+    }
+    let repo = require_repo(&state)?;
+    repo.mark_ai_worker_offline(wid).await?;
+    state.realtime.notify_ai_worker_offline(wid);
+    Ok(Json(json!({ "ok": true, "worker_id": wid, "status": "OFFLINE" })))
 }
 
 // =============================================================================
@@ -526,9 +620,18 @@ async fn api_generate_sample_set_from_project(
 
     let target_dir = resolve_safe_shared_subpath(&state.ai_shared_dir, &rel_storage)?;
     let repo_bg = repo.clone();
+    let realtime_bg = state.realtime.clone();
     let ss_id = created_ss.sample_set_id;
     let proj_clone = proj.clone();
     let run_synchronously = total_planned_windows <= 32;
+
+    state.realtime.emit_authenticated(
+        "training.sample_set_updated",
+        json!({
+            "sample_set_id": ss_id,
+            "status": "GENERATING",
+        }),
+    );
 
     let worker_fut = async move {
         let style = match RasterStyleSpec::parse_with_decloud(
@@ -1181,14 +1284,36 @@ async fn api_generate_sample_set_from_project(
                         &bnames,
                     )
                     .await;
+                realtime_bg.emit_authenticated(
+                    "training.sample_set_updated",
+                    json!({
+                        "sample_set_id": ss_id,
+                        "status": "READY",
+                        "patch_count": patch_cnt,
+                    }),
+                );
             }
             Ok(Err(e)) => {
                 let _ = repo_bg.fail_sample_set_record(ss_id, &e.to_string()).await;
+                realtime_bg.emit_authenticated(
+                    "training.sample_set_updated",
+                    json!({
+                        "sample_set_id": ss_id,
+                        "status": "FAILED",
+                    }),
+                );
             }
             Err(join_err) => {
                 let _ = repo_bg
                     .fail_sample_set_record(ss_id, &format!("样本集生成工作线程崩溃: {join_err}"))
                     .await;
+                realtime_bg.emit_authenticated(
+                    "training.sample_set_updated",
+                    json!({
+                        "sample_set_id": ss_id,
+                        "status": "FAILED",
+                    }),
+                );
             }
         }
     };
@@ -1281,6 +1406,604 @@ async fn api_get_sample_set(
     })))
 }
 
+#[derive(Debug, Deserialize, Default)]
+struct BrowseSampleSetQuery {
+    split: Option<String>,
+    class_id: Option<i32>,
+    q: Option<String>,
+    page: Option<usize>,
+    page_size: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SampleSetFileQuery {
+    path: String,
+    #[serde(default)]
+    render: Option<String>,
+}
+
+fn parse_hex_color_rgb(hex: &str, fallback: [u8; 3]) -> [u8; 3] {
+    let s = hex.trim().trim_start_matches('#');
+    if s.len() == 6
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..2], 16),
+            u8::from_str_radix(&s[2..4], 16),
+            u8::from_str_radix(&s[4..6], 16),
+        )
+    {
+        return [r, g, b];
+    }
+    if s.len() == 3
+        && let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&s[0..1], 16),
+            u8::from_str_radix(&s[1..2], 16),
+            u8::from_str_radix(&s[2..3], 16),
+        )
+    {
+        return [r * 17, g * 17, b * 17];
+    }
+    fallback
+}
+
+fn fallback_palette_rgb(idx: usize) -> [u8; 3] {
+    const PALETTE: [[u8; 3]; 10] = [
+        [239, 68, 68],
+        [56, 189, 248],
+        [34, 197, 94],
+        [245, 158, 11],
+        [168, 85, 247],
+        [236, 72, 153],
+        [20, 184, 166],
+        [251, 146, 60],
+        [99, 102, 241],
+        [132, 204, 22],
+    ];
+    PALETTE[idx % PALETTE.len()]
+}
+
+fn build_sample_set_mask_color_lut(
+    ss: &SampleSet,
+    manifest_opt: Option<&Value>,
+) -> [[u8; 4]; 256] {
+    let mut lut = [[0_u8; 4]; 256];
+    let classes: Vec<DatasetLabelClass> = manifest_opt
+        .and_then(|m| m.get("label_classes"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .filter(|v: &Vec<DatasetLabelClass>| !v.is_empty())
+        .unwrap_or_else(|| ss.label_classes.clone());
+
+    let by_id: HashMap<i32, &DatasetLabelClass> = classes.iter().map(|c| (c.id, c)).collect();
+    let remap_contiguous = manifest_opt
+        .and_then(|m| m.get("remap_contiguous"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let train_to_cid: Vec<i32> = manifest_opt
+        .and_then(|m| m.get("train_index_to_class_id"))
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_else(|| {
+            let mut v = vec![0];
+            for c in classes.iter().filter(|c| c.id > 0) {
+                v.push(c.id);
+            }
+            v
+        });
+
+    for idx in 1..255usize {
+        let mapped_cid = if remap_contiguous {
+            train_to_cid.get(idx).copied()
+        } else {
+            Some(idx as i32)
+        };
+        let rgb = if let Some(cid) = mapped_cid
+            && let Some(cls) = by_id.get(&cid)
+        {
+            parse_hex_color_rgb(&cls.color, fallback_palette_rgb(idx - 1))
+        } else if idx == 1 && classes.len() == 1 {
+            parse_hex_color_rgb(&classes[0].color, fallback_palette_rgb(0))
+        } else {
+            fallback_palette_rgb(idx - 1)
+        };
+        lut[idx] = [rgb[0], rgb[1], rgb[2], 195];
+    }
+    // 0 (background) 与 255 (ignore_index) 保持全透明，不遮挡底图
+    lut[0] = [0, 0, 0, 0];
+    lut[255] = [0, 0, 0, 0];
+    lut
+}
+
+fn parse_yolo_label_boxes(
+    txt: &str,
+    fg_classes: &[DatasetLabelClass],
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for raw_line in txt.lines() {
+        let parts: Vec<&str> = raw_line.split_whitespace().collect();
+        if parts.len() < 5 {
+            continue;
+        }
+        let Ok(yolo_idx) = parts[0].parse::<usize>() else {
+            continue;
+        };
+        let nums: Vec<f64> = parts[1..]
+            .iter()
+            .filter_map(|s| s.parse::<f64>().ok())
+            .collect();
+        let pts: [[f64; 2]; 4] = if nums.len() >= 8 {
+            [
+                [nums[0].clamp(0.0, 1.0), nums[1].clamp(0.0, 1.0)],
+                [nums[2].clamp(0.0, 1.0), nums[3].clamp(0.0, 1.0)],
+                [nums[4].clamp(0.0, 1.0), nums[5].clamp(0.0, 1.0)],
+                [nums[6].clamp(0.0, 1.0), nums[7].clamp(0.0, 1.0)],
+            ]
+        } else if nums.len() >= 4 {
+            let (cx, cy, w, h) = (nums[0], nums[1], nums[2], nums[3]);
+            let x0 = (cx - 0.5 * w).clamp(0.0, 1.0);
+            let y0 = (cy - 0.5 * h).clamp(0.0, 1.0);
+            let x1 = (cx + 0.5 * w).clamp(0.0, 1.0);
+            let y1 = (cy + 0.5 * h).clamp(0.0, 1.0);
+            [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]
+        } else {
+            continue;
+        };
+        let cls_opt = fg_classes.get(yolo_idx);
+        let cid = cls_opt.map(|c| c.id).unwrap_or((yolo_idx + 1) as i32);
+        let cname = cls_opt
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| format!("类别 #{cid}"));
+        let col = cls_opt
+            .map(|c| c.color.clone())
+            .unwrap_or_else(|| "#38bdf8".to_string());
+        out.push(json!({
+            "yolo_index": yolo_idx,
+            "class_id": cid,
+            "class_name": cname,
+            "color": col,
+            "points": pts,
+        }));
+    }
+    out
+}
+
+async fn api_browse_sample_set(
+    State(state): State<AppState>,
+    AxumPath(id_or_code): AxumPath<String>,
+    Query(q): Query<BrowseSampleSetQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let principal = try_resolve_request_principal(&headers, &state).await?;
+    let viewer = principal.as_ref().map(|p| p.username.as_str());
+    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
+    let ss = repo
+        .get_sample_set(&id_or_code, viewer, is_admin)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本集: {id_or_code}")))?;
+    if !ss.can_reference {
+        return Err(CatalogError::Forbidden("无权浏览该私有样本集切片内容".into()).into());
+    }
+
+    let ss_dir = resolve_safe_shared_subpath(&state.ai_shared_dir, &ss.storage_path)?;
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = q.page_size.unwrap_or(24).clamp(1, 96);
+    let split_filter = q
+        .split
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|s| !s.is_empty() && s != "all");
+    let kw_filter = q
+        .q
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .filter(|s| !s.is_empty());
+    let class_filter = q.class_id;
+
+    let ss_clone = ss.clone();
+    let payload = tokio::task::spawn_blocking(move || -> Result<Value, CatalogError> {
+        let manifest_path = ss_dir.join("sample_set_manifest.json");
+        if !manifest_path.is_file() {
+            return Ok(json!({
+                "sample_set": ss_clone,
+                "has_manifest": false,
+                "has_boundary_masks": false,
+                "split_totals": { "all": 0, "train": 0, "val": 0, "test": 0 },
+                "class_legend": [],
+                "total_filtered": 0,
+                "page": 1,
+                "page_size": page_size,
+                "total_pages": 1,
+                "patches": [],
+            }));
+        }
+        let manifest_bytes = std::fs::read(&manifest_path)
+            .map_err(|e| CatalogError::Internal(format!("读取样本集清单失败: {e}")))?;
+        let manifest: Value = serde_json::from_slice(&manifest_bytes)
+            .map_err(|e| CatalogError::Internal(format!("解析样本集清单 JSON 失败: {e}")))?;
+
+        let classes: Vec<DatasetLabelClass> = manifest
+            .get("label_classes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .filter(|v: &Vec<DatasetLabelClass>| !v.is_empty())
+            .unwrap_or_else(|| ss_clone.label_classes.clone());
+        let fg_classes: Vec<DatasetLabelClass> = if classes.iter().any(|c| c.id > 0) {
+            classes.iter().filter(|c| c.id > 0).cloned().collect()
+        } else {
+            classes.clone()
+        };
+        let by_id: HashMap<i32, &DatasetLabelClass> = classes.iter().map(|c| (c.id, c)).collect();
+
+        let remap_contiguous = manifest
+            .get("remap_contiguous")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let train_to_cid: Vec<i32> = manifest
+            .get("train_index_to_class_id")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_else(|| {
+                let mut v = vec![0];
+                for c in &fg_classes {
+                    v.push(c.id);
+                }
+                v
+            });
+
+        let class_stats_obj = manifest
+            .get("class_stats")
+            .and_then(Value::as_object)
+            .or_else(|| ss_clone.class_stats.as_object());
+        let class_legend: Vec<Value> = fg_classes
+            .iter()
+            .map(|c| {
+                let safe_k: String = c
+                    .key
+                    .chars()
+                    .map(|ch| {
+                        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                            ch
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let cnt = class_stats_obj
+                    .and_then(|m| m.get(&c.key).or_else(|| m.get(&safe_k)))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                json!({
+                    "id": c.id,
+                    "key": c.key,
+                    "name": c.name,
+                    "color": c.color,
+                    "count": cnt,
+                })
+            })
+            .collect();
+
+        let raw_patches = manifest
+            .get("patches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut split_all = 0usize;
+        let mut split_train = 0usize;
+        let mut split_val = 0usize;
+        let mut split_test = 0usize;
+        let mut has_boundary_masks = false;
+
+        for p in &raw_patches {
+            split_all += 1;
+            match p
+                .get("split")
+                .and_then(Value::as_str)
+                .unwrap_or("train")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "val" | "valid" | "validation" => split_val += 1,
+                "test" => split_test += 1,
+                _ => split_train += 1,
+            }
+            if p.get("boundary_mask")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                has_boundary_masks = true;
+            }
+        }
+
+        // 计算按 class_id 过滤时的目标像素值（面向多类别分割掩膜）
+        let target_mask_indices: Vec<u8> = if let Some(fcid) = class_filter {
+            if remap_contiguous {
+                train_to_cid
+                    .iter()
+                    .enumerate()
+                    .filter(|&(idx, &cid)| idx > 0 && idx < 255 && cid == fcid)
+                    .map(|(idx, _)| idx as u8)
+                    .collect()
+            } else if (1..=254).contains(&fcid) {
+                vec![fcid as u8]
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        let task = ss_clone.task_type.as_str();
+        let mut filtered_refs: Vec<&Value> = Vec::with_capacity(raw_patches.len());
+
+        for p in &raw_patches {
+            let p_split = p
+                .get("split")
+                .and_then(Value::as_str)
+                .unwrap_or("train")
+                .to_ascii_lowercase();
+            let norm_split = match p_split.as_str() {
+                "val" | "valid" | "validation" => "val",
+                "test" => "test",
+                _ => "train",
+            };
+            if let Some(ref want_sp) = split_filter
+                && norm_split != want_sp
+            {
+                continue;
+            }
+
+            if let Some(ref kw) = kw_filter {
+                let pid = p.get("patch_id").and_then(Value::as_str).unwrap_or("");
+                let sds = p
+                    .get("source_dataset")
+                    .or_else(|| p.get("t1_dataset"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let t2ds = p.get("t2_dataset").and_then(Value::as_str).unwrap_or("");
+                let cls_hit = p
+                    .get("class_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|v| {
+                            v.as_i64()
+                                .and_then(|id| by_id.get(&(id as i32)))
+                                .is_some_and(|c| {
+                                    c.name.to_ascii_lowercase().contains(kw)
+                                        || c.key.to_ascii_lowercase().contains(kw)
+                                })
+                        })
+                    });
+                if !pid.to_ascii_lowercase().contains(kw)
+                    && !sds.to_ascii_lowercase().contains(kw)
+                    && !t2ds.to_ascii_lowercase().contains(kw)
+                    && !cls_hit
+                {
+                    continue;
+                }
+            }
+
+            if let Some(fcid) = class_filter {
+                let matched = match task {
+                    "classification" => p
+                        .get("class_ids")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| arr.iter().any(|v| v.as_i64() == Some(i64::from(fcid)))),
+                    "detection" => {
+                        if let Some(lbl_rel) = p.get("yolo_obb_label").and_then(Value::as_str)
+                            && let Ok(lbl_path) = resolve_safe_shared_subpath(&ss_dir, lbl_rel)
+                            && let Ok(txt) = std::fs::read_to_string(&lbl_path)
+                        {
+                            parse_yolo_label_boxes(&txt, &fg_classes)
+                                .iter()
+                                .any(|b| b.get("class_id").and_then(Value::as_i64) == Some(i64::from(fcid)))
+                        } else {
+                            false
+                        }
+                    }
+                    "change_detection" => {
+                        let cnt = p
+                            .get("change_polygons_in_window")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        if fg_classes.len() <= 1
+                            && fg_classes.first().is_none_or(|c| c.id == fcid)
+                        {
+                            cnt > 0
+                        } else if let Some(m_rel) = p.get("change_mask").and_then(Value::as_str)
+                            && let Ok(m_path) = resolve_safe_shared_subpath(&ss_dir, m_rel)
+                            && let Ok(bytes) = std::fs::read(&m_path)
+                        {
+                            mask_png_contains_index(&bytes, &target_mask_indices)
+                        } else {
+                            false
+                        }
+                    }
+                    _ => {
+                        let cnt = p
+                            .get("foreground_features_in_window")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(0);
+                        if fg_classes.len() <= 1
+                            && fg_classes.first().is_none_or(|c| c.id == fcid)
+                        {
+                            cnt > 0
+                        } else if let Some(m_rel) = p.get("mask").and_then(Value::as_str)
+                            && let Ok(m_path) = resolve_safe_shared_subpath(&ss_dir, m_rel)
+                            && let Ok(bytes) = std::fs::read(&m_path)
+                        {
+                            mask_png_contains_index(&bytes, &target_mask_indices)
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if !matched {
+                    continue;
+                }
+            }
+
+            filtered_refs.push(p);
+        }
+
+        let total_filtered = filtered_refs.len();
+        let total_pages = total_filtered.div_ceil(page_size).max(1);
+        let safe_page = page.min(total_pages);
+        let start = (safe_page - 1) * page_size;
+        let end = (start + page_size).min(total_filtered);
+
+        let mut page_items = Vec::with_capacity(end.saturating_sub(start));
+        for p in &filtered_refs[start..end] {
+            let mut item = (*p).clone();
+            if let Some(obj) = item.as_object_mut() {
+                if task == "classification" {
+                    let cids: Vec<i32> = obj
+                        .get("class_ids")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|v| v.as_i64().map(|n| n as i32))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let cls_list: Vec<Value> = cids
+                        .iter()
+                        .map(|cid| {
+                            if let Some(c) = by_id.get(cid) {
+                                json!({ "id": c.id, "key": c.key, "name": c.name, "color": c.color })
+                            } else {
+                                json!({ "id": cid, "key": format!("class_{cid}"), "name": format!("#{cid}"), "color": "#64748b" })
+                            }
+                        })
+                        .collect();
+                    obj.insert("classes".into(), Value::Array(cls_list));
+                } else if task == "detection" {
+                    let boxes = if let Some(lbl_rel) = obj.get("yolo_obb_label").and_then(Value::as_str)
+                        && let Ok(lbl_path) = resolve_safe_shared_subpath(&ss_dir, lbl_rel)
+                        && let Ok(txt) = std::fs::read_to_string(&lbl_path)
+                    {
+                        parse_yolo_label_boxes(&txt, &fg_classes)
+                    } else {
+                        Vec::new()
+                    };
+                    obj.insert("boxes".into(), Value::Array(boxes));
+                }
+            }
+            page_items.push(item);
+        }
+
+        Ok(json!({
+            "sample_set": ss_clone,
+            "has_manifest": true,
+            "has_boundary_masks": has_boundary_masks,
+            "split_totals": {
+                "all": split_all,
+                "train": split_train,
+                "val": split_val,
+                "test": split_test,
+            },
+            "class_legend": class_legend,
+            "total_filtered": total_filtered,
+            "page": safe_page,
+            "page_size": page_size,
+            "total_pages": total_pages,
+            "patches": page_items,
+        }))
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("读取样本集浏览数据线程异常: {e}")))??;
+
+    Ok(Json(payload))
+}
+
+async fn api_get_sample_set_file(
+    State(state): State<AppState>,
+    AxumPath(id_or_code): AxumPath<String>,
+    Query(q): Query<SampleSetFileQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let principal = try_resolve_request_principal(&headers, &state).await?;
+    let viewer = principal.as_ref().map(|p| p.username.as_str());
+    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
+    let ss = repo
+        .get_sample_set(&id_or_code, viewer, is_admin)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到样本集: {id_or_code}")))?;
+    if !ss.can_reference {
+        return Err(CatalogError::Forbidden("无权读取该私有样本集文件".into()).into());
+    }
+
+    let ss_dir = resolve_safe_shared_subpath(&state.ai_shared_dir, &ss.storage_path)?;
+    let file_path = resolve_safe_shared_subpath(&ss_dir, &q.path)?;
+    let render_mode = q
+        .render
+        .unwrap_or_else(|| "auto".to_string())
+        .trim()
+        .to_ascii_lowercase();
+
+    let (bytes, content_type) =
+        tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), CatalogError> {
+            if !file_path.is_file() {
+                return Err(CatalogError::NotFound("请求的样本切片文件不存在".into()));
+            }
+            let ext = file_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+
+            if render_mode == "color_mask" && ext == "png" {
+                let raw = std::fs::read(&file_path)
+                    .map_err(|e| CatalogError::Internal(format!("读取样本掩膜失败: {e}")))?;
+                let manifest_opt: Option<Value> = std::fs::read(ss_dir.join("sample_set_manifest.json"))
+                    .ok()
+                    .and_then(|b| serde_json::from_slice(&b).ok());
+                let lut = build_sample_set_mask_color_lut(&ss, manifest_opt.as_ref());
+                let png = colorize_sample_mask_png(&raw, &lut, true)?;
+                return Ok((png, "image/png"));
+            }
+
+            if render_mode == "boundary_mask" && ext == "png" {
+                let raw = std::fs::read(&file_path)
+                    .map_err(|e| CatalogError::Internal(format!("读取边界掩膜失败: {e}")))?;
+                let mut bnd_lut = [[0_u8; 4]; 256];
+                bnd_lut[1] = [16, 185, 129, 95];
+                bnd_lut[2] = [34, 211, 238, 245];
+                let png = colorize_sample_mask_png(&raw, &bnd_lut, false)?;
+                return Ok((png, "image/png"));
+            }
+
+            if (ext == "tif" || ext == "tiff") && render_mode != "raw" {
+                let png = render_tiff_patch_preview_png(&file_path)?;
+                return Ok((png, "image/png"));
+            }
+
+            let raw = std::fs::read(&file_path)
+                .map_err(|e| CatalogError::Internal(format!("读取样本文件失败: {e}")))?;
+            let mime = match ext.as_str() {
+                "png" => "image/png",
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "json" => "application/json",
+                "csv" | "txt" | "yaml" | "yml" => "text/plain; charset=utf-8",
+                "tif" | "tiff" => "image/tiff",
+                _ => "application/octet-stream",
+            };
+            Ok((raw, mime))
+        })
+        .await
+        .map_err(|e| CatalogError::Internal(format!("样本文件渲染线程异常: {e}")))??;
+
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, content_type),
+            (header::CACHE_CONTROL, "private, max-age=3600"),
+        ],
+        Bytes::from(bytes),
+    )
+        .into_response())
+}
+
 #[derive(Debug, Deserialize)]
 struct UpdateSampleSetPayload {
     name: Option<String>,
@@ -1318,6 +2041,10 @@ async fn api_update_sample_set(
         )
         .await?
         .ok_or_else(|| CatalogError::NotFound("样本集不存在".into()))?;
+    state.realtime.emit_authenticated(
+        "training.sample_set_updated",
+        json!({ "sample_set_id": ss.sample_set_id, "action": "updated" }),
+    );
     Ok(Json(json!({ "sample_set": updated })))
 }
 
@@ -1341,6 +2068,10 @@ async fn api_delete_sample_set(
     {
         let _ = std::fs::remove_dir_all(full);
     }
+    state.realtime.emit_authenticated(
+        "training.sample_set_updated",
+        json!({ "sample_set_id": ss.sample_set_id, "action": "deleted" }),
+    );
     Ok(Json(json!({ "deleted": true, "sample_set_id": ss.sample_set_id })))
 }
 
@@ -1388,6 +2119,10 @@ async fn api_upsert_sample_set_grant(
         .upsert_sample_set_grant(ss.sample_set_id, &req, &principal.username)
         .await?;
     let grants = repo.list_sample_set_grants(ss.sample_set_id).await?;
+    state.realtime.emit_authenticated(
+        "training.sample_set_updated",
+        json!({ "sample_set_id": ss.sample_set_id, "action": "grant_upserted" }),
+    );
     Ok(Json(json!({ "grant": grant, "grants": grants })))
 }
 
@@ -1409,6 +2144,10 @@ async fn api_delete_sample_set_grant(
         .delete_sample_set_grant(ss.sample_set_id, grant_id)
         .await?;
     let grants = repo.list_sample_set_grants(ss.sample_set_id).await?;
+    state.realtime.emit_authenticated(
+        "training.sample_set_updated",
+        json!({ "sample_set_id": ss.sample_set_id, "action": "grant_deleted" }),
+    );
     Ok(Json(json!({ "removed": removed, "grants": grants })))
 }
 
@@ -1550,6 +2289,7 @@ async fn api_download_sample_set_zip(
 #[derive(Debug, Deserialize, Default)]
 struct ListTrainingProjectsQuery {
     task_type: Option<String>,
+    scope: Option<String>,
 }
 
 async fn api_list_training_projects(
@@ -1557,12 +2297,16 @@ async fn api_list_training_projects(
     Query(q): Query<ListTrainingProjectsQuery>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    let principal = require_authenticated_training_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
-    let principal = try_resolve_request_principal(&headers, &state).await?;
-    let viewer = principal.as_ref().map(|p| p.username.as_str());
-    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
+    let include_all = principal.is_admin() && q.scope.as_deref() == Some("all");
     let projects = repo
-        .list_training_projects(q.task_type.as_deref(), viewer, is_admin)
+        .list_training_projects(
+            q.task_type.as_deref(),
+            Some(&principal.username),
+            principal.is_admin(),
+            include_all,
+        )
         .await?;
     Ok(Json(json!({ "projects": projects })))
 }
@@ -1585,26 +2329,22 @@ async fn api_get_training_project(
     AxumPath(code_or_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    let principal = require_authenticated_training_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
-    let principal = try_resolve_request_principal(&headers, &state).await?;
-    let viewer = principal.as_ref().map(|p| p.username.as_str());
-    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
-    let proj = repo
-        .get_training_project(&code_or_id, viewer, is_admin)
-        .await?
-        .ok_or_else(|| CatalogError::NotFound(format!("未找到模型训练项目: {code_or_id}")))?;
-    if !proj.is_public && !proj.can_edit && viewer != Some(proj.created_by.as_str()) {
-        return Err(CatalogError::Forbidden("无权查看该私有模型训练项目".into()).into());
-    }
+    let proj = load_authorized_training_project(repo, &code_or_id, &principal).await?;
     let runs = repo.list_training_runs(proj.training_project_id).await?;
     let sample_set = if let Some(ss_id) = proj.sample_set_id {
-        repo.get_sample_set(&ss_id.to_string(), viewer, is_admin)
-            .await?
+        repo.get_sample_set(
+            &ss_id.to_string(),
+            Some(&principal.username),
+            principal.is_admin(),
+        )
+        .await?
     } else {
         None
     };
     let models = repo
-        .list_ai_models(None, true)
+        .list_ai_models(None, true, Some(&principal.username), principal.is_admin())
         .await?
         .into_iter()
         .filter(|m| m.training_project_id == Some(proj.training_project_id))
@@ -1680,14 +2420,9 @@ async fn api_list_training_runs(
     AxumPath(code_or_id): AxumPath<String>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    let principal = require_authenticated_training_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
-    let principal = try_resolve_request_principal(&headers, &state).await?;
-    let viewer = principal.as_ref().map(|p| p.username.as_str());
-    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
-    let proj = repo
-        .get_training_project(&code_or_id, viewer, is_admin)
-        .await?
-        .ok_or_else(|| CatalogError::NotFound(format!("未找到模型训练项目: {code_or_id}")))?;
+    let proj = load_authorized_training_project(repo, &code_or_id, &principal).await?;
     let runs = repo.list_training_runs(proj.training_project_id).await?;
     Ok(Json(json!({ "runs": runs })))
 }
@@ -1723,18 +2458,33 @@ async fn api_create_training_run(
     let run = repo
         .create_training_run(&proj, &ss, &req, &principal.username)
         .await?;
+    state.realtime.emit_owner_or_admin(
+        "training.run_updated",
+        &proj.created_by,
+        json!({
+            "run_id": run.run_id,
+            "training_project_id": proj.training_project_id,
+            "run_number": run.run_number,
+            "status": run.status,
+            "action": "queued",
+        }),
+    );
     Ok((StatusCode::CREATED, Json(json!({ "run": run }))))
 }
 
 async fn api_get_training_run(
     State(state): State<AppState>,
     AxumPath(run_id): AxumPath<Uuid>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
+    let principal = require_authenticated_training_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let run = repo
         .get_training_run(run_id)
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到训练实验记录: {run_id}")))?;
+    load_authorized_training_project(repo, &run.training_project_id.to_string(), &principal)
+        .await?;
     Ok(Json(json!({ "run": run })))
 }
 
@@ -1761,6 +2511,16 @@ async fn api_stop_training_run(
         return Err(CatalogError::Forbidden("无权停止该训练任务".into()).into());
     }
     let updated = repo.request_stop_training_run(run_id).await?;
+    state.realtime.emit_owner_or_admin(
+        "training.run_updated",
+        &proj.created_by,
+        json!({
+            "run_id": run_id,
+            "training_project_id": proj.training_project_id,
+            "status": updated.as_ref().map(|r| r.status.as_str()).unwrap_or("STOPPING"),
+            "action": "stopping",
+        }),
+    );
     Ok(Json(json!({ "run": updated })))
 }
 
@@ -1796,6 +2556,15 @@ async fn api_delete_training_run(
         let _ = std::fs::remove_dir_all(full);
     }
     repo.delete_training_run(run_id).await?;
+    state.realtime.emit_owner_or_admin(
+        "training.run_updated",
+        &proj.created_by,
+        json!({
+            "run_id": run_id,
+            "training_project_id": proj.training_project_id,
+            "action": "deleted",
+        }),
+    );
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1810,19 +2579,57 @@ async fn api_claim_training_run(
 ) -> Result<Response, ApiError> {
     verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
-    repo.upsert_ai_worker_heartbeat(&req).await?;
+    let reclaimed = repo.upsert_ai_worker_heartbeat(&req).await?;
+    for (rid, pid, rnum, owner) in reclaimed {
+        state.realtime.emit_owner_or_admin(
+            "training.run_updated",
+            &owner,
+            json!({
+                "run_id": rid,
+                "training_project_id": pid,
+                "run_number": rnum,
+                "status": "FAILED",
+                "action": "reclaimed",
+            }),
+        );
+    }
 
     let gpu_desc = match (&req.gpu_name, req.vram_total_mb) {
         (Some(name), Some(mb)) => Some(format!("{name} ({mb} MiB)")),
         (Some(name), None) => Some(name.clone()),
         _ => req.device_kind.clone(),
     };
+    let supported_archs = req.supported_archs.as_deref().unwrap_or(&[]);
     let Some(run) = repo
-        .claim_next_queued_training_run(&req.worker_id, gpu_desc.as_deref(), TRAIN_LEASE_TTL_SECS)
+        .claim_next_queued_training_run(
+            &req.worker_id,
+            gpu_desc.as_deref(),
+            supported_archs,
+            TRAIN_HEARTBEAT_LEASE_SECS,
+        )
         .await?
     else {
+        state
+            .realtime
+            .notify_ai_worker_heartbeat(&req, req.active_run_id);
         return Ok(StatusCode::NO_CONTENT.into_response());
     };
+
+    state
+        .realtime
+        .notify_ai_worker_heartbeat(&req, Some(run.run_id));
+    state.realtime.emit_owner_or_admin(
+        "training.run_updated",
+        &run.created_by,
+        json!({
+            "run_id": run.run_id,
+            "training_project_id": run.training_project_id,
+            "run_number": run.run_number,
+            "status": run.status,
+            "worker_id": req.worker_id,
+            "action": "claimed",
+        }),
+    );
 
     let ss_id = run.sample_set_id.ok_or_else(|| {
         CatalogError::Conflict("该训练任务关联的样本集已被删除，无法执行".into())
@@ -1832,7 +2639,7 @@ async fn api_claim_training_run(
         .await?
         .ok_or_else(|| CatalogError::NotFound("训练关联的样本集不存在".into()))?;
 
-    let exp_unix = Utc::now().timestamp() + TRAIN_LEASE_TTL_SECS;
+    let exp_unix = Utc::now().timestamp() + TRAIN_TOKEN_TTL_SECS;
     let lease_token = state
         .lease_signer
         .issue(run.run_id, "train_run", exp_unix)?;
@@ -1863,8 +2670,25 @@ async fn api_report_training_run_event(
     verify_worker_or_run_lease(&headers, &state, run_id, ev.lease_token.as_deref())?;
     let repo = require_repo(&state)?;
     let cmd = repo
-        .append_training_run_event(run_id, &ev, TRAIN_LEASE_TTL_SECS)
+        .append_training_run_event(run_id, &ev, TRAIN_HEARTBEAT_LEASE_SECS)
         .await?;
+    if let Ok(Some(run)) = repo.get_training_run(run_id).await {
+        state.realtime.emit_owner_or_admin(
+            "training.run_updated",
+            &run.created_by,
+            json!({
+                "run_id": run.run_id,
+                "training_project_id": run.training_project_id,
+                "run_number": run.run_number,
+                "status": run.status,
+                "current_epoch": run.current_epoch,
+                "total_epochs": run.total_epochs,
+                "progress_pct": run.progress_pct,
+                "best_metric_value": run.best_metric_value,
+                "action": "progress",
+            }),
+        );
+    }
     Ok(Json(json!({
         "ok": true,
         "command": cmd,
@@ -1880,6 +2704,18 @@ async fn api_complete_training_run(
     verify_worker_or_run_lease(&headers, &state, run_id, req.lease_token.as_deref())?;
     let repo = require_repo(&state)?;
     let run = repo.complete_training_run(run_id, &req).await?;
+    state.realtime.emit_owner_or_admin(
+        "training.run_updated",
+        &run.created_by,
+        json!({
+            "run_id": run.run_id,
+            "training_project_id": run.training_project_id,
+            "run_number": run.run_number,
+            "status": run.status,
+            "best_metric_value": run.best_metric_value,
+            "action": "completed",
+        }),
+    );
     Ok(Json(json!({ "ok": true, "run": run })))
 }
 
@@ -1932,15 +2768,19 @@ async fn api_upload_training_run_weights(
 async fn api_get_training_run_preview(
     State(state): State<AppState>,
     AxumPath((run_id, filename)): AxumPath<(Uuid, String)>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
         return Err(CatalogError::InvalidInput("预览图文件名非法".into()).into());
     }
+    let principal = require_authenticated_training_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let run = repo
         .get_training_run(run_id)
         .await?
         .ok_or_else(|| CatalogError::NotFound("训练实验不存在".into()))?;
+    load_authorized_training_project(repo, &run.training_project_id.to_string(), &principal)
+        .await?;
     let wd = run
         .work_dir
         .ok_or_else(|| CatalogError::NotFound("该实验无工作目录".into()))?;
@@ -1956,7 +2796,7 @@ async fn api_get_training_run_preview(
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, ctype),
-            (header::CACHE_CONTROL, "public, max-age=60".to_string()),
+            (header::CACHE_CONTROL, "private, max-age=60".to_string()),
         ],
         bytes,
     )
@@ -2120,6 +2960,15 @@ async fn api_publish_training_run_model(
         )
         .await?;
 
+    state.realtime.emit_authenticated(
+        "training.ai_model_updated",
+        json!({
+            "model_id": published.model_id,
+            "code": published.code,
+            "version": published.version,
+            "action": "published",
+        }),
+    );
     Ok((StatusCode::CREATED, Json(json!({ "model": published }))))
 }
 
@@ -2136,10 +2985,19 @@ struct ListAiModelsQuery {
 async fn api_list_ai_models(
     State(state): State<AppState>,
     Query(q): Query<ListAiModelsQuery>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
+    let principal = try_resolve_request_principal(&headers, &state).await?;
+    let viewer = principal.as_ref().map(|p| p.username.as_str());
+    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
     let models = repo
-        .list_ai_models(q.task_type.as_deref(), q.include_archived.unwrap_or(false))
+        .list_ai_models(
+            q.task_type.as_deref(),
+            q.include_archived.unwrap_or(false),
+            viewer,
+            is_admin,
+        )
         .await?;
     Ok(Json(json!({ "models": models })))
 }
@@ -2147,12 +3005,23 @@ async fn api_list_ai_models(
 async fn api_get_ai_model(
     State(state): State<AppState>,
     AxumPath(id_or_code): AxumPath<String>,
+    headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
     let repo = require_repo(&state)?;
+    let principal = try_resolve_request_principal(&headers, &state).await?;
+    let viewer = principal.as_ref().map(|p| p.username.as_str());
+    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
     let model = repo
         .get_ai_model(&id_or_code)
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到 AI 模型: {id_or_code}")))?;
+    if model.source_kind != "BUILTIN"
+        && !model.is_public
+        && !is_admin
+        && viewer != Some(model.published_by.as_str())
+    {
+        return Err(CatalogError::Forbidden("无权查看该私有发布的 AI 模型".into()).into());
+    }
     Ok(Json(json!({ "model": model })))
 }
 
@@ -2180,6 +3049,14 @@ async fn api_update_ai_model(
     let updated = repo
         .update_ai_model_status(m.model_id, req.status.as_deref(), req.is_public)
         .await?;
+    state.realtime.emit_authenticated(
+        "training.ai_model_updated",
+        json!({
+            "model_id": m.model_id,
+            "status": updated.as_ref().map(|x| x.status.as_str()),
+            "action": "updated",
+        }),
+    );
     Ok(Json(json!({ "model": updated })))
 }
 
@@ -2208,6 +3085,10 @@ async fn api_delete_ai_model(
         let _ = std::fs::remove_dir_all(dir);
     }
     repo.delete_ai_model(m.model_id).await?;
+    state.realtime.emit_authenticated(
+        "training.ai_model_updated",
+        json!({ "model_id": m.model_id, "action": "deleted" }),
+    );
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -2245,6 +3126,13 @@ async fn api_run_dataset_ai_inference(
         .get_ai_model(&req.model_id)
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到所选 AI 模型: {}", req.model_id)))?;
+    if model.source_kind != "BUILTIN"
+        && !model.is_public
+        && !principal.is_admin()
+        && model.published_by != principal.username
+    {
+        return Err(CatalogError::Forbidden("无权调用其他用户私有发布的 AI 模型".into()).into());
+    }
     let base_url = state.ai_extract_url.as_ref().ok_or_else(|| {
         CatalogError::Conflict("当前未连接 ib-modules AI 推理服务 (CATALOG_AI_EXTRACT_URL)".into())
     })?;
@@ -2431,6 +3319,16 @@ async fn api_run_dataset_ai_inference(
             None,
         )
         .await;
+
+    state.realtime.emit_authenticated(
+        "dataset.ai_inference_completed",
+        json!({
+            "dataset_id": ds.dataset_id,
+            "dataset_code": ds.code,
+            "asset_id": saved_asset.asset_id,
+            "feature_count": feat_cnt,
+        }),
+    );
 
     Ok(Json(json!({
         "ok": true,

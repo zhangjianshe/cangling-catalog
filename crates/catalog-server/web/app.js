@@ -1,4 +1,4 @@
-import { initModelTrainingModule } from "/ui/training.js?v=221";
+import { initModelTrainingModule } from "/ui/training.js?v=238";
 
 const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
 let trainingModule = null;
@@ -151,7 +151,7 @@ const state = {
   dsSamples: [],
   dsSelectedSampleId: null,
   dsSelectedSampleIds: [], // Shift+点击多选有序 ID 列表（最后一个为末选切割对象 cutter）
-  dsSampleTool: "none", // "none" | "box-select" | "polygon" | "rot-rect" | "obb-rect" | "rect" | "road-line" | "lasso" | "magic-wand" | "cls-paint" | "cls-box" | "cls-erase" | "modify" | "split" | "erase" | "clone" | "pick-grid"
+  dsSampleTool: "none", // "none" | "box-select" | "move" | "polygon" | "rot-rect" | "obb-rect" | "rect" | "road-line" | "lasso" | "magic-wand" | "cls-paint" | "cls-box" | "cls-erase" | "modify" | "split" | "erase" | "clone" | "pick-grid"
   dsSampleDraftCoords: [],
   dsSampleDraftHover: null,
   dsRoadWidthM: 6.0,
@@ -170,6 +170,7 @@ const state = {
   dsGridFilter: "all", // "all" | "mine" | "pending" | "done"
   dsGridViewMode: "list", // "list" | "grid"
   dsFocusedGridCellId: null,
+  pendingFocusGridCellId: null,
   dsSourceTotalSampleCount: 0,
   dsLoadingCellSamples: false,
   dsCellFetchSeq: 0,
@@ -191,6 +192,29 @@ const state = {
   measureFinished: false,
   measureLastClickTs: 0,
   measureRafPending: false,
+  ssbSampleSets: [],
+  ssbSetQuery: "",
+  ssbSetTaskFilter: "all",
+  ssbActiveSampleSetId: null,
+  ssbBrowseData: null,
+  ssbLoadingBrowse: false,
+  ssbSplitFilter: "all",
+  ssbClassFilter: null,
+  ssbPatchQuery: "",
+  ssbPage: 1,
+  ssbPageSize: 24,
+  ssbSegViewMode: "overlay", // "overlay" | "side" | "image" | "mask" | "boundary"
+  ssbCdViewMode: "dual", // "dual" | "t2_overlay" | "t1" | "mask"
+  ssbClsDensity: "normal", // "normal" | "large"
+  ssbDetShowBoxes: true,
+  ssbDetShowLabels: true,
+  ssbMaskOpacity: 72,
+  ssbSelectedPatchId: null,
+  ssbSwipePct: 50,
+  ssbHoverBoxIdx: -1,
+  ssbZoom: 1,
+  ssbPanX: 0,
+  ssbPanY: 0,
 };
 
 function isAdminUser() {
@@ -2954,6 +2978,7 @@ function initEarthAoiDragGlass() {
   });
 
   glass.addEventListener("pointermove", (e) => {
+    e.stopPropagation();
     if (rightPanCtx && e.pointerId === rightPanCtx.pointerId) {
       rightPanCtx.pendingX = e.clientX;
       rightPanCtx.pendingY = e.clientY;
@@ -3093,6 +3118,9 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
       },
       { passive: true }
     );
+  }
+  if (iframeWin) {
+    iframeWin.__catalogInterceptEarthKeyDown = (ev) => interceptEarthIframeKeyDown(ev);
   }
 
   bridge.on("ready", (cam) => {
@@ -3644,6 +3672,10 @@ function applyAuthState(auth) {
   const noticeText = $("ingest-auth-notice-text");
   const noticeBtn = $("btn-ingest-login");
   const dsAdminScopeTabs = $("ds-admin-scope-tabs");
+  const navTabTraining = $("nav-tab-training");
+  if (navTabTraining) {
+    navTabTraining.classList.toggle("hidden", !state.authenticated);
+  }
 
   if (state.authenticated) {
     headerLoginBtn.classList.add("hidden");
@@ -3687,6 +3719,8 @@ function applyAuthState(auth) {
       }
       if (noticeBtn) noticeBtn.textContent = "切换账号";
     }
+    trainingModule?.onAuthChanged?.(true, state.username, isAdminUser());
+    syncRealtimeEventsWsAuth();
   } else {
     headerLoginBtn.classList.remove("hidden");
     if (headerUserPill) {
@@ -3716,6 +3750,22 @@ function applyAuthState(auth) {
       noticeText.textContent = "控制自动盯盘、人工审核补全与扫描目录需登录管理员账号。";
     }
     if (noticeBtn) noticeBtn.textContent = "账号登录";
+    $("nav-active-train-badge")?.classList.add("hidden");
+    [
+      "modal-tr-arch-topology",
+      "modal-tr-preview-zoom",
+      "modal-tr-sample-set-picker",
+      "modal-tr-arch-picker",
+      "modal-sample-set-grants",
+      "modal-tr-publish-model",
+      "modal-tr-launch-run",
+      "modal-tr-project",
+    ].forEach((mid) => closeModal(mid));
+    trainingModule?.onAuthChanged?.(false, null, false);
+    syncRealtimeEventsWsAuth();
+    if (document.querySelector(".tab.active")?.dataset.tab === "training") {
+      switchTab("search");
+    }
   }
 }
 
@@ -7165,6 +7215,11 @@ async function activateDatasetMosaic(
     state.workspaceCardMode = isSampleProjectMode ? "sample-project" : "dataset";
 
     if (isSwitchingDataset || prevMode !== state.workspaceCardMode) {
+      const keepSameSampleProjectGrid =
+        isSampleProjectMode &&
+        prevMode === "sample-project" &&
+        Boolean(state.activeSampleProject?.project_id) &&
+        state.pendingSampleProjectId === state.activeSampleProject.project_id;
       setDatasetSampleTool("none");
       hideInferPickBanner();
       state.hiddenMosaicSceneIds.clear();
@@ -7181,9 +7236,16 @@ async function activateDatasetMosaic(
       state.dsSelectedSampleId = null;
       state.dsSelectedSampleIds = [];
       state.dsGridSpec = null;
-      state.dsGridSummary = null;
-      state.dsGridCells = [];
-      state.dsFocusedGridCellId = null;
+      if (!keepSameSampleProjectGrid) {
+        state.dsGridSummary = null;
+        state.dsGridCells = [];
+      }
+      if (keepSameSampleProjectGrid && state.pendingFocusGridCellId) {
+        state.dsFocusedGridCellId = state.pendingFocusGridCellId;
+      } else {
+        state.dsFocusedGridCellId = null;
+      }
+      state.pendingFocusGridCellId = null;
       state.dsAssets = [];
       state.dsVisibleAssetIds.clear();
       state.dsLoadedVectorAssets.clear();
@@ -16304,8 +16366,9 @@ async function activateSampleProjectWorkspace(
     document.querySelectorAll(".tab-pane").forEach((p) => {
       p.classList.toggle("active", p.id === "tab-sample-projects");
     });
-    $("app-shell")?.classList.remove("mode-ingest", "mode-training");
+    $("app-shell")?.classList.remove("mode-ingest", "mode-training", "tr-projects-collapsed");
     $("ingest-top-band")?.classList.add("hidden");
+    $("tr-top-subtabs")?.classList.add("hidden");
     $("training-main-stage")?.classList.add("hidden");
     syncDatasetsSidebarVisibility({ skipResize: false });
     syncIngestPollingMode();
@@ -16353,7 +16416,7 @@ function renderSampleProjectsListAndPagination() {
   });
 
   if (!all.length) {
-    wrap.innerHTML = `<div class="empty-hint">暂无样本工程。点击右上角「+ 新建工程」或地图顶栏「创建样本工程」，即可创建地物分割、目标检测、变化检测或场景分类工程。</div>`;
+    wrap.innerHTML = `<div class="empty-hint">暂无样本工程。点击右上角「+ 新建工程」或地图顶栏「创建」，即可创建地物分割、目标检测、变化检测或场景分类工程。</div>`;
     pagWrap?.classList.add("hidden");
     return;
   }
@@ -16641,6 +16704,10 @@ function syncDatasetsSidebarVisibility({ skipResize = false } = {}) {
 }
 
 function switchTab(tabName) {
+  if (tabName === "training" && !state.authenticated) {
+    openModal("modal-login");
+    return;
+  }
   const prevTab = document.querySelector(".tab.active")?.dataset.tab;
   if (prevTab === tabName) {
     if (tabName === "datasets" && !state.activeMosaicDatasetCode) {
@@ -17006,6 +17073,18 @@ function bindEvents() {
       }
       if (!$("modal-sample-label-classes")?.classList.contains("hidden")) {
         closeModal("modal-sample-label-classes");
+        return;
+      }
+      if (!$("modal-sample-set-browser")?.classList.contains("hidden")) {
+        if (state.ssbSelectedPatchId && !$("ssb-detail-pane")?.classList.contains("hidden")) {
+          state.ssbSelectedPatchId = null;
+          renderSampleSetBrowserDetailPane();
+          document
+            .querySelectorAll("#ssb-patch-grid .ssb-patch-card.is-selected")
+            .forEach((el) => el.classList.remove("is-selected"));
+          return;
+        }
+        closeModal("modal-sample-set-browser");
         return;
       }
       const topModals = [
@@ -17431,6 +17510,10 @@ function bindEvents() {
     closeModal("modal-sample-project-picker");
     openSampleProjectModal("create");
   });
+  $("btn-open-sample-set-browser")?.addEventListener("click", () => {
+    openSampleSetBrowserModal();
+  });
+  bindSampleSetBrowserEvents();
   $("btn-sp-picker-new")?.addEventListener("click", () => {
     closeModal("modal-sample-project-picker");
     openSampleProjectModal("create");
@@ -18063,6 +18146,81 @@ function isActiveDatasetFrozen() {
   return Boolean(state.activeMosaicInfo?.isFrozen);
 }
 
+function resolveCellProjectSource(cell) {
+  if (!cell) return null;
+  const sources = Array.isArray(state.activeSampleProject?.sources)
+    ? state.activeSampleProject.sources
+    : [];
+  if (!sources.length) return null;
+  if (cell.source_id) {
+    const bySid = sources.find((s) => s.source_id === cell.source_id);
+    if (bySid) return bySid;
+  }
+  if (cell.dataset_id) {
+    const byDid = sources.find((s) => s.dataset_id === cell.dataset_id);
+    if (byDid) return byDid;
+  }
+  if (cell.dataset_code) {
+    const byCode = sources.find((s) => s.dataset_code === cell.dataset_code);
+    if (byCode) return byCode;
+  }
+  return null;
+}
+
+function cellBelongsToProjectSource(cell, src) {
+  if (!cell || !src) return false;
+  if (cell.source_id && src.source_id) {
+    return cell.source_id === src.source_id;
+  }
+  if (cell.dataset_id && src.dataset_id) {
+    return cell.dataset_id === src.dataset_id;
+  }
+  if (cell.dataset_code && src.dataset_code) {
+    return cell.dataset_code === src.dataset_code;
+  }
+  return false;
+}
+
+function isCellInActiveMapSource(cell) {
+  if (!cell) return false;
+  if (state.workspaceCardMode !== "sample-project" || !state.activeSampleProject) {
+    return !cell.dataset_code || cell.dataset_code === state.activeMosaicDatasetCode;
+  }
+  const activeSrc = getActiveSampleProjectSource();
+  if (activeSrc) {
+    return cellBelongsToProjectSource(cell, activeSrc);
+  }
+  if (cell.dataset_code && state.activeMosaicDatasetCode) {
+    return cell.dataset_code === state.activeMosaicDatasetCode;
+  }
+  return true;
+}
+
+function getActiveSourceGridCells() {
+  return (state.dsGridCells || []).filter((c) => isCellInActiveMapSource(c));
+}
+
+function formatCellSourceBadgeInfo(cell) {
+  const sources = Array.isArray(state.activeSampleProject?.sources)
+    ? state.activeSampleProject.sources
+    : [];
+  if (sources.length <= 1 || !cell) return null;
+  const srcIdx = sources.findIndex((s) => cellBelongsToProjectSource(cell, s));
+  const src = srcIdx >= 0 ? sources[srcIdx] : null;
+  const srcTitle =
+    src?.source_name ||
+    src?.label ||
+    cell.source_name ||
+    src?.dataset_name ||
+    cell.dataset_code ||
+    (srcIdx >= 0 ? `采区 #${srcIdx + 1}` : "未绑定采区");
+  return {
+    badgeText: srcIdx >= 0 ? `采${srcIdx + 1}` : "采?",
+    fullTitle: srcIdx >= 0 ? `采区 #${srcIdx + 1}：${srcTitle}` : `所属采区：${srcTitle}`,
+    isActiveSrc: isCellInActiveMapSource(cell),
+  };
+}
+
 function getFocusedGridCell() {
   if (!state.dsFocusedGridCellId) return null;
   return (state.dsGridCells || []).find((c) => c.cell_id === state.dsFocusedGridCellId) || null;
@@ -18197,6 +18355,7 @@ const TASK_ALLOWED_TOOLS = {
   segmentation: [
     "none",
     "box-select",
+    "move",
     "polygon",
     "rot-rect",
     "rect",
@@ -18209,10 +18368,11 @@ const TASK_ALLOWED_TOOLS = {
     "clone",
     "pick-grid",
   ],
-  detection: ["none", "box-select", "obb-rect", "rect", "modify", "clone", "pick-grid"],
+  detection: ["none", "box-select", "move", "obb-rect", "rect", "modify", "clone", "pick-grid"],
   change_detection: [
     "none",
     "box-select",
+    "move",
     "polygon",
     "rot-rect",
     "lasso",
@@ -18837,17 +18997,21 @@ function renderSampleProjectSourcesPane() {
           mainTitle = alias ? `${alias} · ${dsTitle}` : `采区 #${idx + 1} · ${dsTitle}`;
           subDatasetInfo = `底图编码: ${s.dataset_code}`;
         }
-        const doneC = isAct
-          ? (state.dsGridCells || []).filter(
-              (c) => c.status === "COMPLETED" || c.status === "APPROVED"
-            ).length
+        const hasLiveProjectCells = (state.dsGridCells || []).length > 0;
+        const srcCells = hasLiveProjectCells
+          ? (state.dsGridCells || []).filter((c) => cellBelongsToProjectSource(c, s))
+          : [];
+        const doneC = hasLiveProjectCells
+          ? srcCells.filter((c) => c.status === "COMPLETED" || c.status === "APPROVED").length
           : Number(s.completed_cell_count) || 0;
-        const totC = isAct
-          ? (state.dsGridCells || []).length
-          : Number(s.cell_count) || 0;
-        const sampC = isAct
-          ? (state.dsSamples || []).filter((x) => x.feature_kind !== "ROI_BOX").length
-          : Number(s.sample_count) || 0;
+        const totC = hasLiveProjectCells ? srcCells.length : Number(s.cell_count) || 0;
+        const sampC =
+          isAct && state.dsFocusedGridCellId
+            ? Math.max(
+                Number(s.sample_count) || 0,
+                (state.dsSamples || []).filter((x) => x.feature_kind !== "ROI_BOX").length
+              )
+            : Number(s.sample_count) || 0;
         const metrics =
           taskType === "classification"
             ? `责任格 ${doneC}/${totC}`
@@ -19166,7 +19330,7 @@ function renderSampleProjectMembersPane() {
   const ownerStats = countCellsForUser(ownerName);
   const ownerGridNote =
     ownerStats.total > 0
-      ? ` · 当前采区责任格 ${ownerStats.done}/${ownerStats.total}`
+      ? ` · 已领责任格 ${ownerStats.done}/${ownerStats.total}`
       : "";
 
   const ownerRow = `
@@ -19197,7 +19361,7 @@ function renderSampleProjectMembersPane() {
           const st = countCellsForUser(m.username);
           const subParts = [];
           if (m.email) subParts.push(m.email);
-          if (st.total > 0) subParts.push(`当前采区责任格 ${st.done}/${st.total}`);
+          if (st.total > 0) subParts.push(`已领责任格 ${st.done}/${st.total}`);
           if (m.added_by) subParts.push(`由 ${m.added_by} 添加`);
           const canonicalPerm = serializeSampleProjectPermSet(
             parseSampleProjectPermString(m.permission)
@@ -19340,7 +19504,8 @@ function openBatchAddGridModal() {
   const spec = state.dsGridSpec;
   if (!code || !spec) return;
 
-  const cells = state.dsGridCells || [];
+  const allCells = state.dsGridCells || [];
+  const cells = getActiveSourceGridCells();
   const unassignedCnt = cells.filter((c) => !c.assignee || !String(c.assignee).trim()).length;
   const taskType = getActiveSampleTaskType();
   const taskShort = labelSampleTaskShort(taskType);
@@ -19355,6 +19520,10 @@ function openBatchAddGridModal() {
   const sumBox = $("sp-batch-grid-summary");
   if (sumBox) {
     const gsdStr = spec.gsd_m ? `${Number(spec.gsd_m).toFixed(2)} m/px` : "--";
+    const totalProjNote =
+      (Array.isArray(proj?.sources) ? proj.sources.length : 1) > 1
+        ? ` · 全工程共 ${allCells.length} 格`
+        : "";
     sumBox.innerHTML =
       `<div><span class="ds-proj-task-badge is-${escapeHtml(
         taskType
@@ -19363,9 +19532,9 @@ function openBatchAddGridModal() {
       )}</strong></div>` +
       `<div class="muted-text" style="margin-top:4px;font-size:11.5px">当前底图采区：${escapeHtml(
         srcTitle
-      )}（原生分辨率 ${escapeHtml(gsdStr)}）· 已有责任格 ${
+      )}（原生分辨率 ${escapeHtml(gsdStr)}）· 本采区已有责任格 ${
         cells.length
-      } 个（其中未分配 ${unassignedCnt} 个）</div>`;
+      } 个（其中未分配 ${unassignedCnt} 个）${escapeHtml(totalProjNote)}</div>`;
   }
 
   const cfg = spec.grid_config || {};
@@ -19420,8 +19589,13 @@ async function openAssignGridModal() {
 
   const sumBox = $("sp-assign-grid-summary");
   if (sumBox) {
+    const srcCount = Array.isArray(proj?.sources) ? proj.sources.length : 1;
+    const scopeHeading =
+      proj && srcCount > 1
+        ? `样本工程：${proj.name || proj.code}（共 ${srcCount} 个底图采区）`
+        : `当前采区：${srcTitle}`;
     sumBox.innerHTML =
-      `<div><strong>当前采区：${escapeHtml(srcTitle)}</strong></div>` +
+      `<div><strong>${escapeHtml(scopeHeading)}</strong></div>` +
       `<div class="muted-text" style="margin-top:4px;font-size:12px">总责任格 <strong>${
         cells.length
       }</strong> 个 · 待分配（未分配）<strong style="color:var(--accent)">${
@@ -19508,11 +19682,11 @@ function updateAssignGridPreviewHint() {
   if (!hintEl) return;
 
   if (cells.length === 0) {
-    hintEl.textContent = "当前采区尚无责任格，请先点击「+ 批量添加」或「点选加格」生成责任格。";
+    hintEl.textContent = "当前样本工程尚无责任格，请先点击「+ 批量添加」或「点选加格」生成责任格。";
     return;
   }
   if (unassignedCnt === 0) {
-    hintEl.textContent = `当前采区全部 ${cells.length} 个责任格均已分配完毕，暂无未分配责任格。`;
+    hintEl.textContent = `当前样本工程全部 ${cells.length} 个责任格均已分配完毕，暂无未分配责任格。`;
     return;
   }
   if (checkedUsers.length === 0) {
@@ -19571,6 +19745,22 @@ async function handleConfirmAssignUnassignedGrid() {
   }
 }
 
+function normalizeSampleSplitKey(split) {
+  const s = String(split || "train")
+    .trim()
+    .toLowerCase();
+  if (s === "val" || s === "valid" || s === "validation") return "val";
+  if (s === "test") return "test";
+  return "train";
+}
+
+function formatSampleSplitLabel(split) {
+  const key = normalizeSampleSplitKey(split);
+  if (key === "val") return "验证";
+  if (key === "test") return "测试";
+  return "训练";
+}
+
 function renderDatasetGridPanel() {
   const specEl = $("ds-grid-spec-label");
   const cellsListEl = $("ds-grid-cells-list");
@@ -19597,7 +19787,12 @@ function renderDatasetGridPanel() {
         cfg.grid_mode === "quadtree"
           ? "quadtree"
           : `fixed:${cfg.block_px || spec.core_px || 4096}`;
-      if (cells.length === 0 && taskType === "classification" && cfg.grid_mode !== "quadtree") {
+      const activeSrcCells = getActiveSourceGridCells();
+      if (
+        activeSrcCells.length === 0 &&
+        taskType === "classification" &&
+        cfg.grid_mode !== "quadtree"
+      ) {
         initVal = "fixed:512";
       }
       if (!Array.from(pickSizeSel.options).some((o) => o.value === initVal)) {
@@ -19726,7 +19921,7 @@ function renderDatasetGridPanel() {
     return;
   }
 
-  const gsdM = spec?.gsd_m || 0.65;
+  const gsdM = Number(state.activeSampleProject?.target_gsd_m) || spec?.gsd_m || 0.65;
   cellsListEl.innerHTML = filtered
     .map((c) => {
       const isDone = c.status === "COMPLETED" || c.status === "APPROVED";
@@ -19740,42 +19935,75 @@ function renderDatasetGridPanel() {
       const cellSpanM = cellPx * gsdM;
       const spanBadge =
         cellSpanM >= 1000 ? `${(cellSpanM / 1000).toFixed(1)}km` : `${Math.round(cellSpanM)}m`;
+      const srcBadge = formatCellSourceBadgeInfo(c);
+      const srcTagHtml = srcBadge
+        ? `<span class="ds-cell-src-tag${
+            srcBadge.isActiveSrc ? " is-active-src" : ""
+          }" title="${escapeHtml(
+            `${srcBadge.fullTitle}${
+              srcBadge.isActiveSrc ? "（当前地图采区）" : "（点击定位自动切换至该采区底图）"
+            }`
+          )}">${escapeHtml(srcBadge.badgeText)}</span>`
+        : "";
+      const srcTipPrefix = srcBadge ? `${srcBadge.fullTitle} · ` : "";
       const estPart =
         c.estimated_targets != null && Number(c.estimated_targets) > 0
           ? `预估~${c.estimated_targets} · `
           : "";
       const clsIds = Array.isArray(c.class_ids) ? c.class_ids : [];
-      const clsNames = clsIds
-        .map((cid) => (state.dsLabelClasses || []).find((x) => x.id === cid)?.name || `#${cid}`)
-        .join("+");
-      const annStr =
-        getActiveSampleTaskType() === "classification"
-          ? clsNames
-            ? `场景: ${clsNames}`
-            : "待赋类"
-          : `${estPart}已标 ${c.annotation_count || 0}`;
-      const shortAnnStr =
-        getActiveSampleTaskType() === "classification"
-          ? clsNames || "待赋类"
-          : `已标 ${c.annotation_count || 0}`;
+      const clsObjs = clsIds.map(
+        (cid) =>
+          (state.dsLabelClasses || []).find((x) => x.id === cid) || {
+            id: cid,
+            name: `#${cid}`,
+            color: "#64748b",
+          }
+      );
+      const clsNames = clsObjs.map((x) => x.name).join(" + ");
+      const primarySceneCol = clsObjs[0]?.color || "#64748b";
+      const isClsTask = getActiveSampleTaskType() === "classification";
+      const clsTagHtml = isClsTask
+        ? clsObjs.length > 0
+          ? `<span class="ds-cls-scene-tag" style="--scene-col:${escapeHtml(
+              primarySceneCol
+            )}" title="场景类型：${escapeHtml(clsNames)}"><i class="ds-cls-scene-dot" aria-hidden="true"></i>${escapeHtml(
+              clsNames
+            )}</span>`
+          : `<span class="ds-cls-scene-tag is-empty" title="该责任格尚未设置场景类型">待设场景</span>`
+        : "";
+      const annStr = isClsTask
+        ? clsNames
+          ? `场景: ${clsNames}`
+          : "待赋类"
+        : `${estPart}已标 ${c.annotation_count || 0}`;
+      const shortAnnStr = isClsTask
+        ? clsNames || "待赋类"
+        : `已标 ${c.annotation_count || 0}`;
       const opTimeRaw = c.updated_at || c.created_at;
       const opTimeTip = opTimeRaw
         ? ` · 最近操作 ${new Date(opTimeRaw).toLocaleString("zh-CN", { hour12: false })}`
         : "";
+      const splitKey = normalizeSampleSplitKey(c.sample_split);
+      const splitLabel = formatSampleSplitLabel(splitKey);
 
       if (isGridView) {
         return `<div class="ds-grid-cell-tile${isDone ? " is-done" : ""}${
           focused ? " is-focused" : ""
         }" data-grid-cell-row="${escapeHtml(c.cell_id)}" title="${escapeHtml(
-          `${c.cell_code} (${cellPx}×${cellPx}px · ${spanBadge} · ${c.sample_split}) · ${assigneeStr} · ${annStr}${opTimeTip}（点击定位）`
+          `${srcTipPrefix}${c.cell_code} (${cellPx}×${cellPx}px · ${spanBadge} · ${splitLabel}) · ${assigneeStr} · ${annStr}${opTimeTip}（点击定位）`
         )}">
           <div class="ds-grid-tile-top">
             <span class="ds-grid-dot${isDone ? " is-done" : ""}"></span>
+            ${srcTagHtml}
             <span class="ds-grid-code">${escapeHtml(c.cell_code)}</span>
             ${focused ? `<span class="ds-grid-focus-pill">当前</span>` : ""}
-            <span class="ds-badge-mini">${escapeHtml(c.sample_split)}</span>
+            <span class="ds-badge-mini is-split-${splitKey}">${escapeHtml(splitLabel)}</span>
           </div>
-          <div class="ds-grid-tile-mid">${escapeHtml(`${shortAnnStr} · ${assigneeStr}`)}</div>
+          <div class="ds-grid-tile-mid">${
+            isClsTask
+              ? `${clsTagHtml} <span class="muted-text">${escapeHtml(assigneeStr)}</span>`
+              : escapeHtml(`${shortAnnStr} · ${assigneeStr}`)
+          }</div>
           <div class="ds-grid-tile-foot">
             <span class="ds-badge-mini">${escapeHtml(spanBadge)}</span>
             <div class="ds-grid-tile-actions">
@@ -19809,15 +20037,15 @@ function renderDatasetGridPanel() {
           <span class="ds-grid-dot${isDone ? " is-done" : ""}" title="${
             isDone ? "已完成完备标注" : "待完成标注"
           }"></span>
-          <span class="ds-grid-code" title="${cellPx}×${cellPx}px (${spanBadge})">${escapeHtml(
-            c.cell_code
-          )}</span>
-          ${focused ? `<span class="ds-grid-focus-pill">当前</span>` : ""}
-          <span class="ds-badge-mini">${escapeHtml(spanBadge)}</span>
-          <span class="ds-badge-mini">${escapeHtml(c.sample_split)}</span>
-          <span class="ds-grid-meta" title="${escapeHtml(`${assigneeStr} · ${annStr}${opTimeTip}`)}">${escapeHtml(
-            `${assigneeStr} · ${annStr}`
-          )}</span>
+          ${srcTagHtml}
+          <span class="ds-grid-code" title="${escapeHtml(
+            `${srcTipPrefix}${cellPx}×${cellPx}px (${spanBadge})`
+          )}">${escapeHtml(c.cell_code)}</span>
+          <span class="ds-badge-mini is-split-${splitKey}">${escapeHtml(splitLabel)}</span>
+          ${clsTagHtml}
+          <span class="ds-grid-meta" title="${escapeHtml(
+            `${srcTipPrefix}${assigneeStr} · ${annStr}${opTimeTip}`
+          )}">${escapeHtml(isClsTask ? assigneeStr : `${assigneeStr} · ${annStr}`)}</span>
         </div>
         <div class="ds-row-actions">
           <button type="button" class="insp-icon-btn" data-grid-fly="${escapeHtml(
@@ -20089,8 +20317,8 @@ function updateExportPatchesEstimateHint() {
     const clsDone = (state.dsGridCells || []).filter(
       (c) => Array.isArray(c.class_ids) && c.class_ids.length > 0
     ).length;
-    hintEl.textContent = `当前采区已赋类 ${clsDone} 格${
-      multiSrcCnt > 1 ? `（工程共挂载 ${multiSrcCnt} 个采区联合导出）` : ""
+    hintEl.textContent = `${multiSrcCnt > 1 ? "全工程" : "当前"}已赋类 ${clsDone} 格${
+      multiSrcCnt > 1 ? `（共挂载 ${multiSrcCnt} 个采区联合导出）` : ""
     } → 输出 ${patchSize}×${patchSize}px 场景切片`;
     return;
   }
@@ -20105,7 +20333,9 @@ function updateExportPatchesEstimateHint() {
     0
   );
   const multiPart = multiSrcCnt > 1 ? `（含全部 ${multiSrcCnt} 个挂载采区合并导出）` : "";
-  hintEl.textContent = `当前采区已完成 ${cells.length} 格 → 按 ${patchSize}px (步长 ${stride}px) 预计切出 ~${estTotal} 组切片${multiPart}`;
+  hintEl.textContent = `${multiSrcCnt > 1 ? "全工程" : "当前"}已完成 ${
+    cells.length
+  } 格 → 按 ${patchSize}px (步长 ${stride}px) 预计切出 ~${estTotal} 组切片${multiPart}`;
 }
 
 function unfocusDatasetGridCell() {
@@ -20154,6 +20384,14 @@ async function focusDatasetGridCell(cellId, { flyTo = true, toggleIfSame = false
   const switchedCell = state.dsFocusedGridCellId !== cell.cell_id;
   state.dsFocusedGridCellId = cell.cell_id;
   state.dsActiveSplit = cell.sample_split || "train";
+  if (
+    getActiveSampleTaskType() === "classification" &&
+    state.dsSampleTool === "none" &&
+    Array.isArray(cell.class_ids) &&
+    cell.class_ids.length > 0
+  ) {
+    state.dsActiveClassId = Number(cell.class_ids[0]);
+  }
   if (switchedCell) {
     state.dsSamples = [];
     setSelectedSampleIds([]);
@@ -20171,6 +20409,47 @@ async function focusDatasetGridCell(cellId, { flyTo = true, toggleIfSame = false
       state.dsGridFilter = "all";
     }
   }
+
+  // 若所点选的责任格属于样本工程下另一个底图采区，自动切换底图采区镶嵌并飞往该责任格
+  if (
+    !isCellInActiveMapSource(cell) &&
+    state.workspaceCardMode === "sample-project" &&
+    state.activeSampleProject
+  ) {
+    const targetSrc = resolveCellProjectSource(cell);
+    const targetCode = targetSrc?.dataset_code || cell.dataset_code;
+    if (targetSrc) {
+      state.activeSampleSourceId = targetSrc.source_id;
+    }
+    if (targetCode && targetCode !== state.activeMosaicDatasetCode) {
+      state.pendingSampleProjectId = state.activeSampleProject.project_id;
+      state.pendingFocusGridCellId = cell.cell_id;
+      if (flyTo && Array.isArray(cell.patch_bbox) && cell.patch_bbox.length === 4) {
+        flyEarthToBbox(cell.patch_bbox, { padFactor: 1.35 });
+      }
+      await activateDatasetMosaic(targetCode, {
+        forSampleProject: true,
+        preserveCamera: true,
+      });
+      const freshCell =
+        (state.dsGridCells || []).find((c) => c.cell_id === cell.cell_id) || cell;
+      const editStAfter = getFocusedGridCellEditStatus();
+      if (
+        !editStAfter.editable &&
+        state.dsSampleTool !== "none" &&
+        state.dsSampleTool !== "pick-grid"
+      ) {
+        setDatasetSampleTool("none");
+      }
+      if (flyTo && Array.isArray(freshCell.patch_bbox) && freshCell.patch_bbox.length === 4) {
+        flyEarthToBbox(freshCell.patch_bbox, { padFactor: 1.35 });
+        syncEarthVectorScene();
+      }
+      requestAnimationFrame(() => scrollFocusedGridCellIntoPanelView(cell.cell_id));
+      return;
+    }
+  }
+
   const editSt = getFocusedGridCellEditStatus();
   if (
     !editSt.editable &&
@@ -20322,10 +20601,20 @@ function renderDatasetInspectorSamplesPane() {
 
   if (sumEl) {
     if (taskType === "classification") {
-      sumEl.textContent =
-        cells.length > 0
-          ? `场景网格已赋类 ${taggedCells.length} / ${cells.length} 格`
-          : "用「点选赋类」或「+ 批量添加」生成网格后刷类";
+      if (editSt.cell) {
+        const cIds = Array.isArray(editSt.cell.class_ids) ? editSt.cell.class_ids : [];
+        const cNames = cIds
+          .map((cid) => (state.dsLabelClasses || []).find((x) => x.id === cid)?.name || `#${cid}`)
+          .join(" + ");
+        sumEl.textContent = `当前格 ${editSt.cell.cell_code} · 场景：${
+          cNames || "待设场景"
+        }（已赋类 ${taggedCells.length}/${cells.length} 格）`;
+      } else {
+        sumEl.textContent =
+          cells.length > 0
+            ? `场景网格已赋类 ${taggedCells.length} / ${cells.length} 格 · 点击责任格可查看或修改场景类型`
+            : "用「点选赋类」或「+ 批量添加」生成网格后刷类";
+      }
     } else {
       const noun =
         taskType === "detection"
@@ -20367,28 +20656,60 @@ function renderDatasetInspectorSamplesPane() {
 
   const selIds = getOrderedSelectedSampleIds();
   const selIdSet = new Set(selIds);
+  const clsInspectingCell =
+    taskType === "classification" && state.dsSampleTool === "none" && Boolean(editSt.cell);
+  const focusedCellClsIds =
+    taskType === "classification" && Array.isArray(editSt.cell?.class_ids)
+      ? editSt.cell.class_ids.map(Number)
+      : [];
+  const focusedCellClsSet = new Set(focusedCellClsIds);
+
   if ($("ds-float-classbar-title")) {
-    $("ds-float-classbar-title").textContent =
-      canWrite && taskType !== "classification" && selIds.length >= 2
-        ? `样本类型 · 改选(${selIds.length})`
-        : "样本类型";
+    if (taskType === "classification") {
+      $("ds-float-classbar-title").textContent = clsInspectingCell
+        ? `场景类型 · 当前格${focusedCellClsIds.length > 0 ? `(${focusedCellClsIds.length})` : ""}`
+        : "场景类型";
+    } else {
+      $("ds-float-classbar-title").textContent =
+        canWrite && selIds.length >= 2 ? `样本类型 · 改选(${selIds.length})` : "样本类型";
+    }
   }
 
   const classes = state.dsLabelClasses || [];
   paletteEl.innerHTML = classes
     .map((cls) => {
-      const active = cls.id === state.dsActiveClassId;
-      const tipText =
-        canWrite && taskType !== "classification" && selIds.length >= 2
-          ? `点击将已选中的 ${selIds.length} 个对象统一设为「${cls.name}」(ID=${cls.id})`
-          : `类别 ID=${cls.id} (${cls.key})`;
+      const isAssignedOnCell = focusedCellClsSet.has(cls.id);
+      const active = clsInspectingCell
+        ? isAssignedOnCell
+        : cls.id === state.dsActiveClassId;
+      let tipText = `类别 ID=${cls.id} (${cls.key})`;
+      if (clsInspectingCell) {
+        if (projectCanWrite) {
+          tipText = isAssignedOnCell
+            ? state.dsClsMultiLabel
+              ? `当前责任格已包含「${cls.name}」· 点击移除该标签`
+              : `当前责任格场景为「${cls.name}」(#${cls.id})`
+            : state.dsClsMultiLabel
+              ? `点击为当前责任格叠加场景「${cls.name}」(#${cls.id})`
+              : `点击将当前责任格 ${editSt.cell.cell_code} 场景设为「${cls.name}」(#${cls.id})`;
+        } else {
+          tipText = isAssignedOnCell
+            ? `当前责任格场景：${cls.name} (#${cls.id})`
+            : `类别 ID=${cls.id} (${cls.key})`;
+        }
+      } else if (canWrite && taskType !== "classification" && selIds.length >= 2) {
+        tipText = `点击将已选中的 ${selIds.length} 个对象统一设为「${cls.name}」(ID=${cls.id})`;
+      }
       const iconChar = resolveClassNerdIcon(cls);
       const col = escapeHtml(cls.color || "#2ecc71");
-      return `<button type="button" class="ds-class-chip${active ? " active" : ""}" role="radio" aria-checked="${
+      return `<button type="button" class="ds-class-chip${active ? " active" : ""}${
+        isAssignedOnCell ? " is-cell-assigned" : ""
+      }" style="--cls-chip-col:${col}" role="radio" aria-checked="${
         active ? "true" : "false"
       }" data-sample-class-id="${cls.id}" title="${escapeHtml(tipText)}">
         <span class="ds-class-icon-badge" style="--cls-color:${col}"><i class="nf-icon" aria-hidden="true">${escapeHtml(iconChar)}</i></span>
         <span class="ds-class-name">${escapeHtml(cls.name)}</span>
+        ${isAssignedOnCell ? `<span class="ds-class-assigned-check" title="当前选中责任格的场景类型">✓</span>` : ""}
         <span class="ds-class-id-badge" translate="no">#${cls.id}</span>
       </button>`;
     })
@@ -20398,13 +20719,35 @@ function renderDatasetInspectorSamplesPane() {
     btn.addEventListener("click", async () => {
       const nextCid = Number(btn.dataset.sampleClassId);
       state.dsActiveClassId = nextCid;
+      if (
+        taskType === "classification" &&
+        state.dsSampleTool === "none" &&
+        editSt.cell &&
+        projectCanWrite
+      ) {
+        const curList = Array.isArray(editSt.cell.class_ids)
+          ? editSt.cell.class_ids.map(Number)
+          : [];
+        let nextList;
+        if (state.dsClsMultiLabel) {
+          nextList = curList.includes(nextCid)
+            ? curList.filter((id) => id !== nextCid)
+            : [...curList, nextCid];
+        } else {
+          nextList = [nextCid];
+        }
+        await patchClassificationGridCells([editSt.cell.cell_id], nextList);
+        return;
+      }
       const curSelIds = getOrderedSelectedSampleIds();
       const shouldApplyToSelection =
         canWrite &&
         taskType !== "classification" &&
         (curSelIds.length >= 2 ||
           (curSelIds.length === 1 &&
-            (state.dsSampleTool === "none" || state.dsSampleTool === "modify")));
+            (state.dsSampleTool === "none" ||
+              state.dsSampleTool === "modify" ||
+              state.dsSampleTool === "move")));
       if (shouldApplyToSelection) {
         await batchUpdateSelectedSamplesClass(nextCid, curSelIds);
         return;
@@ -20419,8 +20762,8 @@ function renderDatasetInspectorSamplesPane() {
     setFloatIconTip(
       $("btn-ds-snap-toggle"),
       state.dsSnapEnabled
-        ? "自动磁吸：已开启 · 吸附顶点/边线与责任格（Alt 临时跳过 · M）"
-        : "自动磁吸：已关闭（点击或按 M 开启）"
+        ? "自动磁吸：已开启 · 吸附顶点/边线与责任格（Alt 临时跳过 · N）"
+        : "自动磁吸：已关闭（点击或按 N 开启）"
     );
   }
   if ($("btn-ds-avoid-overlap-toggle")) {
@@ -20521,8 +20864,17 @@ function renderDatasetInspectorSamplesPane() {
     setFloatIconTip(
       $("btn-ds-sample-delete-selected"),
       selIds.length > 1
-        ? `批量删除已选中的 ${selIds.length} 个对象 (Delete / Backspace)`
-        : "删除选中对象 (Delete / Backspace)"
+        ? `批量删除已选中的 ${selIds.length} 个对象 (X / Delete / Backspace)`
+        : "删除选中对象 (X / Delete / Backspace)"
+    );
+  }
+  const moveBtn = document.querySelector('[data-sample-tool="move"]');
+  if (moveBtn) {
+    setFloatIconTip(
+      moveBtn,
+      selIds.length > 1
+        ? `移动目标：按住左键整体拖拽已选中的 ${selIds.length} 个对象 (M)`
+        : "移动目标：按住左键拖拽平移一个或多个已选目标 (M)"
     );
   }
   syncPolygonDraftHudButtons();
@@ -20979,7 +21331,8 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
   if (state.workspaceCardMode !== "sample-project" || !state.activeSampleProject) {
     return out;
   }
-  if ((state.dsGridCells || []).length > 0) {
+  const activeMapGridCells = getActiveSourceGridCells();
+  if (activeMapGridCells.length > 0) {
     const isClsMode = getActiveSampleTaskType() === "classification";
     const pendingOtherFeats = [];
     const pendingMineFeats = [];
@@ -20987,7 +21340,7 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
     const clsTaggedBuckets = new Map();
     let focusedCell = null;
 
-    for (const c of state.dsGridCells) {
+    for (const c of activeMapGridCells) {
       if (!c || !Array.isArray(c.core_bbox) || c.core_bbox.length !== 4) continue;
       if (c.cell_id === state.dsFocusedGridCellId) {
         focusedCell = c;
@@ -21366,9 +21719,16 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
 
     if (state.dsSampleTool === "modify") {
       const handleFeats = [];
+      const handleIdSet = new Set(orderedSelIds);
+      if (selectedSampleObj?.sample_id) {
+        handleIdSet.add(selectedSampleObj.sample_id);
+      }
+      const handleSamples = (state.dsSamples || []).filter(
+        (s) => s?.geometry && handleIdSet.has(s.sample_id)
+      );
       const pushRingHandles = (ring) => {
-        if (!Array.isArray(ring)) return;
-        const limit = Math.min(ring.length - 1, 200);
+        if (!Array.isArray(ring) || handleFeats.length >= 240) return;
+        const limit = Math.min(ring.length - 1, 240 - handleFeats.length);
         for (let i = 0; i < limit; i++) {
           const pt = ring[i];
           if (Array.isArray(pt) && pt.length >= 2) {
@@ -21380,12 +21740,15 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
           }
         }
       };
-      if (selectedSampleObj.geometry.type === "Polygon") {
-        (selectedSampleObj.geometry.coordinates || []).forEach(pushRingHandles);
-      } else if (selectedSampleObj.geometry.type === "MultiPolygon") {
-        (selectedSampleObj.geometry.coordinates || []).forEach((poly) =>
-          (poly || []).forEach(pushRingHandles)
-        );
+      for (const hs of handleSamples) {
+        if (hs.geometry.type === "Polygon") {
+          (hs.geometry.coordinates || []).forEach(pushRingHandles);
+        } else if (hs.geometry.type === "MultiPolygon") {
+          (hs.geometry.coordinates || []).forEach((poly) =>
+            (poly || []).forEach(pushRingHandles)
+          );
+        }
+        if (handleFeats.length >= 240) break;
       }
       if (handleFeats.length > 0) {
         out.push({
@@ -21803,15 +22166,19 @@ function computeGeometryCentroidLonLat(geom) {
   return cnt > 0 ? [sumX / cnt, sumY / cnt] : null;
 }
 
-function translateGeojsonGeometryToCentroid(geom, targetLon, targetLat) {
-  const c = computeGeometryCentroidLonLat(geom);
-  if (!c) return null;
-  const [dxM, dyM] = lonLatToLocalMeters(targetLon, targetLat, c[0], c[1]);
-  const shiftRing = (ring) =>
-    (ring || []).map((pt) => {
-      const [pxM, pyM] = lonLatToLocalMeters(pt[0], pt[1], c[0], c[1]);
-      return localMetersToLonLat(pxM + dxM, pyM + dyM, c[0], c[1]);
-    });
+function translateGeojsonGeometryByMeters(geom, dxM, dyM, refLon, refLat) {
+  if (!geom) return null;
+  const shiftPt = (pt) => {
+    const [pxM, pyM] = lonLatToLocalMeters(pt[0], pt[1], refLon, refLat);
+    return localMetersToLonLat(pxM + dxM, pyM + dyM, refLon, refLat);
+  };
+  const shiftRing = (ring) => (ring || []).map(shiftPt);
+  if (geom.type === "Point" && Array.isArray(geom.coordinates)) {
+    return { type: "Point", coordinates: shiftPt(geom.coordinates) };
+  }
+  if (geom.type === "LineString") {
+    return { type: "LineString", coordinates: (geom.coordinates || []).map(shiftPt) };
+  }
   if (geom.type === "Polygon") {
     return {
       type: "Polygon",
@@ -21824,7 +22191,26 @@ function translateGeojsonGeometryToCentroid(geom, targetLon, targetLat) {
       coordinates: (geom.coordinates || []).map((poly) => (poly || []).map(shiftRing)),
     };
   }
-  return null;
+  return geom;
+}
+
+function translateSamplePropertiesByMeters(props, dxM, dyM, refLon, refLat) {
+  if (!props || typeof props !== "object") return props;
+  if (!Array.isArray(props["cangling:obb_corners"])) return props;
+  return {
+    ...props,
+    "cangling:obb_corners": props["cangling:obb_corners"].map((pt) => {
+      const [pxM, pyM] = lonLatToLocalMeters(pt[0], pt[1], refLon, refLat);
+      return localMetersToLonLat(pxM + dxM, pyM + dyM, refLon, refLat);
+    }),
+  };
+}
+
+function translateGeojsonGeometryToCentroid(geom, targetLon, targetLat) {
+  const c = computeGeometryCentroidLonLat(geom);
+  if (!c) return null;
+  const [dxM, dyM] = lonLatToLocalMeters(targetLon, targetLat, c[0], c[1]);
+  return translateGeojsonGeometryByMeters(geom, dxM, dyM, c[0], c[1]);
 }
 
 function orthogonalizeRingMeters(ring) {
@@ -22013,8 +22399,9 @@ function snapSampleLonLat(rawLon, rawLat, { altKey = false, excludeSampleId = nu
     }
   }
 
-  // 同时支持磁吸已激活责任格的四个角点
-  for (const gc of state.dsGridCells || []) {
+  // 同时支持磁吸当前地图采区已激活责任格的四个角点
+  const activeSnapGridCells = getActiveSourceGridCells();
+  for (const gc of activeSnapGridCells) {
     if (!Array.isArray(gc?.core_bbox) || gc.core_bbox.length !== 4) continue;
     const [w, s, e, n] = gc.core_bbox;
     if (rawLon < w - 0.03 || rawLon > e + 0.03 || rawLat < s - 0.03 || rawLat > n + 0.03) continue;
@@ -22074,7 +22461,7 @@ function snapSampleLonLat(rawLon, rawLat, { altKey = false, excludeSampleId = nu
       (s.geometry.coordinates || []).forEach((poly) => (poly || []).forEach(checkRingEdges));
     }
   }
-  for (const gc of state.dsGridCells || []) {
+  for (const gc of activeSnapGridCells) {
     if (!Array.isArray(gc?.core_bbox) || gc.core_bbox.length !== 4) continue;
     const [w, s, e, n] = gc.core_bbox;
     if (rawLon < w - 0.03 || rawLon > e + 0.03 || rawLat < s - 0.03 || rawLat > n + 0.03) continue;
@@ -22149,6 +22536,32 @@ async function performDatasetSampleUndo() {
         }
       );
       showToast("已撤销几何修改");
+    } else if (entry.type === "move_batch") {
+      for (const item of entry.items || []) {
+        if (!item?.sampleId || !item?.prevGeometry) continue;
+        const bodyObj = {
+          ...activeSampleProjectBodyFields(),
+          geometry: item.prevGeometry,
+          avoid_overlap: false,
+          split_overlaps: false,
+        };
+        if (item.prevProperties && typeof item.prevProperties === "object") {
+          bodyObj.properties = item.prevProperties;
+        }
+        await fetch(
+          withSampleProjectCellQuery(
+            `/api/v1/model/datasets/${encodeURIComponent(code)}/samples/${encodeURIComponent(
+              item.sampleId
+            )}`
+          ),
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj),
+          }
+        );
+      }
+      showToast("已撤销目标拖动位移");
     } else if (entry.type === "delete") {
       const toRestore = (entry.deletedSamples || []).map((s) => ({
         feature_kind: s.feature_kind || "ANNOTATION",
@@ -22530,6 +22943,7 @@ async function orthogonalizeSelectedDatasetSample() {
 
 const VALID_SAMPLE_TOOLS = [
   "box-select",
+  "move",
   "polygon",
   "rot-rect",
   "obb-rect",
@@ -22547,7 +22961,12 @@ const VALID_SAMPLE_TOOLS = [
   "pick-grid",
 ];
 
+let abortActiveSampleGlassDragFn = null;
+
 function setDatasetSampleTool(nextTool) {
+  if (typeof abortActiveSampleGlassDragFn === "function") {
+    abortActiveSampleGlassDragFn({ restoreGeometry: true });
+  }
   const tool = VALID_SAMPLE_TOOLS.includes(nextTool) ? nextTool : "none";
   if (tool === "box-select") {
     const editSt = getFocusedGridCellEditStatus();
@@ -22600,7 +23019,8 @@ function setDatasetSampleTool(nextTool) {
   if (glass) {
     glass.classList.toggle("hidden", finalTool === "none");
     glass.classList.toggle("is-modify-mode", finalTool === "modify");
-    glass.classList.remove("is-modify-dragging", "is-right-panning");
+    glass.classList.toggle("is-move-mode", finalTool === "move");
+    glass.classList.remove("is-modify-dragging", "is-move-dragging", "is-right-panning");
   }
   roadWidthWrap?.classList.toggle("hidden", finalTool !== "road-line");
   if ($("inp-sample-road-width")) {
@@ -22659,13 +23079,21 @@ function setDatasetSampleTool(nextTool) {
         const blk = pickStrat.block_px || 4096;
         hudText.textContent = `连续左键点击添加 ${blk}×${blk}px 责任格（不自动缩放 · 右键拖动平移 · Esc 退出）`;
       }
+    } else if (finalTool === "move") {
+      const selCnt = getOrderedSelectedSampleIds().length;
+      hudText.textContent =
+        selCnt >= 2
+          ? `移动目标：已选中 ${selCnt} 个对象 · 按住左键整体拖拽平移 · Shift+点击增减选择 · X 删除 · Esc 退出`
+          : selCnt === 1
+            ? "移动目标：按住左键拖拽平移目标 · Shift+点击可多选批量移动 · X 删除 · 右键平移地图 · Esc 退出"
+            : "移动目标：按住任意目标直接拖拽平移（Shift+点击可多选批量移动 · 右键平移地图 · Esc 退出）";
     } else if (finalTool === "modify") {
       if (!state.dsSelectedSampleId && state.dsSamples.length > 0) {
-        state.dsSelectedSampleId = state.dsSamples[0].sample_id;
+        setSelectedSampleIds([state.dsSamples[0].sample_id]);
       }
       hudText.textContent = state.dsSelectedSampleId
-        ? "左键拖拽顶点/边线修边 · 右键单击顶点删点 · Q 直角化 · Enter / 空格 完成编辑"
-        : "请先点选一条已有样本后再编辑顶点（右键拖动平移地图）";
+        ? "编辑顶点：左键拖拽顶点/边线修边 · 右键单击顶点删点 · Q 直角化 · X 删除 · Esc / Enter / 空格 退出"
+        : "请先点选一条已有样本后再编辑顶点（右键拖动平移地图 · Esc 退出）";
     }
   }
   undoBtn?.classList.add("hidden");
@@ -22704,7 +23132,18 @@ function syncPolygonDraftHudButtons() {
         cancelBtn.classList.remove("hidden");
         cancelBtn.textContent = "取消多选";
       }
-      hudText.textContent = `已多选 ${multiIds.length} 个对象 · 合并 [G] · 点击右侧「样本类型」统一改类 · Break 分割 [B / Shift+B]`;
+      hudText.textContent = `已多选 ${multiIds.length} 个对象 · 拖动 [M] · 编辑顶点 [E] · 删除 [X] · 合并 [G] · Break 分割 [B / Shift+B]`;
+    } else if (hud && hudText && editSt.editable && multiIds.length === 1 && taskType !== "classification") {
+      hud.classList.remove("hidden");
+      $("wrap-sample-road-width")?.classList.add("hidden");
+      $("wrap-sample-wand-tol")?.classList.add("hidden");
+      $("btn-sample-draw-undo")?.classList.add("hidden");
+      $("btn-sample-draw-finish")?.classList.add("hidden");
+      if (cancelBtn) {
+        cancelBtn.classList.remove("hidden");
+        cancelBtn.textContent = "取消选择";
+      }
+      hudText.textContent = "已选中 1 个对象 · 按 [M] 拖动目标 · 按 [E] 编辑顶点 · 按 [X] 删除 · Shift+点击多选（Esc 取消选择）";
     } else if (hud && hudText && taskType !== "classification") {
       $("wrap-sample-road-width")?.classList.add("hidden");
       $("wrap-sample-wand-tol")?.classList.add("hidden");
@@ -22729,6 +23168,49 @@ function syncPolygonDraftHudButtons() {
           : state.dsLoadingCellSamples
             ? `责任格 ${editSt.cell.cell_code} · 正在拉取相交对象…`
             : `当前责任格：${editSt.cell.cell_code}（相交对象 ${cellSampleCnt} 个）· 已解锁编辑工具`;
+      }
+    } else if (hud && hudText && taskType === "classification") {
+      $("wrap-sample-road-width")?.classList.add("hidden");
+      $("wrap-sample-wand-tol")?.classList.add("hidden");
+      $("btn-sample-draw-undo")?.classList.add("hidden");
+      $("btn-sample-draw-finish")?.classList.add("hidden");
+      hud.classList.remove("hidden");
+      if (!editSt.hasCell) {
+        cancelBtn?.classList.add("hidden");
+        hudText.textContent =
+          (state.dsGridCells || []).length > 0
+            ? "场景分类（每格为一个场景样本）· 点击任一责任格查看或修改场景类型，或使用「点选赋类 / 框选刷类」"
+            : "场景分类：请点击左侧「+ 批量添加」生成网格，或用上方「点选赋类」直接点击影像生成场景格";
+      } else {
+        if (cancelBtn) {
+          cancelBtn.classList.remove("hidden");
+          cancelBtn.textContent = "退出选格";
+        }
+        const cIds = Array.isArray(editSt.cell.class_ids) ? editSt.cell.class_ids : [];
+        const pillsHtml =
+          cIds.length > 0
+            ? cIds
+                .map((cid) => {
+                  const cls = (state.dsLabelClasses || []).find((x) => x.id === cid) || {
+                    id: cid,
+                    name: `类别 #${cid}`,
+                    color: "#64748b",
+                  };
+                  const col = escapeHtml(cls.color || "#2ecc71");
+                  return `<span class="ds-hud-scene-pill" style="--scene-col:${col}"><i class="ds-cls-scene-dot" aria-hidden="true"></i>${escapeHtml(
+                    cls.name
+                  )} <code translate="no">#${cls.id}</code></span>`;
+                })
+                .join("")
+            : `<span class="ds-hud-scene-pill is-empty">尚未设置场景类型</span>`;
+        const editHint = editSt.editable
+          ? ` · 点击右侧「场景类型」可直接${state.dsClsMultiLabel ? "增减多标签" : "修改"}${
+              cIds.length > 0 ? "（按 X 清空）" : ""
+            }`
+          : "（只读）";
+        hudText.innerHTML = `<span class="ds-hud-scene-wrap"><span>当前责任格 <strong>${escapeHtml(
+          editSt.cell.cell_code
+        )}</strong> · 场景类型：</span>${pillsHtml}<span>${escapeHtml(editHint)}</span></span>`;
       }
     } else {
       hud?.classList.add("hidden");
@@ -23251,7 +23733,7 @@ async function patchClassificationGridCells(cellIds, nextClassIds) {
 async function applyClassificationTagAtLonLat(lon, lat, { erase = false } = {}) {
   const code = state.activeMosaicDatasetCode;
   if (!code) return;
-  let hitCell = (state.dsGridCells || []).find((c) => {
+  let hitCell = getActiveSourceGridCells().find((c) => {
     if (!Array.isArray(c?.core_bbox) || c.core_bbox.length !== 4) return false;
     const [w, s, e, n] = c.core_bbox;
     return lon >= w && lon <= e && lat >= s && lat <= n;
@@ -23317,7 +23799,7 @@ async function applyClassificationTagAtLonLat(lon, lat, { erase = false } = {}) 
 }
 
 async function applyClassificationTagInBbox([w, s, eLon, n], { erase = false } = {}) {
-  const hitCells = (state.dsGridCells || []).filter((c) => {
+  const hitCells = getActiveSourceGridCells().filter((c) => {
     if (!Array.isArray(c?.core_bbox) || c.core_bbox.length !== 4) return false;
     const [cw, cs, ce, cn] = c.core_bbox;
     return !(ce < w || cw > eLon || cn < s || cs > n);
@@ -23567,10 +24049,18 @@ function findEditableVertexOrEdgeTarget(lon, lat) {
   const tolDeg = Math.min(0.15, Math.max(0.00004, (camHeight / 111_000) * 0.022));
 
   const candidates = [];
+  const selSet = new Set(getOrderedSelectedSampleIds());
   const sel = state.dsSamples.find((s) => s.sample_id === state.dsSelectedSampleId);
   if (sel) candidates.push(sel);
   for (const s of state.dsSamples) {
-    if (!sel || s.sample_id !== sel.sample_id) candidates.push(s);
+    if (selSet.has(s.sample_id) && (!sel || s.sample_id !== sel.sample_id)) {
+      candidates.push(s);
+    }
+  }
+  for (const s of state.dsSamples) {
+    if (!selSet.has(s.sample_id) && (!sel || s.sample_id !== sel.sample_id)) {
+      candidates.push(s);
+    }
   }
 
   // 1. 优先匹配已有顶点
@@ -24446,8 +24936,40 @@ function initDatasetSampleDrawGlass() {
   let lassoActive = false;
   let magicWandDragCtx = null;
   let modifyDragCtx = null;
+  let moveDragCtx = null;
   let rightPanCtx = null;
   let lastClickMs = 0;
+
+  abortActiveSampleGlassDragFn = ({ restoreGeometry = true } = {}) => {
+    let didAbort = false;
+    if (moveDragCtx) {
+      if (moveDragCtx.rafId) {
+        cancelAnimationFrame(moveDragCtx.rafId);
+      }
+      if (restoreGeometry && moveDragCtx.moved) {
+        for (const it of moveDragCtx.items || []) {
+          it.sample.geometry = it.prevGeometry;
+          if (it.prevProperties) it.sample.properties = it.prevProperties;
+        }
+      }
+      moveDragCtx = null;
+      glass.classList.remove("is-move-dragging");
+      didAbort = true;
+    }
+    if (modifyDragCtx) {
+      if (restoreGeometry && modifyDragCtx.moved && modifyDragCtx.prevGeometry) {
+        modifyDragCtx.sample.geometry = modifyDragCtx.prevGeometry;
+      }
+      modifyDragCtx = null;
+      state.dsSnapHit = null;
+      glass.classList.remove("is-modify-dragging");
+      didAbort = true;
+    }
+    if (didAbort && restoreGeometry) {
+      syncEarthVectorScene();
+    }
+    return didAbort;
+  };
 
   // 允许在标绘模式下直接使用滚轮缩放底图；道路线 / 魔术棒模式下按住 Alt + 滚轮实时微调路宽或容差
   glass.addEventListener(
@@ -24587,13 +25109,15 @@ function initDatasetSampleDrawGlass() {
 
   glass.addEventListener("pointerdown", async (e) => {
     if (e.target.closest("#sample-draw-hud")) return;
+    e.stopPropagation();
     if (e.button === 2) {
-      if (rectDragStart || lassoActive || modifyDragCtx) return;
+      if (rectDragStart || lassoActive || modifyDragCtx || moveDragCtx) return;
       e.preventDefault();
       rightPanCtx = beginGlassRightDragPan(glass, e);
       return;
     }
     if (e.button !== 0 || rightPanCtx) return;
+    e.preventDefault();
     const earth = getEarth();
     if (!earth || !earth.isReady()) return;
     const bounds = glass.getBoundingClientRect();
@@ -24925,6 +25449,52 @@ function initDatasetSampleDrawGlass() {
       return;
     }
 
+    if (tool === "move") {
+      const hit = earth.pickNormalized(nx, ny);
+      if (!hit || !Number.isFinite(hit.longitude) || !Number.isFinite(hit.latitude)) return;
+      const pickedPoly = pickBestSampleAtLonLat(hit.longitude, hit.latitude);
+      if (e.shiftKey) {
+        if (pickedPoly) {
+          selectSampleById(pickedPoly.sample_id, { shiftKey: true });
+          setDatasetSampleTool("move");
+        }
+        return;
+      }
+      let selIds = getOrderedSelectedSampleIds();
+      if (pickedPoly && !selIds.includes(pickedPoly.sample_id)) {
+        setSelectedSampleIds([pickedPoly.sample_id]);
+        selIds = [pickedPoly.sample_id];
+        renderDatasetInspectorSamplesPane();
+        syncEarthVectorScene();
+      }
+      const dragSamples = selIds
+        .map((sid) => (state.dsSamples || []).find((s) => s.sample_id === sid))
+        .filter((s) => s && s.geometry);
+      if (dragSamples.length === 0) {
+        showToast("请先点选要拖动的目标");
+        return;
+      }
+      moveDragCtx = {
+        pointerId: e.pointerId,
+        startClientX: e.clientX,
+        startClientY: e.clientY,
+        anchorLon: hit.longitude,
+        anchorLat: hit.latitude,
+        pendingLon: hit.longitude,
+        pendingLat: hit.latitude,
+        moved: false,
+        rafId: 0,
+        items: dragSamples.map((sample) => ({
+          sample,
+          prevGeometry: JSON.parse(JSON.stringify(sample.geometry)),
+          prevProperties: sample.properties ? JSON.parse(JSON.stringify(sample.properties)) : null,
+        })),
+      };
+      glass.classList.add("is-move-dragging");
+      glass.setPointerCapture?.(e.pointerId);
+      return;
+    }
+
     if (tool === "modify") {
       const hit = earth.pickNormalized(nx, ny);
       if (!hit || !Number.isFinite(hit.longitude) || !Number.isFinite(hit.latitude)) return;
@@ -24939,12 +25509,13 @@ function initDatasetSampleDrawGlass() {
       }
       const target = findEditableVertexOrEdgeTarget(hit.longitude, hit.latitude);
       if (!target) return;
-      if (
-        target.sample.sample_id !== state.dsSelectedSampleId ||
-        (state.dsSelectedSampleIds || []).length > 1
-      ) {
+      const curSelList = getOrderedSelectedSampleIds();
+      if (!curSelList.includes(target.sample.sample_id)) {
         setSelectedSampleIds([target.sample.sample_id]);
         renderDatasetInspectorSamplesPane();
+        syncEarthVectorScene();
+      } else if (target.sample.sample_id !== state.dsSelectedSampleId) {
+        state.dsSelectedSampleId = target.sample.sample_id;
         syncEarthVectorScene();
       }
       if (target.selectOnly) return;
@@ -24974,6 +25545,7 @@ function initDatasetSampleDrawGlass() {
   });
 
   glass.addEventListener("pointermove", (e) => {
+    e.stopPropagation();
     if (rightPanCtx && e.pointerId === rightPanCtx.pointerId) {
       rightPanCtx.pendingX = e.clientX;
       rightPanCtx.pendingY = e.clientY;
@@ -25074,6 +25646,53 @@ function initDatasetSampleDrawGlass() {
       return;
     }
 
+    if (moveDragCtx && tool === "move" && e.pointerId === moveDragCtx.pointerId) {
+      e.preventDefault();
+      const distPx = Math.hypot(
+        e.clientX - moveDragCtx.startClientX,
+        e.clientY - moveDragCtx.startClientY
+      );
+      if (!moveDragCtx.moved && distPx < 2) return;
+      const hit = earth.pickNormalized(nx, ny);
+      if (!hit || !Number.isFinite(hit.longitude) || !Number.isFinite(hit.latitude)) return;
+      moveDragCtx.moved = true;
+      moveDragCtx.pendingLon = hit.longitude;
+      moveDragCtx.pendingLat = hit.latitude;
+      if (!moveDragCtx.rafId) {
+        const ctxRef = moveDragCtx;
+        ctxRef.rafId = requestAnimationFrame(() => {
+          ctxRef.rafId = 0;
+          if (moveDragCtx !== ctxRef) return;
+          const [dxM, dyM] = lonLatToLocalMeters(
+            ctxRef.pendingLon,
+            ctxRef.pendingLat,
+            ctxRef.anchorLon,
+            ctxRef.anchorLat
+          );
+          for (const it of ctxRef.items) {
+            it.sample.geometry = translateGeojsonGeometryByMeters(
+              it.prevGeometry,
+              dxM,
+              dyM,
+              ctxRef.anchorLon,
+              ctxRef.anchorLat
+            );
+            if (it.prevProperties?.["cangling:obb_corners"]) {
+              it.sample.properties = translateSamplePropertiesByMeters(
+                it.prevProperties,
+                dxM,
+                dyM,
+                ctxRef.anchorLon,
+                ctxRef.anchorLat
+              );
+            }
+          }
+          syncEarthVectorScene();
+        });
+      }
+      return;
+    }
+
     if (modifyDragCtx && tool === "modify") {
       const hit = earth.pickNormalized(nx, ny);
       if (!hit || !Number.isFinite(hit.longitude) || !Number.isFinite(hit.latitude)) return;
@@ -25107,6 +25726,7 @@ function initDatasetSampleDrawGlass() {
   });
 
   const finishPointerUp = async (e) => {
+    e.stopPropagation();
     if (rightPanCtx && e.pointerId === rightPanCtx.pointerId) {
       const ctx = rightPanCtx;
       rightPanCtx = null;
@@ -25311,6 +25931,126 @@ function initDatasetSampleDrawGlass() {
       return;
     }
 
+    if (moveDragCtx && e.pointerId === moveDragCtx.pointerId) {
+      const ctx = moveDragCtx;
+      moveDragCtx = null;
+      if (ctx.rafId) {
+        cancelAnimationFrame(ctx.rafId);
+        ctx.rafId = 0;
+      }
+      glass.classList.remove("is-move-dragging");
+      if (!ctx.moved || !state.activeMosaicDatasetCode || !canEditFocusedCellSamples()) {
+        return;
+      }
+      const [finalDxM, finalDyM] = lonLatToLocalMeters(
+        ctx.pendingLon,
+        ctx.pendingLat,
+        ctx.anchorLon,
+        ctx.anchorLat
+      );
+      for (const it of ctx.items) {
+        it.sample.geometry = translateGeojsonGeometryByMeters(
+          it.prevGeometry,
+          finalDxM,
+          finalDyM,
+          ctx.anchorLon,
+          ctx.anchorLat
+        );
+        if (it.prevProperties?.["cangling:obb_corners"]) {
+          it.sample.properties = translateSamplePropertiesByMeters(
+            it.prevProperties,
+            finalDxM,
+            finalDyM,
+            ctx.anchorLon,
+            ctx.anchorLat
+          );
+        }
+      }
+      syncEarthVectorScene();
+
+      const isSingle = ctx.items.length === 1;
+      const undoItems = [];
+      try {
+        for (const it of ctx.items) {
+          const bodyObj = {
+            ...activeSampleProjectBodyFields(),
+            geometry: it.sample.geometry,
+            avoid_overlap: isSingle ? shouldAvoidSampleOverlapClient() : false,
+            split_overlaps: isSingle ? shouldAutoSplitSampleOverlapsClient() : false,
+          };
+          if (it.sample.properties && Array.isArray(it.sample.properties["cangling:obb_corners"])) {
+            bodyObj.properties = it.sample.properties;
+          }
+          const resp = await fetch(
+            withSampleProjectCellQuery(
+              `/api/v1/model/datasets/${encodeURIComponent(
+                state.activeMosaicDatasetCode
+              )}/samples/${encodeURIComponent(it.sample.sample_id)}`
+            ),
+            {
+              method: "PATCH",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify(bodyObj),
+            }
+          );
+          const data = await resp.json().catch(() => ({}));
+          if (resp.ok && data.sample) {
+            const replaced = Array.isArray(data.replacedSamples) ? data.replacedSamples : [];
+            const created = Array.isArray(data.createdSamples) ? data.createdSamples : [];
+            if (isSingle && data.splitTriggered && replaced.length > 0 && created.length > 0) {
+              const restoredReplaced = replaced.map((s) =>
+                s.sample_id === it.sample.sample_id
+                  ? { ...s, geometry: it.prevGeometry, properties: it.prevProperties || s.properties }
+                  : s
+              );
+              pushDatasetSampleUndoEntry({
+                type: "replace_batch",
+                createdIds: created.map((s) => s.sample_id),
+                reinsertList: restoredReplaced,
+                updatedRevertList: [],
+              });
+              const repSet = new Set(replaced.map((s) => s.sample_id));
+              state.dsSamples = [
+                ...created,
+                ...state.dsSamples.filter((s) => !repSet.has(s.sample_id)),
+              ];
+              setSelectedSampleIds([created[0].sample_id]);
+              showToast(`拖动后重叠区域已自动分割为 ${created.length} 个独立图斑（可 Ctrl+Z 撤销）`);
+            } else {
+              undoItems.push({
+                sampleId: it.sample.sample_id,
+                prevGeometry: it.prevGeometry,
+                prevProperties: it.prevProperties,
+              });
+              const idx = state.dsSamples.findIndex((x) => x.sample_id === data.sample.sample_id);
+              if (idx >= 0) state.dsSamples[idx] = data.sample;
+            }
+          } else {
+            it.sample.geometry = it.prevGeometry;
+            if (it.prevProperties) it.sample.properties = it.prevProperties;
+            showToast(data.error || "更新目标位置失败");
+          }
+        }
+        if (undoItems.length > 0) {
+          pushDatasetSampleUndoEntry({
+            type: "move_batch",
+            items: undoItems,
+          });
+        }
+        touchFocusedGridCellTimestamp();
+        renderDatasetInspectorSamplesPane();
+        syncEarthVectorScene();
+      } catch (err) {
+        for (const it of ctx.items) {
+          it.sample.geometry = it.prevGeometry;
+          if (it.prevProperties) it.sample.properties = it.prevProperties;
+        }
+        syncEarthVectorScene();
+        showToast(`拖动保存异常: ${err}`);
+      }
+      return;
+    }
+
     if (modifyDragCtx) {
       const ctx = modifyDragCtx;
       modifyDragCtx = null;
@@ -25392,13 +26132,24 @@ function initDatasetSampleDrawGlass() {
       stopGlassRightDragPan(glass, rightPanCtx);
       rightPanCtx = null;
     }
+    if (moveDragCtx) {
+      if (moveDragCtx.rafId) cancelAnimationFrame(moveDragCtx.rafId);
+      if (moveDragCtx.moved) {
+        for (const it of moveDragCtx.items || []) {
+          it.sample.geometry = it.prevGeometry;
+          if (it.prevProperties) it.sample.properties = it.prevProperties;
+        }
+        syncEarthVectorScene();
+      }
+      moveDragCtx = null;
+    }
     rectDragStart = null;
     lassoActive = false;
     modifyDragCtx = null;
     state.dsSnapHit = null;
     rectEl.classList.add("hidden");
     rectEl.classList.remove("is-erase-rect");
-    glass.classList.remove("is-modify-dragging");
+    glass.classList.remove("is-modify-dragging", "is-move-dragging");
   });
 }
 
@@ -25540,8 +26291,8 @@ function tryPickDatasetSampleOrInferenceAtLonLat(lon, lat, { shiftKey = false } 
     syncEarthVectorScene();
     return true;
   }
-  // 3. 命中已激活的规则网格任务单元（点击当前已选责任格内空白处取消选中样本；点击其他责任格直接切换加载该格相交样本）
-  for (const c of state.dsGridCells || []) {
+  // 3. 命中当前地图采区已激活的规则网格任务单元（点击当前已选责任格内空白处取消选中样本；点击其他责任格直接切换加载该格相交样本）
+  for (const c of getActiveSourceGridCells()) {
     if (Array.isArray(c?.core_bbox) && c.core_bbox.length === 4) {
       const [w, s, e, n] = c.core_bbox;
       if (lon >= w && lon <= e && lat >= s && lat <= n) {
@@ -26336,7 +27087,7 @@ function bindDatasetSamplesAndInferencesEvents() {
       state.dsSampleDraftHover = null;
       syncPolygonDraftHudButtons();
       syncEarthVectorScene();
-    } else if (state.dsSampleTool === "none" && getOrderedSelectedSampleIds().length > 1) {
+    } else if (state.dsSampleTool === "none" && getOrderedSelectedSampleIds().length > 0) {
       setSelectedSampleIds([]);
       renderDatasetInspectorSamplesPane();
       syncEarthVectorScene();
@@ -26360,245 +27111,7 @@ function bindDatasetSamplesAndInferencesEvents() {
   document.addEventListener(
     "keydown",
     (e) => {
-      const spCard = $("sample-project-inspector-card");
-      if (
-        state.workspaceCardMode !== "sample-project" ||
-        !state.activeSampleProject ||
-        !state.activeMosaicDatasetCode ||
-        !spCard ||
-        spCard.classList.contains("hidden")
-      ) {
-        return;
-      }
-      if (e.target && ["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
-      // 若有任何模态框打开则不拦截全局标绘快捷键
-      if (document.querySelector(".overlay:not(.hidden)")) return;
-
-      const inSamplesPane = state.spInspectorTab === "work" || state.dsSampleTool !== "none";
-      if (!inSamplesPane) return;
-
-      const taskType = getActiveSampleTaskType();
-      const isSpaceKey = e.code === "Space" || e.key === " ";
-      const isFinishKey = e.key === "Enter" || isSpaceKey;
-
-      // 回车 (Enter) 或 空格 (Space) 均可结束当前标绘草稿或退出当前顶点编辑
-      if (isFinishKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-        const tool = state.dsSampleTool;
-        const draftLen = state.dsSampleDraftCoords.length;
-        const canFinishDraft =
-          ((tool === "polygon" || tool === "erase") && draftLen >= 3) ||
-          ((tool === "road-line" || tool === "split") && draftLen >= 2);
-        if (canFinishDraft) {
-          e.preventDefault();
-          e.stopPropagation();
-          finishActivePolygonDraft();
-          return;
-        }
-        if (tool === "modify") {
-          e.preventDefault();
-          e.stopPropagation();
-          setDatasetSampleTool("none");
-          return;
-        }
-        // 在任何标绘工具激活期间拦截空格默认行为（防止页面滚动或误点焦点按钮）
-        if (isSpaceKey && tool !== "none") {
-          e.preventDefault();
-          return;
-        }
-      }
-
-      // 变化检测浏览模式下按 Space 键原位闪现切换前期 T1 / 后期 T2 影像
-      if (isSpaceKey && taskType === "change_detection" && state.dsSampleTool === "none") {
-        e.preventDefault();
-        state.cdBlinkShowT1Only = !state.cdBlinkShowT1Only;
-        applyActiveRasterLayers();
-        syncOverlaySwipeState();
-        syncSampleToolbarForActiveTask();
-        return;
-      }
-
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        e.preventDefault();
-        performDatasetSampleUndo();
-        return;
-      }
-
-      if (e.key === "Escape") {
-        if (state.dsMagicWandPreviewGeom) {
-          e.preventDefault();
-          state.dsMagicWandCancelSeq = (state.dsMagicWandCancelSeq || 0) + 1;
-          state.dsMagicWandPreviewGeom = null;
-          if ($("sample-draw-hud-text") && state.dsSampleTool === "magic-wand") {
-            $("sample-draw-hud-text").textContent =
-              "已取消本次魔术棒预览 · 单击提取相邻同色像素，或按住左键左右拖拽实时预览容差";
-          }
-          syncEarthVectorScene();
-        } else if (state.dsSampleDraftCoords.length > 0) {
-          e.preventDefault();
-          state.dsSampleDraftCoords = [];
-          state.dsSampleDraftHover = null;
-          syncPolygonDraftHudButtons();
-          syncEarthVectorScene();
-        } else if (state.dsSampleTool !== "none") {
-          e.preventDefault();
-          setDatasetSampleTool("none");
-        } else if (getOrderedSelectedSampleIds().length > 0) {
-          e.preventDefault();
-          setSelectedSampleIds([]);
-          renderDatasetInspectorSamplesPane();
-          syncEarthVectorScene();
-        } else if (state.dsFocusedGridCellId && taskType !== "classification") {
-          e.preventDefault();
-          unfocusDatasetGridCell();
-        }
-        return;
-      }
-
-    if (e.key === "Backspace" && state.dsSampleDraftCoords.length > 0) {
-      e.preventDefault();
-      state.dsSampleDraftCoords.pop();
-      syncPolygonDraftHudButtons();
-      syncEarthVectorScene();
-      return;
-    }
-
-    if (
-      (e.key === "Delete" || e.key === "Backspace") &&
-      state.dsSampleDraftCoords.length === 0 &&
-      state.dsSelectedSampleId &&
-      canEditFocusedCellSamples()
-    ) {
-      e.preventDefault();
-      deleteSelectedDatasetSample();
-      return;
-    }
-
-    if (!canEditFocusedCellSamples()) return;
-    if (e.ctrlKey || e.metaKey || e.altKey) return;
-
-    const k = e.key.toLowerCase();
-    let shortcutMap;
-    if (taskType === "detection") {
-      shortcutMap = {
-        "1": "none",
-        x: "box-select",
-        "2": "obb-rect",
-        "3": "rect",
-        "6": "modify",
-        c: "clone",
-      };
-    } else if (taskType === "classification") {
-      shortcutMap = {
-        "1": "none",
-        "2": "cls-paint",
-        "3": "cls-box",
-        "4": "cls-erase",
-      };
-    } else if (taskType === "change_detection") {
-      shortcutMap = {
-        "1": "none",
-        x: "box-select",
-        "2": "polygon",
-        "3": "rot-rect",
-        "5": "lasso",
-        w: "magic-wand",
-        "6": "modify",
-        "7": "split",
-        s: "split",
-        "8": "erase",
-        e: "erase",
-        c: "clone",
-      };
-    } else {
-      shortcutMap = {
-        "1": "none",
-        x: "box-select",
-        "2": "polygon",
-        "3": "rot-rect",
-        "4": "road-line",
-        "5": "lasso",
-        w: "magic-wand",
-        "6": "modify",
-        "7": "split",
-        s: "split",
-        "8": "erase",
-        e: "erase",
-        c: "clone",
-      };
-    }
-
-    if (Object.prototype.hasOwnProperty.call(shortcutMap, k)) {
-      e.preventDefault();
-      const target = shortcutMap[k];
-      setDatasetSampleTool(state.dsSampleTool === target && target !== "none" ? "none" : target);
-      return;
-    }
-    if (k === "d" && taskType === "detection") {
-      e.preventDefault();
-      toggleSelectedSampleDifficult();
-      return;
-    }
-    if (
-      k === "g" &&
-      (taskType === "segmentation" || taskType === "change_detection") &&
-      getOrderedSelectedSampleIds().length >= 2
-    ) {
-      e.preventDefault();
-      submitMergeSelectedSamples();
-      return;
-    }
-    if (
-      k === "b" &&
-      (taskType === "segmentation" || taskType === "change_detection") &&
-      getOrderedSelectedSampleIds().length >= 2
-    ) {
-      e.preventDefault();
-      submitBreakSelectedSamples({ keepCutter: Boolean(e.shiftKey) });
-      return;
-    }
-    if (k === "a") {
-      e.preventDefault();
-      if (e.shiftKey) {
-        openAiExtractSettingsModal();
-      } else {
-        runAiExtractOnFocusedCell();
-      }
-      return;
-    }
-    if (k === "q" && (taskType === "segmentation" || taskType === "change_detection")) {
-      e.preventDefault();
-      orthogonalizeSelectedDatasetSample();
-      return;
-    }
-    if (k === "v" && (taskType === "segmentation" || taskType === "change_detection")) {
-      e.preventDefault();
-      state.dsAvoidOverlap = !state.dsAvoidOverlap;
-      renderDatasetInspectorSamplesPane();
-      showToast(
-        state.dsAvoidOverlap
-          ? "已开启防重叠单向避让（新绘多边形越界自动裁齐共边）"
-          : "已切换为重叠自动分割（绘制或编辑重叠多边形结束时自动分割各个图斑）"
-      );
-      return;
-    }
-      if (k === "m") {
-        e.preventDefault();
-        if (taskType === "classification") {
-          state.dsClsMultiLabel = !state.dsClsMultiLabel;
-          renderDatasetInspectorSamplesPane();
-          showToast(
-            state.dsClsMultiLabel
-              ? "已开启场景分类多标签叠加模式"
-              : "已切换为场景分类单标签替换模式"
-          );
-        } else {
-          state.dsSnapEnabled = !state.dsSnapEnabled;
-          state.dsSnapHit = null;
-          renderDatasetInspectorSamplesPane();
-          syncEarthVectorScene();
-          showToast(state.dsSnapEnabled ? "已开启顶点与边线自动磁吸" : "已关闭自动磁吸");
-        }
-      }
+      handleSampleWorkspaceKeyDown(e);
     },
     true
   );
@@ -31159,10 +31672,1612 @@ function initMapMeasureController() {
   });
 }
 
+function stopSampleWorkspaceKeyEvent(e) {
+  e.preventDefault?.();
+  e.stopPropagation?.();
+  e.stopImmediatePropagation?.();
+}
+
+function interceptEarthIframeKeyDown(ev) {
+  if (handleSampleWorkspaceKeyDown(ev)) {
+    return true;
+  }
+  if (ev.key === "Escape") {
+    // 将地球 iframe 内的 Esc 同步转发给顶层文档以遵循逐层关闭浮层约定，且不向地球引擎继续透传
+    const forwarded = new KeyboardEvent("keydown", {
+      key: "Escape",
+      code: "Escape",
+      bubbles: true,
+      cancelable: true,
+    });
+    document.dispatchEvent(forwarded);
+    return true;
+  }
+  return false;
+}
+
+function handleSampleWorkspaceKeyDown(e) {
+  const spCard = $("sample-project-inspector-card");
+  if (
+    state.workspaceCardMode !== "sample-project" ||
+    !state.activeSampleProject ||
+    !state.activeMosaicDatasetCode ||
+    !spCard ||
+    spCard.classList.contains("hidden")
+  ) {
+    return false;
+  }
+  const tag = String(e.target?.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) {
+    return false;
+  }
+  // 若有任何模态框打开则不拦截全局标绘快捷键
+  if (
+    document.querySelector(
+      ".overlay:not(.hidden), .modal-backdrop:not(.hidden), .confirm-backdrop:not(.hidden)"
+    )
+  ) {
+    return false;
+  }
+
+  const inSamplesPane = state.spInspectorTab === "work" || state.dsSampleTool !== "none";
+  if (!inSamplesPane) return false;
+
+  const taskType = getActiveSampleTaskType();
+  const isSpaceKey = e.code === "Space" || e.key === " ";
+  const isFinishKey = e.key === "Enter" || isSpaceKey;
+
+  // 回车 (Enter) 或 空格 (Space) 均可结束当前标绘草稿或退出当前顶点/移动模式
+  if (isFinishKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    const tool = state.dsSampleTool;
+    const draftLen = state.dsSampleDraftCoords.length;
+    const canFinishDraft =
+      ((tool === "polygon" || tool === "erase") && draftLen >= 3) ||
+      ((tool === "road-line" || tool === "split") && draftLen >= 2);
+    if (canFinishDraft) {
+      stopSampleWorkspaceKeyEvent(e);
+      finishActivePolygonDraft();
+      return true;
+    }
+    if (tool === "modify" || tool === "move") {
+      stopSampleWorkspaceKeyEvent(e);
+      setDatasetSampleTool("none");
+      return true;
+    }
+    if (isSpaceKey && tool !== "none") {
+      stopSampleWorkspaceKeyEvent(e);
+      return true;
+    }
+  }
+
+  // 变化检测浏览模式下按 Space 键原位闪现切换前期 T1 / 后期 T2 影像
+  if (isSpaceKey && taskType === "change_detection" && state.dsSampleTool === "none") {
+    stopSampleWorkspaceKeyEvent(e);
+    state.cdBlinkShowT1Only = !state.cdBlinkShowT1Only;
+    applyActiveRasterLayers();
+    syncOverlaySwipeState();
+    syncSampleToolbarForActiveTask();
+    return true;
+  }
+
+  if ((e.ctrlKey || e.metaKey) && String(e.key || "").toLowerCase() === "z") {
+    stopSampleWorkspaceKeyEvent(e);
+    performDatasetSampleUndo();
+    return true;
+  }
+
+  if (e.key === "Escape") {
+    if (typeof abortActiveSampleGlassDragFn === "function" && abortActiveSampleGlassDragFn({ restoreGeometry: true })) {
+      stopSampleWorkspaceKeyEvent(e);
+      setDatasetSampleTool("none");
+      return true;
+    }
+    if (state.dsMagicWandPreviewGeom) {
+      stopSampleWorkspaceKeyEvent(e);
+      state.dsMagicWandCancelSeq = (state.dsMagicWandCancelSeq || 0) + 1;
+      state.dsMagicWandPreviewGeom = null;
+      if ($("sample-draw-hud-text") && state.dsSampleTool === "magic-wand") {
+        $("sample-draw-hud-text").textContent =
+          "已取消本次魔术棒预览 · 单击提取相邻同色像素，或按住左键左右拖拽实时预览容差";
+      }
+      syncEarthVectorScene();
+      return true;
+    }
+    if (state.dsSampleDraftCoords.length > 0) {
+      stopSampleWorkspaceKeyEvent(e);
+      state.dsSampleDraftCoords = [];
+      state.dsSampleDraftHover = null;
+      syncPolygonDraftHudButtons();
+      syncEarthVectorScene();
+      return true;
+    }
+    if (state.dsSampleTool !== "none") {
+      stopSampleWorkspaceKeyEvent(e);
+      setDatasetSampleTool("none");
+      return true;
+    }
+    if (getOrderedSelectedSampleIds().length > 0) {
+      stopSampleWorkspaceKeyEvent(e);
+      setSelectedSampleIds([]);
+      renderDatasetInspectorSamplesPane();
+      syncEarthVectorScene();
+      return true;
+    }
+    if (state.dsFocusedGridCellId) {
+      stopSampleWorkspaceKeyEvent(e);
+      unfocusDatasetGridCell();
+      return true;
+    }
+    return false;
+  }
+
+  if (e.key === "Backspace" && state.dsSampleDraftCoords.length > 0) {
+    stopSampleWorkspaceKeyEvent(e);
+    state.dsSampleDraftCoords.pop();
+    syncPolygonDraftHudButtons();
+    syncEarthVectorScene();
+    return true;
+  }
+
+  const k = String(e.key || "").toLowerCase();
+  const noMod = !e.ctrlKey && !e.metaKey && !e.altKey;
+  const selIds = getOrderedSelectedSampleIds();
+
+  if (
+    (e.key === "Delete" || e.key === "Backspace" || (noMod && k === "x")) &&
+    state.dsSampleDraftCoords.length === 0
+  ) {
+    stopSampleWorkspaceKeyEvent(e);
+    if (taskType === "classification") {
+      const focusedCell = getFocusedGridCell();
+      if (
+        focusedCell &&
+        Array.isArray(focusedCell.class_ids) &&
+        focusedCell.class_ids.length > 0 &&
+        canEditActiveDatasetSamples() &&
+        !isActiveDatasetFrozen()
+      ) {
+        patchClassificationGridCells([focusedCell.cell_id], []);
+      }
+      return true;
+    }
+    if (selIds.length > 0 && canEditFocusedCellSamples()) {
+      deleteSelectedDatasetSample();
+    }
+    return true;
+  }
+
+  if (!noMod) return false;
+
+  // 即使当前尚未解锁可编辑责任格，在样本标注作业面板内按 m / e / x 也一律拦截，严禁透传给三维地球导致镜头倾斜或模式跳变
+  if (!canEditFocusedCellSamples()) {
+    if (k === "m" || k === "e" || k === "x") {
+      stopSampleWorkspaceKeyEvent(e);
+      showToast(getFocusedGridCellEditStatus().reason || "请先点选一个可编辑的责任格");
+      return true;
+    }
+    return false;
+  }
+
+  if (k === "m") {
+    stopSampleWorkspaceKeyEvent(e);
+    if (taskType === "classification") {
+      state.dsClsMultiLabel = !state.dsClsMultiLabel;
+      renderDatasetInspectorSamplesPane();
+      showToast(
+        state.dsClsMultiLabel
+          ? "已开启场景分类多标签叠加模式"
+          : "已切换为场景分类单标签替换模式"
+      );
+    } else {
+      setDatasetSampleTool(state.dsSampleTool === "move" ? "none" : "move");
+    }
+    return true;
+  }
+
+  if (k === "e" && taskType !== "classification") {
+    stopSampleWorkspaceKeyEvent(e);
+    setDatasetSampleTool(state.dsSampleTool === "modify" ? "none" : "modify");
+    return true;
+  }
+
+  if (k === "n" && taskType !== "classification") {
+    stopSampleWorkspaceKeyEvent(e);
+    state.dsSnapEnabled = !state.dsSnapEnabled;
+    state.dsSnapHit = null;
+    renderDatasetInspectorSamplesPane();
+    syncEarthVectorScene();
+    showToast(state.dsSnapEnabled ? "已开启顶点与边线自动磁吸" : "已关闭自动磁吸");
+    return true;
+  }
+
+  let shortcutMap;
+  if (taskType === "detection") {
+    shortcutMap = {
+      "1": "none",
+      r: "box-select",
+      "2": "obb-rect",
+      "3": "rect",
+      "6": "modify",
+      c: "clone",
+    };
+  } else if (taskType === "classification") {
+    shortcutMap = {
+      "1": "none",
+      "2": "cls-paint",
+      "3": "cls-box",
+      "4": "cls-erase",
+    };
+  } else if (taskType === "change_detection") {
+    shortcutMap = {
+      "1": "none",
+      r: "box-select",
+      "2": "polygon",
+      "3": "rot-rect",
+      "5": "lasso",
+      w: "magic-wand",
+      "6": "modify",
+      "7": "split",
+      s: "split",
+      "8": "erase",
+      c: "clone",
+    };
+  } else {
+    shortcutMap = {
+      "1": "none",
+      r: "box-select",
+      "2": "polygon",
+      "3": "rot-rect",
+      "4": "road-line",
+      "5": "lasso",
+      w: "magic-wand",
+      "6": "modify",
+      "7": "split",
+      s: "split",
+      "8": "erase",
+      c: "clone",
+    };
+  }
+
+  if (Object.prototype.hasOwnProperty.call(shortcutMap, k)) {
+    stopSampleWorkspaceKeyEvent(e);
+    const target = shortcutMap[k];
+    setDatasetSampleTool(state.dsSampleTool === target && target !== "none" ? "none" : target);
+    return true;
+  }
+  if (k === "d" && taskType === "detection") {
+    stopSampleWorkspaceKeyEvent(e);
+    toggleSelectedSampleDifficult();
+    return true;
+  }
+  if (
+    k === "g" &&
+    (taskType === "segmentation" || taskType === "change_detection") &&
+    selIds.length >= 2
+  ) {
+    stopSampleWorkspaceKeyEvent(e);
+    submitMergeSelectedSamples();
+    return true;
+  }
+  if (
+    k === "b" &&
+    (taskType === "segmentation" || taskType === "change_detection") &&
+    selIds.length >= 2
+  ) {
+    stopSampleWorkspaceKeyEvent(e);
+    submitBreakSelectedSamples({ keepCutter: Boolean(e.shiftKey) });
+    return true;
+  }
+  if (k === "a") {
+    stopSampleWorkspaceKeyEvent(e);
+    if (e.shiftKey) {
+      openAiExtractSettingsModal();
+    } else {
+      runAiExtractOnFocusedCell();
+    }
+    return true;
+  }
+  if (k === "q" && (taskType === "segmentation" || taskType === "change_detection")) {
+    stopSampleWorkspaceKeyEvent(e);
+    orthogonalizeSelectedDatasetSample();
+    return true;
+  }
+  if (k === "v" && (taskType === "segmentation" || taskType === "change_detection")) {
+    stopSampleWorkspaceKeyEvent(e);
+    state.dsAvoidOverlap = !state.dsAvoidOverlap;
+    renderDatasetInspectorSamplesPane();
+    showToast(
+      state.dsAvoidOverlap
+        ? "已开启防重叠单向避让（新绘多边形越界自动裁齐共边）"
+        : "已切换为重叠自动分割（绘制或编辑重叠多边形结束时自动分割各个图斑）"
+    );
+    return true;
+  }
+  return false;
+}
+
 // ---------------- 启动入口 ----------------
 
 initMap();
 bindEvents();
+
+function buildSampleSetFileUrl(sampleSetId, relPath, renderMode = "auto") {
+  if (!sampleSetId || !relPath) return "";
+  const qs = new URLSearchParams({ path: relPath });
+  if (renderMode && renderMode !== "auto") {
+    qs.set("render", renderMode);
+  }
+  return `/api/v1/model/sample-sets/${encodeURIComponent(sampleSetId)}/file?${qs.toString()}`;
+}
+
+function getFilteredAccessibleSampleSets() {
+  const kw = (state.ssbSetQuery || "").trim().toLowerCase();
+  const tf = state.ssbSetTaskFilter || "all";
+  return (state.ssbSampleSets || []).filter((s) => {
+    if (!s || s.can_reference === false) return false;
+    const taskNorm = normalizeSampleTaskTypeClient(s.task_type);
+    if (tf !== "all" && taskNorm !== tf) return false;
+    if (kw) {
+      const hay = `${s.name || ""} ${s.code || ""} ${s.source_project_name || ""} ${
+        s.source_project_code || ""
+      } ${s.created_by || ""}`.toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+}
+
+async function openSampleSetBrowserModal(preferSampleSetId = null) {
+  openModal("modal-sample-set-browser");
+  await reloadAccessibleSampleSetsForBrowser(preferSampleSetId);
+}
+window.openSampleSetBrowserModal = openSampleSetBrowserModal;
+
+async function reloadAccessibleSampleSetsForBrowser(preferSampleSetId = null) {
+  const listEl = $("ssb-set-list");
+  if (listEl && (state.ssbSampleSets || []).length === 0) {
+    listEl.innerHTML = `<div class="empty-hint">正在加载可访问样本集…</div>`;
+  }
+  try {
+    const resp = await fetch("/api/v1/model/sample-sets");
+    const data = await resp.json().catch(() => ({}));
+    const rawList = Array.isArray(data.sample_sets) ? data.sample_sets : [];
+    state.ssbSampleSets = rawList.filter((s) => s && s.can_reference !== false);
+  } catch (err) {
+    console.warn("[reloadAccessibleSampleSetsForBrowser]", err);
+    state.ssbSampleSets = [];
+  }
+
+  const cntEl = $("ssb-accessible-count");
+  if (cntEl) {
+    cntEl.textContent =
+      state.ssbSampleSets.length > 0 ? `可访问 ${state.ssbSampleSets.length} 个` : "";
+  }
+
+  let nextId = preferSampleSetId;
+  if (!nextId || !state.ssbSampleSets.some((s) => s.sample_set_id === nextId)) {
+    if (
+      state.ssbActiveSampleSetId &&
+      state.ssbSampleSets.some((s) => s.sample_set_id === state.ssbActiveSampleSetId)
+    ) {
+      nextId = state.ssbActiveSampleSetId;
+    } else if (state.activeSampleProject?.project_id) {
+      const fromActiveProj = state.ssbSampleSets.find(
+        (s) =>
+          s.status === "READY" &&
+          (s.source_project_id === state.activeSampleProject.project_id ||
+            s.source_project_code === state.activeSampleProject.code)
+      );
+      if (fromActiveProj) nextId = fromActiveProj.sample_set_id;
+    }
+  }
+  if (!nextId) {
+    const firstReady =
+      state.ssbSampleSets.find((s) => s.status === "READY") || state.ssbSampleSets[0] || null;
+    nextId = firstReady ? firstReady.sample_set_id : null;
+  }
+
+  renderSampleSetBrowserSidebarList();
+  if (nextId) {
+    await selectSampleSetInBrowser(nextId, { resetFilters: nextId !== state.ssbActiveSampleSetId });
+  } else {
+    state.ssbActiveSampleSetId = null;
+    state.ssbBrowseData = null;
+    $("ssb-empty-state")?.classList.remove("hidden");
+    $("ssb-active-wrap")?.classList.add("hidden");
+  }
+}
+
+function renderSampleSetBrowserSidebarList() {
+  const listEl = $("ssb-set-list");
+  if (!listEl) return;
+  const filtered = getFilteredAccessibleSampleSets();
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="empty-hint" style="padding:18px 14px">${
+      (state.ssbSampleSets || []).length === 0
+        ? state.authenticated
+          ? "暂无可打开的样本集。可在样本工程点击「生成样本集」导出。"
+          : "当前未登录，暂无公开样本集；登录账号后可查看私有与获授权样本集。"
+        : "无匹配筛选条件的样本集"
+    }</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered
+    .map((s) => {
+      const isAct = s.sample_set_id === state.ssbActiveSampleSetId;
+      const taskNorm = normalizeSampleTaskTypeClient(s.task_type);
+      const taskShort = labelSampleTaskShort(taskNorm);
+      const gsdStr =
+        Number.isFinite(Number(s.target_gsd_m)) && Number(s.target_gsd_m) > 0
+          ? ` · ${Number(s.target_gsd_m) >= 1 ? Number(s.target_gsd_m).toFixed(2) : Number(s.target_gsd_m).toFixed(2)}m`
+          : "";
+      const chBadge =
+        s.channel_mode === "multiband_16bit"
+          ? `${s.band_count || 4}B 16bit`
+          : "RGB";
+      let accessHtml;
+      if (state.username && s.created_by === state.username) {
+        accessHtml = `<span class="ssb-access-tag is-mine">我的</span>`;
+      } else if (s.is_public) {
+        accessHtml = `<span class="ssb-access-tag">公开</span>`;
+      } else {
+        accessHtml = `<span class="ssb-access-tag is-granted">已授权</span>`;
+      }
+      const statusHtml =
+        s.status && s.status !== "READY"
+          ? `<span class="ssb-access-tag">${escapeHtml(s.status)}</span>`
+          : "";
+
+      return `
+        <button type="button" class="ssb-set-item${isAct ? " is-active" : ""}" role="option" aria-selected="${
+          isAct ? "true" : "false"
+        }" data-ssb-pick-set="${escapeHtml(s.sample_set_id)}" title="${escapeHtml(
+          `${s.name} (${s.code} v${s.version || 1})`
+        )}">
+          <div class="ssb-set-item-top">
+            <span class="ds-proj-task-badge is-${escapeHtml(taskNorm)}">${escapeHtml(taskShort)}</span>
+            <span class="ssb-set-item-name">${escapeHtml(s.name || s.code)}</span>
+            <span class="ssb-set-ver" translate="no">v${Number(s.version) || 1}</span>
+          </div>
+          <div class="ssb-set-item-sub">
+            <span>${Number(s.patch_count) || 0} 张 · ${Number(s.patch_size) || 512}px${escapeHtml(gsdStr)}</span>
+            <span>· ${escapeHtml(chBadge)}</span>
+            ${accessHtml}
+            ${statusHtml}
+          </div>
+        </button>
+      `;
+    })
+    .join("");
+
+  listEl.querySelectorAll("[data-ssb-pick-set]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const id = btn.dataset.ssbPickSet;
+      if (!id || id === state.ssbActiveSampleSetId) return;
+      selectSampleSetInBrowser(id, { resetFilters: true });
+    });
+  });
+}
+
+async function selectSampleSetInBrowser(sampleSetId, { resetFilters = false } = {}) {
+  state.ssbActiveSampleSetId = sampleSetId;
+  if (resetFilters) {
+    state.ssbSplitFilter = "all";
+    state.ssbClassFilter = null;
+    state.ssbPatchQuery = "";
+    state.ssbPage = 1;
+    state.ssbSelectedPatchId = null;
+    state.ssbHoverBoxIdx = -1;
+    state.ssbZoom = 1;
+    state.ssbPanX = 0;
+    state.ssbPanY = 0;
+    if ($("ssb-patch-query")) $("ssb-patch-query").value = "";
+  }
+  renderSampleSetBrowserSidebarList();
+  await fetchActiveSampleSetBrowsePage({ autoSelectFirst: resetFilters });
+}
+
+async function fetchActiveSampleSetBrowsePage({ autoSelectFirst = false } = {}) {
+  const ssId = state.ssbActiveSampleSetId;
+  if (!ssId) return;
+  $("ssb-empty-state")?.classList.add("hidden");
+  $("ssb-active-wrap")?.classList.remove("hidden");
+  const gridEl = $("ssb-patch-grid");
+  if (gridEl && !state.ssbBrowseData) {
+    gridEl.innerHTML = `<div class="empty-hint">正在读取样本切片清单…</div>`;
+  }
+  state.ssbLoadingBrowse = true;
+  try {
+    const qs = new URLSearchParams({
+      split: state.ssbSplitFilter || "all",
+      page: String(state.ssbPage || 1),
+      page_size: String(state.ssbPageSize || 24),
+    });
+    if (state.ssbClassFilter != null) {
+      qs.set("class_id", String(state.ssbClassFilter));
+    }
+    const kw = (state.ssbPatchQuery || "").trim();
+    if (kw) {
+      qs.set("q", kw);
+    }
+    const resp = await fetch(
+      `/api/v1/model/sample-sets/${encodeURIComponent(ssId)}/browse?${qs.toString()}`
+    );
+    if (state.ssbActiveSampleSetId !== ssId) return;
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      showToast(data.error || "读取样本集切片失败");
+      return;
+    }
+    state.ssbBrowseData = data;
+    state.ssbPage = Number(data.page) || 1;
+    const patches = Array.isArray(data.patches) ? data.patches : [];
+    if (
+      (autoSelectFirst ||
+        (state.ssbSelectedPatchId && !patches.some((p) => p.patch_id === state.ssbSelectedPatchId))) &&
+      patches.length > 0
+    ) {
+      state.ssbSelectedPatchId = patches[0].patch_id;
+    } else if (patches.length === 0) {
+      state.ssbSelectedPatchId = null;
+    }
+    syncSampleSetBrowserMaskOpacityCss();
+    renderSampleSetBrowserViewer();
+  } catch (err) {
+    showToast(`浏览样本集异常: ${err}`);
+  } finally {
+    state.ssbLoadingBrowse = false;
+  }
+}
+
+function syncSampleSetBrowserMaskOpacityCss() {
+  const modalEl = document.querySelector("#modal-sample-set-browser .ssb-modal");
+  if (modalEl) {
+    const v = Math.max(0, Math.min(100, Number(state.ssbMaskOpacity) ?? 72)) / 100;
+    modalEl.style.setProperty("--ssb-mask-opacity", v.toFixed(2));
+  }
+}
+
+function renderSampleSetBrowserViewer() {
+  const data = state.ssbBrowseData;
+  const ss = data?.sample_set;
+  if (!data || !ss) return;
+
+  const taskType = normalizeSampleTaskTypeClient(ss.task_type);
+  const taskShort = labelSampleTaskShort(taskType);
+
+  // 1. 顶部样本集元信息与操作栏
+  const metaBar = $("ssb-meta-bar");
+  if (metaBar) {
+    const gsdStr =
+      Number.isFinite(Number(ss.target_gsd_m)) && Number(ss.target_gsd_m) > 0
+        ? `GSD ${Number(ss.target_gsd_m).toFixed(2)}m`
+        : "原生 GSD";
+    const chLabel =
+      ss.channel_mode === "multiband_16bit"
+        ? `${ss.band_count || 4} 波段 16-bit GeoTIFF (${(ss.band_names || []).join("/") || "Multi"})`
+        : "RGB 8-bit PNG";
+    const bytesStr = formatBytes(ss.total_size_bytes ?? ss.total_bytes ?? 0);
+    const spTotals = data.split_totals || {};
+    const splitPills = ["train", "val", "test"]
+      .filter((k) => Number(spTotals[k]) > 0)
+      .map(
+        (k) =>
+          `<span class="ds-badge-mini is-split-${k}">${escapeHtml(
+            formatSampleSplitLabel(k)
+          )} ${Number(spTotals[k])}</span>`
+      )
+      .join("");
+    const srcProjHtml = ss.source_project_name
+      ? `<span>源工程：${escapeHtml(ss.source_project_name)}</span>`
+      : "";
+
+    metaBar.innerHTML = `
+      <div class="ssb-meta-left">
+        <div class="ssb-meta-title-row">
+          <span class="ds-proj-task-badge is-${escapeHtml(taskType)}">${escapeHtml(taskShort)}</span>
+          <span class="ssb-meta-title">${escapeHtml(ss.name || ss.code)}</span>
+          <code class="ssb-meta-code" translate="no">${escapeHtml(ss.code)} · v${
+            Number(ss.version) || 1
+          }</code>
+          ${splitPills}
+        </div>
+        <div class="ssb-meta-specs">
+          <span class="is-mono">${Number(ss.patch_size) || 512}×${
+            Number(ss.patch_size) || 512
+          }px</span>
+          <span>·</span>
+          <span class="is-mono">${escapeHtml(gsdStr)}</span>
+          <span>·</span>
+          <span>${escapeHtml(chLabel)}</span>
+          <span>·</span>
+          <span class="is-mono">${escapeHtml(bytesStr)}</span>
+          ${srcProjHtml ? `<span>·</span>${srcProjHtml}` : ""}
+        </div>
+      </div>
+      <div class="ssb-meta-actions">
+        ${
+          ss.source_project_code || ss.source_project_id
+            ? `<button type="button" id="btn-ssb-open-source-proj" class="btn btn-xs" title="在三维地球工作区打开生成该样本集的源样本工程">打开源工程</button>`
+            : ""
+        }
+        ${
+          ss.can_manage
+            ? `<button type="button" id="btn-ssb-grants" class="btn btn-xs" title="管理该样本集的公开/私有共享属性与训练引用授权">授权管理</button>`
+            : ""
+        }
+        ${
+          ss.can_download && ss.status === "READY"
+            ? `<button type="button" id="btn-ssb-download-zip" class="btn btn-xs" title="下载该样本集完整压缩包 (.zip)">下载 ZIP</button>`
+            : ""
+        }
+        ${
+          state.authenticated && ss.can_reference && ss.status === "READY"
+            ? `<button type="button" id="btn-ssb-create-tr-proj" class="btn btn-xs primary" title="以当前样本集为训练数据源新建模型训练项目">以此新建训练项目</button>`
+            : ""
+        }
+        ${
+          ss.can_manage
+            ? `<button type="button" id="btn-ssb-delete-set" class="btn btn-xs danger-outline" title="从服务器共享目录删除该样本集">删除</button>`
+            : ""
+        }
+      </div>
+    `;
+
+    $("btn-ssb-grants")?.addEventListener("click", () => {
+      window.trOpenSampleSetGrants?.(ss);
+    });
+    $("btn-ssb-create-tr-proj")?.addEventListener("click", () => {
+      window.trCreateProjectFromSampleSet?.(ss);
+    });
+    $("btn-ssb-delete-set")?.addEventListener("click", async () => {
+      const deleted = await window.trDeleteSampleSet?.(ss);
+      if (deleted) {
+        state.ssbActiveSampleSetId = null;
+        await reloadAccessibleSampleSetsForBrowser(null);
+      }
+    });
+
+    $("btn-ssb-open-source-proj")?.addEventListener("click", async () => {
+      const targetCodeOrId = ss.source_project_id || ss.source_project_code;
+      if (!targetCodeOrId) return;
+      try {
+        const pResp = await fetch(
+          `/api/v1/model/sample-projects/${encodeURIComponent(targetCodeOrId)}`
+        );
+        if (!pResp.ok) {
+          showToast("无法打开源样本工程（可能无访问权限或已删除）");
+          return;
+        }
+        const proj = await pResp.json();
+        closeModal("modal-sample-set-browser");
+        await activateSampleProjectWorkspace(proj);
+      } catch (err) {
+        showToast(`打开源样本工程失败: ${err}`);
+      }
+    });
+
+    $("btn-ssb-download-zip")?.addEventListener("click", () => {
+      const a = document.createElement("a");
+      a.href = `/api/v1/model/sample-sets/${encodeURIComponent(ss.sample_set_id)}/download.zip`;
+      a.download = `${ss.code}_v${ss.version || 1}.zip`;
+      a.click();
+    });
+  }
+
+  // 2. 训练/验证/测试 划分筛选栏
+  const splitTabsEl = $("ssb-split-tabs");
+  if (splitTabsEl) {
+    const spTotals = data.split_totals || {};
+    const items = [
+      { key: "all", label: `全部 ${Number(spTotals.all) || 0}` },
+      { key: "train", label: `训练 ${Number(spTotals.train) || 0}` },
+      { key: "val", label: `验证 ${Number(spTotals.val) || 0}` },
+      { key: "test", label: `测试 ${Number(spTotals.test) || 0}` },
+    ];
+    splitTabsEl.innerHTML = items
+      .map(
+        (it) =>
+          `<button type="button" class="day-range-btn${
+            state.ssbSplitFilter === it.key ? " active" : ""
+          }" data-ssb-split="${it.key}">${escapeHtml(it.label)}</button>`
+      )
+      .join("");
+    splitTabsEl.querySelectorAll("[data-ssb-split]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextSp = btn.dataset.ssbSplit || "all";
+        if (state.ssbSplitFilter === nextSp) return;
+        state.ssbSplitFilter = nextSp;
+        state.ssbPage = 1;
+        fetchActiveSampleSetBrowsePage({ autoSelectFirst: true });
+      });
+    });
+  }
+
+  // 3. 任务自适应显示控制器
+  const visCtrlEl = $("ssb-visual-controls");
+  if (visCtrlEl) {
+    if (taskType === "segmentation") {
+      if (state.ssbSegViewMode === "boundary" && !data.has_boundary_masks) {
+        state.ssbSegViewMode = "overlay";
+      }
+      const modes = [
+        { k: "overlay", l: "叠加" },
+        { k: "side", l: "双联" },
+        { k: "image", l: "原图" },
+        { k: "mask", l: "掩膜" },
+      ];
+      if (data.has_boundary_masks) {
+        modes.push({ k: "boundary", l: "边界" });
+      }
+      visCtrlEl.innerHTML = `
+        <div class="ssb-seg-switch" role="group" aria-label="分割检视模式">
+          ${modes
+            .map(
+              (m) =>
+                `<button type="button" class="ssb-seg-btn${
+                  state.ssbSegViewMode === m.k ? " active" : ""
+                }" data-ssb-seg-mode="${m.k}">${m.l}</button>`
+            )
+            .join("")}
+        </div>
+        <label class="ssb-opacity-ctrl" title="实时调节彩色语义掩膜叠加不透明度">
+          <span>掩膜</span>
+          <input id="inp-ssb-mask-opacity" type="range" min="0" max="100" value="${
+            Number(state.ssbMaskOpacity) ?? 72
+          }" />
+          <span id="lbl-ssb-mask-opacity" class="ssb-opacity-val">${
+            Number(state.ssbMaskOpacity) ?? 72
+          }%</span>
+        </label>
+      `;
+      visCtrlEl.querySelectorAll("[data-ssb-seg-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.ssbSegViewMode = btn.dataset.ssbSegMode || "overlay";
+          renderSampleSetBrowserViewer();
+        });
+      });
+    } else if (taskType === "change_detection") {
+      const modes = [
+        { k: "dual", l: "T1+T2 双联" },
+        { k: "t2_overlay", l: "T2+变化" },
+        { k: "t1", l: "T1 前期" },
+        { k: "mask", l: "变化掩膜" },
+      ];
+      visCtrlEl.innerHTML = `
+        <div class="ssb-seg-switch" role="group" aria-label="变化检测检视模式">
+          ${modes
+            .map(
+              (m) =>
+                `<button type="button" class="ssb-seg-btn${
+                  state.ssbCdViewMode === m.k ? " active" : ""
+                }" data-ssb-cd-mode="${m.k}">${m.l}</button>`
+            )
+            .join("")}
+        </div>
+        <label class="ssb-opacity-ctrl" title="实时调节变化图斑掩膜不透明度">
+          <span>掩膜</span>
+          <input id="inp-ssb-mask-opacity" type="range" min="0" max="100" value="${
+            Number(state.ssbMaskOpacity) ?? 72
+          }" />
+          <span id="lbl-ssb-mask-opacity" class="ssb-opacity-val">${
+            Number(state.ssbMaskOpacity) ?? 72
+          }%</span>
+        </label>
+      `;
+      visCtrlEl.querySelectorAll("[data-ssb-cd-mode]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.ssbCdViewMode = btn.dataset.ssbCdMode || "dual";
+          renderSampleSetBrowserViewer();
+        });
+      });
+    } else if (taskType === "detection") {
+      visCtrlEl.innerHTML = `
+        <div class="ssb-seg-switch" role="group" aria-label="目标检测标注框显示">
+          <button type="button" class="ssb-seg-btn${
+            state.ssbDetShowBoxes ? " active" : ""
+          }" id="btn-ssb-toggle-boxes">检测框</button>
+          <button type="button" class="ssb-seg-btn${
+            state.ssbDetShowLabels ? " active" : ""
+          }" id="btn-ssb-toggle-labels">类别名</button>
+        </div>
+      `;
+      $("btn-ssb-toggle-boxes")?.addEventListener("click", () => {
+        state.ssbDetShowBoxes = !state.ssbDetShowBoxes;
+        renderSampleSetBrowserViewer();
+      });
+      $("btn-ssb-toggle-labels")?.addEventListener("click", () => {
+        state.ssbDetShowLabels = !state.ssbDetShowLabels;
+        renderSampleSetBrowserViewer();
+      });
+    } else {
+      visCtrlEl.innerHTML = `
+        <div class="ssb-seg-switch" role="group" aria-label="场景卡片尺寸">
+          <button type="button" class="ssb-seg-btn${
+            state.ssbClsDensity !== "large" ? " active" : ""
+          }" data-ssb-cls-density="normal">标准网格</button>
+          <button type="button" class="ssb-seg-btn${
+            state.ssbClsDensity === "large" ? " active" : ""
+          }" data-ssb-cls-density="large">大图网格</button>
+        </div>
+      `;
+      visCtrlEl.querySelectorAll("[data-ssb-cls-density]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          state.ssbClsDensity = btn.dataset.ssbClsDensity || "normal";
+          renderSampleSetBrowserViewer();
+        });
+      });
+    }
+
+    $("inp-ssb-mask-opacity")?.addEventListener("input", (e) => {
+      state.ssbMaskOpacity = Number(e.target.value) || 0;
+      if ($("lbl-ssb-mask-opacity")) {
+        $("lbl-ssb-mask-opacity").textContent = `${state.ssbMaskOpacity}%`;
+      }
+      syncSampleSetBrowserMaskOpacityCss();
+    });
+  }
+
+  // 4. 类别图例与按类别过滤胶囊栏
+  const chipsBar = $("ssb-class-chips-bar");
+  if (chipsBar) {
+    const legend = Array.isArray(data.class_legend) ? data.class_legend : [];
+    if (legend.length === 0) {
+      chipsBar.classList.add("hidden");
+      chipsBar.innerHTML = "";
+    } else {
+      chipsBar.classList.remove("hidden");
+      const allActive = state.ssbClassFilter == null;
+      chipsBar.innerHTML =
+        `<button type="button" class="ssb-class-chip${
+          allActive ? " active" : ""
+        }" data-ssb-class="">全部类别</button>` +
+        legend
+          .map((c) => {
+            const act = Number(state.ssbClassFilter) === Number(c.id);
+            const cntHtml =
+              Number(c.count) > 0
+                ? `<span class="ssb-class-chip-cnt">${Number(c.count)}</span>`
+                : "";
+            return `<button type="button" class="ssb-class-chip${
+              act ? " active" : ""
+            }" style="--chip-col:${escapeHtml(c.color || "#38bdf8")}" data-ssb-class="${
+              c.id
+            }" title="点击仅筛选包含「${escapeHtml(c.name)}」的样本切片"><i class="ssb-class-chip-dot" aria-hidden="true"></i><span>${escapeHtml(
+              c.name
+            )}</span>${cntHtml}</button>`;
+          })
+          .join("");
+      chipsBar.querySelectorAll("[data-ssb-class]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const raw = btn.dataset.ssbClass;
+          const nextCid = raw === "" ? null : Number(raw);
+          state.ssbClassFilter = state.ssbClassFilter === nextCid ? null : nextCid;
+          state.ssbPage = 1;
+          fetchActiveSampleSetBrowsePage({ autoSelectFirst: true });
+        });
+      });
+    }
+  }
+
+  // 5. 切片画廊网格与分页
+  renderSampleSetBrowserPatchGrid();
+  renderSampleSetBrowserDetailPane();
+}
+
+function renderDetectionBoxesSvgHtml(boxes, { showLabels = true, highlightIdx = -1 } = {}) {
+  if (!Array.isArray(boxes) || boxes.length === 0) return "";
+  const shapes = boxes
+    .map((b, idx) => {
+      const pts = Array.isArray(b.points) ? b.points : [];
+      if (pts.length < 4) return "";
+      const col = b.color || "#38bdf8";
+      const isHi = highlightIdx === idx;
+      const ptsAttr = pts.map((p) => `${(p[0] * 100).toFixed(2)},${(p[1] * 100).toFixed(2)}`).join(" ");
+      const strokeW = isHi ? 2.6 : 1.5;
+      const fillOp = isHi ? 0.28 : 0.1;
+      const labelX = Math.max(1, Math.min(82, pts[0][0] * 100));
+      const labelY = Math.max(5, Math.min(96, pts[0][1] * 100 - 1.2));
+      const lblHtml = showLabels
+        ? `<text x="${labelX.toFixed(1)}" y="${labelY.toFixed(
+            1
+          )}" fill="#f8fafc" font-size="4.4" font-weight="600" paint-order="stroke" stroke="rgba(11,15,20,0.88)" stroke-width="1.4">${escapeHtml(
+            b.class_name || ""
+          )}</text>`
+        : "";
+      return `<polygon points="${ptsAttr}" fill="${escapeHtml(
+        col
+      )}" fill-opacity="${fillOp}" stroke="${escapeHtml(
+        col
+      )}" stroke-width="${strokeW}" vector-effect="non-scaling-stroke" />${lblHtml}`;
+    })
+    .join("");
+  return `<svg class="ssb-det-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">${shapes}</svg>`;
+}
+
+function renderSampleSetBrowserPatchGrid() {
+  const gridEl = $("ssb-patch-grid");
+  const pageSumEl = $("ssb-page-summary");
+  const prevBtn = $("btn-ssb-page-prev");
+  const nextBtn = $("btn-ssb-page-next");
+  const data = state.ssbBrowseData;
+  const ss = data?.sample_set;
+  if (!gridEl || !data || !ss) return;
+
+  const taskType = normalizeSampleTaskTypeClient(ss.task_type);
+  const patches = Array.isArray(data.patches) ? data.patches : [];
+  const wideCards =
+    (taskType === "segmentation" && state.ssbSegViewMode === "side") ||
+    (taskType === "change_detection" && state.ssbCdViewMode === "dual") ||
+    (taskType === "classification" && state.ssbClsDensity === "large");
+  gridEl.classList.toggle("is-wide-cards", wideCards);
+
+  const totalFiltered = Number(data.total_filtered) || 0;
+  const curPage = Number(data.page) || 1;
+  const totalPages = Number(data.total_pages) || 1;
+  if (pageSumEl) {
+    pageSumEl.textContent = `共 ${totalFiltered} 张匹配切片 · 第 ${curPage} / ${totalPages} 页`;
+  }
+  if (prevBtn) prevBtn.disabled = curPage <= 1;
+  if (nextBtn) nextBtn.disabled = curPage >= totalPages;
+
+  if (patches.length === 0) {
+    gridEl.innerHTML = `<div class="empty-hint" style="grid-column:1/-1;padding:36px 16px">${
+      ss.status !== "READY"
+        ? `样本集当前状态为 ${escapeHtml(ss.status || "BUILDING")}，待生成完毕后即可预览切片。`
+        : "当前筛选条件下没有匹配的样本切片"
+    }</div>`;
+    return;
+  }
+
+  const ssId = ss.sample_set_id;
+  gridEl.innerHTML = patches
+    .map((p) => {
+      const pid = p.patch_id || "";
+      const selected = pid === state.ssbSelectedPatchId;
+      const splitKey = normalizeSampleSplitKey(p.split);
+      const splitLabel = formatSampleSplitLabel(splitKey);
+      const shortPid = pid.replace(/^s\d+_ds-[^_]+_/, "");
+
+      let stageHtml = "";
+      let metricText = "";
+
+      if (taskType === "change_detection") {
+        const t1Url = buildSampleSetFileUrl(ssId, p.image_t1);
+        const t2Url = buildSampleSetFileUrl(ssId, p.image_t2);
+        const maskUrl = buildSampleSetFileUrl(ssId, p.change_mask, "color_mask");
+        const cnt = Number(p.change_polygons_in_window) || 0;
+        metricText = `变化 ${cnt}`;
+        if (state.ssbCdViewMode === "dual") {
+          stageHtml = `
+            <div class="ssb-patch-stage is-dual">
+              <div class="ssb-dual-half">
+                <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(t1Url)}" alt="${escapeHtml(pid)} T1" />
+                <span class="ssb-corner-tag">T1</span>
+              </div>
+              <div class="ssb-dual-half">
+                <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(t2Url)}" alt="${escapeHtml(pid)} T2" />
+                <img class="ssb-patch-mask" loading="lazy" src="${escapeHtml(maskUrl)}" alt="" />
+                <span class="ssb-corner-tag">T2+变化</span>
+              </div>
+            </div>`;
+        } else if (state.ssbCdViewMode === "t1") {
+          stageHtml = `
+            <div class="ssb-patch-stage">
+              <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(t1Url)}" alt="${escapeHtml(pid)} T1" />
+              <span class="ssb-corner-tag">T1 前期</span>
+            </div>`;
+        } else if (state.ssbCdViewMode === "mask") {
+          stageHtml = `
+            <div class="ssb-patch-stage">
+              <img class="ssb-patch-mask is-opaque" loading="lazy" src="${escapeHtml(maskUrl)}" alt="${escapeHtml(pid)} mask" />
+            </div>`;
+        } else {
+          stageHtml = `
+            <div class="ssb-patch-stage">
+              <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(t2Url)}" alt="${escapeHtml(pid)} T2" />
+              <img class="ssb-patch-mask" loading="lazy" src="${escapeHtml(maskUrl)}" alt="" />
+              <span class="ssb-corner-tag">T2+变化</span>
+            </div>`;
+        }
+      } else if (taskType === "detection") {
+        const imgUrl = buildSampleSetFileUrl(ssId, p.image);
+        const boxes = Array.isArray(p.boxes) ? p.boxes : [];
+        const cnt = Number(p.object_count ?? boxes.length) || 0;
+        metricText = `目标 ${cnt}`;
+        const svgHtml = state.ssbDetShowBoxes
+          ? renderDetectionBoxesSvgHtml(boxes, { showLabels: state.ssbDetShowLabels })
+          : "";
+        stageHtml = `
+          <div class="ssb-patch-stage">
+            <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(pid)}" />
+            ${svgHtml}
+          </div>`;
+      } else if (taskType === "classification") {
+        const imgUrl = buildSampleSetFileUrl(ssId, p.image);
+        const clsArr = Array.isArray(p.classes) ? p.classes : [];
+        const clsLabel = clsArr.map((c) => c.name).join(" + ") || "未分类";
+        const primaryCol = clsArr[0]?.color || "#38bdf8";
+        stageHtml = `
+          <div class="ssb-patch-stage">
+            <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(pid)}" />
+            <span class="ssb-cls-overlay-tag" style="--scene-col:${escapeHtml(primaryCol)}">
+              <i class="ds-cls-scene-dot" style="--scene-col:${escapeHtml(primaryCol)}" aria-hidden="true"></i>
+              ${escapeHtml(clsLabel)}
+            </span>
+          </div>`;
+      } else {
+        const imgUrl = buildSampleSetFileUrl(ssId, p.image);
+        const maskUrl =
+          state.ssbSegViewMode === "boundary" && p.boundary_mask
+            ? buildSampleSetFileUrl(ssId, p.boundary_mask, "boundary_mask")
+            : buildSampleSetFileUrl(ssId, p.mask, "color_mask");
+        const cnt = Number(p.foreground_features_in_window) || 0;
+        metricText = `图斑 ${cnt}`;
+        if (state.ssbSegViewMode === "side") {
+          stageHtml = `
+            <div class="ssb-patch-stage is-dual">
+              <div class="ssb-dual-half">
+                <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(pid)}" />
+                <span class="ssb-corner-tag">原图</span>
+              </div>
+              <div class="ssb-dual-half">
+                <img class="ssb-patch-mask is-opaque" loading="lazy" src="${escapeHtml(maskUrl)}" alt="${escapeHtml(pid)} mask" />
+                <span class="ssb-corner-tag">掩膜</span>
+              </div>
+            </div>`;
+        } else if (state.ssbSegViewMode === "image") {
+          stageHtml = `
+            <div class="ssb-patch-stage">
+              <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(pid)}" />
+            </div>`;
+        } else if (state.ssbSegViewMode === "mask") {
+          stageHtml = `
+            <div class="ssb-patch-stage">
+              <img class="ssb-patch-mask is-opaque" loading="lazy" src="${escapeHtml(maskUrl)}" alt="${escapeHtml(pid)} mask" />
+            </div>`;
+        } else {
+          stageHtml = `
+            <div class="ssb-patch-stage">
+              <img class="ssb-patch-img" loading="lazy" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(pid)}" />
+              <img class="ssb-patch-mask" loading="lazy" src="${escapeHtml(maskUrl)}" alt="" />
+            </div>`;
+        }
+      }
+
+      return `
+        <div class="ssb-patch-card${selected ? " is-selected" : ""}" data-ssb-patch-card="${escapeHtml(
+          pid
+        )}" title="${escapeHtml(pid)}">
+          ${stageHtml}
+          <div class="ssb-patch-foot">
+            <span class="ssb-patch-id" translate="no">${escapeHtml(shortPid)}</span>
+            ${metricText ? `<span class="ssb-patch-metric">${escapeHtml(metricText)}</span>` : ""}
+            <span class="ds-badge-mini is-split-${splitKey}">${escapeHtml(splitLabel)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  gridEl.querySelectorAll("[data-ssb-patch-card]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const nextPid = card.dataset.ssbPatchCard || null;
+      if (nextPid !== state.ssbSelectedPatchId) {
+        state.ssbZoom = 1;
+        state.ssbPanX = 0;
+        state.ssbPanY = 0;
+      }
+      state.ssbSelectedPatchId = nextPid;
+      state.ssbHoverBoxIdx = -1;
+      gridEl.querySelectorAll(".ssb-patch-card").forEach((el) => {
+        el.classList.toggle("is-selected", el.dataset.ssbPatchCard === state.ssbSelectedPatchId);
+      });
+      renderSampleSetBrowserDetailPane();
+    });
+  });
+}
+
+function applySampleSetDetailZoomTransform() {
+  const stageEl = $("ssb-detail-stage");
+  if (!stageEl) return;
+  const zoom = Math.max(1, Math.min(10, Number(state.ssbZoom) || 1));
+  const rect = stageEl.getBoundingClientRect();
+  const w = rect.width || 340;
+  const h = rect.height || 340;
+  const minX = w * (1 - zoom);
+  const minY = h * (1 - zoom);
+  const tx = zoom <= 1.001 ? 0 : Math.min(0, Math.max(minX, Number(state.ssbPanX) || 0));
+  const ty = zoom <= 1.001 ? 0 : Math.min(0, Math.max(minY, Number(state.ssbPanY) || 0));
+  state.ssbZoom = zoom;
+  state.ssbPanX = tx;
+  state.ssbPanY = ty;
+
+  const tf = `translate3d(${tx.toFixed(2)}px, ${ty.toFixed(2)}px, 0) scale(${zoom.toFixed(4)})`;
+  stageEl.querySelectorAll(".ssb-zoom-content").forEach((el) => {
+    el.style.transform = tf;
+  });
+  stageEl.classList.toggle("is-zoomed", zoom > 1.01);
+  stageEl.classList.toggle("is-pixelated", zoom >= 2.4);
+  stageEl.style.setProperty("--ssb-text-scale", Math.pow(zoom, 0.72).toFixed(3));
+  const readoutEl = $("btn-ssb-zoom-reset");
+  if (readoutEl) {
+    readoutEl.textContent = `${Math.round(zoom * 100)}%`;
+  }
+}
+
+function zoomSampleSetDetailStageAt(nextZoomRaw, anchorX = null, anchorY = null) {
+  const stageEl = $("ssb-detail-stage");
+  if (!stageEl) return;
+  const rect = stageEl.getBoundingClientRect();
+  const w = rect.width || 340;
+  const h = rect.height || 340;
+  const prevZoom = Math.max(1, Number(state.ssbZoom) || 1);
+  let nextZoom = Math.max(1, Math.min(10, nextZoomRaw));
+  if (nextZoom < 1.015) nextZoom = 1;
+
+  const mx = anchorX == null ? w * 0.5 : Math.max(0, Math.min(w, anchorX));
+  const my = anchorY == null ? h * 0.5 : Math.max(0, Math.min(h, anchorY));
+  const ix = (mx - (Number(state.ssbPanX) || 0)) / prevZoom;
+  const iy = (my - (Number(state.ssbPanY) || 0)) / prevZoom;
+
+  state.ssbZoom = nextZoom;
+  state.ssbPanX = nextZoom <= 1 ? 0 : mx - ix * nextZoom;
+  state.ssbPanY = nextZoom <= 1 ? 0 : my - iy * nextZoom;
+  applySampleSetDetailZoomTransform();
+}
+
+function bindSampleSetDetailStageZoomAndPan() {
+  const stageEl = $("ssb-detail-stage");
+  if (!stageEl) return;
+  applySampleSetDetailZoomTransform();
+
+  stageEl.addEventListener(
+    "wheel",
+    (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = stageEl.getBoundingClientRect();
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const rawDelta = e.deltaMode === 1 ? e.deltaY * 24 : e.deltaY;
+      const factor = Math.exp(-Math.max(-180, Math.min(180, rawDelta)) * 0.0022);
+      const prevZoom = Math.max(1, Number(state.ssbZoom) || 1);
+      zoomSampleSetDetailStageAt(prevZoom * factor, mx, my);
+    },
+    { passive: false }
+  );
+
+  stageEl.addEventListener("dblclick", (e) => {
+    if (e.target.closest(".ssb-zoom-hud")) return;
+    e.preventDefault();
+    if ((Number(state.ssbZoom) || 1) > 1.02) {
+      state.ssbZoom = 1;
+      state.ssbPanX = 0;
+      state.ssbPanY = 0;
+      applySampleSetDetailZoomTransform();
+    } else {
+      const rect = stageEl.getBoundingClientRect();
+      zoomSampleSetDetailStageAt(2.5, e.clientX - rect.left, e.clientY - rect.top);
+    }
+  });
+
+  let dragStart = null;
+  stageEl.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest(".ssb-zoom-hud")) return;
+    if ((Number(state.ssbZoom) || 1) <= 1.01) return;
+    e.preventDefault();
+    dragStart = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origPanX: Number(state.ssbPanX) || 0,
+      origPanY: Number(state.ssbPanY) || 0,
+    };
+    stageEl.classList.add("is-panning");
+    try {
+      stageEl.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore pointer capture error
+    }
+  });
+
+  stageEl.addEventListener("pointermove", (e) => {
+    if (!dragStart || e.pointerId !== dragStart.pointerId) return;
+    e.preventDefault();
+    state.ssbPanX = dragStart.origPanX + (e.clientX - dragStart.startX);
+    state.ssbPanY = dragStart.origPanY + (e.clientY - dragStart.startY);
+    applySampleSetDetailZoomTransform();
+  });
+
+  const endPan = (e) => {
+    if (!dragStart || (e && e.pointerId != null && e.pointerId !== dragStart.pointerId)) return;
+    const pid = dragStart.pointerId;
+    dragStart = null;
+    stageEl.classList.remove("is-panning");
+    try {
+      if (stageEl.hasPointerCapture(pid)) stageEl.releasePointerCapture(pid);
+    } catch {
+      // ignore
+    }
+  };
+  stageEl.addEventListener("pointerup", endPan);
+  stageEl.addEventListener("pointercancel", endPan);
+
+  $("btn-ssb-zoom-in")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    zoomSampleSetDetailStageAt((Number(state.ssbZoom) || 1) * 1.35);
+  });
+  $("btn-ssb-zoom-out")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    zoomSampleSetDetailStageAt((Number(state.ssbZoom) || 1) / 1.35);
+  });
+  $("btn-ssb-zoom-reset")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.ssbZoom = 1;
+    state.ssbPanX = 0;
+    state.ssbPanY = 0;
+    applySampleSetDetailZoomTransform();
+  });
+}
+
+function renderSampleSetBrowserDetailPane() {
+  const paneEl = $("ssb-detail-pane");
+  const data = state.ssbBrowseData;
+  const ss = data?.sample_set;
+  if (!paneEl || !data || !ss || !state.ssbSelectedPatchId) {
+    paneEl?.classList.add("hidden");
+    return;
+  }
+  const patches = Array.isArray(data.patches) ? data.patches : [];
+  const curIdx = patches.findIndex((p) => p.patch_id === state.ssbSelectedPatchId);
+  if (curIdx < 0) {
+    paneEl.classList.add("hidden");
+    return;
+  }
+  paneEl.classList.remove("hidden");
+
+  const p = patches[curIdx];
+  const ssId = ss.sample_set_id;
+  const taskType = normalizeSampleTaskTypeClient(ss.task_type);
+  const splitKey = normalizeSampleSplitKey(p.split);
+  const splitLabel = formatSampleSplitLabel(splitKey);
+  const swipePct = Math.max(0, Math.min(100, Number(state.ssbSwipePct) ?? 50));
+
+  const zoomPct = Math.round((Math.max(1, Number(state.ssbZoom) || 1)) * 100);
+  const zoomHudHtml = `
+    <div class="ssb-zoom-hud" title="鼠标滚轮缩放 (100%~1000%) · 放大后左键拖拽平移 · 双击或点击百分比复位">
+      <button type="button" class="ssb-zoom-btn" id="btn-ssb-zoom-out" aria-label="缩小">−</button>
+      <button type="button" class="ssb-zoom-readout" id="btn-ssb-zoom-reset">${zoomPct}%</button>
+      <button type="button" class="ssb-zoom-btn" id="btn-ssb-zoom-in" aria-label="放大">+</button>
+    </div>
+  `;
+
+  let detailStageHtml = "";
+  let extraControlsHtml = "";
+  let extraListHtml = "";
+
+  if (taskType === "change_detection") {
+    const t1Url = buildSampleSetFileUrl(ssId, p.image_t1);
+    const t2Url = buildSampleSetFileUrl(ssId, p.image_t2);
+    const maskUrl = buildSampleSetFileUrl(ssId, p.change_mask, "color_mask");
+    detailStageHtml = `
+      <div class="ssb-detail-stage" id="ssb-detail-stage">
+        <div class="ssb-zoom-content">
+          <img class="ssb-patch-img" draggable="false" src="${escapeHtml(t1Url)}" alt="T1" />
+        </div>
+        <div class="ssb-swipe-top-layer" id="ssb-swipe-clip" style="clip-path: inset(0 0 0 ${swipePct}%)">
+          <div class="ssb-zoom-content">
+            <img class="ssb-patch-img" draggable="false" src="${escapeHtml(t2Url)}" alt="T2" />
+            <img class="ssb-patch-mask" draggable="false" src="${escapeHtml(maskUrl)}" alt="" />
+          </div>
+        </div>
+        <div class="ssb-swipe-divider" id="ssb-swipe-divider" style="left:${swipePct}%"></div>
+        <span class="ssb-corner-tag">左 T1 · 右 T2+变化</span>
+        ${zoomHudHtml}
+      </div>
+    `;
+    extraControlsHtml = `
+      <div class="ssb-swipe-bar">
+        <span>T1</span>
+        <input id="inp-ssb-detail-swipe" type="range" min="0" max="100" value="${swipePct}" aria-label="双时相卷帘对比滑块" />
+        <span>T2</span>
+      </div>
+    `;
+  } else if (taskType === "segmentation") {
+    const imgUrl = buildSampleSetFileUrl(ssId, p.image);
+    const maskUrl =
+      state.ssbSegViewMode === "boundary" && p.boundary_mask
+        ? buildSampleSetFileUrl(ssId, p.boundary_mask, "boundary_mask")
+        : buildSampleSetFileUrl(ssId, p.mask, "color_mask");
+    detailStageHtml = `
+      <div class="ssb-detail-stage" id="ssb-detail-stage">
+        <div class="ssb-zoom-content">
+          <img class="ssb-patch-img" draggable="false" src="${escapeHtml(imgUrl)}" alt="原图" />
+        </div>
+        <div class="ssb-swipe-top-layer" id="ssb-swipe-clip" style="clip-path: inset(0 0 0 ${swipePct}%)">
+          <div class="ssb-zoom-content">
+            <img class="ssb-patch-img" draggable="false" src="${escapeHtml(imgUrl)}" alt="" />
+            <img class="ssb-patch-mask" draggable="false" src="${escapeHtml(maskUrl)}" alt="掩膜" />
+          </div>
+        </div>
+        <div class="ssb-swipe-divider" id="ssb-swipe-divider" style="left:${swipePct}%"></div>
+        <span class="ssb-corner-tag">左原图 · 右叠加掩膜</span>
+        ${zoomHudHtml}
+      </div>
+    `;
+    extraControlsHtml = `
+      <div class="ssb-swipe-bar">
+        <span>原图</span>
+        <input id="inp-ssb-detail-swipe" type="range" min="0" max="100" value="${swipePct}" aria-label="原图与掩膜卷帘滑块" />
+        <span>掩膜</span>
+      </div>
+    `;
+  } else if (taskType === "detection") {
+    const imgUrl = buildSampleSetFileUrl(ssId, p.image);
+    const boxes = Array.isArray(p.boxes) ? p.boxes : [];
+    detailStageHtml = `
+      <div class="ssb-detail-stage" id="ssb-detail-stage">
+        <div class="ssb-zoom-content">
+          <img class="ssb-patch-img" draggable="false" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(p.patch_id)}" />
+          <div id="ssb-detail-det-svg-wrap" class="ssb-det-svg-wrap">${
+            state.ssbDetShowBoxes
+              ? renderDetectionBoxesSvgHtml(boxes, {
+                  showLabels: state.ssbDetShowLabels,
+                  highlightIdx: state.ssbHoverBoxIdx,
+                })
+              : ""
+          }</div>
+        </div>
+        ${zoomHudHtml}
+      </div>
+    `;
+    if (boxes.length > 0) {
+      extraListHtml = `
+        <div class="ssb-box-list" aria-label="切片内检测目标清单">
+          ${boxes
+            .map(
+              (b, idx) => `
+              <div class="ssb-box-row" data-ssb-box-idx="${idx}">
+                <span style="display:inline-flex;align-items:center;gap:6px">
+                  <i class="ssb-class-chip-dot" style="--chip-col:${escapeHtml(
+                    b.color || "#38bdf8"
+                  )}"></i>
+                  <span>#${idx + 1} ${escapeHtml(b.class_name || "")}</span>
+                </span>
+                <span class="muted-text" style="font-family:var(--font-mono)">OBB</span>
+              </div>`
+            )
+            .join("")}
+        </div>
+      `;
+    }
+  } else {
+    const imgUrl = buildSampleSetFileUrl(ssId, p.image);
+    const clsArr = Array.isArray(p.classes) ? p.classes : [];
+    detailStageHtml = `
+      <div class="ssb-detail-stage" id="ssb-detail-stage">
+        <div class="ssb-zoom-content">
+          <img class="ssb-patch-img" draggable="false" src="${escapeHtml(imgUrl)}" alt="${escapeHtml(p.patch_id)}" />
+        </div>
+        ${zoomHudHtml}
+      </div>
+    `;
+    if (clsArr.length > 0) {
+      extraControlsHtml = `
+        <div style="display:flex;flex-wrap:wrap;gap:6px">
+          ${clsArr
+            .map(
+              (c) =>
+                `<span class="ds-cls-scene-tag" style="--scene-col:${escapeHtml(
+                  c.color || "#38bdf8"
+                )};max-width:none"><i class="ds-cls-scene-dot" aria-hidden="true"></i>${escapeHtml(
+                  c.name
+                )}</span>`
+            )
+            .join("")}
+        </div>
+      `;
+    }
+  }
+
+  const bbox = Array.isArray(p.bbox_epsg4326) && p.bbox_epsg4326.length === 4 ? p.bbox_epsg4326 : null;
+  const bboxStr = bbox
+    ? `${Number(bbox[0]).toFixed(5)}, ${Number(bbox[1]).toFixed(5)} ~ ${Number(bbox[2]).toFixed(
+        5
+      )}, ${Number(bbox[3]).toFixed(5)}`
+    : "--";
+  const srcDsStr = p.t1_dataset
+    ? `${p.t1_dataset} ↔ ${p.t2_dataset || "--"}`
+    : p.source_dataset || "--";
+  const gsdVal = Number(p.gsd_m) || Number(ss.target_gsd_m);
+  const gsdStr = Number.isFinite(gsdVal) && gsdVal > 0 ? `${gsdVal.toFixed(3)} m/px` : "--";
+
+  paneEl.innerHTML = `
+    <div class="ssb-detail-head">
+      <span class="ssb-detail-title" title="${escapeHtml(p.patch_id)}" translate="no">${escapeHtml(
+        p.patch_id
+      )}</span>
+      <div class="ssb-detail-nav">
+        <button type="button" class="btn btn-xs" id="btn-ssb-detail-prev" ${
+          curIdx <= 0 ? "disabled" : ""
+        } title="上一张切片 (←)">←</button>
+        <button type="button" class="btn btn-xs" id="btn-ssb-detail-next" ${
+          curIdx >= patches.length - 1 ? "disabled" : ""
+        } title="下一张切片 (→)">→</button>
+        <button type="button" class="btn btn-xs" id="btn-ssb-detail-close" title="收起右侧详情检视">✕</button>
+      </div>
+    </div>
+    <div class="ssb-detail-scroll">
+      ${detailStageHtml}
+      ${extraControlsHtml}
+      ${extraListHtml}
+      <div class="ssb-kv-list">
+        <span class="ssb-kv-k">样本划分</span>
+        <span class="ssb-kv-v"><span class="ds-badge-mini is-split-${splitKey}">${escapeHtml(
+          splitLabel
+        )}</span></span>
+        <span class="ssb-kv-k">来源底图</span>
+        <span class="ssb-kv-v" translate="no">${escapeHtml(srcDsStr)}</span>
+        <span class="ssb-kv-k">地面分辨率</span>
+        <span class="ssb-kv-v">${escapeHtml(gsdStr)}</span>
+        <span class="ssb-kv-k">切片尺寸</span>
+        <span class="ssb-kv-v">${Number(ss.patch_size) || 512} × ${
+          Number(ss.patch_size) || 512
+        } px</span>
+        <span class="ssb-kv-k">WGS84 范围</span>
+        <span class="ssb-kv-v">${escapeHtml(bboxStr)}</span>
+      </div>
+      ${
+        bbox
+          ? `<button type="button" class="btn btn-xs" id="btn-ssb-fly-bbox" style="align-self:flex-start" title="关闭对话框并在三维地球飞往该样本切片对应的真实地理坐标">在三维地球定位该切片</button>`
+          : ""
+      }
+    </div>
+  `;
+
+  $("btn-ssb-detail-prev")?.addEventListener("click", () => {
+    if (curIdx > 0) {
+      state.ssbSelectedPatchId = patches[curIdx - 1].patch_id;
+      state.ssbZoom = 1;
+      state.ssbPanX = 0;
+      state.ssbPanY = 0;
+      renderSampleSetBrowserPatchGrid();
+      renderSampleSetBrowserDetailPane();
+    }
+  });
+  $("btn-ssb-detail-next")?.addEventListener("click", () => {
+    if (curIdx < patches.length - 1) {
+      state.ssbSelectedPatchId = patches[curIdx + 1].patch_id;
+      state.ssbZoom = 1;
+      state.ssbPanX = 0;
+      state.ssbPanY = 0;
+      renderSampleSetBrowserPatchGrid();
+      renderSampleSetBrowserDetailPane();
+    }
+  });
+  $("btn-ssb-detail-close")?.addEventListener("click", () => {
+    state.ssbSelectedPatchId = null;
+    paneEl.classList.add("hidden");
+    document
+      .querySelectorAll("#ssb-patch-grid .ssb-patch-card.is-selected")
+      .forEach((el) => el.classList.remove("is-selected"));
+  });
+  $("inp-ssb-detail-swipe")?.addEventListener("input", (e) => {
+    const pct = Math.max(0, Math.min(100, Number(e.target.value) || 0));
+    state.ssbSwipePct = pct;
+    const clipEl = $("ssb-swipe-clip");
+    const divEl = $("ssb-swipe-divider");
+    if (clipEl) clipEl.style.clipPath = `inset(0 0 0 ${pct}%)`;
+    if (divEl) divEl.style.left = `${pct}%`;
+  });
+  paneEl.querySelectorAll("[data-ssb-box-idx]").forEach((row) => {
+    row.addEventListener("mouseenter", () => {
+      const idx = Number(row.dataset.ssbBoxIdx);
+      const wrap = $("ssb-detail-det-svg-wrap");
+      if (wrap && state.ssbDetShowBoxes) {
+        wrap.innerHTML = renderDetectionBoxesSvgHtml(p.boxes || [], {
+          showLabels: state.ssbDetShowLabels,
+          highlightIdx: idx,
+        });
+      }
+    });
+    row.addEventListener("mouseleave", () => {
+      const wrap = $("ssb-detail-det-svg-wrap");
+      if (wrap && state.ssbDetShowBoxes) {
+        wrap.innerHTML = renderDetectionBoxesSvgHtml(p.boxes || [], {
+          showLabels: state.ssbDetShowLabels,
+          highlightIdx: -1,
+        });
+      }
+    });
+  });
+  $("btn-ssb-fly-bbox")?.addEventListener("click", () => {
+    if (!bbox) return;
+    closeModal("modal-sample-set-browser");
+    flyEarthToBbox(bbox, { padFactor: 1.45 });
+  });
+  bindSampleSetDetailStageZoomAndPan();
+}
+
+function bindSampleSetBrowserEvents() {
+  const modal = $("modal-sample-set-browser");
+  modal?.addEventListener("click", (e) => {
+    if (e.target === modal) {
+      closeModal("modal-sample-set-browser");
+    }
+  });
+
+  const setQueryInp = $("ssb-set-query");
+  const setQueryClear = $("btn-ssb-set-query-clear");
+  setQueryInp?.addEventListener("input", () => {
+    state.ssbSetQuery = setQueryInp.value;
+    setQueryClear?.classList.toggle("hidden", !setQueryInp.value.trim());
+    renderSampleSetBrowserSidebarList();
+  });
+  setQueryClear?.addEventListener("click", () => {
+    if (setQueryInp) setQueryInp.value = "";
+    state.ssbSetQuery = "";
+    setQueryClear.classList.add("hidden");
+    renderSampleSetBrowserSidebarList();
+  });
+
+  document.querySelectorAll(".ssb-set-task-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tf = btn.dataset.ssbTask || "all";
+      if (state.ssbSetTaskFilter === tf) return;
+      state.ssbSetTaskFilter = tf;
+      document.querySelectorAll(".ssb-set-task-btn").forEach((b) => {
+        b.classList.toggle("active", (b.dataset.ssbTask || "all") === tf);
+      });
+      renderSampleSetBrowserSidebarList();
+    });
+  });
+
+  let patchQueryTimer = null;
+  $("ssb-patch-query")?.addEventListener("input", (e) => {
+    state.ssbPatchQuery = e.target.value;
+    state.ssbPage = 1;
+    if (patchQueryTimer) clearTimeout(patchQueryTimer);
+    patchQueryTimer = setTimeout(() => {
+      fetchActiveSampleSetBrowsePage({ autoSelectFirst: true });
+    }, 180);
+  });
+
+  $("btn-ssb-page-prev")?.addEventListener("click", () => {
+    if ((state.ssbPage || 1) > 1) {
+      state.ssbPage -= 1;
+      fetchActiveSampleSetBrowsePage({ autoSelectFirst: true });
+    }
+  });
+  $("btn-ssb-page-next")?.addEventListener("click", () => {
+    const totalPages = Number(state.ssbBrowseData?.total_pages) || 1;
+    if ((state.ssbPage || 1) < totalPages) {
+      state.ssbPage += 1;
+      fetchActiveSampleSetBrowsePage({ autoSelectFirst: true });
+    }
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (modal?.classList.contains("hidden")) return;
+    const tag = document.activeElement?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "ArrowLeft") {
+      const btn = $("btn-ssb-detail-prev");
+      if (btn && !btn.disabled) {
+        e.preventDefault();
+        btn.click();
+      }
+    } else if (e.key === "ArrowRight") {
+      const btn = $("btn-ssb-detail-next");
+      if (btn && !btn.disabled) {
+        e.preventDefault();
+        btn.click();
+      }
+    }
+  });
+}
 trainingModule = initModelTrainingModule({
   state,
   openModal,
@@ -31182,13 +33297,156 @@ trainingModule = initModelTrainingModule({
     }
   },
 });
+
+// =============================================================================
+// 全平台统一实时 WebSocket 消息推送客户端 (/api/v1/ws/events)
+// 覆盖 ib-modules 算力节点上下线、动态模型插件热加载、训练实验进度、模型发布与入库流水线
+// =============================================================================
+const rtWsBus = {
+  ws: null,
+  authKey: null,
+  reconnectTimer: null,
+  backoffMs: 1200,
+  hasConnectedOnce: false,
+  ingestRefreshTimer: null,
+};
+
+function connectRealtimeEventsWs() {
+  if (rtWsBus.reconnectTimer) {
+    clearTimeout(rtWsBus.reconnectTimer);
+    rtWsBus.reconnectTimer = null;
+  }
+  if (
+    rtWsBus.ws &&
+    (rtWsBus.ws.readyState === WebSocket.OPEN || rtWsBus.ws.readyState === WebSocket.CONNECTING)
+  ) {
+    return;
+  }
+  const nextAuthKey = state.authenticated
+    ? `user:${state.username || ""}:${state.role || ""}`
+    : "guest";
+  rtWsBus.authKey = nextAuthKey;
+  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${proto}//${window.location.host}/api/v1/ws/events`;
+
+  let sock;
+  try {
+    sock = new WebSocket(url);
+  } catch {
+    scheduleRealtimeWsReconnect();
+    return;
+  }
+  rtWsBus.ws = sock;
+
+  sock.addEventListener("open", () => {
+    if (rtWsBus.ws !== sock) return;
+    const isReconnect = rtWsBus.hasConnectedOnce;
+    rtWsBus.hasConnectedOnce = true;
+    rtWsBus.backoffMs = 1200;
+    trainingModule?.onRealtimeWsStateChanged?.(true, isReconnect);
+  });
+
+  sock.addEventListener("message", (ev) => {
+    if (rtWsBus.ws !== sock || typeof ev.data !== "string") return;
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg.topic !== "string") return;
+
+    if (msg.topic === "ingest.pipeline_updated") {
+      if (document.querySelector(".tab.active")?.dataset.tab === "ingest") {
+        if (rtWsBus.ingestRefreshTimer) clearTimeout(rtWsBus.ingestRefreshTimer);
+        rtWsBus.ingestRefreshTimer = setTimeout(() => {
+          rtWsBus.ingestRefreshTimer = null;
+          refreshIngestDashboard({ silent: true });
+        }, 320);
+      }
+      return;
+    }
+
+    if (
+      msg.topic === "dataset.ai_inference_completed" &&
+      msg.payload?.dataset_code &&
+      msg.payload.dataset_code === state.activeMosaicDatasetCode &&
+      document.querySelector(".tab.active")?.dataset.tab === "datasets"
+    ) {
+      loadActiveDatasetSamplesAndAssets(state.activeMosaicDatasetCode, {
+        autoShowLatestVector: false,
+      });
+    }
+
+    trainingModule?.onRealtimeEvent?.(msg);
+  });
+
+  const handleDisconnect = () => {
+    if (rtWsBus.ws !== sock) return;
+    rtWsBus.ws = null;
+    trainingModule?.onRealtimeWsStateChanged?.(false, false);
+    scheduleRealtimeWsReconnect();
+  };
+
+  sock.addEventListener("close", handleDisconnect);
+  sock.addEventListener("error", () => {
+    try {
+      sock.close();
+    } catch {}
+  });
+}
+
+function scheduleRealtimeWsReconnect() {
+  if (rtWsBus.reconnectTimer) return;
+  const delay = Math.min(8000, rtWsBus.backoffMs) + Math.floor(Math.random() * 350);
+  rtWsBus.backoffMs = Math.min(8000, Math.round(rtWsBus.backoffMs * 1.7));
+  rtWsBus.reconnectTimer = setTimeout(() => {
+    rtWsBus.reconnectTimer = null;
+    connectRealtimeEventsWs();
+  }, delay);
+}
+
+function syncRealtimeEventsWsAuth() {
+  const desiredKey = state.authenticated
+    ? `user:${state.username || ""}:${state.role || ""}`
+    : "guest";
+  if (rtWsBus.authKey === desiredKey && rtWsBus.ws) {
+    return;
+  }
+  if (rtWsBus.ws) {
+    const old = rtWsBus.ws;
+    rtWsBus.ws = null;
+    try {
+      old.close();
+    } catch {}
+  }
+  rtWsBus.backoffMs = 1200;
+  connectRealtimeEventsWs();
+}
+
+window.addEventListener("online", () => connectRealtimeEventsWs());
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    connectRealtimeEventsWs();
+  }
+});
+connectRealtimeEventsWs();
 document.addEventListener("keydown", (ev) => {
   if (ev.key !== "Escape") return;
+  const grantSug = $("ss-grant-user-suggest");
+  if (grantSug && !grantSug.classList.contains("hidden")) {
+    ev.preventDefault();
+    grantSug.classList.add("hidden");
+    return;
+  }
   const trModals = [
+    "modal-tr-arch-topology",
     "modal-tr-preview-zoom",
     "modal-tr-sample-set-picker",
+    "modal-tr-arch-picker",
     "modal-sample-set-grants",
     "modal-tr-publish-model",
+    "modal-tr-launch-run",
     "modal-ds-ai-infer",
     "modal-tr-project",
   ];
