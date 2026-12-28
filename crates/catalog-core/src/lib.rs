@@ -1731,6 +1731,8 @@ pub struct DatasetMosaicSceneEntry {
     #[serde(default)]
     pub acquisition_time: Option<DateTime<Utc>>,
     #[serde(default)]
+    pub sensor_type: Option<String>,
+    #[serde(default)]
     pub satellite_id: Option<String>,
     #[serde(default)]
     pub file_size_bytes: Option<i64>,

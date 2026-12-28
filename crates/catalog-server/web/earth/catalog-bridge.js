@@ -3,9 +3,11 @@ import {
   keeper_image,
   set_logo_visible,
   is_logo_visible,
+  set_nav_visible,
+  is_nav_visible,
   set_atmosphere_visible,
   is_atmosphere_visible,
-} from "./pkg/cangling_desktop.js?v=11";
+} from "./pkg/cangling_desktop.js?v=13";
 
 let ready = false;
 let activeBackend = "webgl2";
@@ -27,6 +29,7 @@ let resizeCurtainPreHeight = 0;
 let resizeCurtainTimer = null;
 let watchingFrames = false;
 let cameraWatchStopTimer = null;
+let fastPointerTracking = false;
 
 function syncNativeFrameWatch(wantWatch) {
   const next = Boolean(wantWatch);
@@ -182,11 +185,13 @@ let pendingRasterDisplayStyle = {
   base: { ...DEFAULT_RASTER_DISPLAY_CHANNEL },
 };
 let pendingLogoVisible = true;
+let pendingNavVisible = false;
 let pendingAtmosphereVisible = true;
 let pendingLayersConfig = {
   boundaries: false,
   graticule: false,
   logo: true,
+  nav: false,
   atmosphere: true,
   source: 0,
 };
@@ -462,11 +467,31 @@ const catalogEarth = {
     if (!ready || !window.innerWidth || !window.innerHeight) return null;
     return catalogEarth.pickNormalized(clientX / window.innerWidth, clientY / window.innerHeight);
   },
+  setFastPointerTracking(active = false) {
+    fastPointerTracking = Boolean(active);
+    return fastPointerTracking;
+  },
+  projectCoordinates(coords = []) {
+    if (!ready || !Array.isArray(coords) || coords.length === 0) return [];
+    try {
+      const res = callNative("project", coords);
+      return Array.isArray(res) ? res : [];
+    } catch {
+      return [];
+    }
+  },
   setLayers(patch = {}) {
     if (typeof patch?.logo === "boolean") {
       pendingLogoVisible = patch.logo;
     } else if (typeof patch?.logoVisible === "boolean") {
       pendingLogoVisible = patch.logoVisible;
+    }
+    if (typeof patch?.nav === "boolean") {
+      pendingNavVisible = patch.nav;
+    } else if (typeof patch?.navVisible === "boolean") {
+      pendingNavVisible = patch.navVisible;
+    } else if (typeof patch?.navigation === "boolean") {
+      pendingNavVisible = patch.navigation;
     }
     if (typeof patch?.atmosphere === "boolean") {
       pendingAtmosphereVisible = patch.atmosphere;
@@ -477,6 +502,7 @@ const catalogEarth = {
       ...pendingLayersConfig,
       ...patch,
       logo: pendingLogoVisible,
+      nav: pendingNavVisible,
       atmosphere: pendingAtmosphereVisible,
     };
     if (!ready) return pendingLayersConfig;
@@ -486,6 +512,7 @@ const catalogEarth = {
     return {
       ...pendingLayersConfig,
       logo: pendingLogoVisible,
+      nav: pendingNavVisible,
       atmosphere: pendingAtmosphereVisible,
     };
   },
@@ -536,6 +563,31 @@ const catalogEarth = {
         return Boolean(res?.visible ?? pendingLogoVisible);
       } catch {
         return pendingLogoVisible;
+      }
+    }
+  },
+  setNavVisible(visible = false) {
+    const next = Boolean(visible);
+    pendingNavVisible = next;
+    pendingLayersConfig = { ...pendingLayersConfig, nav: next };
+    if (!ready) return next;
+    try {
+      return Boolean(set_nav_visible(next));
+    } catch {
+      const res = callNative("set_nav_visible", { visible: next });
+      return Boolean(res?.visible ?? next);
+    }
+  },
+  isNavVisible() {
+    if (!ready) return pendingNavVisible;
+    try {
+      return Boolean(is_nav_visible());
+    } catch {
+      try {
+        const res = callNative("get_nav_visible", {});
+        return Boolean(res?.visible ?? pendingNavVisible);
+      } catch {
+        return pendingNavVisible;
       }
     }
   },
@@ -679,6 +731,7 @@ window.imageBotEarth = catalogEarth;
     try {
       callNative("set_background", { color: pendingBackground });
       callNative("set_logo_visible", { visible: pendingLogoVisible });
+      callNative("set_nav_visible", { visible: pendingNavVisible });
       callNative("set_atmosphere_visible", { visible: pendingAtmosphereVisible });
       callNative("layers", pendingLayersConfig);
       const view = callNative("set_view", pendingInitialCamera);
@@ -778,6 +831,9 @@ window.addEventListener(
   "wheel",
   (e) => {
     if (e.target?.tagName !== "CANVAS") return;
+    if (fastPointerTracking) {
+      emit("pointer", { draggingCamera: true });
+    }
     beginCameraWatch(2600);
   },
   { passive: true }
@@ -790,16 +846,28 @@ window.addEventListener("keydown", () => {
 window.addEventListener("pointermove", (e) => {
   if (!ready || e.target?.tagName !== "CANVAS") return;
   if (e.buttons !== 0) {
+    if (fastPointerTracking) {
+      emit("pointer", { draggingCamera: true });
+    }
     beginCameraWatch(2600);
     return;
   }
-  if (Math.hypot(e.clientX - lastPointerPickX, e.clientY - lastPointerPickY) < 3) return;
+  const minMovePx = fastPointerTracking ? 1 : 3;
+  if (Math.hypot(e.clientX - lastPointerPickX, e.clientY - lastPointerPickY) < minMovePx) return;
   const now = performance.now();
-  if (now - lastPointerPickTs < 220 || now - lastCameraMoveTs < 260) return;
+  if (fastPointerTracking) {
+    if (now - lastPointerPickTs < 14) return;
+  } else if (now - lastPointerPickTs < 180 || now - lastCameraMoveTs < 220) {
+    return;
+  }
   lastPointerPickTs = now;
   lastPointerPickX = e.clientX;
   lastPointerPickY = e.clientY;
   const hit = catalogEarth.pickClientPoint(e.clientX, e.clientY);
+  if (hit && typeof hit === "object") {
+    hit.normX = window.innerWidth > 0 ? e.clientX / window.innerWidth : 0;
+    hit.normY = window.innerHeight > 0 ? e.clientY / window.innerHeight : 0;
+  }
   emit("pointer", hit);
 });
 

@@ -847,7 +847,7 @@ export function initModelTrainingModule(ctx) {
 
     if (!history || history.length === 0) {
       g.fillStyle = txtCol;
-      g.font = "12px sans-serif";
+      g.font = '12px "ImageBotIosevka", "Iosevka Term", "PingFang SC", "Noto Sans CJK SC", sans-serif';
       g.fillText("等待首个 Epoch 完成后绘制收敛曲线…", padL + 20, padT + ph / 2);
       return;
     }
@@ -862,7 +862,7 @@ export function initModelTrainingModule(ctx) {
 
     g.strokeStyle = gridCol;
     g.lineWidth = 1;
-    g.font = "10.5px ui-monospace, monospace";
+    g.font = '10.5px "ImageBotIosevka", "Iosevka Term", ui-monospace, monospace';
     g.fillStyle = txtCol;
     for (let i = 0; i <= 4; i++) {
       const y = padT + (ph * i) / 4;
@@ -932,7 +932,7 @@ export function initModelTrainingModule(ctx) {
 
     if (!history || history.length === 0) {
       g.fillStyle = txtCol;
-      g.font = "12px sans-serif";
+      g.font = '12px "ImageBotIosevka", "Iosevka Term", "PingFang SC", "Noto Sans CJK SC", sans-serif';
       g.fillText(`等待首个 Epoch 评估 ${metricName || "精度"}…`, padL + 20, padT + ph / 2);
       return;
     }
@@ -940,7 +940,7 @@ export function initModelTrainingModule(ctx) {
     const maxEp = Math.max(totalEpochs || 1, history[history.length - 1].epoch || 1, 2);
     g.strokeStyle = gridCol;
     g.lineWidth = 1;
-    g.font = "10.5px ui-monospace, monospace";
+    g.font = '10.5px "ImageBotIosevka", "Iosevka Term", ui-monospace, monospace';
     g.fillStyle = txtCol;
     for (let i = 0; i <= 4; i++) {
       const y = padT + (ph * i) / 4;

@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>数据资产 — ImageBot 卫星影像管理与检索中心</title>
   <link rel="icon" type="image/svg+xml" href="/ui/logo.svg" />
+  <link rel="preload" href="/ui/fonts/Iosevka-Regular.woff2" as="font" type="font/woff2" crossorigin />
+  <link rel="preload" href="/ui/fonts/Iosevka-SemiBold.woff2" as="font" type="font/woff2" crossorigin />
   <script>
     (function () {
       var saved = localStorage.getItem("cangling-catalog-theme") || localStorage.getItem("cangling-update-theme");
@@ -14,7 +16,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=219" />
+  <link rel="stylesheet" href="/ui/styles.css?v=231" />
 </head>
 <body>
   <div class="app">
@@ -725,7 +727,7 @@
                 <polyline points="1.8 11.1 8 14.4 14.2 11.1" />
               </svg>
               <span class="hud-layers-label">图层显示</span>
-              <span id="hud-layers-count" class="hud-layers-count">6/8</span>
+              <span id="hud-layers-count" class="hud-layers-count">6/9</span>
               <svg class="hud-layers-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2.5 4.5 6 8l3.5-3.5" />
               </svg>
@@ -763,6 +765,10 @@
               <label class="hud-layer-menu-item" title="显示或隐藏三维地球左上角 ImageBot 品牌水印">
                 <input id="chk-layer-logo" type="checkbox" checked />
                 <span>品牌水印</span>
+              </label>
+              <label class="hud-layer-menu-item" title="显示或隐藏三维地球右下角指北针、航向/俯仰调节滑块与实时帧率 (FPS)">
+                <input id="chk-layer-nav" type="checkbox" />
+                <span>导航罗盘</span>
               </label>
             </div>
           </div>
@@ -848,23 +854,6 @@
           <span class="hud-divider" aria-hidden="true"></span>
           <div class="hud-icon-toggles" role="group" aria-label="影像比对与定量探查工具">
             <button
-              id="btn-layer-display-style"
-              type="button"
-              class="btn btn-icon hud-icon-toggle"
-              aria-pressed="false"
-              aria-label="透明度与色相显示样式调节"
-              title="透明度与色相调节（未打开 · 点击弹出前端显示样式对话框，60FPS 实时调整叠加影像与底图透明度、色相、饱和度、明暗、对比度）"
-            >
-              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <line x1="2.2" y1="4.2" x2="13.8" y2="4.2" />
-                <circle cx="5.6" cy="4.2" r="1.5" fill="var(--bg-2)" />
-                <line x1="2.2" y1="8" x2="13.8" y2="8" />
-                <circle cx="10.6" cy="8" r="1.5" fill="var(--bg-2)" />
-                <line x1="2.2" y1="11.8" x2="13.8" y2="11.8" />
-                <circle cx="6.8" cy="11.8" r="1.5" fill="var(--bg-2)" />
-              </svg>
-            </button>
-            <button
               id="btn-layer-swipe"
               type="button"
               class="btn btn-icon hud-icon-toggle"
@@ -919,6 +908,35 @@
                 <path d="M2.2 10.8 5.2 5.4l3.1 4.1 2.7-6.1 2.8 5.8" />
               </svg>
             </button>
+            <button
+              id="btn-layer-measure"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="距离与面积量测"
+              title="距离与面积量测（未按下 · 点击开启后可在地图上连续点选测距或围合测面，支持米/千米/平方米/平方公里/公顷/亩椭球测地换算）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.2 10.6 10.6 2.2l3.2 3.2-8.4 8.4-3.2-3.2Z" />
+                <path d="m4.5 8.3 1.4 1.4M6.6 6.2l1.9 1.9M8.7 4.1l1.4 1.4" />
+              </svg>
+            </button>
+            <button
+              id="btn-layer-display-style"
+              type="button"
+              class="btn btn-icon hud-icon-toggle"
+              aria-pressed="false"
+              aria-label="透明度与色相显示样式调节"
+              title="透明度与色相调节（未打开 · 点击弹出前端显示样式对话框，60FPS 实时调整叠加影像与底图透明度、色相、饱和度、明暗、对比度）"
+            >
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M8 1.8a6.2 6.2 0 0 0 0 12.4c.88 0 1.6-.72 1.6-1.6 0-.41-.16-.78-.41-1.06-.25-.27-.4-.64-.4-1.04 0-.88.72-1.6 1.6-1.6h1.85A1.95 1.95 0 0 0 14.2 7c0-2.87-2.78-5.2-6.2-5.2Z" />
+                <circle cx="5.2" cy="6.6" r="0.95" fill="currentColor" stroke="none" />
+                <circle cx="7.7" cy="4.7" r="0.95" fill="currentColor" stroke="none" />
+                <circle cx="10.7" cy="5.8" r="0.95" fill="currentColor" stroke="none" />
+                <circle cx="5.4" cy="9.7" r="0.95" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
           </div>
           <button id="btn-basemap-cfg" type="button" class="btn btn-icon hud-basemap-btn" title="地球底图" aria-label="地球底图">
             <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -932,7 +950,13 @@
         <!-- 三维地球画布与悬浮浮层容器 -->
         <div class="map-canvas-area">
           <div id="map" class="ol-map-canvas earth-stage-wrap">
-            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=15" title="ImageBot 三维地球"></iframe>
+            <iframe id="earth-frame" class="earth-iframe" src="/ui/earth/index.html?v=20" title="ImageBot 三维地球"></iframe>
+            <svg id="map-measure-live-svg" class="map-measure-live-svg hidden" aria-hidden="true">
+              <polygon id="measure-svg-poly" class="measure-svg-poly hidden" points="" />
+              <polyline id="measure-svg-rubber" class="measure-svg-rubber" points="" />
+              <polyline id="measure-svg-close" class="measure-svg-close hidden" points="" />
+              <circle id="measure-svg-cursor" class="measure-svg-cursor hidden" cx="0" cy="0" r="3.5" />
+            </svg>
             <div id="aoi-drag-glass" class="aoi-drag-glass hidden" aria-hidden="true">
               <div id="aoi-drag-rect" class="aoi-drag-rect hidden"></div>
             </div>
@@ -1671,7 +1695,7 @@
 
           <!-- 第二期：原生 16-bit 像元探针与光谱/SAR dB 浮窗 -->
           <aside id="map-probe-card" class="map-probe-card hidden" aria-label="像元探针读数">
-            <div class="map-probe-head">
+            <div id="map-probe-head" class="map-probe-head" title="按住标题栏可自由拖动浮窗位置">
               <div class="map-probe-title-wrap">
                 <span class="map-probe-dot" aria-hidden="true"></span>
                 <strong class="map-probe-title">像元探针</strong>
@@ -1684,9 +1708,33 @@
             <div id="map-probe-body" class="map-probe-body"></div>
           </aside>
 
+          <!-- 地图 WGS84 椭球测地距离与面积量测浮窗（缺省位置与显示样式浮窗一致，支持自由拖拽） -->
+          <aside id="map-measure-card" class="map-measure-card hidden" role="dialog" aria-label="地图距离与面积量测">
+            <div id="map-measure-head" class="map-measure-head" title="按住标题栏可自由拖动浮窗位置">
+              <div class="map-measure-title-wrap">
+                <span class="map-measure-dot" aria-hidden="true"></span>
+                <strong class="map-measure-title">距离与面积量测</strong>
+              </div>
+              <div class="map-measure-head-actions">
+                <button type="button" id="btn-measure-undo" class="btn btn-xs" title="撤销最后一个顶点 (Backspace)" disabled>撤销</button>
+                <button type="button" id="btn-measure-clear" class="btn btn-xs" title="清空当前量测图形重新绘制" disabled>清空</button>
+                <button type="button" id="btn-close-measure-card" class="close-btn" title="关闭量测工具 (Esc)" aria-label="关闭量测工具">
+                  <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="map-measure-body">
+              <div class="ds-style-target-row" role="group" aria-label="量测模式切换">
+                <button type="button" class="ds-style-target-btn active" data-measure-mode="distance" title="连续点击球面测量 WGS84 椭球测地折线总长度、分段长与方位角">测距 (折线)</button>
+                <button type="button" class="ds-style-target-btn" data-measure-mode="area" title="围合 3 个及以上顶点计算 WGS84 椭球真实面积（m² / km² / 公顷 / 亩）与周长">测面 (多边形)</button>
+              </div>
+              <div id="map-measure-readout" class="map-measure-readout"></div>
+            </div>
+          </aside>
+
           <!-- 第三期：空间剖面线定量断面图浮窗 -->
           <aside id="map-transect-card" class="map-transect-card hidden" aria-label="空间剖面线图表">
-            <div class="map-transect-head">
+            <div id="map-transect-head" class="map-transect-head" title="按住标题栏可自由拖动浮窗位置">
               <div class="map-transect-head-left">
                 <strong class="map-transect-title">空间剖面线</strong>
                 <span id="map-transect-summary" class="map-transect-summary" translate="no">请在影像上依次点击起点 A 与终点 B</span>
@@ -1705,14 +1753,10 @@
             </div>
           </aside>
 
-          <!-- 数据集视图底部透明影像时间轴 -->
+          <!-- 数据集视图底部光学取景器精密游标尺时间轴（方案 A：无框零模糊 HUD 直尺 + 模态采样立针 + 实时游标准星） -->
           <div id="dataset-timeline-bar" class="dataset-timeline-bar hidden" role="region" aria-label="当前数据集影像时间范围">
             <div class="ds-tl-head">
               <span class="ds-tl-endpoint ds-tl-start-wrap">
-                <svg class="ds-tl-clock-icon" viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="8" cy="8" r="6.1" />
-                  <path d="M8 4.5V8l2.5 1.6" />
-                </svg>
                 <span id="ds-tl-start" class="ds-tl-date" translate="no">--</span>
               </span>
               <span id="ds-tl-summary" class="ds-tl-summary">影像时间范围</span>
@@ -1725,6 +1769,10 @@
               <div id="ds-tl-range-fill" class="ds-tl-range-fill"></div>
               <div id="ds-tl-ticks" class="ds-tl-ticks" aria-hidden="true"></div>
               <div id="ds-tl-nodes" class="ds-tl-nodes"></div>
+              <div id="ds-tl-vernier" class="ds-tl-vernier hidden" aria-hidden="true">
+                <span class="ds-tl-vernier-line"></span>
+                <span id="ds-tl-vernier-label" class="ds-tl-vernier-label" translate="no"></span>
+              </div>
             </div>
           </div>
 
@@ -4663,6 +4711,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=219"></script>
+  <script type="module" src="/ui/app.js?v=231"></script>
 </body>
 </html>

@@ -2219,3 +2219,100 @@
      - `/api/v1/model/datasets/{code}/stats` 统一改为通过 `pick_primary_local_cog_asset` 优先读取 16-bit `analytic_cog`，并新增 `?item_id=`（按单景精确统计并复用单景缓存）与 `?exclude_items=`（自动剔除用户在影像列表中隐藏的图层）；
      - `RasterAnalyticsReport` 新增 `heterogeneous_domains` 自动检测（识别跨景位深、波段数、线性/对数域差异或中位数跨度 `> 8×`），多景合并模式下顶部明确标记 **`多景合并 (N景)`**、底部标记 **`N景镶嵌`**（不再误导性展示第 1 景像素尺寸），并在混合异构定标影像时给出清晰提示及防拉偏保护；
      - 多景数据集直方图顶部新增 `26px` 等高 **`统计源`** 下拉切换器（支持在 `全部显隐影像合并` 与 `#1..#N` 各单景间一键切换）；当用户在右侧打开数据集中某景影像详情时，若未手动锁定其他统计源，左侧自动对齐至该景直方图，确保左右对比完全一致。
+
+---
+
+## #203 三维地球右下角导航罗盘与帧率（FPS）区域显隐 API 及 `cangling-catalog` 默认隐藏
+
+- **时间**：2026-12-28
+- **议题**：为 `cangling-desktop` 三维地球右下角的指北针、航向/俯仰调节滑块及实时 `FPS` 读数区域增加显隐控制 API，并在 `cangling-catalog` 中默认隐藏
+- **核心结论与变更**：
+  1. **三维地球引擎显隐控制与比例尺自适应归位（`cangling-desktop` WASM `v=12`）**：
+     - 在 `Hud`、`NavigationHud`（`navigation.wgsl`）、`Renderer`、`keeper_renderer.rs` 与 `keeper_bridge.rs` 中新增 `set_nav_visible(visible)` / `is_nav_visible()`（及 `keeper_command` 的 `set_nav_visible` / `get_nav_visible` / `layers.nav` / `render_status.navVisible`）；
+     - 隐藏该区域时：同步隐藏 `FPS` 读数、指北针与双行航向/俯仰滑块并释放该区域的鼠标点击/滚轮拦截（透传地球交互），同时将地面比例尺与视角高度读数平滑右移贴齐画布右下角。
+  2. **`cangling-catalog` 默认隐藏与前端 API / 图层开关接入（[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `catalogEarth` 新增 `setNavVisible(visible)` / `isNavVisible()`，全局窗口新增 `window.imageBotSetEarthNavVisible(visible)` / `window.imageBotIsEarthNavVisible()`，在 `cangling-catalog` 中默认设为 `false`（启动即隐藏，无首帧闪烁）；
+     - 地图顶栏「图层显示（`6/9`）」下拉框新增默认未勾选的「导航罗盘」开关，支持按需随时开启或隐藏，并与数据集底部时间轴右边界动态对齐比例尺位置；
+     - 将地图 HUD 工具组中的「透明度与色相显示样式调节」按钮（`#btn-layer-display-style`）移至该图标组最右侧（`空间剖面线` 之后），并更换为高辨识度描边调色盘图标。
+
+---
+
+## #204 全局数字与英文字母统一内嵌使用 Iosevka 字体
+
+- **时间**：2026-12-28
+- **议题**：核查现有 NerdFont 字体文件，并将全系统的数字、英文字母与常用科学度量符号统一使用 `Iosevka` 字体渲染
+- **核心结论与变更**：
+  1. **字库核查与四字重轻量 WOFF2 子集内嵌（`crates/catalog-server/web/fonts/Iosevka-*.woff2`）**：
+     - 原有 `NerdSymbols.woff` 为纯图标字体（`U+E000-F8FF, U+F0000-FFFFD`），不包含拉丁字母与数字；
+     - 从本机 `IosevkaTerm Nerd Font` 提取包含完整英文字母、数字、标点、希腊统计符号（`γ`、`μ`、`σ`）、上下标（`km²`、`γ⁰`）与数学运算符（`°`、`×`、`±`、`≤`、`≥`、`→`）及等宽数字特性（`tnum` / `lnum` / `zero`）的 4 字重子集 `Iosevka-{Regular,Medium,SemiBold,Bold}.woff2`（单字重仅 `57 KB`），随二进制直接内嵌分发，确保任意客户端无需预装字体即可一致呈现。
+  2. **全局 CSS 变量与 Canvas 图表统一接入（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[earth/index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/index.html)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[training.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/training.js)）**：
+     - 注册 `ImageBotIosevka`（`400/500/600/700`）`@font-face` 并置于 `--font-sans`、`--font-mono`、`--anat-mono`、三维地球流式加载卡片及空间剖面线/模型训练 Canvas 图表字体栈首位，实现全系统英文与数字统一由 `Iosevka` 渲染、中文平滑回落至系统黑体、Nerd 图标保持由 `CanglingNerdSymbols` 渲染。
+
+---
+
+## #205 经纬度定位输入框移至地图右上角及移除三维地球左侧漫游模式与天气按钮
+
+- **时间**：2026-12-28
+- **议题**：将地图左下角的经纬度快速定位输入框移动至地图右上角，并移除三维地球左侧的漫游模式切换按钮与天气模拟按钮
+- **核心结论与变更**：
+  1. **经纬度定位框固定右上角、右侧窗口垂直下排并保留右下角地图比例尺（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、`cangling-desktop` WASM `v=13`）**：
+     - `.map-goto-box`（`#form-map-goto`）恒定固定在地图右上角（`top: 12px; right: 12px;`，不再随右侧卡片展开而向左跳动），定位历史下拉框向下展开；
+     - 右侧所有悬浮面板（`#inspector-card`、`#orbit-card`、`.ds-float-classbar`、`#map-display-style-card`）统一自定位框下方 `top: 56px` 起始，且底部保留 `58px~76px` 空间（`max-height: calc(100% - 114px)`），与三维地球右下角紧凑贴边比例尺（`right: 14px, bottom: 12..42px`，移除与底栏重复的高度文字）形成上/中/下三段清晰布局，确保地图比例尺在任何窗口展开时均完整可见；
+     - 数据集视图底部透明时间轴 `#dataset-timeline-bar` 左边界释放至 `left: 14px`，右边界精确衔接右下角比例尺左侧。
+  2. **移除三维地球左侧漫游模式与天气按钮（[earth/index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/index.html)）**：
+     - 移除 `earth/index.html` 中加载的 `navigation-mode.js`、`weather.js` 及 `weather.css`，使三维地球左侧画面保持干净纯粹。
+
+---
+
+## #206 数据集底部时间刻度线升级为方案 A（光学取景器精密游标尺）
+
+- **时间**：2026-12-28
+- **议题**：基于四套多时相高级展示方案对比评估，将数据集视图地图底部时间轴替换为方案 A（光学取景器精密游标尺）
+- **核心结论与变更**：
+  1. **镶嵌景明细穿透 `sensor_type` 传感器模态（[lib.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-core/src/lib.rs)、[pg.rs](file:///zjs/satway/dev/cangling-catalog/crates/catalog-storage/src/pg.rs)）**：
+     - `DatasetMosaicSceneEntry` 与 `/api/v1/model/datasets/{code}/mosaic` 查询新增 `sensor_type`（`OPTICAL` / `SAR`），前端同时保留常见雷达卫星代号（`S1A-D`、`CAPELLA`、`GF3`、`LT1`、`ALOS2` 等）兜底识别。
+  2. **无框零模糊平视 HUD 精密游标尺、模态采样立针与实时游标准星（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[07-ui-design-guidelines.md](file:///zjs/satway/dev/cangling-catalog/design/07-ui-design-guidelines.md)）**：
+     - 去掉外层矩形黑框与 `3px` 粗渐变进度条，宽度收敛在左侧数据集窗口右边缘（`left: 422px`）与右侧详情窗口左边缘（`right: 376px`）之间的中央通道内，采用无框无毛玻璃模糊的底部线性渐暗衬底、无额外角标修饰的纯日期起止端点以及模态计数摘要（如 `跨度 34 天 · 2 景 (2 SAR)`）；
+     - 依轨道像素宽度自适应渲染三级精密刻线（主刻线 + `Iosevka` 日期/时刻标签、半格中刻线、细分游标刻线）及两端 `3.5%` 呼吸余量（单期成像自动展开 `±12h` 标尺窗口）；
+     - 各景采集时刻渲染为立于直尺基准线上的垂直采样立针：**光学**为 `45°` 旋转翠绿菱形针头（`#4ade80`），**SAR** 为青蓝方形准星针头（`#38bdf8`），远端未归档为琥珀色（`#f59e0b`），同刻多景簇显示 `×N` 角标并支持点击逐景轮换预览；
+     - 鼠标滑过轨道时实时驱动 `1px` 亮黄游标准星（`#facc15`）与 `Iosevka` 浮动时刻读数（靠近右端自动左翻，悬停采样立针时自动吸附准星并让位立针详情气泡）。
+
+---
+
+## #207 时间刻度收敛至中央走廊后经纬度定位框回归左下角对称布局
+
+- **时间**：2026-12-28
+- **议题**：底部时间刻度线收敛至「左侧窗口右边 ↔ 右侧窗口左边」中央区域后，将经纬度快速定位框移回地图左下角，使底部形成「左定位框 · 中时间游标尺 · 右比例尺」对称三段布局
+- **核心结论与变更**：
+  1. **左下角定位框与左右窗口顶底齐平（[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)、[07-ui-design-guidelines.md](file:///zjs/satway/dev/cangling-catalog/design/07-ui-design-guidelines.md)）**：
+     - `.map-goto-box`（`#form-map-goto`）移至地图左下角（`left: 12px; bottom: 12px;`），历史记录浮层（`.goto-history-popover`）恢复向上展开（`bottom: calc(100% + 4px)`）；
+     - 释放地图右上角空间后，右侧窗口（`#inspector-card`、`#orbit-card`、`.ds-float-classbar`、`#map-display-style-card`）恢复 `top: 12px` 与左侧窗口（`#dataset-inspector-card`、`#sample-project-inspector-card`）顶部严格齐平，两侧窗口底部均留出 `58px` 净空（左下角承托定位框、中央放置精密游标尺时间轴、右下角完整露出地图比例尺）。
+
+---
+
+## #208 时间刻度去角标、像元探针右上角自由拖拽及新增地图 WGS84 距离与面积量测工具
+
+- **时间**：2026-12-28
+- **议题**：去掉时间刻度起止日期两侧直角线；将像元探针浮窗改为与色相显示样式对话框一致的默认位置与自由拖拽交互；新增地图距离与面积量测工具
+- **核心结论与变更**：
+  1. **时间刻度起止日期精简与像元探针右上角可拖拽重构（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - 移除 `#dataset-timeline-bar` 首尾日期旁的左右 L 型直角角标线，保持纯粹日期读数；
+     - 抽取通用 `bindFloatingMapCardDrag(headId, cardId)` 标题栏拖拽控制器，将 `#map-probe-card` 缺省停靠位统一至右上角 `top: 12px; right: 12px;`（与 `#map-display-style-card` 一致，右侧详情卡或样式浮窗展开时自动向左避让，支持自由拖拽）。
+  2. **新增地图 WGS84 椭球测地距离与面积量测工具（`#btn-layer-measure` + `#map-measure-card`）**：
+     - 在地图顶部工具栏（空间剖面线右侧、调色盘按钮左侧）新增直尺量测开关，浮窗同样默认停靠右上角并支持标题栏自由拖拽；
+     - **测距模式（折线）**：基于 WGS84 椭球 Vincenty 测地反算实时计算总长度（`m` / `km` / `海里`）、首尾直线距离、分段长与前向方位角；
+     - **测面模式（多边形）**：基于测地大圆弧长边加密与 WGS84 等积球面（Authalic Sphere，$R_q = 6371007.18\text{ m}$）积分计算真实椭球面积（兼容跨 `±180°` 反子午线），同步展示 `m²` / `km²`、`公顷 (ha)`、`市亩 (亩)` 与围合周长；
+     - 三维地球端采用原生恒定像素 `Point` 顶点 + 大圆加密折线/半透明多边形 + 60FPS 动态橡皮筋预览线渲染，支持双击 / 点击首点 / `Enter` / `空格` 完成标绘、`Backspace` 撤销点、`Esc` 逐层退出，以及一键复制读数文本或标准 `EPSG:4326` GeoJSON。
+
+---
+
+## #209 空间剖面图窗口自由拖拽与地图距离/面积量测 60FPS 零重建丝滑优化
+
+- **时间**：2026-12-28
+- **议题**：1. 允许空间剖面图窗口（`#map-transect-card`）按住标题栏自由拖动；2. 彻底消除地图距离与面积量测时的鼠标跟随卡顿
+- **核心结论与变更**：
+  1. **空间剖面线浮窗标题栏自由拖拽（[index.html](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/index.html)、[styles.css](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/styles.css)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - `#map-transect-head` 接入通用 `bindFloatingMapCardDrag("map-transect-head", "map-transect-card")`，拖起瞬间自动清除居中 `translateX(-50%)` 保证零位移跳变，同时跳过指标 `<select>` 与按钮点击事件。
+  2. **量测卡顿根因定位与 60+FPS 零 WebGL 重建架构（[catalog-bridge.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/earth/catalog-bridge.js)、[app.js](file:///zjs/satway/dev/cangling-catalog/crates/catalog-server/web/app.js)）**：
+     - **根因 1**：`catalog-bridge.js` 原状态栏 `pointermove` 存在 `220 ms`（仅 `4.5 FPS`）与相机移动后 `260 ms` 的节流门限，导致橡皮筋跟随跳帧；新增按需开启的 `setFastPointerTracking(true)`，仅在量测标绘进行中将采样提速至 `14 ms`（`~70 Hz`、`1 px` 灵敏度），空闲浏览时零额外开销；
+     - **根因 2**：原每次鼠标移动均触发 `syncEarthVectorScene()`（全场景数十个景框/区划/样本多边形在 JS 侧裁剪重算 + WASM 侧三角剖分与 WebGL 缓冲区重建）以及浮窗 `innerHTML` 全量重建；现将已确认顶点提交至三维 WebGL 矢量层，而**动态橡皮筋线段与测面闭合预览多边形**通过 WASM 轻量相机矩阵投影 `projectCoordinates`（单帧 `< 0.03 ms`）绘制在顶层无事件拦截 `#map-measure-live-svg` 上，同时浮窗读数改为仅增量更新文本节点的 `updateMapMeasureLiveNumbersOnly()`，实现全程 60~120FPS 丝滑跟手。

@@ -21,6 +21,20 @@
       })();
     </script>
     <style>
+      @font-face {
+        font-family: "ImageBotIosevka";
+        src: url("/ui/fonts/Iosevka-Regular.woff2") format("woff2");
+        font-weight: 400;
+        font-style: normal;
+        font-display: swap;
+      }
+      @font-face {
+        font-family: "ImageBotIosevka";
+        src: url("/ui/fonts/Iosevka-Bold.woff2") format("woff2");
+        font-weight: 700;
+        font-style: normal;
+        font-display: swap;
+      }
       :root {
         --loader-stage-bg: #081924;
         --loader-card-bg: rgba(16, 22, 30, 0.88);
@@ -89,7 +103,7 @@
         backdrop-filter: blur(6px);
         -webkit-backdrop-filter: blur(6px);
         box-sizing: border-box;
-        font: 12.5px/1.45 ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        font: 12.5px/1.45 "ImageBotIosevka", "Iosevka Term", "Iosevka", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         color: var(--loader-text);
       }
       .earth-loader-head {
@@ -160,63 +174,6 @@
         white-space: pre-wrap;
         overflow-wrap: anywhere;
       }
-      .earth-navigation-mode {
-        position: fixed;
-        z-index: 6;
-        left: 14px;
-        top: 52px;
-        width: 30px;
-        height: 30px;
-        padding: 5px;
-        border-radius: 4px;
-        border: 1px solid rgba(139, 148, 158, 0.28);
-        background: rgba(13, 17, 23, 0.92);
-        color: #c9d1d9;
-        box-sizing: border-box;
-      }
-      .earth-navigation-mode[data-mode="first"],
-      .earth-navigation-mode[data-mode="third"] {
-        color: #58a6ff;
-        border-color: rgba(88, 166, 255, 0.55);
-      }
-      .earth-navigation-mode[data-blocked="true"] {
-        color: #d29922;
-      }
-      .earth-navigation-mode svg {
-        width: 100%;
-        height: 100%;
-        fill: none;
-        stroke: currentColor;
-        stroke-width: 1.7;
-        stroke-linecap: round;
-        stroke-linejoin: round;
-      }
-    </style>
-    <link rel="stylesheet" href="./weather.css" />
-    <style>
-      .earth-weather-toggle {
-        left: 14px;
-        right: auto;
-        top: 88px;
-        width: 30px;
-        height: 30px;
-        border-radius: 4px;
-        border: 1px solid rgba(139, 148, 158, 0.28);
-        background: rgba(13, 17, 23, 0.92);
-        color: #c9d1d9;
-      }
-      .earth-weather-toggle:hover,
-      .earth-weather-toggle[aria-expanded="true"] {
-        color: #58a6ff;
-        background: rgba(22, 27, 34, 0.95);
-      }
-      .earth-weather-panel {
-        left: 52px;
-        right: auto;
-        top: 52px;
-        border-radius: 4px;
-        max-height: calc(100vh - 96px);
-      }
     </style>
   </head>
   <body>
@@ -245,8 +202,7 @@
         </div>
       </div>
     </div>
-    <script type="module" src="./navigation-mode.js"></script>
-    <script type="module" src="./catalog-bridge.js?v=13"></script>
+    <script type="module" src="./catalog-bridge.js?v=16"></script>
     <script type="module">
       window.addEventListener(
         "keydown",
@@ -385,11 +341,11 @@
         setLoaderUi(5, "正在初始化数据线程与绑定脚本…", `0.00 / ${formatMb(EXPECTED_WASM_BYTES)}`);
         const [{ startDataWorker }, { default: init, start }] = await Promise.all([
           import("./data-worker-client.js?v=3"),
-          import("./pkg/cangling_desktop.js?v=11"),
+          import("./pkg/cangling_desktop.js?v=13"),
         ]);
         startDataWorker();
 
-        const wasmResponse = await fetchWasmWithProgress("./pkg/cangling_desktop_bg.wasm?v=11");
+        const wasmResponse = await fetchWasmWithProgress("./pkg/cangling_desktop_bg.wasm?v=13");
         await init({ module_or_path: wasmResponse });
 
         setLoaderUi(
@@ -421,6 +377,5 @@
         console.error(error);
       }
     </script>
-    <script type="module" src="./weather.js"></script>
   </body>
 </html>

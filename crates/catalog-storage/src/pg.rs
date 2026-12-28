@@ -4255,6 +4255,7 @@ impl CatalogRepository {
                 i.cloud_cover::float8 AS cloud_cover,
                 di.sort_order,
                 i.acquisition_time,
+                i.sensor_type,
                 i.satellite_id,
                 (
                     SELECT ia.file_size_bytes
@@ -4348,6 +4349,7 @@ impl CatalogRepository {
                 has_quicklook: r.get("has_quicklook"),
                 gsd: r.get("gsd"),
                 acquisition_time: r.try_get("acquisition_time").ok(),
+                sensor_type: r.try_get("sensor_type").ok(),
                 satellite_id: r.try_get("satellite_id").ok(),
                 file_size_bytes: r.try_get("file_size_bytes").ok().flatten(),
                 cloud_cover: r.try_get("cloud_cover").ok().flatten(),

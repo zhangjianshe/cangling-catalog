@@ -1,4 +1,4 @@
-import { initModelTrainingModule } from "/ui/training.js?v=216";
+import { initModelTrainingModule } from "/ui/training.js?v=221";
 
 const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
 let trainingModule = null;
@@ -183,6 +183,14 @@ const state = {
   dsVisibleAssetIds: new Set(),
   dsLoadedVectorAssets: new Map(), // asset_id -> FeatureCollection
   dsPickedInferFeature: null, // { assetId, assetTitle, modelName, featureIndex, className, color, confidence, areaM2 }
+  measureActive: false,
+  measureMode: "distance", // "distance" | "area"
+  measurePoints: [],
+  measureCursorPt: null,
+  measureCursorNorm: null,
+  measureFinished: false,
+  measureLastClickTs: 0,
+  measureRafPending: false,
 };
 
 function isAdminUser() {
@@ -2361,6 +2369,7 @@ function syncEarthBaseLayers() {
   const boundaries = Boolean($("chk-layer-boundaries")?.checked);
   const graticule = Boolean($("chk-layer-graticule")?.checked);
   const logo = $("chk-layer-logo") ? Boolean($("chk-layer-logo").checked) : true;
+  const nav = $("chk-layer-nav") ? Boolean($("chk-layer-nav").checked) : false;
   const atmosphere = $("chk-layer-atmosphere") ? Boolean($("chk-layer-atmosphere").checked) : true;
   const cdPair = getActiveChangeDetectionPair();
   syncCdRasterTargetUi();
@@ -2377,6 +2386,7 @@ function syncEarthBaseLayers() {
         boundaries,
         graticule,
         logo,
+        nav,
         atmosphere,
         source: 2,
         customUrl: t1Url,
@@ -2399,6 +2409,7 @@ function syncEarthBaseLayers() {
     boundaries,
     graticule,
     logo,
+    nav,
     atmosphere,
     source: effectiveSource,
   };
@@ -2485,6 +2496,10 @@ function handleEarthGroundClick(pt) {
   }
   if (state.transectActive) {
     handleMapTransectClickAt(lon, lat);
+    return;
+  }
+  if (state.measureActive) {
+    handleMapMeasureClickAt(lon, lat);
     return;
   }
 
@@ -2737,6 +2752,7 @@ function updateHudLayersSummary() {
     ["chk-layer-graticule", "经纬网格"],
     ["chk-layer-atmosphere", "大气云层"],
     ["chk-layer-logo", "品牌水印"],
+    ["chk-layer-nav", "导航罗盘"],
   ];
   const activeNames = [];
   for (const [id, label] of items) {
@@ -3093,22 +3109,46 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
     if (shouldReclipVectorSceneForCamera(cam)) {
       syncEarthVectorScene();
     }
+    if (state.measureActive && !state.measureFinished && state.measurePoints.length > 0) {
+      renderMapMeasureLiveSvgOverlay();
+    }
   });
 
   bridge.on("pointer", (hit) => {
+    if (hit?.draggingCamera) {
+      if (state.measureCursorPt || state.measureCursorNorm) {
+        state.measureCursorPt = null;
+        state.measureCursorNorm = null;
+        renderMapMeasureLiveSvgOverlay();
+      }
+      return;
+    }
     const el = $("cursor-coords");
     if (!el) return;
     if (!hit || !Number.isFinite(hit.longitude) || !Number.isFinite(hit.latitude)) {
       el.textContent = "经纬度: --, --";
+      if (state.measureActive && !state.measureFinished && state.measureCursorPt) {
+        state.measureCursorPt = null;
+        state.measureCursorNorm = null;
+        renderMapMeasureLiveSvgOverlay();
+      }
       return;
     }
     const normLon = ((((hit.longitude + 180) % 360) + 360) % 360) - 180;
     const elev = Number.isFinite(hit.height) ? ` · 海拔 ${Math.round(hit.height)} m` : "";
     el.textContent = `经纬度: ${normLon.toFixed(5)}°, ${hit.latitude.toFixed(5)}°${elev}`;
+    if (state.measureActive && !state.measureFinished && state.measurePoints.length > 0) {
+      state.measureCursorPt = [normLon, hit.latitude];
+      state.measureCursorNorm =
+        Number.isFinite(hit.normX) && Number.isFinite(hit.normY)
+          ? [hit.normX, hit.normY]
+          : null;
+      scheduleMapMeasureLiveUpdate();
+    }
   });
 
   bridge.on("vectorPick", (picked) => {
-    if ((state.pixelProbeActive || state.transectActive) && picked?.ground) {
+    if ((state.pixelProbeActive || state.transectActive || state.measureActive) && picked?.ground) {
       const gLon = Number(picked.ground.longitude);
       const gLat = Number(picked.ground.latitude);
       const pickedItemId = picked?.properties?.itemId || null;
@@ -3116,8 +3156,10 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
         closeFloatingPopoversOnEarthClick();
         if (state.pixelProbeActive) {
           runMapPixelProbeAt(gLon, gLat, pickedItemId);
-        } else {
+        } else if (state.transectActive) {
           handleMapTransectClickAt(gLon, gLat);
+        } else {
+          handleMapMeasureClickAt(gLon, gLat);
         }
         return;
       }
@@ -3203,6 +3245,10 @@ function initMap() {
 }
 
 function setDrawAoiMode(active) {
+  if (active && state.measureActive) {
+    setMapMeasureMode(false);
+    clearMapMeasureState();
+  }
   state.drawAoiActive = Boolean(active);
   const btn = $("btn-draw-aoi");
   if (btn) {
@@ -7312,7 +7358,54 @@ function formatTimelineSpanDuration(spanMs) {
   return remMonths > 0 ? `跨度 ${years} 年 ${remMonths} 个月` : `跨度 ${years} 年`;
 }
 
+function resolveTimelineSceneModality(sc) {
+  const raw = String(sc?.sensor_type || "").trim().toUpperCase();
+  if (raw === "SAR" || raw === "RADAR") return "SAR";
+  if (
+    raw === "OPTICAL" ||
+    raw === "MULTISPECTRAL" ||
+    raw === "HYPERSPECTRAL" ||
+    raw === "PAN"
+  ) {
+    return "OPTICAL";
+  }
+  const ident = `${sc?.satellite_id || ""} ${sc?.stac_id || ""}`.trim();
+  if (
+    /(^|[^A-Z0-9])(S1[A-D]|SENTINEL-?1|CAPELLA|GF-?3|LT-?1|ALOS-?2|TSX|TDX|PAZ|CSK|CSG|RCM|RADARSAT|ICEYE|UMBRA|NISAR|BIOMASS)/i.test(
+      ident
+    )
+  ) {
+    return "SAR";
+  }
+  return "OPTICAL";
+}
+
+function formatVernierTickLabel(ms, axisMinTs, axisMaxTs, pxPerMajor = 120) {
+  if (!Number.isFinite(ms)) return "";
+  const axisSpanMs = Math.max(0, axisMaxTs - axisMinTs);
+  const d = new Date(ms);
+  const yyyy = d.getUTCFullYear();
+  const mm = String(d.getUTCMonth() + 1).padStart(2, "0");
+  const dd = String(d.getUTCDate()).padStart(2, "0");
+  const hh = String(d.getUTCHours()).padStart(2, "0");
+  const mi = String(d.getUTCMinutes()).padStart(2, "0");
+  if (axisSpanMs <= 36 * 3600 * 1000) {
+    const crossDay =
+      new Date(axisMinTs).getUTCDate() !== new Date(axisMaxTs).getUTCDate();
+    return crossDay && pxPerMajor >= 118 ? `${mm}-${dd} ${hh}:${mi}` : `${hh}:${mi}`;
+  }
+  if (new Date(axisMinTs).getUTCFullYear() === new Date(axisMaxTs).getUTCFullYear()) {
+    return `${mm}-${dd}`;
+  }
+  if (axisSpanMs < 3 * 365 * 86400000 && pxPerMajor >= 112) {
+    return `${yyyy}-${mm}-${dd}`;
+  }
+  return `${yyyy}-${mm}`;
+}
+
 let datasetTimelineResizeObsMounted = false;
+let datasetTimelineVernierMounted = false;
+let datasetTimelineLastTrackW = 0;
 
 function syncDatasetTimelineBounds() {
   const bar = $("dataset-timeline-bar");
@@ -7324,14 +7417,21 @@ function syncDatasetTimelineBounds() {
   const stageH = stage.clientHeight || 0;
   if (stageW <= 0 || stageH <= 0) return;
 
-  // 左边界：紧接左下角“经度,纬度 定位”框右侧留出 12px 间距
-  const gotoEl = $("form-map-goto");
-  const leftPx =
-    gotoEl && gotoEl.offsetWidth > 0
-      ? Math.round(gotoEl.offsetLeft + gotoEl.offsetWidth + 12)
-      : 282;
+  // 左边界：从左侧数据集窗口（#dataset-inspector-card: left 12 + width 398 = 410）右边缘留出 12px 间距起始
+  const dsCard = $("dataset-inspector-card");
+  const dsRightEdge =
+    dsCard && !dsCard.classList.contains("hidden") && dsCard.offsetWidth > 0
+      ? dsCard.offsetLeft + dsCard.offsetWidth
+      : 410;
+  let leftPx = Math.max(410, dsRightEdge) + 12;
 
-  // 右边界：精确对齐三维地球右下角比例尺（NavLayout: WIDTH=218, margin=18, scale_left=-150 -> 386*scale）左侧并留出 16px 间距
+  // 右边界：到右侧详情窗口（#inspector-card: right 12 + width 352 = 364）左边缘留出 12px 间距结束，同时兼容导航罗盘开启时的右下角比例尺宽度
+  const inspCard = $("inspector-card");
+  const inspLeftFromRight =
+    inspCard && !inspCard.classList.contains("hidden") && inspCard.offsetWidth > 0
+      ? Math.max(0, stageW - inspCard.offsetLeft)
+      : 364;
+
   const earthWin = $("earth-frame")?.contentWindow;
   const dpr = earthWin?.devicePixelRatio || window.devicePixelRatio || 1;
   const physW = Math.max(1, Math.round(stageW * dpr));
@@ -7342,67 +7442,139 @@ function syncDatasetTimelineBounds() {
     physW / 406,
     physH / 96
   );
-  const scaleLeftFromRightCss = (386 * navScale) / dpr;
-  let rightPx = Math.round(scaleLeftFromRightCss + 16);
+  const navVisible =
+    typeof window.imageBotIsEarthNavVisible === "function"
+      ? Boolean(window.imageBotIsEarthNavVisible())
+      : Boolean($("chk-layer-nav")?.checked);
+  const scaleLeftFromRightCss = ((navVisible ? 386 : 138) * navScale) / dpr;
 
-  const rightInsp = $("inspector-card");
-  if (rightInsp && !rightInsp.classList.contains("hidden")) {
-    rightPx = Math.max(rightPx, 376);
+  let rightPx = Math.max(
+    Math.max(364, inspLeftFromRight) + 12,
+    Math.round(scaleLeftFromRightCss + 16)
+  );
+
+  // 窄视口自适应保护：确保中间时间轴至少保有 240px 有效刻度宽度，且不侵入左下角经纬度定位框
+  const gotoEl = $("form-map-goto");
+  const minLeftBound =
+    gotoEl && !gotoEl.classList.contains("hidden") && gotoEl.offsetWidth > 0
+      ? gotoEl.offsetLeft + gotoEl.offsetWidth + 12
+      : 282;
+  const minBarW = 240;
+  if (stageW - leftPx - rightPx < minBarW) {
+    rightPx = Math.max(16, stageW - leftPx - minBarW);
+    if (stageW - leftPx - rightPx < minBarW) {
+      leftPx = Math.max(minLeftBound, stageW - rightPx - minBarW);
+    }
   }
 
-  const maxAllowedRight = Math.max(12, stageW - leftPx - 220);
-  const finalRight = Math.min(rightPx, maxAllowedRight);
+  bar.style.left = `${Math.round(leftPx)}px`;
+  bar.style.right = `${Math.round(rightPx)}px`;
+}
 
-  bar.style.left = `${leftPx}px`;
-  bar.style.right = `${finalRight}px`;
+function handleDatasetTimelineResize() {
+  const bar = $("dataset-timeline-bar");
+  if (!bar || bar.classList.contains("hidden")) return;
+  syncDatasetTimelineBounds();
+  const trackEl = $("ds-tl-track");
+  const curW = trackEl?.clientWidth || 0;
+  if (curW > 0 && Math.abs(curW - datasetTimelineLastTrackW) >= 44) {
+    renderDatasetTimelineBar();
+  }
 }
 
 function ensureDatasetTimelineResizeObserver() {
   if (datasetTimelineResizeObsMounted) return;
   datasetTimelineResizeObsMounted = true;
-  window.addEventListener("resize", () => syncDatasetTimelineBounds());
+  window.addEventListener("resize", handleDatasetTimelineResize);
   if (typeof ResizeObserver === "function") {
-    const ro = new ResizeObserver(() => syncDatasetTimelineBounds());
+    const ro = new ResizeObserver(handleDatasetTimelineResize);
     const stage = $("dataset-timeline-bar")?.parentElement;
-    const gotoEl = $("form-map-goto");
     if (stage) ro.observe(stage);
-    if (gotoEl) ro.observe(gotoEl);
   }
+}
+
+function ensureDatasetTimelineVernierEvents() {
+  if (datasetTimelineVernierMounted) return;
+  const trackEl = $("ds-tl-track");
+  if (!trackEl) return;
+  datasetTimelineVernierMounted = true;
+
+  trackEl.addEventListener("pointermove", (e) => {
+    const vernierEl = $("ds-tl-vernier");
+    const vernierLbl = $("ds-tl-vernier-label");
+    const axis = trackEl._tlAxis;
+    if (!vernierEl || !vernierLbl || !axis || !(axis.axisSpanMs > 0)) {
+      vernierEl?.classList.add("hidden");
+      return;
+    }
+    const hoveredPin = e.target?.closest?.(".ds-tl-pin");
+    if (hoveredPin && hoveredPin.dataset.pct != null) {
+      vernierEl.classList.remove("hidden");
+      vernierEl.classList.add("is-on-pin");
+      vernierEl.style.left = `${hoveredPin.dataset.pct}%`;
+      return;
+    }
+    const rect = trackEl.getBoundingClientRect();
+    if (rect.width <= 1) return;
+    const u = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const ts = axis.axisMinTs + u * axis.axisSpanMs;
+    vernierEl.classList.remove("hidden", "is-on-pin");
+    vernierEl.classList.toggle("is-flip-left", u > 0.82);
+    vernierEl.style.left = `${(u * 100).toFixed(2)}%`;
+    vernierLbl.textContent = formatTimelineDateLabel(ts, axis.showVernierHm);
+  });
+
+  trackEl.addEventListener("pointerleave", () => {
+    $("ds-tl-vernier")?.classList.add("hidden");
+  });
 }
 
 function renderDatasetTimelineBar() {
   const bar = $("dataset-timeline-bar");
   if (!bar) return;
   ensureDatasetTimelineResizeObserver();
+  ensureDatasetTimelineVernierEvents();
   const shouldShow = Boolean(
     state.workspaceCardMode === "dataset" && state.activeMosaicDatasetCode
   );
   bar.classList.toggle("hidden", !shouldShow);
-  if (!shouldShow) return;
+  if (!shouldShow) {
+    $("ds-tl-vernier")?.classList.add("hidden");
+    return;
+  }
   syncDatasetTimelineBounds();
 
   const startEl = $("ds-tl-start");
   const endEl = $("ds-tl-end");
   const sumEl = $("ds-tl-summary");
+  const trackEl = $("ds-tl-track");
   const fillEl = $("ds-tl-range-fill");
   const ticksEl = $("ds-tl-ticks");
   const nodesEl = $("ds-tl-nodes");
-  if (!startEl || !endEl || !sumEl || !fillEl || !ticksEl || !nodesEl) return;
+  const vernierEl = $("ds-tl-vernier");
+  if (!startEl || !endEl || !sumEl || !trackEl || !fillEl || !ticksEl || !nodesEl) return;
 
   const scenes = Array.isArray(state.activeMosaicScenes) ? state.activeMosaicScenes : [];
   const dated = [];
   let undatedCount = 0;
+  let sarTotal = 0;
+  let optTotal = 0;
   scenes.forEach((sc, orderIdx) => {
     if (!sc) return;
+    const modality = resolveTimelineSceneModality(sc);
+    if (modality === "SAR") sarTotal += 1;
+    else optTotal += 1;
     const ts = sc.acquisition_time ? Date.parse(sc.acquisition_time) : NaN;
     if (Number.isFinite(ts)) {
-      dated.push({ scene: sc, ts, layerNum: orderIdx + 1 });
+      dated.push({ scene: sc, ts, layerNum: orderIdx + 1, modality });
     } else {
       undatedCount += 1;
     }
   });
 
   if (dated.length === 0) {
+    trackEl._tlAxis = null;
+    vernierEl?.classList.add("hidden");
     startEl.textContent = "--";
     endEl.textContent = "--";
     sumEl.textContent =
@@ -7430,65 +7602,76 @@ function renderDatasetTimelineBar() {
   const countPart =
     visibleCount < scenes.length
       ? `显示 ${visibleCount}/${scenes.length} 景`
-      : `共 ${scenes.length} 景影像`;
+      : `${scenes.length} 景`;
+  const modParts = [];
+  if (optTotal > 0) modParts.push(`${optTotal} 光学`);
+  if (sarTotal > 0) modParts.push(`${sarTotal} SAR`);
+  const modSuffix = modParts.length > 0 ? ` (${modParts.join(" / ")})` : "";
   const undatedPart = undatedCount > 0 ? ` · ${undatedCount} 景无时间` : "";
   const dsName = state.activeMosaicDatasetName || state.activeMosaicDatasetCode || "";
-  if (spanMs < 60 * 1000) {
-    sumEl.textContent = `${dsName ? `${dsName} · ` : ""}单期成像（${countPart}${undatedPart}）`;
-  } else {
-    sumEl.textContent = `${dsName ? `${dsName} · ` : ""}${formatTimelineSpanDuration(spanMs)}（${countPart}${undatedPart}）`;
-  }
+  const spanPart = spanMs < 60 * 1000 ? "单期成像" : formatTimelineSpanDuration(spanMs);
+  sumEl.textContent = `${dsName ? `${dsName} · ` : ""}${spanPart} · ${countPart}${modSuffix}${undatedPart}`;
 
-  fillEl.classList.remove("is-empty");
+  // 为直尺两端预留约 3.5% 的呼吸余量（单刻成像则展开 ±12h 精密标尺窗口），避免首尾采样立针紧贴端线
+  let axisMinTs;
+  let axisMaxTs;
   if (spanMs < 60 * 1000) {
-    fillEl.style.left = "35%";
-    fillEl.style.right = "35%";
+    axisMinTs = minTs - 12 * 3600 * 1000;
+    axisMaxTs = minTs + 12 * 3600 * 1000;
   } else {
-    fillEl.style.left = "0%";
-    fillEl.style.right = "0%";
+    const padMs = Math.max(60 * 1000, Math.round(spanMs * 0.035));
+    axisMinTs = minTs - padMs;
+    axisMaxTs = maxTs + padMs;
   }
+  const axisSpanMs = Math.max(60 * 1000, axisMaxTs - axisMinTs);
+  trackEl._tlAxis = {
+    axisMinTs,
+    axisMaxTs,
+    axisSpanMs,
+    showVernierHm: axisSpanMs < 14 * 86400000,
+  };
 
-  // 生成刻度线（首尾端刻度 + 中间自适应比例日期刻度）
+  // 自适应轨道宽度生成三级光学游标尺加密刻线（主刻线 + 中刻线 + 细分刻线）
+  const trackW = Math.max(240, trackEl.clientWidth || (bar.clientWidth - 24) || 680);
+  datasetTimelineLastTrackW = trackW;
+  const majorSteps = Math.max(3, Math.min(8, Math.round(trackW / 122)));
+  const pxPerMajor = trackW / majorSteps;
+  const subPerMajor = pxPerMajor >= 96 ? 6 : 4;
+  const totalTicks = majorSteps * subPerMajor;
+
   const ticksFrag = document.createDocumentFragment();
-  const addTick = (pct, labelText = "", minor = false) => {
+  for (let i = 0; i <= totalTicks; i += 1) {
+    const pct = (i / totalTicks) * 100;
+    const isMajor = i % subPerMajor === 0;
+    const isMid = !isMajor && i % (subPerMajor / 2) === 0;
     const t = document.createElement("div");
-    t.className = `ds-tl-tick${minor ? " is-minor" : ""}`;
-    t.style.left = `${pct}%`;
+    t.className = `ds-tl-tick${isMajor ? "" : isMid ? " is-mid" : " is-minor"}`;
+    t.style.left = `${pct.toFixed(3)}%`;
     const mark = document.createElement("span");
     mark.className = "ds-tl-tick-mark";
     t.appendChild(mark);
-    if (labelText) {
-      const lbl = document.createElement("span");
-      lbl.className = "ds-tl-tick-label";
-      lbl.textContent = labelText;
-      t.appendChild(lbl);
+    if (isMajor && i > 0 && i < totalTicks) {
+      const tickTs = axisMinTs + (axisSpanMs * i) / totalTicks;
+      const labelText = formatVernierTickLabel(tickTs, axisMinTs, axisMaxTs, pxPerMajor);
+      if (labelText) {
+        const lbl = document.createElement("span");
+        lbl.className = "ds-tl-tick-label";
+        lbl.textContent = labelText;
+        t.appendChild(lbl);
+      }
     }
     ticksFrag.appendChild(t);
-  };
-
-  addTick(0);
-  if (spanMs >= 60 * 1000) {
-    for (const frac of [0.25, 0.5, 0.75]) {
-      const midTs = minTs + spanMs * frac;
-      const midLabel = frac === 0.5 || spanMs >= 14 * 86400000
-        ? formatTimelineDateLabel(midTs, spanMs < 86400000)
-        : "";
-      addTick(frac * 100, midLabel, true);
-    }
-  } else {
-    addTick(50, "", true);
   }
-  addTick(100);
   ticksEl.replaceChildren(ticksFrag);
 
-  // 将时间极近的同轨多景（< 0.9% 轴宽）聚合为一个可点击轮换节点
+  // 将时间极近的同轨多景（< 1.0% 轴宽）聚合为一个可点击轮换的采样立针簇
   const buckets = [];
-  const bucketTolPct = 0.9;
+  const bucketTolPct = 1.0;
   for (const entry of dated) {
-    const pct =
-      spanMs < 60 * 1000
-        ? 50
-        : Math.max(0, Math.min(100, ((entry.ts - minTs) / spanMs) * 100));
+    const pct = Math.max(
+      1.2,
+      Math.min(98.8, ((entry.ts - axisMinTs) / axisSpanMs) * 100)
+    );
     const last = buckets[buckets.length - 1];
     if (last && Math.abs(pct - last.pct) <= bucketTolPct && buckets.length >= 1) {
       last.entries.push(entry);
@@ -7497,15 +7680,30 @@ function renderDatasetTimelineBar() {
     }
   }
 
-  // 若数据集只有同刻 2~5 景，微幅居中展开以便逐景独立点选
-  if (buckets.length === 1 && buckets[0].entries.length > 1 && buckets[0].entries.length <= 5 && spanMs < 60 * 1000) {
+  // 若数据集只有同刻 2~5 景，微幅居中展开以便逐针独立观察与点选
+  if (
+    buckets.length === 1 &&
+    buckets[0].entries.length > 1 &&
+    buckets[0].entries.length <= 5 &&
+    spanMs < 60 * 1000
+  ) {
     const items = buckets[0].entries;
     buckets.length = 0;
-    const step = 4;
+    const step = 3.6;
     const startPct = 50 - ((items.length - 1) * step) / 2;
     items.forEach((entry, idx) => {
       buckets.push({ pct: startPct + idx * step, entries: [entry] });
     });
+  }
+
+  fillEl.classList.remove("is-empty");
+  if (buckets.length >= 2) {
+    fillEl.style.left = `${buckets[0].pct.toFixed(2)}%`;
+    fillEl.style.right = `${(100 - buckets[buckets.length - 1].pct).toFixed(2)}%`;
+  } else {
+    const centerPct = buckets[0]?.pct ?? 50;
+    fillEl.style.left = `${Math.max(0, centerPct - 3).toFixed(2)}%`;
+    fillEl.style.right = `${Math.max(0, 100 - (centerPct + 3)).toFixed(2)}%`;
   }
 
   const activeIdStr = String(state.activeItemId || "");
@@ -7515,6 +7713,7 @@ function renderDatasetTimelineBar() {
     const activeIdx = entries.findIndex((e) => String(e.scene.id || "") === activeIdStr);
     const primary = activeIdx >= 0 ? entries[activeIdx] : entries[0];
     const sc = primary.scene;
+    const modality = primary.modality || resolveTimelineSceneModality(sc);
     const hasAnyLocal = entries.some((e) => Boolean(e.scene.has_local_cog));
     const allHidden = entries.every((e) =>
       state.hiddenMosaicSceneIds.has(String(e.scene.id || ""))
@@ -7524,7 +7723,8 @@ function renderDatasetTimelineBar() {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = [
-      "ds-tl-node",
+      "ds-tl-pin",
+      modality === "SAR" ? "is-sar" : "is-optical",
       !hasAnyLocal ? "is-remote" : "",
       allHidden ? "is-hidden-scene" : "",
       isActive ? "is-active" : "",
@@ -7532,15 +7732,36 @@ function renderDatasetTimelineBar() {
     ]
       .filter(Boolean)
       .join(" ");
-    btn.style.left = `${b.pct.toFixed(2)}%`;
+    const pctFixed = b.pct.toFixed(2);
+    btn.style.left = `${pctFixed}%`;
+    btn.dataset.pct = pctFixed;
+
+    const headSpan = document.createElement("span");
+    headSpan.className = "ds-tl-pin-head";
+    const stemSpan = document.createElement("span");
+    stemSpan.className = "ds-tl-pin-stem";
+    btn.append(headSpan, stemSpan);
+
+    if (entries.length > 1) {
+      const cntSpan = document.createElement("span");
+      cntSpan.className = "ds-tl-pin-count";
+      cntSpan.textContent = `×${entries.length}`;
+      btn.appendChild(cntSpan);
+    }
 
     const dateText = formatTimelineDateLabel(primary.ts, true);
-    const satText = sc.satellite_id ? ` · ${sc.satellite_id}` : "";
+    const satText = sc.satellite_id ? ` ${sc.satellite_id}` : "";
+    const modLabel = modality === "SAR" ? "SAR" : "光学";
     const gsdText = sc.gsd != null ? ` · ${Number(sc.gsd).toFixed(2)}m` : "";
+    const cloudText =
+      modality === "OPTICAL" && sc.cloud_cover != null && Number.isFinite(Number(sc.cloud_cover))
+        ? ` · 云量 ${Math.round(Number(sc.cloud_cover))}%`
+        : "";
+    const remoteText = !hasAnyLocal ? " · 远端目录" : "";
     const tipText =
       entries.length > 1
-        ? `${dateText}${satText}（同刻 ${entries.length} 景 · 点击轮换预览）`
-        : `${dateText}${satText}${gsdText} · 镶嵌第 ${primary.layerNum} 层`;
+        ? `${dateText} ·${satText} (${modLabel} · 同刻 ${entries.length} 景 · 点击轮换)`
+        : `#${primary.layerNum}${satText} (${modLabel}) · ${dateText}${gsdText}${cloudText}${remoteText}`;
     btn.setAttribute("data-tip", tipText);
     btn.setAttribute("aria-label", tipText);
 
@@ -17397,9 +17618,30 @@ function bindEvents() {
     if (earth?.isLogoVisible) return earth.isLogoVisible();
     return $("chk-layer-logo") ? Boolean($("chk-layer-logo").checked) : true;
   };
+  $("chk-layer-nav")?.addEventListener("change", () => {
+    const visible = Boolean($("chk-layer-nav")?.checked);
+    updateHudLayersSummary();
+    getEarth()?.setNavVisible?.(visible);
+    syncDatasetTimelineBounds();
+  });
+  window.imageBotSetEarthNavVisible = (visible) => {
+    const next = Boolean(visible);
+    const chk = $("chk-layer-nav");
+    if (chk) chk.checked = next;
+    updateHudLayersSummary();
+    const res = getEarth()?.setNavVisible?.(next) ?? next;
+    syncDatasetTimelineBounds();
+    return res;
+  };
+  window.imageBotIsEarthNavVisible = () => {
+    const earth = getEarth();
+    if (earth?.isNavVisible) return earth.isNavVisible();
+    return $("chk-layer-nav") ? Boolean($("chk-layer-nav").checked) : false;
+  };
   updateHudLayersSummary();
   initOverlaySwipeDragController();
   initFrontendDisplayStyleController();
+  initMapMeasureController();
   $("btn-layer-swipe")?.addEventListener("click", () => {
     toggleOverlaySwipeAxis("x");
   });
@@ -17412,9 +17654,19 @@ function bindEvents() {
   $("btn-layer-transect")?.addEventListener("click", () => {
     setSpatialTransectMode(!state.transectActive);
   });
+  $("btn-layer-measure")?.addEventListener("click", () => {
+    setMapMeasureMode(!state.measureActive);
+  });
   $("btn-close-probe-card")?.addEventListener("click", () => {
     setPixelProbeMode(false);
+    if (activeProbeAbort) {
+      activeProbeAbort.abort();
+      activeProbeAbort = null;
+    }
+    $("map-probe-card")?.classList.remove("is-probing");
     $("map-probe-card")?.classList.add("hidden");
+    const bodyEl = $("map-probe-body");
+    if (bodyEl) bodyEl.innerHTML = "";
     state.probePinCoords = null;
     syncEarthVectorScene();
   });
@@ -29030,56 +29282,10 @@ function initFrontendDisplayStyleController() {
     });
   });
 
-  // 支持按住浮窗标题栏在地图画布内自由拖拽定位
-  const headEl = $("map-display-style-head");
-  const cardEl = $("map-display-style-card");
-  if (headEl && cardEl) {
-    let dragCtx = null;
-    headEl.addEventListener("pointerdown", (e) => {
-      if (e.button !== 0 || e.target.closest("button")) return;
-      const areaEl = cardEl.closest(".map-canvas-area");
-      if (!areaEl) return;
-      const areaRect = areaEl.getBoundingClientRect();
-      const cardRect = cardEl.getBoundingClientRect();
-      dragCtx = {
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        origLeft: cardRect.left - areaRect.left,
-        origTop: cardRect.top - areaRect.top,
-        areaW: areaRect.width,
-        areaH: areaRect.height,
-        cardW: cardRect.width,
-        cardH: cardRect.height,
-      };
-      headEl.setPointerCapture?.(e.pointerId);
-      e.preventDefault();
-    });
-    headEl.addEventListener("pointermove", (e) => {
-      if (!dragCtx || e.pointerId !== dragCtx.pointerId) return;
-      const dx = e.clientX - dragCtx.startX;
-      const dy = e.clientY - dragCtx.startY;
-      const maxL = Math.max(6, dragCtx.areaW - dragCtx.cardW - 6);
-      const maxT = Math.max(6, dragCtx.areaH - dragCtx.cardH - 6);
-      const nextL = Math.min(maxL, Math.max(6, dragCtx.origLeft + dx));
-      const nextT = Math.min(maxT, Math.max(6, dragCtx.origTop + dy));
-      cardEl.classList.add("is-user-dragged");
-      cardEl.style.left = `${Math.round(nextL)}px`;
-      cardEl.style.top = `${Math.round(nextT)}px`;
-      cardEl.style.right = "auto";
-    });
-    const endDrag = (e) => {
-      if (!dragCtx || (e && e.pointerId !== dragCtx.pointerId)) return;
-      try {
-        headEl.releasePointerCapture?.(dragCtx.pointerId);
-      } catch {
-        // ignore
-      }
-      dragCtx = null;
-    };
-    headEl.addEventListener("pointerup", endDrag);
-    headEl.addEventListener("pointercancel", endDrag);
-  }
+  // 支持按住浮窗标题栏在地图画布内自由拖拽定位（显示样式、像元探针、空间剖面线、距离与面积量测统一复用）
+  bindFloatingMapCardDrag("map-display-style-head", "map-display-style-card");
+  bindFloatingMapCardDrag("map-probe-head", "map-probe-card");
+  bindFloatingMapCardDrag("map-transect-head", "map-transect-card");
 
   // Esc 逐层关闭：仅当无更高层级模态框或 HUD 下拉菜单打开时收起显示样式对话框
   document.addEventListener("keydown", (e) => {
@@ -29095,12 +29301,70 @@ function initFrontendDisplayStyleController() {
   });
 }
 
+function bindFloatingMapCardDrag(headId, cardId) {
+  const headEl = $(headId);
+  const cardEl = $(cardId);
+  if (!headEl || !cardEl || headEl._dragBound) return;
+  headEl._dragBound = true;
+  let dragCtx = null;
+  headEl.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0 || e.target.closest("button, input, select, a, label")) return;
+    const areaEl = cardEl.closest(".map-canvas-area");
+    if (!areaEl) return;
+    const areaRect = areaEl.getBoundingClientRect();
+    const cardRect = cardEl.getBoundingClientRect();
+    dragCtx = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      origLeft: cardRect.left - areaRect.left,
+      origTop: cardRect.top - areaRect.top,
+      areaW: areaRect.width,
+      areaH: areaRect.height,
+      cardW: cardRect.width,
+      cardH: cardRect.height,
+    };
+    headEl.setPointerCapture?.(e.pointerId);
+    e.preventDefault();
+  });
+  headEl.addEventListener("pointermove", (e) => {
+    if (!dragCtx || e.pointerId !== dragCtx.pointerId) return;
+    const dx = e.clientX - dragCtx.startX;
+    const dy = e.clientY - dragCtx.startY;
+    const maxL = Math.max(6, dragCtx.areaW - dragCtx.cardW - 6);
+    const maxT = Math.max(6, dragCtx.areaH - dragCtx.cardH - 6);
+    const nextL = Math.min(maxL, Math.max(6, dragCtx.origLeft + dx));
+    const nextT = Math.min(maxT, Math.max(6, dragCtx.origTop + dy));
+    cardEl.classList.add("is-user-dragged");
+    cardEl.style.transform = "none";
+    cardEl.style.left = `${Math.round(nextL)}px`;
+    cardEl.style.top = `${Math.round(nextT)}px`;
+    cardEl.style.right = "auto";
+    cardEl.style.bottom = "auto";
+  });
+  const endDrag = (e) => {
+    if (!dragCtx || (e && e.pointerId !== dragCtx.pointerId)) return;
+    try {
+      headEl.releasePointerCapture?.(dragCtx.pointerId);
+    } catch {
+      // ignore
+    }
+    dragCtx = null;
+  };
+  headEl.addEventListener("pointerup", endDrag);
+  headEl.addEventListener("pointercancel", endDrag);
+}
+
 function setPixelProbeMode(active) {
   const next = Boolean(active);
   if (next) {
     if (state.transectActive) {
       setSpatialTransectMode(false);
       clearSpatialTransectState();
+    }
+    if (state.measureActive) {
+      setMapMeasureMode(false);
+      clearMapMeasureState();
     }
     if (state.drawAoiActive) setDrawAoiMode(false);
   }
@@ -29171,6 +29435,9 @@ function buildMiniSpectrumSvg(bands) {
   `;
 }
 
+let activeProbeReqSeq = 0;
+let activeProbeAbort = null;
+
 async function runMapPixelProbeAt(lon, lat, preferredItemId = null) {
   state.probePinCoords = [lon, lat];
   syncEarthVectorScene();
@@ -29179,9 +29446,22 @@ async function runMapPixelProbeAt(lon, lat, preferredItemId = null) {
   const coordsEl = $("map-probe-coords");
   const bodyEl = $("map-probe-body");
   if (!card || !bodyEl) return;
+
+  const wasHidden = card.classList.contains("hidden");
   card.classList.remove("hidden");
   if (coordsEl) coordsEl.textContent = `${lon.toFixed(5)}°, ${lat.toFixed(5)}°`;
-  bodyEl.innerHTML = `<div class="insp-dim">正在读取原生 16-bit 像元值…</div>`;
+  // 仅首次打开或无历史读数时渲染占位文案；连续点击时保留当前读数原地替换，避免面板先塌缩为单行再撑开造成闪烁
+  if (wasHidden || !bodyEl.childElementCount) {
+    bodyEl.innerHTML = `<div class="insp-dim">正在读取原生 16-bit 像元值…</div>`;
+  }
+
+  if (activeProbeAbort) {
+    activeProbeAbort.abort();
+  }
+  const abortCtrl = new AbortController();
+  activeProbeAbort = abortCtrl;
+  const reqSeq = ++activeProbeReqSeq;
+  card.classList.add("is-probing");
 
   try {
     if (state.activeMosaicDatasetCode && !state.activeItemId) {
@@ -29194,15 +29474,19 @@ async function runMapPixelProbeAt(lon, lat, preferredItemId = null) {
       }
       const resp = await fetch(
         `/api/v1/model/datasets/${encodeURIComponent(state.activeMosaicDatasetCode)}/probe?${params}`,
-        { credentials: "same-origin" }
+        { credentials: "same-origin", signal: abortCtrl.signal }
       );
+      if (reqSeq !== activeProbeReqSeq) return;
       const data = await resp.json().catch(() => ({}));
+      if (reqSeq !== activeProbeReqSeq) return;
       if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       if (!data.hit || !data.primary_hit?.probe) {
         bodyEl.innerHTML = `<div class="insp-dim">该位置位于数据集本地 COG 有效像素之外（NoData 或未拉取原图）。</div>`;
         return;
       }
+      const prevScroll = bodyEl.scrollTop;
       renderProbeCardContent(bodyEl, data.primary_hit, data.scene_hits || []);
+      bodyEl.scrollTop = prevScroll;
       return;
     }
 
@@ -29213,17 +29497,27 @@ async function runMapPixelProbeAt(lon, lat, preferredItemId = null) {
     }
     const resp = await fetch(
       `/api/v1/items/${encodeURIComponent(targetId)}/probe?lon=${encodeURIComponent(lon)}&lat=${encodeURIComponent(lat)}`,
-      { credentials: "same-origin" }
+      { credentials: "same-origin", signal: abortCtrl.signal }
     );
+    if (reqSeq !== activeProbeReqSeq) return;
     const data = await resp.json().catch(() => ({}));
+    if (reqSeq !== activeProbeReqSeq) return;
     if (!resp.ok) throw new Error(data.error || `HTTP ${resp.status}`);
     if (!data.hit || !data.probe) {
       bodyEl.innerHTML = `<div class="insp-dim">点击位置处于该影像倾斜条带外部透明填充区（NoData）。</div>`;
       return;
     }
+    const prevScroll = bodyEl.scrollTop;
     renderProbeCardContent(bodyEl, data, []);
+    bodyEl.scrollTop = prevScroll;
   } catch (err) {
+    if (err?.name === "AbortError" || reqSeq !== activeProbeReqSeq) return;
     bodyEl.innerHTML = `<div class="insp-dim">${escapeHtml(String(err.message || err))}</div>`;
+  } finally {
+    if (reqSeq === activeProbeReqSeq) {
+      card.classList.remove("is-probing");
+      if (activeProbeAbort === abortCtrl) activeProbeAbort = null;
+    }
   }
 }
 
@@ -29319,6 +29613,10 @@ function setSpatialTransectMode(active) {
       setPixelProbeMode(false);
       state.probePinCoords = null;
       $("map-probe-card")?.classList.add("hidden");
+    }
+    if (state.measureActive) {
+      setMapMeasureMode(false);
+      clearMapMeasureState();
     }
     if (state.drawAoiActive) setDrawAoiMode(false);
   }
@@ -29468,7 +29766,7 @@ function renderTransectChart(hoverIdx = null) {
   const report = state.transectReport;
   if (!report || !Array.isArray(report.points) || report.valid_count === 0) {
     ctx.fillStyle = "#8b949e";
-    ctx.font = "12px sans-serif";
+    ctx.font = '12px "ImageBotIosevka", "Iosevka Term", "PingFang SC", "Noto Sans CJK SC", sans-serif';
     ctx.fillText(
       report && report.valid_count === 0
         ? "剖面线经过区域无有效本地像元 (NoData)"
@@ -29553,7 +29851,7 @@ function renderTransectChart(hoverIdx = null) {
   // 水平参考网格线
   ctx.strokeStyle = "rgba(128, 138, 152, 0.18)";
   ctx.fillStyle = "#8b949e";
-  ctx.font = "10px monospace";
+  ctx.font = '10.5px "ImageBotIosevka", "Iosevka Term", ui-monospace, monospace';
   ctx.lineWidth = 1;
   for (let g = 0; g <= 2; g += 1) {
     const ratio = g / 2;
@@ -29766,7 +30064,1099 @@ function buildProbeAndTransectVectorLayers() {
       },
     });
   }
+  out.push(...buildMapMeasureVectorLayers());
   return out;
+}
+
+// ---------------- 地图 WGS84 椭球测地距离与面积量测工具 ----------------
+
+const WGS84_SEMI_MAJOR_A = 6378137.0;
+const WGS84_FLATTENING_F = 1 / 298.257223563;
+const WGS84_SEMI_MINOR_B = WGS84_SEMI_MAJOR_A * (1 - WGS84_FLATTENING_F);
+const WGS84_AUTHALIC_RADIUS_M = 6371007.180918475;
+const WGS84_ECC2 = 2 * WGS84_FLATTENING_F - WGS84_FLATTENING_F * WGS84_FLATTENING_F;
+
+function wrapAngleRadPi(rad) {
+  let r = (rad + Math.PI) % (2 * Math.PI);
+  if (r < 0) r += 2 * Math.PI;
+  return r - Math.PI;
+}
+
+function wgs84GeodesicLatToAuthalicRad(latRad) {
+  const e2 = WGS84_ECC2;
+  const e4 = e2 * e2;
+  const e6 = e4 * e2;
+  return (
+    latRad -
+    (e2 / 3 + (31 * e4) / 180 + (59 * e6) / 560) * Math.sin(2 * latRad) +
+    ((17 * e4) / 360 + (61 * e6) / 1260) * Math.sin(4 * latRad) -
+    ((383 * e6) / 45360) * Math.sin(6 * latRad)
+  );
+}
+
+function computeWgs84GeodesicInverse(lon1Deg, lat1Deg, lon2Deg, lat2Deg) {
+  const phi1 = (lat1Deg * Math.PI) / 180;
+  const phi2 = (lat2Deg * Math.PI) / 180;
+  const dLambda = wrapAngleRadPi(((lon2Deg - lon1Deg) * Math.PI) / 180);
+  if (Math.abs(phi2 - phi1) < 1e-12 && Math.abs(dLambda) < 1e-12) {
+    return { distanceM: 0, azimuthDeg: 0 };
+  }
+
+  const U1 = Math.atan((1 - WGS84_FLATTENING_F) * Math.tan(phi1));
+  const U2 = Math.atan((1 - WGS84_FLATTENING_F) * Math.tan(phi2));
+  const sinU1 = Math.sin(U1);
+  const cosU1 = Math.cos(U1);
+  const sinU2 = Math.sin(U2);
+  const cosU2 = Math.cos(U2);
+
+  let lambda = dLambda;
+  let sinSigma = 0;
+  let cosSigma = 0;
+  let sigma = 0;
+  let cosSqAlpha = 0;
+  let cos2SigmaM = 0;
+  let sinLambda = 0;
+  let cosLambda = 0;
+  let converged = false;
+
+  for (let iter = 0; iter < 64; iter += 1) {
+    sinLambda = Math.sin(lambda);
+    cosLambda = Math.cos(lambda);
+    const t1 = cosU2 * sinLambda;
+    const t2 = cosU1 * sinU2 - sinU1 * cosU2 * cosLambda;
+    sinSigma = Math.hypot(t1, t2);
+    if (sinSigma === 0) return { distanceM: 0, azimuthDeg: 0 };
+    cosSigma = sinU1 * sinU2 + cosU1 * cosU2 * cosLambda;
+    sigma = Math.atan2(sinSigma, cosSigma);
+    const sinAlpha = (cosU1 * cosU2 * sinLambda) / sinSigma;
+    cosSqAlpha = 1 - sinAlpha * sinAlpha;
+    cos2SigmaM =
+      cosSqAlpha > 1e-12 ? cosSigma - (2 * sinU1 * sinU2) / cosSqAlpha : 0;
+    const C =
+      (WGS84_FLATTENING_F / 16) *
+      cosSqAlpha *
+      (4 + WGS84_FLATTENING_F * (4 - 3 * cosSqAlpha));
+    const lambdaPrev = lambda;
+    lambda =
+      dLambda +
+      (1 - C) *
+        WGS84_FLATTENING_F *
+        sinAlpha *
+        (sigma +
+          C *
+            sinSigma *
+            (cos2SigmaM + C * cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM)));
+    if (Math.abs(lambda - lambdaPrev) < 1e-12) {
+      converged = true;
+      break;
+    }
+  }
+
+  if (!converged) {
+    // 近对跖点回落球面 Haversine
+    const dPhi = phi2 - phi1;
+    const h =
+      Math.sin(dPhi / 2) ** 2 +
+      Math.cos(phi1) * Math.cos(phi2) * Math.sin(dLambda / 2) ** 2;
+    const dist = 2 * 6371008.7714 * Math.asin(Math.min(1, Math.sqrt(h)));
+    const y = Math.sin(dLambda) * Math.cos(phi2);
+    const x =
+      Math.cos(phi1) * Math.sin(phi2) -
+      Math.sin(phi1) * Math.cos(phi2) * Math.cos(dLambda);
+    const brg = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+    return { distanceM: dist, azimuthDeg: brg };
+  }
+
+  const uSq =
+    (cosSqAlpha *
+      (WGS84_SEMI_MAJOR_A * WGS84_SEMI_MAJOR_A -
+        WGS84_SEMI_MINOR_B * WGS84_SEMI_MINOR_B)) /
+    (WGS84_SEMI_MINOR_B * WGS84_SEMI_MINOR_B);
+  const A =
+    1 + (uSq / 16384) * (4096 + uSq * (-768 + uSq * (320 - 175 * uSq)));
+  const B = (uSq / 1024) * (256 + uSq * (-128 + uSq * (74 - 47 * uSq)));
+  const deltaSigma =
+    B *
+    sinSigma *
+    (cos2SigmaM +
+      (B / 4) *
+        (cosSigma * (-1 + 2 * cos2SigmaM * cos2SigmaM) -
+          (B / 6) *
+            cos2SigmaM *
+            (-3 + 4 * sinSigma * sinSigma) *
+            (-3 + 4 * cos2SigmaM * cos2SigmaM)));
+  const distanceM = WGS84_SEMI_MINOR_B * A * (sigma - deltaSigma);
+  const fwdAzRad = Math.atan2(
+    cosU2 * sinLambda,
+    cosU1 * sinU2 - sinU1 * cosU2 * cosLambda
+  );
+  const azimuthDeg = ((fwdAzRad * 180) / Math.PI + 360) % 360;
+  return { distanceM, azimuthDeg };
+}
+
+function densifyGreatCircleSegment(ptA, ptB, maxStepMeters = 25000) {
+  const { distanceM } = computeWgs84GeodesicInverse(ptA[0], ptA[1], ptB[0], ptB[1]);
+  const steps = Math.min(64, Math.max(1, Math.ceil(distanceM / maxStepMeters)));
+  if (steps <= 1) return [ptA, ptB];
+
+  const toVec = ([lon, lat]) => {
+    const lr = (lon * Math.PI) / 180;
+    const pr = (lat * Math.PI) / 180;
+    const cp = Math.cos(pr);
+    return [cp * Math.cos(lr), cp * Math.sin(lr), Math.sin(pr)];
+  };
+  const vA = toVec(ptA);
+  const vB = toVec(ptB);
+  const dot = Math.max(-1, Math.min(1, vA[0] * vB[0] + vA[1] * vB[1] + vA[2] * vB[2]));
+  const omega = Math.acos(dot);
+  const sinOmega = Math.sin(omega);
+  if (sinOmega < 1e-8) return [ptA, ptB];
+
+  const out = [ptA];
+  for (let s = 1; s < steps; s += 1) {
+    const t = s / steps;
+    const c1 = Math.sin((1 - t) * omega) / sinOmega;
+    const c2 = Math.sin(t * omega) / sinOmega;
+    const x = c1 * vA[0] + c2 * vB[0];
+    const y = c1 * vA[1] + c2 * vB[1];
+    const z = c1 * vA[2] + c2 * vB[2];
+    const lon = (Math.atan2(y, x) * 180) / Math.PI;
+    const lat = (Math.atan2(z, Math.hypot(x, y)) * 180) / Math.PI;
+    out.push([lon, lat]);
+  }
+  out.push(ptB);
+  return out;
+}
+
+function densifyGeodesicPolyline(coords, closed = false, maxStepMeters = 25000) {
+  if (!Array.isArray(coords) || coords.length < 2) return coords || [];
+  const res = [coords[0]];
+  const count = coords.length;
+  const edgeCount = closed ? count : count - 1;
+  for (let i = 0; i < edgeCount; i += 1) {
+    const a = coords[i];
+    const b = coords[(i + 1) % count];
+    const seg = densifyGreatCircleSegment(a, b, maxStepMeters);
+    for (let k = 1; k < seg.length; k += 1) {
+      res.push(seg[k]);
+    }
+  }
+  return res;
+}
+
+function computeWgs84PolygonAreaM2(vertices) {
+  if (!Array.isArray(vertices) || vertices.length < 3) return 0;
+  // 先沿测地大圆弧加密长边，再投影至 WGS84 等积球面积分求椭球真实面积（兼容跨 ±180° 反子午线）
+  const denseClosed = densifyGeodesicPolyline(vertices, true, 20000);
+  const ring =
+    denseClosed.length > 1 ? denseClosed.slice(0, denseClosed.length - 1) : vertices;
+  const n = ring.length;
+  if (n < 3) return 0;
+
+  const lambdas = new Array(n);
+  const sinBetas = new Array(n);
+  lambdas[0] = (ring[0][0] * Math.PI) / 180;
+  sinBetas[0] = Math.sin(
+    wgs84GeodesicLatToAuthalicRad((ring[0][1] * Math.PI) / 180)
+  );
+  for (let i = 1; i < n; i += 1) {
+    const rawLonRad = (ring[i][0] * Math.PI) / 180;
+    lambdas[i] = lambdas[i - 1] + wrapAngleRadPi(rawLonRad - lambdas[i - 1]);
+    sinBetas[i] = Math.sin(
+      wgs84GeodesicLatToAuthalicRad((ring[i][1] * Math.PI) / 180)
+    );
+  }
+  // 闭合回第 0 点时的经度连续差校正
+  const wrapClosure = wrapAngleRadPi(
+    (ring[0][0] * Math.PI) / 180 - lambdas[n - 1]
+  );
+  const lambdaAfterLast = lambdas[n - 1] + wrapClosure;
+  const lambdaBeforeFirst =
+    lambdas[0] - wrapAngleRadPi(lambdas[0] - (ring[n - 1][0] * Math.PI) / 180);
+
+  let sum = 0;
+  for (let i = 0; i < n; i += 1) {
+    const lamNext = i === n - 1 ? lambdaAfterLast : lambdas[i + 1];
+    const lamPrev = i === 0 ? lambdaBeforeFirst : lambdas[i - 1];
+    sum += (lamNext - lamPrev) * sinBetas[i];
+  }
+  return Math.abs(sum) * 0.5 * WGS84_AUTHALIC_RADIUS_M * WGS84_AUTHALIC_RADIUS_M;
+}
+
+function formatCompassDirectionZh(azDeg) {
+  const dirs = ["正北", "东北", "正东", "东南", "正南", "西南", "正西", "西北"];
+  const idx = Math.round((((Number(azDeg) || 0) % 360) + 360) % 360 / 45) % 8;
+  return dirs[idx];
+}
+
+function formatMeasureLengthSmart(meters) {
+  const m = Math.max(0, Number(meters) || 0);
+  if (m >= 1000) {
+    return `${(m / 1000).toLocaleString("en-US", {
+      minimumFractionDigits: m >= 100000 ? 2 : 3,
+      maximumFractionDigits: m >= 100000 ? 2 : 3,
+    })} km`;
+  }
+  return `${m.toLocaleString("en-US", {
+    minimumFractionDigits: m < 10 ? 2 : 1,
+    maximumFractionDigits: m < 10 ? 2 : 1,
+  })} m`;
+}
+
+function formatMeasureAreaSmart(areaM2) {
+  const a = Math.max(0, Number(areaM2) || 0);
+  if (a >= 1_000_000) {
+    return `${(a / 1_000_000).toLocaleString("en-US", {
+      minimumFractionDigits: a >= 100_000_000 ? 2 : 3,
+      maximumFractionDigits: a >= 100_000_000 ? 2 : 3,
+    })} km²`;
+  }
+  return `${a.toLocaleString("en-US", {
+    minimumFractionDigits: a < 100 ? 2 : 1,
+    maximumFractionDigits: a < 100 ? 2 : 1,
+  })} m²`;
+}
+
+function getEffectiveMeasureVertices() {
+  const base = Array.isArray(state.measurePoints) ? state.measurePoints : [];
+  if (
+    state.measureActive &&
+    !state.measureFinished &&
+    base.length > 0 &&
+    Array.isArray(state.measureCursorPt)
+  ) {
+    const last = base[base.length - 1];
+    if (
+      Math.abs(last[0] - state.measureCursorPt[0]) > 1e-8 ||
+      Math.abs(last[1] - state.measureCursorPt[1]) > 1e-8
+    ) {
+      return [...base, state.measureCursorPt];
+    }
+  }
+  return base.slice();
+}
+
+function computeMapMeasureSummary() {
+  const mode = state.measureMode === "area" ? "area" : "distance";
+  const confirmed = Array.isArray(state.measurePoints) ? state.measurePoints : [];
+  const pts = getEffectiveMeasureVertices();
+  const segments = [];
+  let totalM = 0;
+  for (let i = 1; i < pts.length; i += 1) {
+    const inv = computeWgs84GeodesicInverse(
+      pts[i - 1][0],
+      pts[i - 1][1],
+      pts[i][0],
+      pts[i][1]
+    );
+    totalM += inv.distanceM;
+    segments.push({
+      fromIdx: i,
+      toIdx: i + 1,
+      isPreview: i >= confirmed.length,
+      lengthM: inv.distanceM,
+      cumM: totalM,
+      azimuthDeg: inv.azimuthDeg,
+      toPt: pts[i],
+    });
+  }
+  let closingM = 0;
+  if (mode === "area" && pts.length >= 3) {
+    closingM = computeWgs84GeodesicInverse(
+      pts[pts.length - 1][0],
+      pts[pts.length - 1][1],
+      pts[0][0],
+      pts[0][1]
+    ).distanceM;
+  }
+  const perimeterM = totalM + closingM;
+  const chordM =
+    pts.length >= 2
+      ? computeWgs84GeodesicInverse(
+          pts[0][0],
+          pts[0][1],
+          pts[pts.length - 1][0],
+          pts[pts.length - 1][1]
+        ).distanceM
+      : 0;
+  const areaM2 = mode === "area" && pts.length >= 3 ? computeWgs84PolygonAreaM2(pts) : 0;
+  return {
+    mode,
+    confirmedCount: confirmed.length,
+    effectivePts: pts,
+    segments,
+    totalLengthM: totalM,
+    perimeterM,
+    chordM,
+    areaM2,
+  };
+}
+
+function syncMeasureFastPointerMode() {
+  const wantFast = Boolean(
+    state.measureActive && !state.measureFinished && (state.measurePoints || []).length > 0
+  );
+  getEarth()?.setFastPointerTracking?.(wantFast);
+}
+
+function renderMapMeasureLiveSvgOverlay() {
+  const svgEl = $("map-measure-live-svg");
+  const polyEl = $("measure-svg-poly");
+  const rubberEl = $("measure-svg-rubber");
+  const closeEl = $("measure-svg-close");
+  const curEl = $("measure-svg-cursor");
+  if (!svgEl || !polyEl || !rubberEl || !closeEl || !curEl) return;
+
+  const confirmed = Array.isArray(state.measurePoints) ? state.measurePoints : [];
+  if (
+    !state.measureActive ||
+    state.measureFinished ||
+    confirmed.length === 0 ||
+    !Array.isArray(state.measureCursorPt)
+  ) {
+    svgEl.classList.add("hidden");
+    return;
+  }
+
+  const earth = getEarth();
+  const mapEl = $("map");
+  const w = mapEl?.clientWidth || 0;
+  const h = mapEl?.clientHeight || 0;
+  if (!earth || typeof earth.projectCoordinates !== "function" || w <= 1 || h <= 1) {
+    svgEl.classList.add("hidden");
+    return;
+  }
+
+  const mode = state.measureMode === "area" ? "area" : "distance";
+  const lastPt = confirmed[confirmed.length - 1];
+  const cursorPt = state.measureCursorPt;
+
+  // 超过 80km 时沿测地大圆弧插值屏幕投影，短距离直接取首尾端点（零多余开销）
+  const rubberGeo = densifyGreatCircleSegment(lastPt, cursorPt, 80000);
+  const closeGeo =
+    mode === "area" && confirmed.length >= 2
+      ? densifyGreatCircleSegment(cursorPt, confirmed[0], 80000)
+      : [];
+
+  // 打包一次性调用 WASM 相机矩阵投影（耗时 < 0.03ms，不触发任何 WebGL 矢量重建）
+  const queryPts = [...rubberGeo];
+  const closeOffset = queryPts.length;
+  if (closeGeo.length > 0) {
+    queryPts.push(...closeGeo);
+  }
+  const polyOffset = queryPts.length;
+  const wantPolyFill = mode === "area" && confirmed.length >= 2;
+  if (wantPolyFill) {
+    queryPts.push(...confirmed);
+  }
+
+  const projected = earth.projectCoordinates(queryPts);
+  if (!Array.isArray(projected) || projected.length < rubberGeo.length) {
+    svgEl.classList.add("hidden");
+    return;
+  }
+
+  const toScreenXY = (uv, isCursorEnd = false) => {
+    if (isCursorEnd && Array.isArray(state.measureCursorNorm)) {
+      return [state.measureCursorNorm[0] * w, state.measureCursorNorm[1] * h];
+    }
+    if (!Array.isArray(uv) || uv.length < 2) return null;
+    return [uv[0] * w, uv[1] * h];
+  };
+
+  const rubberPts = [];
+  for (let i = 0; i < rubberGeo.length; i += 1) {
+    const xy = toScreenXY(projected[i], i === rubberGeo.length - 1);
+    if (xy) rubberPts.push(`${xy[0].toFixed(1)},${xy[1].toFixed(1)}`);
+  }
+  if (rubberPts.length < 2) {
+    svgEl.classList.add("hidden");
+    return;
+  }
+
+  svgEl.classList.remove("hidden");
+  rubberEl.setAttribute("points", rubberPts.join(" "));
+
+  const curXY = toScreenXY(projected[rubberGeo.length - 1], true);
+  if (curXY) {
+    curEl.setAttribute("cx", curXY[0].toFixed(1));
+    curEl.setAttribute("cy", curXY[1].toFixed(1));
+    curEl.classList.remove("hidden");
+  } else {
+    curEl.classList.add("hidden");
+  }
+
+  if (closeGeo.length >= 2) {
+    const closePts = [];
+    for (let i = 0; i < closeGeo.length; i += 1) {
+      const xy = toScreenXY(projected[closeOffset + i], i === 0);
+      if (xy) closePts.push(`${xy[0].toFixed(1)},${xy[1].toFixed(1)}`);
+    }
+    if (closePts.length >= 2) {
+      closeEl.setAttribute("points", closePts.join(" "));
+      closeEl.classList.remove("hidden");
+    } else {
+      closeEl.classList.add("hidden");
+    }
+  } else {
+    closeEl.classList.add("hidden");
+  }
+
+  if (wantPolyFill) {
+    const polyScreenPts = [];
+    for (let i = 0; i < confirmed.length; i += 1) {
+      const xy = toScreenXY(projected[polyOffset + i], false);
+      if (xy) polyScreenPts.push(`${xy[0].toFixed(1)},${xy[1].toFixed(1)}`);
+    }
+    if (curXY) {
+      polyScreenPts.push(`${curXY[0].toFixed(1)},${curXY[1].toFixed(1)}`);
+    }
+    if (polyScreenPts.length >= 3) {
+      polyEl.setAttribute("points", polyScreenPts.join(" "));
+      polyEl.classList.remove("hidden");
+    } else {
+      polyEl.classList.add("hidden");
+    }
+  } else {
+    polyEl.classList.add("hidden");
+  }
+}
+
+function updateMapMeasureLiveNumbersOnly() {
+  const heroValEl = $("measure-val-hero");
+  if (!heroValEl) {
+    renderMapMeasureCardBody();
+    return;
+  }
+  const heroSubEl = $("measure-val-hero-sub");
+  const subAEl = $("measure-val-sub-a");
+  const subBEl = $("measure-val-sub-b");
+  const subCEl = $("measure-val-sub-c");
+  const subDEl = $("measure-val-sub-d");
+
+  const sum = computeMapMeasureSummary();
+  if (sum.mode === "area") {
+    const areaM2 = sum.areaM2;
+    const ha = areaM2 / 10000;
+    const mu = areaM2 * 0.0015;
+    heroValEl.textContent =
+      sum.effectivePts.length >= 3 ? formatMeasureAreaSmart(areaM2) : "待满 3 点围合…";
+    if (heroSubEl) {
+      heroSubEl.textContent =
+        sum.effectivePts.length >= 3
+          ? `${areaM2.toLocaleString("en-US", { maximumFractionDigits: 1 })} m²`
+          : `已点选 ${sum.confirmedCount} 点，请继续点选顶点`;
+    }
+    if (subAEl) {
+      subAEl.textContent =
+        sum.effectivePts.length >= 3
+          ? `${ha.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })} ha`
+          : "--";
+    }
+    if (subBEl) {
+      subBEl.textContent =
+        sum.effectivePts.length >= 3
+          ? `${mu.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 亩`
+          : "--";
+    }
+    if (subCEl) {
+      subCEl.textContent =
+        sum.effectivePts.length >= 2 ? formatMeasureLengthSmart(sum.perimeterM) : "--";
+    }
+    if (subDEl) {
+      subDEl.textContent =
+        sum.segments.length > 0
+          ? formatMeasureLengthSmart(sum.segments[sum.segments.length - 1].lengthM)
+          : "--";
+    }
+  } else {
+    const lastSeg = sum.segments.length > 0 ? sum.segments[sum.segments.length - 1] : null;
+    const nmi = sum.totalLengthM / 1852;
+    heroValEl.textContent = formatMeasureLengthSmart(sum.totalLengthM);
+    if (heroSubEl) {
+      heroSubEl.textContent = `${sum.totalLengthM.toLocaleString("en-US", {
+        maximumFractionDigits: 1,
+      })} m · ${nmi.toFixed(3)} 海里`;
+    }
+    if (subAEl) {
+      subAEl.textContent =
+        sum.effectivePts.length >= 2 ? formatMeasureLengthSmart(sum.chordM) : "--";
+    }
+    if (subBEl) {
+      subBEl.textContent = lastSeg
+        ? `${lastSeg.azimuthDeg.toFixed(1)}° (${formatCompassDirectionZh(lastSeg.azimuthDeg)})`
+        : "--";
+    }
+  }
+}
+
+function scheduleMapMeasureLiveUpdate() {
+  if (state.measureRafPending) return;
+  state.measureRafPending = true;
+  requestAnimationFrame(() => {
+    state.measureRafPending = false;
+    if (!state.measureActive) return;
+    // 鼠标移动时仅走 2D SVG 投影橡皮筋 + 文本节点增量刷新，不触发全场景 WebGL 矢量重建与 DOM innerHTML 重排
+    renderMapMeasureLiveSvgOverlay();
+    updateMapMeasureLiveNumbersOnly();
+  });
+}
+
+function setMapMeasureMode(active) {
+  const next = Boolean(active);
+  if (next) {
+    if (state.pixelProbeActive || state.probePinCoords) {
+      setPixelProbeMode(false);
+      state.probePinCoords = null;
+      $("map-probe-card")?.classList.add("hidden");
+    }
+    if (state.transectActive) {
+      setSpatialTransectMode(false);
+      clearSpatialTransectState();
+    }
+    if (state.drawAoiActive) setDrawAoiMode(false);
+  }
+  state.measureActive = next;
+  if (!next) {
+    state.measureCursorPt = null;
+    state.measureCursorNorm = null;
+  }
+  syncMeasureFastPointerMode();
+  setHudIconTogglePressed("btn-layer-measure", next);
+  const btn = $("btn-layer-measure");
+  if (btn) {
+    btn.title = next
+      ? "距离与面积量测（已开启 · 左键连续点击球面添加顶点，双击或按 Enter/空格 结束当前标绘，按 Esc 退出）"
+      : "距离与面积量测（未按下 · 点击开启后可在地图上连续点选测距或围合测面，支持米/千米/平方米/平方公里/公顷/亩椭球测地换算）";
+  }
+  const card = $("map-measure-card");
+  if (card) {
+    card.classList.toggle("hidden", !next);
+  }
+  renderMapMeasureLiveSvgOverlay();
+  if (next) {
+    renderMapMeasureCardBody();
+    syncEarthVectorScene();
+  }
+}
+
+function clearMapMeasureState() {
+  state.measurePoints = [];
+  state.measureCursorPt = null;
+  state.measureCursorNorm = null;
+  state.measureFinished = false;
+  state.measureLastClickTs = 0;
+  syncMeasureFastPointerMode();
+  renderMapMeasureLiveSvgOverlay();
+  renderMapMeasureCardBody();
+  syncEarthVectorScene();
+}
+
+function finishMapMeasureDrawing() {
+  const minPts = state.measureMode === "area" ? 3 : 2;
+  if ((state.measurePoints || []).length < minPts) {
+    showToast(
+      state.measureMode === "area"
+        ? "测面至少需要点选 3 个顶点才能闭合"
+        : "测距至少需要点选 2 个顶点"
+    );
+    return false;
+  }
+  state.measureFinished = true;
+  state.measureCursorPt = null;
+  state.measureCursorNorm = null;
+  syncMeasureFastPointerMode();
+  renderMapMeasureLiveSvgOverlay();
+  renderMapMeasureCardBody();
+  syncEarthVectorScene();
+  return true;
+}
+
+function handleMapMeasureClickAt(lon, lat) {
+  const normLon = ((((Number(lon) + 180) % 360) + 360) % 360) - 180;
+  const normLat = Math.max(-89.9999, Math.min(89.9999, Number(lat)));
+  if (!Number.isFinite(normLon) || !Number.isFinite(normLat)) return;
+
+  $("map-measure-card")?.classList.remove("hidden");
+
+  // 若上一轮标绘已结束，再次点击地图自动开启新一轮量测起点
+  if (state.measureFinished) {
+    state.measurePoints = [[normLon, normLat]];
+    state.measureFinished = false;
+    state.measureCursorPt = null;
+    state.measureCursorNorm = null;
+    state.measureLastClickTs = performance.now();
+    syncMeasureFastPointerMode();
+    renderMapMeasureLiveSvgOverlay();
+    renderMapMeasureCardBody();
+    syncEarthVectorScene();
+    return;
+  }
+
+  const pts = state.measurePoints;
+  const nowTs = performance.now();
+  const dt = nowTs - (state.measureLastClickTs || 0);
+  state.measureLastClickTs = nowTs;
+
+  const camH = getEarth()?.getView()?.height || 4000;
+  const snapTolM = Math.max(0.6, camH * 0.008);
+  const minPts = state.measureMode === "area" ? 3 : 2;
+
+  if (pts.length >= 1) {
+    const lastPt = pts[pts.length - 1];
+    const distLast = computeWgs84GeodesicInverse(
+      lastPt[0],
+      lastPt[1],
+      normLon,
+      normLat
+    ).distanceM;
+    // 双击同一位置直接结束当前标绘（不重复插入重合顶点）
+    if (dt < 400 && distLast <= snapTolM * 1.5) {
+      if (pts.length >= minPts) {
+        finishMapMeasureDrawing();
+      }
+      return;
+    }
+    // 测面模式下点击首顶点自动闭合完成
+    if (state.measureMode === "area" && pts.length >= 3) {
+      const firstPt = pts[0];
+      const distFirst = computeWgs84GeodesicInverse(
+        firstPt[0],
+        firstPt[1],
+        normLon,
+        normLat
+      ).distanceM;
+      if (distFirst <= snapTolM * 1.2) {
+        finishMapMeasureDrawing();
+        return;
+      }
+    }
+  }
+
+  pts.push([normLon, normLat]);
+  state.measureCursorPt = null;
+  state.measureCursorNorm = null;
+  syncMeasureFastPointerMode();
+  renderMapMeasureLiveSvgOverlay();
+  renderMapMeasureCardBody();
+  syncEarthVectorScene();
+}
+
+function renderMapMeasureCardBody() {
+  const mount = $("map-measure-readout");
+  const undoBtn = $("btn-measure-undo");
+  const clearBtn = $("btn-measure-clear");
+  if (!mount) return;
+
+  const mode = state.measureMode === "area" ? "area" : "distance";
+  document.querySelectorAll("[data-measure-mode]").forEach((btn) => {
+    const on = btn.getAttribute("data-measure-mode") === mode;
+    btn.classList.toggle("active", on);
+  });
+
+  const confirmedCount = state.measurePoints.length;
+  if (undoBtn) undoBtn.disabled = confirmedCount === 0;
+  if (clearBtn) clearBtn.disabled = confirmedCount === 0;
+
+  if (confirmedCount === 0) {
+    mount.innerHTML = `
+      <div class="measure-hint-box">
+        ${
+          mode === "area"
+            ? "在三维地球上依次点击 <strong>3 个及以上顶点</strong> 围合区域，实时计算 WGS84 椭球真实面积（m² / km² / 公顷 / 亩）与周长；双击、点击起点或按 <code>Enter</code> / <code>空格</code> 闭合完成。"
+            : "在三维地球上连续点击测量 <strong>WGS84 椭球测地距离</strong>、分段长与方位角；双击或按 <code>Enter</code> / <code>空格</code> 结束当前折线，按 <code>Backspace</code> 撤销上一顶点。"
+        }
+      </div>
+    `;
+    return;
+  }
+
+  const sum = computeMapMeasureSummary();
+  const minPts = mode === "area" ? 3 : 2;
+  const canFinish = !state.measureFinished && confirmedCount >= minPts;
+  const statusTag = state.measureFinished
+    ? `<span class="measure-status-tag is-done">已完成 · ${confirmedCount} 点</span>`
+    : `<span class="measure-status-tag">标绘中 · ${confirmedCount} 点</span>`;
+
+  let heroHtml = "";
+  let subGridHtml = "";
+  if (mode === "area") {
+    const areaM2 = sum.areaM2;
+    const ha = areaM2 / 10000;
+    const mu = areaM2 * 0.0015;
+    heroHtml = `
+      <div class="measure-hero-box">
+        <div class="measure-hero-label">
+          <span>WGS84 椭球真实面积</span>
+          ${statusTag}
+        </div>
+        <div id="measure-val-hero" class="measure-hero-value" translate="no">${
+          sum.effectivePts.length >= 3 ? formatMeasureAreaSmart(areaM2) : "待满 3 点围合…"
+        }</div>
+        <div id="measure-val-hero-sub" class="measure-hero-sub" translate="no">${
+          sum.effectivePts.length >= 3
+            ? `${areaM2.toLocaleString("en-US", { maximumFractionDigits: 1 })} m²`
+            : `已点选 ${confirmedCount} 点，请继续点选顶点`
+        }</div>
+      </div>
+    `;
+    subGridHtml = `
+      <div class="measure-sub-grid">
+        <div class="measure-sub-cell">
+          <span>公顷 (ha)</span>
+          <strong id="measure-val-sub-a" translate="no">${
+            sum.effectivePts.length >= 3
+              ? `${ha.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 3 })} ha`
+              : "--"
+          }</strong>
+        </div>
+        <div class="measure-sub-cell">
+          <span>市亩 (亩)</span>
+          <strong id="measure-val-sub-b" translate="no">${
+            sum.effectivePts.length >= 3
+              ? `${mu.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} 亩`
+              : "--"
+          }</strong>
+        </div>
+        <div class="measure-sub-cell">
+          <span>围合周长</span>
+          <strong id="measure-val-sub-c" translate="no">${
+            sum.effectivePts.length >= 2 ? formatMeasureLengthSmart(sum.perimeterM) : "--"
+          }</strong>
+        </div>
+        <div class="measure-sub-cell">
+          <span>最新边长</span>
+          <strong id="measure-val-sub-d" translate="no">${
+            sum.segments.length > 0
+              ? formatMeasureLengthSmart(sum.segments[sum.segments.length - 1].lengthM)
+              : "--"
+          }</strong>
+        </div>
+      </div>
+    `;
+  } else {
+    const lastSeg = sum.segments.length > 0 ? sum.segments[sum.segments.length - 1] : null;
+    const nmi = sum.totalLengthM / 1852;
+    heroHtml = `
+      <div class="measure-hero-box">
+        <div class="measure-hero-label">
+          <span>WGS84 椭球测地总长度</span>
+          ${statusTag}
+        </div>
+        <div id="measure-val-hero" class="measure-hero-value" translate="no">${formatMeasureLengthSmart(sum.totalLengthM)}</div>
+        <div id="measure-val-hero-sub" class="measure-hero-sub" translate="no">${sum.totalLengthM.toLocaleString("en-US", {
+          maximumFractionDigits: 1,
+        })} m · ${nmi.toFixed(3)} 海里</div>
+      </div>
+    `;
+    subGridHtml = `
+      <div class="measure-sub-grid">
+        <div class="measure-sub-cell">
+          <span>首尾直线距离</span>
+          <strong id="measure-val-sub-a" translate="no">${
+            sum.effectivePts.length >= 2 ? formatMeasureLengthSmart(sum.chordM) : "--"
+          }</strong>
+        </div>
+        <div class="measure-sub-cell">
+          <span>末段方位角</span>
+          <strong id="measure-val-sub-b" translate="no">${
+            lastSeg
+              ? `${lastSeg.azimuthDeg.toFixed(1)}° (${formatCompassDirectionZh(lastSeg.azimuthDeg)})`
+              : "--"
+          }</strong>
+        </div>
+      </div>
+    `;
+  }
+
+  const rowsHtml = state.measurePoints
+    .map((pt, idx) => {
+      const seg = idx > 0 ? sum.segments[idx - 1] : null;
+      return `
+        <tr>
+          <td>#${idx + 1}</td>
+          <td>${pt[0].toFixed(5)}°, ${pt[1].toFixed(5)}°</td>
+          <td class="is-num">${seg ? formatMeasureLengthSmart(seg.lengthM) : "起点"}</td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  mount.innerHTML = `
+    ${heroHtml}
+    ${subGridHtml}
+    <div class="measure-seg-wrap">
+      <table class="measure-seg-table" translate="no">
+        <thead>
+          <tr>
+            <th>点</th>
+            <th>经度, 纬度</th>
+            <th class="is-num">分段长</th>
+          </tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+    <div class="measure-foot-actions">
+      ${
+        state.measureFinished
+          ? `<button type="button" id="btn-measure-restart" class="btn btn-xs primary" title="清空当前结果并开始下一次量测">新量测</button>`
+          : `<button type="button" id="btn-measure-finish" class="btn btn-xs primary" ${
+              canFinish ? "" : "disabled"
+            } title="结束当前标绘并锁定结果（双击 / Enter / 空格）">完成标绘</button>`
+      }
+      <button type="button" id="btn-measure-copy-text" class="btn btn-xs" title="复制格式化量测读数文本">复制读数</button>
+      <button type="button" id="btn-measure-copy-geojson" class="btn btn-xs" ${
+        confirmedCount >= minPts ? "" : "disabled"
+      } title="复制标准 EPSG:4326 GeoJSON 几何">GeoJSON</button>
+    </div>
+  `;
+
+  $("btn-measure-finish")?.addEventListener("click", () => {
+    finishMapMeasureDrawing();
+  });
+  $("btn-measure-restart")?.addEventListener("click", () => {
+    clearMapMeasureState();
+  });
+  $("btn-measure-copy-text")?.addEventListener("click", async () => {
+    const s = computeMapMeasureSummary();
+    const text =
+      s.mode === "area"
+        ? `面积: ${formatMeasureAreaSmart(s.areaM2)} (${(s.areaM2 / 10000).toFixed(3)} ha / ${(
+            s.areaM2 * 0.0015
+          ).toFixed(2)} 亩) · 周长: ${formatMeasureLengthSmart(s.perimeterM)} · 顶点数: ${
+            state.measurePoints.length
+          }`
+        : `总长: ${formatMeasureLengthSmart(s.totalLengthM)} (${s.totalLengthM.toFixed(
+            2
+          )} m) · 首尾直线: ${formatMeasureLengthSmart(s.chordM)} · 顶点数: ${
+            state.measurePoints.length
+          }`;
+    try {
+      await navigator.clipboard.writeText(text);
+      showToast("已复制量测结果读数");
+    } catch {
+      showToast(text);
+    }
+  });
+  $("btn-measure-copy-geojson")?.addEventListener("click", async () => {
+    const pts = state.measurePoints.map(([lon, lat]) => [
+      Number(lon.toFixed(7)),
+      Number(lat.toFixed(7)),
+    ]);
+    const s = computeMapMeasureSummary();
+    const feature =
+      s.mode === "area"
+        ? {
+            type: "Feature",
+            properties: {
+              measure_mode: "area",
+              area_m2: Number(s.areaM2.toFixed(2)),
+              area_km2: Number((s.areaM2 / 1e6).toFixed(6)),
+              area_ha: Number((s.areaM2 / 1e4).toFixed(4)),
+              area_mu: Number((s.areaM2 * 0.0015).toFixed(3)),
+              perimeter_m: Number(s.perimeterM.toFixed(2)),
+            },
+            geometry: {
+              type: "Polygon",
+              coordinates: [[...pts, pts[0]]],
+            },
+          }
+        : {
+            type: "Feature",
+            properties: {
+              measure_mode: "distance",
+              length_m: Number(s.totalLengthM.toFixed(2)),
+              chord_m: Number(s.chordM.toFixed(2)),
+            },
+            geometry: {
+              type: "LineString",
+              coordinates: pts,
+            },
+          };
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(feature, null, 2));
+      showToast("已复制 EPSG:4326 量测 GeoJSON");
+    } catch {
+      showToast("剪贴板写入受限");
+    }
+  });
+}
+
+function buildMapMeasureVectorLayers() {
+  const confirmed = Array.isArray(state.measurePoints) ? state.measurePoints : [];
+  if (confirmed.length === 0) return [];
+
+  const out = [];
+  const mode = state.measureMode === "area" ? "area" : "distance";
+
+  // 1. 测面已完成时（或已满 3 点且非动态预览态）提交三维 WebGL 围合填充多边形
+  if (
+    mode === "area" &&
+    confirmed.length >= 3 &&
+    (state.measureFinished || !Array.isArray(state.measureCursorPt))
+  ) {
+    const denseRing = densifyGeodesicPolyline(confirmed, true, 25000);
+    out.push({
+      path: "map-measure-polygon",
+      visible: true,
+      style: {
+        strokeColor: "#f59e0b",
+        strokeOpacity: 0.96,
+        fillColor: "#f59e0b",
+        fillOpacity: 0.2,
+      },
+      data: {
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { id: "measure:poly" },
+            geometry: {
+              type: "Polygon",
+              coordinates: [denseRing],
+            },
+          },
+        ],
+      },
+    });
+  }
+
+  // 2. 已确认顶点折线与原生屏幕像素 Point 端点（仅在顶点点击变更时提交 WebGL，鼠标移动橡皮筋走 60FPS SVG 层）
+  const confirmedFeats = [];
+  if (confirmed.length >= 2) {
+    confirmedFeats.push({
+      type: "Feature",
+      properties: { id: "measure:line" },
+      geometry: {
+        type: "LineString",
+        coordinates: densifyGeodesicPolyline(
+          confirmed,
+          mode === "area" && state.measureFinished && confirmed.length >= 3,
+          25000
+        ),
+      },
+    });
+  }
+  confirmed.forEach((pt, idx) => {
+    confirmedFeats.push({
+      type: "Feature",
+      properties: { id: `measure:pt:${idx}` },
+      geometry: {
+        type: "Point",
+        coordinates: pt,
+      },
+    });
+  });
+  out.push({
+    path: "map-measure-confirmed",
+    visible: true,
+    style: {
+      strokeColor: "#f59e0b",
+      strokeOpacity: 0.98,
+      fillColor: "#fbbf24",
+      fillOpacity: 1.0,
+    },
+    data: {
+      type: "FeatureCollection",
+      features: confirmedFeats,
+    },
+  });
+
+  return out;
+}
+
+function initMapMeasureController() {
+  bindFloatingMapCardDrag("map-measure-head", "map-measure-card");
+
+  document.querySelectorAll("[data-measure-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nextMode = btn.getAttribute("data-measure-mode") === "area" ? "area" : "distance";
+      if (state.measureMode === nextMode) return;
+      state.measureMode = nextMode;
+      // 若已有点但切换至测面且不足 3 点，自动解除完成态以便继续补点
+      if (nextMode === "area" && state.measurePoints.length > 0 && state.measurePoints.length < 3) {
+        state.measureFinished = false;
+      }
+      syncMeasureFastPointerMode();
+      renderMapMeasureLiveSvgOverlay();
+      renderMapMeasureCardBody();
+      syncEarthVectorScene();
+    });
+  });
+
+  $("btn-measure-undo")?.addEventListener("click", () => {
+    if (state.measurePoints.length === 0) return;
+    state.measurePoints.pop();
+    if (state.measurePoints.length < (state.measureMode === "area" ? 3 : 2)) {
+      state.measureFinished = false;
+    }
+    syncMeasureFastPointerMode();
+    renderMapMeasureLiveSvgOverlay();
+    renderMapMeasureCardBody();
+    syncEarthVectorScene();
+  });
+
+  $("btn-measure-clear")?.addEventListener("click", () => {
+    clearMapMeasureState();
+  });
+
+  $("btn-close-measure-card")?.addEventListener("click", () => {
+    setMapMeasureMode(false);
+    clearMapMeasureState();
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (!state.measureActive) return;
+    const tag = String(e.target?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable) {
+      return;
+    }
+    const hasOpenModal = Boolean(
+      document.querySelector(
+        ".overlay:not(.hidden), .modal-backdrop:not(.hidden), .confirm-backdrop:not(.hidden)"
+      )
+    );
+    if (hasOpenModal || hasOpenHudDropdownPopover()) return;
+    if (!$("basemap-popover")?.classList.contains("hidden")) return;
+
+    if (e.key === "Backspace") {
+      if (state.measurePoints.length > 0) {
+        e.preventDefault();
+        state.measurePoints.pop();
+        if (state.measurePoints.length < (state.measureMode === "area" ? 3 : 2)) {
+          state.measureFinished = false;
+        }
+        renderMapMeasureCardBody();
+        syncEarthVectorScene();
+      }
+      return;
+    }
+
+    if (e.key === "Enter" || e.key === " ") {
+      const minPts = state.measureMode === "area" ? 3 : 2;
+      if (!state.measureFinished && state.measurePoints.length >= minPts) {
+        e.preventDefault();
+        finishMapMeasureDrawing();
+      }
+      return;
+    }
+
+    if (e.key === "Escape") {
+      e.preventDefault();
+      if (!state.measureFinished && state.measurePoints.length > 0) {
+        const minPts = state.measureMode === "area" ? 3 : 2;
+        if (state.measurePoints.length >= minPts) {
+          finishMapMeasureDrawing();
+        } else {
+          clearMapMeasureState();
+        }
+        return;
+      }
+      setMapMeasureMode(false);
+      clearMapMeasureState();
+    }
+  });
 }
 
 // ---------------- 启动入口 ----------------

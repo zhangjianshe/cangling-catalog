@@ -3,6 +3,42 @@
    ========================================================================== */
 
 @font-face {
+  font-family: "ImageBotIosevka";
+  src: url("/ui/fonts/Iosevka-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-024F, U+0391-03C9, U+2000-206F, U+2070-209F, U+2190-21FF, U+2200-22FF;
+}
+
+@font-face {
+  font-family: "ImageBotIosevka";
+  src: url("/ui/fonts/Iosevka-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-024F, U+0391-03C9, U+2000-206F, U+2070-209F, U+2190-21FF, U+2200-22FF;
+}
+
+@font-face {
+  font-family: "ImageBotIosevka";
+  src: url("/ui/fonts/Iosevka-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-024F, U+0391-03C9, U+2000-206F, U+2070-209F, U+2190-21FF, U+2200-22FF;
+}
+
+@font-face {
+  font-family: "ImageBotIosevka";
+  src: url("/ui/fonts/Iosevka-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+  unicode-range: U+0020-007E, U+00A0-024F, U+0391-03C9, U+2000-206F, U+2070-209F, U+2190-21FF, U+2200-22FF;
+}
+
+@font-face {
   font-family: "CanglingNerdSymbols";
   src: url("/ui/fonts/NerdSymbols.woff") format("woff");
   font-weight: normal;
@@ -73,8 +109,9 @@
   --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.62);
   --control-h: 32px;
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23bdbdbd' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.75 4.5 6 7.75 9.25 4.5'/%3E%3C/svg%3E");
-  --font-sans: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-  --font-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", monospace;
+  --font-sans: "ImageBotIosevka", "Iosevka Term", "Iosevka", "IosevkaTerm Nerd Font", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "ImageBotIosevka", "Iosevka Term", "Iosevka", "IosevkaTerm Nerd Font", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", monospace;
+  --mono: var(--font-mono);
 }
 
 :root[data-theme="light"] {
@@ -133,7 +170,8 @@
 
 .dot,
 .insp-dot,
-.orbit-live-dot {
+.orbit-live-dot,
+.map-probe-dot {
   border-radius: 50% !important;
 }
 
@@ -2870,7 +2908,7 @@ th {
   border: 1px solid var(--line);
   border-radius: 4px;
   box-shadow: var(--shadow-float);
-  z-index: 22;
+  z-index: 26;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3030,7 +3068,7 @@ th {
   top: 12px;
   right: 12px;
   width: 352px;
-  max-height: calc(100% - 24px);
+  max-height: calc(100% - 70px);
   background: var(--bg-2);
   border: 1px solid var(--line-hover);
   border-radius: 0;
@@ -3039,6 +3077,12 @@ th {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+@media (max-width: 1059px) {
+  .map-canvas-area:has(#dataset-timeline-bar:not(.hidden)) .inspector-card:not(.dataset-float-card) {
+    max-height: calc(100% - 88px);
+  }
 }
 
 .inspector-header {
@@ -3138,10 +3182,6 @@ th {
   max-height: none;
 }
 
-#dataset-inspector-card.dataset-float-card {
-  bottom: 76px;
-}
-
 /* 地图交互样本标绘玻璃层与浮动提示栏 */
 .sample-draw-glass {
   position: absolute;
@@ -3227,7 +3267,7 @@ th {
   right: 12px;
   z-index: 2;
   width: 186px;
-  max-height: calc(100% - 24px);
+  max-height: calc(100% - 70px);
   padding: 8px 8px 8px 9px;
   display: flex;
   flex-direction: column;
@@ -5271,30 +5311,39 @@ th {
   background: var(--bg-2);
 }
 
-.map-canvas-area:has(#dataset-timeline-bar:not(.hidden)) .map-transect-card {
-  bottom: 70px;
+.map-canvas-area:has(#dataset-timeline-bar:not(.hidden)) .map-transect-card:not(.is-user-dragged) {
+  bottom: 74px;
 }
 
-/* 数据集视图地图底部透明影像时间轴（左起经纬度定位框右侧，右至三维地球比例尺左侧，纯半透明底色无毛玻璃模糊） */
+/* 数据集视图地图底部光学取景器精密游标尺（方案 A：左起左侧数据集窗口右边，右至右侧详情窗口左边，无框零模糊 HUD 直尺） */
 .dataset-timeline-bar {
   position: absolute;
-  left: 282px;
-  right: 432px;
-  bottom: 12px;
+  left: 422px;
+  right: 376px;
+  bottom: 8px;
   z-index: 13;
-  padding: 5px 12px 7px;
-  background: rgba(10, 14, 22, 0.36);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  padding: 3px 10px 3px;
+  background: linear-gradient(
+    180deg,
+    rgba(6, 10, 16, 0) 0%,
+    rgba(6, 10, 16, 0.24) 36%,
+    rgba(6, 10, 16, 0.54) 100%
+  );
+  border: 0;
   border-radius: 0;
-  color: #f4f7fb;
+  color: #f0f6fc;
   user-select: none;
-  transition: background-color 0.16s ease, border-color 0.16s ease;
+  transition: background 0.16s ease;
 }
 
 .dataset-timeline-bar:hover {
   z-index: 17;
-  background: rgba(10, 14, 22, 0.46);
-  border-color: rgba(255, 255, 255, 0.34);
+  background: linear-gradient(
+    180deg,
+    rgba(6, 10, 16, 0.04) 0%,
+    rgba(6, 10, 16, 0.34) 34%,
+    rgba(6, 10, 16, 0.64) 100%
+  );
 }
 
 .ds-tl-head {
@@ -5302,22 +5351,15 @@ th {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 5px;
-  line-height: 1.25;
-  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.88), 0 0 8px rgba(0, 0, 0, 0.45);
+  margin-bottom: 2px;
+  line-height: 1.2;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.94), 0 0 8px rgba(0, 0, 0, 0.52);
 }
 
 .ds-tl-endpoint {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
   flex-shrink: 0;
-}
-
-.ds-tl-clock-icon {
-  color: #7cc4ff;
-  flex-shrink: 0;
-  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.8));
 }
 
 .ds-tl-date {
@@ -5326,13 +5368,15 @@ th {
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   color: #ffffff;
-  letter-spacing: 0.01em;
+  letter-spacing: 0.015em;
 }
 
 .ds-tl-summary {
+  font-family: var(--font-mono);
   font-size: 11.5px;
   font-weight: 500;
-  color: rgba(240, 246, 252, 0.92);
+  font-variant-numeric: tabular-nums;
+  color: rgba(232, 240, 250, 0.92);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5341,27 +5385,29 @@ th {
 
 .ds-tl-track {
   position: relative;
-  height: 18px;
-  margin: 0 4px;
+  height: 38px;
+  margin: 0 2px;
+  cursor: crosshair;
 }
 
 .ds-tl-axis-line {
   position: absolute;
   left: 0;
   right: 0;
-  top: 7px;
+  top: 16px;
   height: 1px;
-  background: rgba(255, 255, 255, 0.32);
+  background: rgba(255, 255, 255, 0.5);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.88);
 }
 
 .ds-tl-range-fill {
   position: absolute;
   left: 0;
   right: 0;
-  top: 6px;
-  height: 3px;
-  background: linear-gradient(90deg, rgba(107, 168, 255, 0.85), rgba(74, 222, 154, 0.9));
-  box-shadow: 0 0 6px rgba(74, 222, 154, 0.32);
+  top: 16px;
+  height: 1px;
+  background: rgba(147, 197, 253, 0.82);
+  box-shadow: 0 0 6px rgba(125, 211, 252, 0.35);
 }
 
 .ds-tl-range-fill.is-empty {
@@ -5376,7 +5422,7 @@ th {
 
 .ds-tl-tick {
   position: absolute;
-  top: 3px;
+  top: 16px;
   transform: translateX(-50%);
   display: flex;
   flex-direction: column;
@@ -5385,24 +5431,30 @@ th {
 
 .ds-tl-tick-mark {
   width: 1px;
-  height: 9px;
-  background: rgba(255, 255, 255, 0.55);
+  height: 9.5px;
+  background: rgba(255, 255, 255, 0.82);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);
+}
+
+.ds-tl-tick.is-mid .ds-tl-tick-mark {
+  height: 6px;
+  background: rgba(255, 255, 255, 0.46);
 }
 
 .ds-tl-tick.is-minor .ds-tl-tick-mark {
-  margin-top: 2px;
-  height: 5px;
-  background: rgba(255, 255, 255, 0.38);
+  height: 3.5px;
+  background: rgba(255, 255, 255, 0.25);
 }
 
 .ds-tl-tick-label {
-  margin-top: 1px;
+  margin-top: 2px;
   font-family: var(--font-mono);
-  font-size: 10px;
+  font-size: 10.5px;
+  font-weight: 500;
   line-height: 1;
   font-variant-numeric: tabular-nums;
-  color: rgba(232, 240, 250, 0.82);
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  color: rgba(240, 246, 252, 0.9);
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.96), 0 0 6px rgba(0, 0, 0, 0.65);
   white-space: nowrap;
 }
 
@@ -5411,56 +5463,114 @@ th {
   inset: 0;
 }
 
-.ds-tl-node {
+/* 模态垂直采样立针：光学为 45° 翠绿菱形针头，SAR 为青蓝方形准星针头，远端未归档为琥珀色 */
+.ds-tl-pin {
+  --pin-col: #4ade80;
+  --pin-glow: rgba(74, 222, 128, 0.36);
   position: absolute;
-  top: 7px;
-  width: 10px;
-  height: 10px;
+  top: 0;
+  height: 17px;
+  width: 18px;
   padding: 0;
   margin: 0;
-  transform: translate(-50%, -50%);
-  border: 1.5px solid #ffffff;
-  background: #38c080;
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.65);
+  transform: translateX(-50%);
+  background: transparent;
+  border: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-end;
   cursor: pointer;
-  z-index: 2;
-  transition: transform 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+  z-index: 3;
 }
 
-.ds-tl-node.is-remote {
-  background: rgba(245, 180, 65, 0.9);
+.ds-tl-pin.is-sar {
+  --pin-col: #38bdf8;
+  --pin-glow: rgba(56, 189, 248, 0.38);
 }
 
-.ds-tl-node.is-hidden-scene {
-  opacity: 0.35;
-  background: rgba(180, 190, 205, 0.65);
+.ds-tl-pin.is-remote {
+  --pin-col: #f59e0b;
+  --pin-glow: rgba(245, 158, 11, 0.38);
 }
 
-.ds-tl-node:hover,
-.ds-tl-node:focus-visible {
-  transform: translate(-50%, -50%) scale(1.28);
-  z-index: 5;
+.ds-tl-pin.is-hidden-scene {
+  --pin-col: #94a3b8;
+  --pin-glow: rgba(148, 163, 184, 0.28);
+  opacity: 0.42;
+}
+
+.ds-tl-pin-head {
+  width: 7px;
+  height: 7px;
+  flex-shrink: 0;
+  background: rgba(10, 15, 23, 0.92);
+  border: 1.5px solid var(--pin-col);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.92);
+  transition: width 0.12s ease, height 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease, border-color 0.12s ease;
+}
+
+.ds-tl-pin.is-optical .ds-tl-pin-head {
+  transform: rotate(45deg);
+}
+
+.ds-tl-pin-stem {
+  width: 1.5px;
+  flex: 1 1 auto;
+  min-height: 5px;
+  background: var(--pin-col);
+  box-shadow: 0 0 3px rgba(0, 0, 0, 0.85);
+}
+
+.ds-tl-pin-count {
+  position: absolute;
+  top: -3px;
+  left: calc(50% + 5px);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: var(--pin-col);
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.98), 0 0 4px rgba(0, 0, 0, 0.85);
+  pointer-events: none;
+}
+
+.ds-tl-pin:hover,
+.ds-tl-pin:focus-visible {
+  z-index: 9;
   outline: none;
-  box-shadow: 0 0 0 3px rgba(124, 196, 255, 0.38), 0 1px 5px rgba(0, 0, 0, 0.75);
 }
 
-.ds-tl-node.is-active {
-  background: #6ba8ff;
+.ds-tl-pin:hover .ds-tl-pin-head,
+.ds-tl-pin:focus-visible .ds-tl-pin-head {
+  width: 9px;
+  height: 9px;
+  background: var(--pin-col);
+  box-shadow: 0 0 0 3px var(--pin-glow), 0 1px 5px rgba(0, 0, 0, 0.9);
+}
+
+.ds-tl-pin.is-active {
+  z-index: 7;
+}
+
+.ds-tl-pin.is-active .ds-tl-pin-head {
+  width: 9px;
+  height: 9px;
+  background: var(--pin-col);
   border-color: #ffffff;
-  transform: translate(-50%, -50%) scale(1.32);
-  z-index: 4;
-  box-shadow: 0 0 0 3px rgba(107, 168, 255, 0.48), 0 1px 6px rgba(0, 0, 0, 0.8);
+  box-shadow: 0 0 0 3px var(--pin-glow), 0 1px 6px rgba(0, 0, 0, 0.92);
 }
 
-.ds-tl-node::after {
+.ds-tl-pin::after {
   content: attr(data-tip);
   position: absolute;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + 6px);
   left: 50%;
   transform: translateX(-50%);
   padding: 4px 8px;
-  background: rgba(12, 16, 24, 0.9);
-  border: 1px solid rgba(255, 255, 255, 0.24);
+  background: rgba(9, 13, 21, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.28);
   color: #f4f7fb;
   font-family: var(--font-mono);
   font-size: 11px;
@@ -5471,32 +5581,80 @@ th {
   opacity: 0;
   visibility: hidden;
   transition: opacity 0.12s ease;
-  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
   z-index: 20;
 }
 
-.ds-tl-node.tip-align-left::after {
-  left: -4px;
+.ds-tl-pin.tip-align-left::after {
+  left: 0;
   transform: none;
 }
 
-.ds-tl-node.tip-align-right::after {
+.ds-tl-pin.tip-align-right::after {
   left: auto;
-  right: -4px;
+  right: 0;
   transform: none;
 }
 
-.ds-tl-node:hover::after,
-.ds-tl-node:focus-visible::after {
+.ds-tl-pin:hover::after,
+.ds-tl-pin:focus-visible::after {
   opacity: 1;
   visibility: visible;
+}
+
+/* 鼠标移动实时精密黄色游标准星 */
+.ds-tl-vernier {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  pointer-events: none;
+  z-index: 8;
+}
+
+.ds-tl-vernier-line {
+  position: absolute;
+  top: 1px;
+  left: 0;
+  width: 1px;
+  height: 27px;
+  background: #facc15;
+  box-shadow: 0 0 4px rgba(250, 204, 21, 0.65);
+}
+
+.ds-tl-vernier-label {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  left: 5px;
+  padding: 1px 6px;
+  background: rgba(10, 14, 20, 0.94);
+  border: 1px solid rgba(250, 204, 21, 0.62);
+  color: #fef08a;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.55);
+}
+
+.ds-tl-vernier.is-flip-left .ds-tl-vernier-label {
+  left: auto;
+  right: 5px;
+}
+
+.ds-tl-vernier.is-on-pin .ds-tl-vernier-label {
+  display: none;
 }
 
 .map-goto-box {
   position: absolute;
   left: 12px;
   bottom: 12px;
-  z-index: 11;
+  top: auto;
+  right: auto;
+  z-index: 23;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -5507,7 +5665,7 @@ th {
 }
 
 .map-goto-box:focus-within {
-  z-index: 15;
+  z-index: 25;
 }
 
 .goto-pin-icon {
@@ -5552,7 +5710,8 @@ th {
 
 .goto-history-popover {
   position: absolute;
-  bottom: calc(100% + 6px);
+  bottom: calc(100% + 4px);
+  top: auto;
   left: 0;
   right: 0;
   z-index: 66;
@@ -6770,7 +6929,7 @@ th {
   --anat-blue: #6b9bff;
   --anat-amber: #e6b450;
   --anat-red: #ff6b6b;
-  --anat-mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", monospace;
+  --anat-mono: "ImageBotIosevka", "Iosevka Term", "Iosevka", "IosevkaTerm Nerd Font", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", monospace;
 
   /* /anatomy 4-tone isometric solid shading tokens (dark theme) */
   --anatomy-paper: #161616;
@@ -8927,7 +9086,7 @@ th {
   min-width: 0;
   padding: 5px 8px;
   font-size: 12px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: var(--font-mono);
   background: var(--bg-2);
   border: 1px solid var(--line);
   border-radius: 4px;
@@ -12270,19 +12429,50 @@ th {
   color: var(--text-2);
 }
 
-/* 第二期：悬浮像元探针读数面板 */
+/* 第二期：悬浮像元探针读数面板（缺省停靠位置与色相显示样式浮窗一致，支持标题栏自由拖拽与右侧面板自动避让） */
 .map-probe-card {
   position: absolute;
-  left: 14px;
-  bottom: 48px;
+  top: 12px;
+  right: 12px;
+  left: auto;
+  bottom: auto;
   width: 306px;
   max-width: calc(100% - 28px);
   background: var(--bg-2);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 0;
   box-shadow: var(--shadow-float);
   z-index: 20;
   overflow: hidden;
+  user-select: none;
+}
+
+.map-canvas-area:has(#ds-sample-floating-dock:not(.hidden)) .map-probe-card:not(.is-user-dragged) {
+  right: 208px;
+}
+
+.map-canvas-area:has(#orbit-card:not(.hidden)) .map-probe-card:not(.is-user-dragged) {
+  right: 322px;
+}
+
+.map-canvas-area:has(#inspector-card:not(.hidden)) .map-probe-card:not(.is-user-dragged) {
+  right: 374px;
+}
+
+.map-canvas-area:has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-probe-card:not(.is-user-dragged) {
+  right: 314px;
+}
+
+.map-canvas-area:has(#ds-sample-floating-dock:not(.hidden)):has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-probe-card:not(.is-user-dragged) {
+  right: 510px;
+}
+
+.map-canvas-area:has(#orbit-card:not(.hidden)):has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-probe-card:not(.is-user-dragged) {
+  right: 624px;
+}
+
+.map-canvas-area:has(#inspector-card:not(.hidden)):has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-probe-card:not(.is-user-dragged) {
+  right: 676px;
 }
 
 .map-probe-head {
@@ -12290,9 +12480,10 @@ th {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 10px;
+  padding: 6px 10px;
   border-bottom: 1px solid var(--line);
-  background: var(--bg-3);
+  background: var(--bg-header);
+  cursor: move;
 }
 
 .map-probe-title-wrap {
@@ -12306,9 +12497,15 @@ th {
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #2f81f7;
-  box-shadow: 0 0 0 2px rgba(47, 129, 247, 0.22);
+  background: var(--accent);
+  box-shadow: 0 0 0 2px rgba(62, 99, 221, 0.22);
   flex-shrink: 0;
+  transition: background-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.map-probe-card.is-probing .map-probe-dot {
+  background: var(--logo-accent);
+  box-shadow: 0 0 0 3px rgba(48, 164, 108, 0.28);
 }
 
 .map-probe-title {
@@ -12334,6 +12531,7 @@ th {
   max-height: 310px;
   overflow-y: auto;
   font-size: 11.5px;
+  user-select: text;
 }
 
 .probe-badges-row {
@@ -12394,7 +12592,299 @@ th {
   font-family: var(--font-mono);
 }
 
-/* 第三期：悬浮空间剖面线定量断面图 */
+/* 地图 WGS84 椭球测地距离与面积量测浮窗（缺省位置与显示样式浮窗一致，支持标题栏自由拖拽） */
+.map-measure-card {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  left: auto;
+  bottom: auto;
+  width: 316px;
+  max-width: calc(100% - 28px);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: var(--shadow-float);
+  z-index: 21;
+  overflow: hidden;
+  user-select: none;
+}
+
+.map-canvas-area:has(#ds-sample-floating-dock:not(.hidden)) .map-measure-card:not(.is-user-dragged) {
+  right: 208px;
+}
+
+.map-canvas-area:has(#orbit-card:not(.hidden)) .map-measure-card:not(.is-user-dragged) {
+  right: 322px;
+}
+
+.map-canvas-area:has(#inspector-card:not(.hidden)) .map-measure-card:not(.is-user-dragged) {
+  right: 374px;
+}
+
+.map-canvas-area:has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-measure-card:not(.is-user-dragged) {
+  right: 314px;
+}
+
+.map-canvas-area:has(#ds-sample-floating-dock:not(.hidden)):has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-measure-card:not(.is-user-dragged) {
+  right: 510px;
+}
+
+.map-canvas-area:has(#orbit-card:not(.hidden)):has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-measure-card:not(.is-user-dragged) {
+  right: 624px;
+}
+
+.map-canvas-area:has(#inspector-card:not(.hidden)):has(#map-display-style-card:not(.hidden):not(.is-user-dragged)) .map-measure-card:not(.is-user-dragged) {
+  right: 676px;
+}
+
+.map-measure-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--line);
+  background: var(--bg-header);
+  cursor: move;
+}
+
+.map-measure-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.map-measure-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50% !important;
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.24);
+  flex-shrink: 0;
+}
+
+.map-measure-title {
+  font-size: 12.5px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.map-measure-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.map-measure-head-actions .btn.btn-xs {
+  height: 22px;
+  min-height: 22px;
+  font-size: 11.5px;
+  padding: 0 7px;
+}
+
+.map-measure-body {
+  padding: 10px 12px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  user-select: text;
+}
+
+.map-measure-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.measure-hero-box {
+  padding: 8px 10px;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.measure-hero-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.measure-status-tag {
+  padding: 0 5px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--accent);
+  background: var(--bg-active);
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+.measure-status-tag.is-done {
+  color: var(--success);
+  border-color: color-mix(in srgb, var(--success) 38%, transparent);
+}
+
+.measure-hero-value {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.25;
+  color: var(--text);
+}
+
+.measure-hero-sub {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-2);
+}
+
+.measure-sub-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.measure-sub-cell {
+  padding: 5px 8px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.measure-sub-cell > span {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.measure-sub-cell > strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.measure-seg-wrap {
+  max-height: 138px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.measure-seg-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.measure-seg-table th,
+.measure-seg-table td {
+  padding: 3px 6px;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.measure-seg-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.measure-seg-table th {
+  position: sticky;
+  top: 0;
+  background: var(--bg-3);
+  color: var(--muted);
+  font-weight: 500;
+  z-index: 1;
+}
+
+.measure-seg-table th.is-num,
+.measure-seg-table td.is-num {
+  text-align: right;
+}
+
+.measure-hint-box {
+  padding: 8px 10px;
+  background: var(--bg-3);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  line-height: 1.5;
+  font-size: 11.5px;
+}
+
+.measure-foot-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.measure-foot-actions .btn.btn-xs {
+  height: 26px;
+  min-height: 26px;
+  max-height: 26px;
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+/* 60~120FPS 零 WebGL 重建的量测实时橡皮筋 SVG 叠加层 */
+.map-measure-live-svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 5;
+  overflow: hidden;
+}
+
+.measure-svg-poly {
+  fill: rgba(245, 158, 11, 0.18);
+  stroke: none;
+}
+
+.measure-svg-rubber {
+  fill: none;
+  stroke: #fde047;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
+}
+
+.measure-svg-close {
+  fill: none;
+  stroke: rgba(253, 224, 71, 0.76);
+  stroke-width: 1.35;
+  stroke-dasharray: 4 3;
+  stroke-linecap: round;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.72));
+}
+
+.measure-svg-cursor {
+  fill: #fde047;
+  stroke: rgba(10, 14, 22, 0.88);
+  stroke-width: 1.25;
+}
+
+/* 第三期：悬浮空间剖面线定量断面图（支持标题栏自由拖拽） */
 .map-transect-card {
   position: absolute;
   left: 50%;
@@ -12404,10 +12894,14 @@ th {
   max-width: calc(100% - 28px);
   background: var(--bg-2);
   border: 1px solid var(--line);
-  border-radius: 6px;
+  border-radius: 0;
   box-shadow: var(--shadow-float);
   z-index: 21;
   overflow: hidden;
+}
+
+.map-transect-card.is-user-dragged {
+  transform: none !important;
 }
 
 .map-transect-head {
@@ -12417,7 +12911,9 @@ th {
   gap: 8px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--line);
-  background: var(--bg-3);
+  background: var(--bg-header);
+  cursor: move;
+  user-select: none;
 }
 
 .map-transect-head-left {
@@ -13385,8 +13881,8 @@ th {
 
 .map-display-style-card {
   position: absolute;
-  top: 10px;
-  right: 14px;
+  top: 12px;
+  right: 12px;
   width: 292px;
   max-width: calc(100% - 28px);
   background: var(--bg-2);
@@ -13397,9 +13893,16 @@ th {
   user-select: none;
 }
 
-.map-canvas-area:has(#inspector-card:not(.hidden)) .map-display-style-card:not(.is-user-dragged),
+.map-canvas-area:has(#ds-sample-floating-dock:not(.hidden)) .map-display-style-card:not(.is-user-dragged) {
+  right: 208px;
+}
+
 .map-canvas-area:has(#orbit-card:not(.hidden)) .map-display-style-card:not(.is-user-dragged) {
-  right: 404px;
+  right: 322px;
+}
+
+.map-canvas-area:has(#inspector-card:not(.hidden)) .map-display-style-card:not(.is-user-dragged) {
+  right: 374px;
 }
 
 .map-display-style-head {
