@@ -94,12 +94,16 @@ jobs:
           fi
 
       - name: Trigger 10.0.0.150 Deploy Webhook (HMAC-SHA256)
-        if: ${{ secrets.DEPLOY_WEBHOOK_SECRET != '' && (github.event_name != 'workflow_dispatch' || inputs.trigger_deploy) }}
+        if: github.event_name != 'workflow_dispatch' || inputs.trigger_deploy
         env:
           DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL || 'https://catalog.cangling.cn/_deploy/webhook' }}
           DEPLOY_WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}
           RELEASE_TAG: ${{ steps.ver.outputs.tag }}
         run: |
+          if [[ -z "$DEPLOY_WEBHOOK_SECRET" ]]; then
+            echo "DEPLOY_WEBHOOK_SECRET 未配置，跳过 Webhook 触发"
+            exit 0
+          fi
           python3 - <<'PY'
           import hashlib, hmac, json, os, urllib.request
 
