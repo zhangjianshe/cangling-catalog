@@ -4012,6 +4012,260 @@ pub fn mask_png_contains_index(raw_png_bytes: &[u8], target_indices: &[u8]) -> b
     luma.as_raw().iter().any(|v| target_indices.contains(v))
 }
 
+pub fn empty_tile_bytes(format: OutputTileFormat) -> Result<Vec<u8>, CatalogError> {
+    empty_tile_256(format)
+}
+
+fn extract_geojson_rings_4326(geom: &serde_json::Value, out: &mut Vec<Vec<[f64; 2]>>) {
+    let Some(obj) = geom.as_object() else {
+        return;
+    };
+    let gtype = obj.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match gtype {
+        "Feature" => {
+            if let Some(g) = obj.get("geometry") {
+                extract_geojson_rings_4326(g, out);
+            }
+        }
+        "FeatureCollection" => {
+            if let Some(arr) = obj.get("features").and_then(|v| v.as_array()) {
+                for f in arr {
+                    extract_geojson_rings_4326(f, out);
+                }
+            }
+        }
+        "GeometryCollection" => {
+            if let Some(arr) = obj.get("geometries").and_then(|v| v.as_array()) {
+                for g in arr {
+                    extract_geojson_rings_4326(g, out);
+                }
+            }
+        }
+        "Polygon" => {
+            if let Some(rings) = obj.get("coordinates").and_then(|v| v.as_array()) {
+                for r in rings {
+                    if let Some(pts) = r.as_array() {
+                        let ring: Vec<[f64; 2]> = pts
+                            .iter()
+                            .filter_map(|p| {
+                                let a = p.as_array()?;
+                                Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
+                            })
+                            .collect();
+                        if ring.len() >= 3 {
+                            out.push(ring);
+                        }
+                    }
+                }
+            }
+        }
+        "MultiPolygon" => {
+            if let Some(polys) = obj.get("coordinates").and_then(|v| v.as_array()) {
+                for poly in polys {
+                    if let Some(rings) = poly.as_array() {
+                        for r in rings {
+                            if let Some(pts) = r.as_array() {
+                                let ring: Vec<[f64; 2]> = pts
+                                    .iter()
+                                    .filter_map(|p| {
+                                        let a = p.as_array()?;
+                                        Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
+                                    })
+                                    .collect();
+                                if ring.len() >= 3 {
+                                    out.push(ring);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn tile_intersects_geojson_bbox(coord: XyzTileCoord, aoi_geojson: &serde_json::Value) -> bool {
+    let mut rings = Vec::new();
+    extract_geojson_rings_4326(aoi_geojson, &mut rings);
+    if rings.is_empty() {
+        return true;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for r in &rings {
+        for p in r {
+            min_x = min_x.min(p[0]);
+            max_x = max_x.max(p[0]);
+            min_y = min_y.min(p[1]);
+            max_y = max_y.max(p[1]);
+        }
+    }
+    let Ok(tb) = xyz_tile_bounds_4326(coord.z, coord.x, coord.y) else {
+        return true;
+    };
+    !(tb[2] < min_x || tb[0] > max_x || tb[3] < min_y || tb[1] > max_y)
+}
+
+fn lonlat_to_mercator_xy(lon: f64, lat: f64) -> (f64, f64) {
+    const ORIGIN_SHIFT: f64 = 20_037_508.342_789_244;
+    let x = lon * ORIGIN_SHIFT / 180.0;
+    let clamped_lat = lat.clamp(-85.051_128_78, 85.051_128_78);
+    let y = ((90.0 + clamped_lat) * std::f64::consts::PI / 360.0)
+        .tan()
+        .ln()
+        / (std::f64::consts::PI / 180.0)
+        * ORIGIN_SHIFT
+        / 180.0;
+    (x, y)
+}
+
+/// 按行政区划 GeoJSON 多边形对 256×256 XYZ 瓦片执行像素级 Alpha 透明裁剪（仅保留区划内部像素）
+pub fn clip_tile_bytes_to_geojson(
+    bytes: &[u8],
+    coord: XyzTileCoord,
+    format: OutputTileFormat,
+    aoi_geojson: &serde_json::Value,
+) -> Result<Vec<u8>, CatalogError> {
+    let mut rings_4326 = Vec::new();
+    extract_geojson_rings_4326(aoi_geojson, &mut rings_4326);
+    if rings_4326.is_empty() {
+        return Ok(bytes.to_vec());
+    }
+
+    let tb = xyz_tile_bounds_3857(coord.z, coord.x, coord.y)?;
+    let tile_w_m = (tb[2] - tb[0]).max(1e-6);
+    let tile_h_m = (tb[3] - tb[1]).max(1e-6);
+
+    let seq = NEXT_VSI_SEQ.fetch_add(1, Ordering::Relaxed);
+    let ext = match format {
+        OutputTileFormat::Webp => "webp",
+        OutputTileFormat::Png => "png",
+        OutputTileFormat::Jpeg => "jpg",
+    };
+    let mem_path = format!("/vsimem/clip_in_{seq}.{ext}");
+    gdal::vsi::create_mem_file(&mem_path, bytes.to_vec())
+        .map_err(|e| CatalogError::Internal(format!("写入内存裁剪瓦片失败: {e}")))?;
+
+    let ds_res = Dataset::open(&mem_path);
+    let ds = match ds_res {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = unlink_mem_file(&mem_path);
+            return Err(CatalogError::Internal(format!("解码裁剪瓦片失败: {e}")));
+        }
+    };
+    let (w, h) = ds.raster_size();
+    let bands = ds.raster_count();
+    let px_count = w * h;
+    let r_buf = ds
+        .rasterband(1)
+        .and_then(|b| b.read_as::<u8>((0, 0), (w, h), (w, h), None))
+        .map(|b| b.into_shape_and_vec().1)
+        .unwrap_or_else(|_| vec![0u8; px_count]);
+    let g_buf = if bands >= 2 {
+        ds.rasterband(2)
+            .and_then(|b| b.read_as::<u8>((0, 0), (w, h), (w, h), None))
+            .map(|b| b.into_shape_and_vec().1)
+            .unwrap_or_else(|_| r_buf.clone())
+    } else {
+        r_buf.clone()
+    };
+    let b_buf = if bands >= 3 {
+        ds.rasterband(3)
+            .and_then(|b| b.read_as::<u8>((0, 0), (w, h), (w, h), None))
+            .map(|b| b.into_shape_and_vec().1)
+            .unwrap_or_else(|_| r_buf.clone())
+    } else {
+        r_buf.clone()
+    };
+    let a_buf = if bands >= 4 {
+        ds.rasterband(4)
+            .and_then(|b| b.read_as::<u8>((0, 0), (w, h), (w, h), None))
+            .map(|b| b.into_shape_and_vec().1)
+            .unwrap_or_else(|_| vec![255u8; px_count])
+    } else {
+        vec![255u8; px_count]
+    };
+    drop(ds);
+    let _ = unlink_mem_file(&mem_path);
+
+    // 将 GeoJSON 环投影至瓦片像素坐标系 [0..w, 0..h]
+    let rings_px: Vec<Vec<[f64; 2]>> = rings_4326
+        .iter()
+        .map(|ring| {
+            ring.iter()
+                .map(|p| {
+                    let (mx, my) = lonlat_to_mercator_xy(p[0], p[1]);
+                    let px = (mx - tb[0]) / tile_w_m * (w as f64);
+                    let py = (tb[3] - my) / tile_h_m * (h as f64);
+                    [px, py]
+                })
+                .collect()
+        })
+        .collect();
+
+    // 扫描线偶奇规则光栅化行政区划掩膜
+    let mut mask = vec![false; px_count];
+    let mut xs: Vec<f64> = Vec::with_capacity(32);
+    for row in 0..h {
+        let py = (row as f64) + 0.5;
+        xs.clear();
+        for ring in &rings_px {
+            let n = ring.len();
+            if n < 3 {
+                continue;
+            }
+            for i in 0..n {
+                let p1 = ring[i];
+                let p2 = ring[(i + 1) % n];
+                let y1 = p1[1];
+                let y2 = p2[1];
+                if (y1 <= py && y2 > py) || (y2 <= py && y1 > py) {
+                    let t = (py - y1) / (y2 - y1);
+                    xs.push(p1[0] + t * (p2[0] - p1[0]));
+                }
+            }
+        }
+        if xs.len() < 2 {
+            continue;
+        }
+        xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let row_off = row * w;
+        for pair in xs.chunks_exact(2) {
+            let x0 = (pair[0].ceil() as isize).clamp(0, w as isize) as usize;
+            let x1 = (pair[1].floor() as isize + 1).clamp(0, w as isize) as usize;
+            for col in x0..x1 {
+                mask[row_off + col] = true;
+            }
+        }
+    }
+
+    let mut rgba = Vec::with_capacity(px_count * 4);
+    let mut any_visible = false;
+    for i in 0..px_count {
+        if mask[i] && a_buf[i] > 0 {
+            rgba.push(r_buf[i]);
+            rgba.push(g_buf[i]);
+            rgba.push(b_buf[i]);
+            rgba.push(a_buf[i]);
+            any_visible = true;
+        } else {
+            rgba.push(0);
+            rgba.push(0);
+            rgba.push(0);
+            rgba.push(0);
+        }
+    }
+
+    if !any_visible {
+        return empty_tile_256(format);
+    }
+    encode_rgba_via_gdal(&rgba, w, h, format)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,6 +41,9 @@ export function initModelTrainingModule(ctx) {
     formatBytes,
     switchTab,
     reloadActiveDatasetAssets,
+    getCurrentMapViewportSpatialScope,
+    startDatasetAiInferDrawAoi,
+    switchDatasetInspectorTab,
   } = ctx;
 
   const trState = {
@@ -100,6 +103,10 @@ export function initModelTrainingModule(ctx) {
     topoZoom: 1,
     topoPanX: 0,
     topoPanY: 0,
+    inferModels: [],
+    inferAoiMode: "viewport", // "viewport" | "custom_bbox" | "full_dataset"
+    inferCustomBbox: null,
+    inferJobsByDs: new Map(),
   };
 
   function resetTrainingWorkspaceState() {
@@ -459,6 +466,9 @@ export function initModelTrainingModule(ctx) {
       scheduleCoalescedRefresh(180);
       refreshPublishedModelsInSampleExtractSelect();
     }
+    if (topic === "dataset.ai_inference_updated") {
+      handleDatasetInferRealtimeEvent(p);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -475,14 +485,16 @@ export function initModelTrainingModule(ctx) {
     shell?.classList.toggle("tr-projects-collapsed", collapsed);
 
     const btn = $("btn-tr-toggle-projects-sidebar");
-    const lbl = $("tr-toggle-projects-label");
     const chev = $("tr-collapse-chevron-path");
     if (btn) {
       const isCollapsedPref = Boolean(trState.projectsSidebarCollapsed);
       btn.classList.toggle("is-collapsed", isCollapsedPref);
       btn.setAttribute("aria-expanded", isCollapsedPref ? "false" : "true");
+      btn.setAttribute(
+        "aria-label",
+        isCollapsedPref ? "展开左侧训练项目列表" : "收起左侧训练项目列表"
+      );
       btn.title = isCollapsedPref ? "展开左侧训练项目列表" : "收起左侧训练项目列表";
-      if (lbl) lbl.textContent = isCollapsedPref ? "展开" : "收起";
       if (chev) {
         chev.setAttribute(
           "d",
@@ -513,6 +525,7 @@ export function initModelTrainingModule(ctx) {
       btn.classList.toggle("active", on);
       btn.setAttribute("aria-selected", on ? "true" : "false");
     });
+    $("tr-subtab-group-projects")?.classList.toggle("active", next === "projects");
     if ($("tr-side-pane-projects")) $("tr-side-pane-projects").hidden = next !== "projects";
     if ($("tr-side-pane-models")) $("tr-side-pane-models").hidden = next !== "models";
     if ($("tr-side-pane-workers")) $("tr-side-pane-workers").hidden = next !== "workers";
@@ -1064,11 +1077,14 @@ export function initModelTrainingModule(ctx) {
       badge.className = `ds-proj-task-badge is-${proj.task_type}`;
       badge.textContent = TASK_LABELS[proj.task_type] || proj.task_type;
     }
-    if ($("tr-proj-title")) $("tr-proj-title").textContent = proj.name;
-    if ($("tr-proj-code")) $("tr-proj-code").textContent = proj.code;
-    if ($("tr-proj-desc")) {
-      $("tr-proj-desc").textContent = proj.description || "";
-      $("tr-proj-desc").title = proj.description || "";
+    const titleEl = $("tr-proj-title");
+    if (titleEl) {
+      titleEl.textContent = proj.name;
+      titleEl.title = proj.description || proj.name;
+    }
+    if ($("tr-proj-code")) {
+      $("tr-proj-code").textContent = proj.code;
+      $("tr-proj-code").title = proj.description || proj.code;
     }
     const canEditProj = proj.can_edit !== false;
     $("btn-tr-edit-project")?.classList.toggle("hidden", !canEditProj);
@@ -1087,7 +1103,6 @@ export function initModelTrainingModule(ctx) {
     }
 
     const ssInfo = $("tr-bound-ss-info");
-    const ssSplits = $("tr-bound-ss-splits");
     const previewBtn = $("btn-tr-preview-bound-ss");
     if (ss) {
       const ch =
@@ -1105,19 +1120,9 @@ export function initModelTrainingModule(ctx) {
         ssInfo.textContent = ssTxt;
         ssInfo.title = ssTxt;
       }
-      if (ssSplits) {
-        const trC = ss.split_counts?.train ?? 0;
-        const valC = ss.split_counts?.val ?? 0;
-        const testC = ss.split_counts?.test ?? 0;
-        ssSplits.innerHTML =
-          `<span class="ds-badge-mini is-split-train">训练 ${trC}</span>` +
-          `<span class="ds-badge-mini is-split-val">验证 ${valC}</span>` +
-          (testC > 0 ? `<span class="ds-badge-mini is-split-test">测试 ${testC}</span>` : "");
-      }
       previewBtn?.classList.remove("hidden");
     } else {
       if (ssInfo) ssInfo.textContent = "未绑定样本集（请点击右上角「更换样本集」）";
-      if (ssSplits) ssSplits.innerHTML = "";
       previewBtn?.classList.add("hidden");
     }
 
@@ -2240,26 +2245,30 @@ export function initModelTrainingModule(ctx) {
         const sel = a.arch_id === trState.selectedArchId;
         const isPlugin = a.source_kind === "PLUGIN" || a.source_kind === "WORKER";
         const tags = (a.tags || [])
+          .filter((t) => !(isPlugin && String(t).trim() === "插件扩展"))
           .map((t) => `<span class="tr-badge">${escapeHtml(t)}</span>`)
           .join("");
         return `
           <div class="tr-arch-card ${sel ? "selected" : ""}" data-arch-id="${escapeHtml(a.arch_id)}">
             <div class="tr-arch-card-head">
-              <strong>${escapeHtml(a.name)}</strong>
-              <div style="display:inline-flex;align-items:center;gap:6px">
-                ${isPlugin ? `<span class="tr-badge is-running">插件扩展</span>` : ""}
-                <code class="mono-text" translate="no">${escapeHtml(a.arch_id)}</code>
-                <button type="button" class="btn btn-xs tr-arch-topo-link" data-topo-launch-arch="${escapeHtml(
-                  a.arch_id
-                )}" title="查看该模型的分层网络结构拓扑图">结构图</button>
-              </div>
+              <strong title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</strong>
+              <button type="button" class="btn btn-xs tr-arch-topo-link" data-topo-launch-arch="${escapeHtml(
+                a.arch_id
+              )}" title="查看该模型的分层网络结构拓扑图">结构图</button>
             </div>
-            <div class="tr-arch-tags">
-              ${tags}
-              <span class="tr-badge">显存 ≥ ${a.min_vram_gb} GB</span>
-              <span class="tr-badge">评价指标: ${escapeHtml(a.primary_metric)}</span>
+            <div class="tr-arch-card-sub">
+              <code class="tr-arch-id mono-text" translate="no">${escapeHtml(a.arch_id)}</code>
+              ${isPlugin ? `<span class="tr-badge is-running">插件扩展</span>` : ""}
             </div>
             <p class="tr-arch-desc">${escapeHtml(a.summary)}</p>
+            ${tags ? `<div class="tr-arch-tags">${tags}</div>` : ""}
+            <div class="tr-arch-card-foot mono-text">
+              <span>显存 ≥ ${a.min_vram_gb} GB</span>
+              <span>指标 ${escapeHtml(a.primary_metric)}</span>
+              <span>${a.recommended_patch_size || 512}px · ${a.recommended_epochs || 30} 轮 · lr=${
+                a.recommended_lr || 0.0005
+              }</span>
+            </div>
           </div>
         `;
       })
@@ -2560,6 +2569,7 @@ export function initModelTrainingModule(ctx) {
         const isCurrent = a.arch_id === proj.default_arch_id;
         const isPlugin = a.source_kind === "PLUGIN" || a.source_kind === "WORKER";
         const tags = (a.tags || [])
+          .filter((t) => !(isPlugin && String(t).trim() === "插件扩展"))
           .map((t) => `<span class="tr-badge">${escapeHtml(t)}</span>`)
           .join("");
         return `
@@ -2567,25 +2577,25 @@ export function initModelTrainingModule(ctx) {
             a.arch_id
           )}">
             <div class="tr-arch-card-head">
-              <strong>${escapeHtml(a.name)}</strong>
-              <div style="display:inline-flex;align-items:center;gap:6px">
-                ${isPlugin ? `<span class="tr-badge is-running">插件扩展</span>` : ""}
-                ${isCurrent ? `<span class="tr-badge is-ok">当前默认</span>` : ""}
-                <code class="mono-text" translate="no">${escapeHtml(a.arch_id)}</code>
-                <button type="button" class="btn btn-xs tr-arch-topo-link" data-topo-pick-arch="${escapeHtml(
-                  a.arch_id
-                )}" title="查看该模型的分层网络结构拓扑图">结构图</button>
-              </div>
+              <strong title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</strong>
+              <button type="button" class="btn btn-xs tr-arch-topo-link" data-topo-pick-arch="${escapeHtml(
+                a.arch_id
+              )}" title="查看该模型的分层网络结构拓扑图">结构图</button>
             </div>
-            <div class="tr-arch-tags">
-              ${tags}
-              <span class="tr-badge">显存 ≥ ${a.min_vram_gb} GB</span>
-              <span class="tr-badge">指标 ${escapeHtml(a.primary_metric)}</span>
-              <span class="tr-badge">${a.recommended_patch_size || 512}px · ${
-                a.recommended_epochs || 30
-              }轮 · lr=${a.recommended_lr || 0.0005}</span>
+            <div class="tr-arch-card-sub">
+              <code class="tr-arch-id mono-text" translate="no">${escapeHtml(a.arch_id)}</code>
+              ${isCurrent ? `<span class="tr-badge is-ok">当前默认</span>` : ""}
+              ${isPlugin ? `<span class="tr-badge is-running">插件扩展</span>` : ""}
             </div>
             <p class="tr-arch-desc">${escapeHtml(a.summary)}</p>
+            ${tags ? `<div class="tr-arch-tags">${tags}</div>` : ""}
+            <div class="tr-arch-card-foot mono-text">
+              <span>显存 ≥ ${a.min_vram_gb} GB</span>
+              <span>指标 ${escapeHtml(a.primary_metric)}</span>
+              <span>${a.recommended_patch_size || 512}px · ${a.recommended_epochs || 30} 轮 · lr=${
+                a.recommended_lr || 0.0005
+              }</span>
+            </div>
           </div>
         `;
       })
@@ -2964,18 +2974,451 @@ export function initModelTrainingModule(ctx) {
     }
   }
 
-  async function openDatasetAiInferModal(preferModelId = null) {
-    if (!requireLogin()) return;
-    const dsCode = state.activeMosaicDatasetCode;
-    if (!dsCode) {
-      showToast("请先打开一个数据集");
+  function intersectBbox(a, b) {
+    if (!Array.isArray(a) || a.length < 4 || !Array.isArray(b) || b.length < 4) return null;
+    const w = Math.max(Number(a[0]), Number(b[0]));
+    const s = Math.max(Number(a[1]), Number(b[1]));
+    const e = Math.min(Number(a[2]), Number(b[2]));
+    const n = Math.min(Number(a[3]), Number(b[3]));
+    if (!Number.isFinite(w) || !Number.isFinite(s) || !Number.isFinite(e) || !Number.isFinite(n)) {
+      return null;
+    }
+    return w < e && s < n ? [w, s, e, n] : null;
+  }
+
+  function getActiveDatasetNativeGsd() {
+    const scenes = Array.isArray(state.activeMosaicScenes) ? state.activeMosaicScenes : [];
+    const gsds = scenes
+      .map((s) => Number(s.gsd))
+      .filter((g) => Number.isFinite(g) && g > 0)
+      .sort((a, b) => a - b);
+    return gsds.length > 0 ? gsds[Math.floor(gsds.length / 2)] : null;
+  }
+
+  function resolveInferEffectiveBbox() {
+    const dsBbox = state.activeMosaicDatasetBbox;
+    if (!Array.isArray(dsBbox) || dsBbox.length < 4) return null;
+    if (trState.inferAoiMode === "full_dataset") return dsBbox;
+    if (trState.inferAoiMode === "custom_bbox") {
+      return trState.inferCustomBbox ? intersectBbox(dsBbox, trState.inferCustomBbox) : null;
+    }
+    const vp =
+      typeof getCurrentMapViewportSpatialScope === "function"
+        ? getCurrentMapViewportSpatialScope()
+        : null;
+    if (vp?.bbox) {
+      return intersectBbox(dsBbox, vp.bbox);
+    }
+    return dsBbox;
+  }
+
+  function updateDatasetAiInferEstimate() {
+    const bar = $("ds-ai-infer-gsd-bar");
+    const submitBtn = $("btn-ds-ai-infer-submit");
+    if (!bar) return;
+
+    const sel = $("sel-ds-ai-infer-model");
+    const model = trState.inferModels.find((m) => m.model_id === sel?.value) || null;
+    const isCls = model?.task_type === "classification";
+    const overlapSel = $("sel-ds-ai-infer-overlap");
+    if (overlapSel) {
+      overlapSel.disabled = isCls;
+      if (isCls) overlapSel.value = "0";
+    }
+    const gsdMode = $("sel-ds-ai-infer-gsd-mode")?.value || "model_gsd";
+    const overlapPx = isCls ? 0 : Number(overlapSel?.value ?? 64);
+    const patchSel = $("sel-ds-ai-infer-patch-size");
+    const patchPx = Math.max(
+      128,
+      Number(patchSel?.value) || Number(model?.input_spec?.patch_size) || 512
+    );
+    const modelGsd = Number(model?.input_spec?.target_gsd_m);
+    const hasModelGsd = Number.isFinite(modelGsd) && modelGsd > 0;
+    const nativeGsd = getActiveDatasetNativeGsd();
+    const effGsd =
+      gsdMode === "native_imagery"
+        ? nativeGsd || (hasModelGsd ? modelGsd : 0.65)
+        : (hasModelGsd ? modelGsd : nativeGsd) || 0.65;
+
+    const effBbox = resolveInferEffectiveBbox();
+    if (!effBbox) {
+      bar.classList.add("is-warn");
+      bar.innerHTML =
+        trState.inferAoiMode === "custom_bbox"
+          ? `<span class="ds-ai-infer-gsd-warn">尚未在三维地球上框选 AOI，请点击上方「在地球上框选 AOI」按钮画框</span>`
+          : `<span class="ds-ai-infer-gsd-warn">当前地球视野与数据集无空间交集，请缩放定位到数据集区域或切换为「整个数据集全幅面」</span>`;
+      if (submitBtn) submitBtn.disabled = true;
       return;
     }
+
+    const [w, s, e, n] = effBbox;
+    const midLat = 0.5 * (s + n);
+    const cosLat = Math.max(0.15, Math.cos((midLat * Math.PI) / 180));
+    const spanWm = Math.abs(e - w) * 111320 * cosLat;
+    const spanHm = Math.abs(n - s) * 110540;
+    const areaKm2 = (spanWm * spanHm) / 1e6;
+    const pM = patchPx * effGsd;
+    const strideM = Math.max(64, patchPx - overlapPx) * effGsd;
+    const cols = spanWm <= pM ? 1 : 1 + Math.ceil((spanWm - pM) / strideM);
+    const rows = spanHm <= pM ? 1 : 1 + Math.ceil((spanHm - pM) / strideM);
+    const tiles = cols * rows;
+    const estSec = Math.max(1, Math.round(tiles * 0.25));
+    const estTxt = estSec >= 60 ? `约 ${(estSec / 60).toFixed(1)} 分钟` : `约 ${estSec} 秒`;
+
+    const warns = [];
+    if (hasModelGsd && nativeGsd) {
+      const ratio = nativeGsd / modelGsd;
+      if (ratio > 2.0) {
+        warns.push(
+          `尺度提醒：影像原生分辨率 (${nativeGsd.toFixed(2)}m) 明显粗于模型训练分辨率 (${modelGsd.toFixed(2)}m)，细小目标可能漏检`
+        );
+      } else if (ratio < 0.5) {
+        warns.push(
+          `尺度提醒：影像原生分辨率 (${nativeGsd.toFixed(2)}m) 远细于模型训练分辨率 (${modelGsd.toFixed(2)}m)，建议保持按模型 GSD 对齐`
+        );
+      }
+    }
+    if (tiles > 4096) {
+      warns.push(
+        `大范围后台任务提示：预计外接框 ${tiles.toLocaleString()} 块（空白区将自动剪枝），提交后将在后台异步执行并实时推送进度，可随时点击「停止」；适当增大「滑窗切片尺寸」（如 1024/2048px）可显著减少块数与耗时`
+      );
+    }
+
+    bar.classList.toggle("is-warn", warns.length > 0);
+    bar.innerHTML = `
+      <div>
+        采样分辨率 <strong class="mono-text">${effGsd.toFixed(2)}m</strong>
+        （模型 ${hasModelGsd ? `${modelGsd.toFixed(2)}m` : "自适应"} / 影像 ${nativeGsd ? `${nativeGsd.toFixed(2)}m` : "--"}）
+        · 切片 <span class="mono-text">${patchPx}px</span> · 步长 <span class="mono-text">${Math.max(64, patchPx - overlapPx)}px</span>
+      </div>
+      <div>
+        覆盖面积 <span class="mono-text">${areaKm2 >= 1 ? `${areaKm2.toFixed(2)} km²` : `${Math.round(areaKm2 * 1e6)} m²`}</span>
+        · 预计 <strong class="mono-text">${cols}×${rows} = ${tiles.toLocaleString()} 块</strong>（空白区自动剪枝 · ${estTxt}）
+      </div>
+      ${warns.map((msg) => `<div class="ds-ai-infer-gsd-warn">${escapeHtml(msg)}</div>`).join("")}
+    `;
+    if (submitBtn) submitBtn.disabled = false;
+  }
+
+  function setDatasetAiInferAoiMode(mode) {
+    trState.inferAoiMode = mode;
+    document.querySelectorAll("#ds-ai-infer-aoi-seg [data-infer-aoi]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.inferAoi === mode);
+    });
+    updateDatasetAiInferEstimate();
+  }
+
+  async function refreshDatasetAiInferJobs(dsCode) {
+    if (!dsCode || !state.authenticated) return;
+    try {
+      const data = await apiJson(
+        `/api/v1/model/datasets/${encodeURIComponent(dsCode)}/ai-infer/jobs`
+      );
+      trState.inferJobsByDs.set(dsCode, Array.isArray(data.jobs) ? data.jobs : []);
+      if (state.activeMosaicDatasetCode === dsCode) {
+        renderDatasetAiInferJobsBox(dsCode);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function handleDatasetInferRealtimeEvent(payload) {
+    const dsCode = payload?.dataset_code;
+    const jobId = payload?.job_id;
+    if (!dsCode || !jobId) return;
+    const list = [...(trState.inferJobsByDs.get(dsCode) || [])];
+    const idx = list.findIndex((j) => j.job_id === jobId);
+    const merged = {
+      ...(idx >= 0 ? list[idx] : {}),
+      job_id: jobId,
+      dataset_code: dsCode,
+      model_name: payload.model_name || (idx >= 0 ? list[idx].model_name : "AI 模型"),
+      status: payload.status || (idx >= 0 ? list[idx].status : "RUNNING"),
+      progress_pct: Number(payload.progress_pct ?? (idx >= 0 ? list[idx].progress_pct : 0)),
+      processed_tiles: Number(payload.processed_tiles ?? (idx >= 0 ? list[idx].processed_tiles : 0)),
+      total_tiles: Number(payload.total_tiles ?? (idx >= 0 ? list[idx].total_tiles : 0)),
+      detected_count: Number(payload.detected_count ?? (idx >= 0 ? list[idx].detected_count : 0)),
+      error_message: payload.error_message ?? (idx >= 0 ? list[idx].error_message : null),
+    };
+    if (idx >= 0) list[idx] = merged;
+    else list.unshift(merged);
+    trState.inferJobsByDs.set(dsCode, list.slice(0, 10));
+
+    if (state.activeMosaicDatasetCode === dsCode) {
+      renderDatasetAiInferJobsBox(dsCode);
+      if (payload.status === "COMPLETED") {
+        showToast(
+          `原生分辨率 AI 解译完成，提取 ${payload.detected_count ?? 0} 个矢量图斑并已自动叠加！`
+        );
+      } else if (payload.status === "FAILED") {
+        showToast(`AI 解译失败：${payload.error_message || "请检查算力节点日志"}`);
+      } else if (payload.status === "STOPPED") {
+        showToast("已中止当前 AI 解译任务");
+      }
+    }
+  }
+
+  function renderDatasetAiInferJobsBox(dsCode) {
+    const box = $("ds-ai-infer-jobs-box");
+    if (!box) return;
+    const allJobs = trState.inferJobsByDs.get(dsCode) || [];
+    const runningJobs = allJobs.filter((j) =>
+      ["QUEUED", "RUNNING", "STOPPING"].includes(j.status)
+    );
+    const historyJobs = allJobs.filter(
+      (j) => !["QUEUED", "RUNNING", "STOPPING"].includes(j.status)
+    );
+    if (runningJobs.length === 0 && historyJobs.length === 0) {
+      box.classList.add("hidden");
+      box.innerHTML = "";
+      return;
+    }
+    box.classList.remove("hidden");
+
+    const runningHtml = runningJobs
+      .slice(0, 3)
+      .map((j) => {
+        const pct = Math.max(0, Math.min(100, Number(j.progress_pct) || 0));
+        const stTxt =
+          j.status === "QUEUED"
+            ? "排队等待算力节点"
+            : j.status === "STOPPING"
+              ? "正在停止…"
+              : `已完成 ${j.processed_tiles || 0} / ${j.total_tiles || "?"} 块 (${pct.toFixed(1)}%) · 提取 ${j.detected_count || 0} 个图斑`;
+        return `
+          <div class="ds-infer-job-card is-running" data-infer-job-id="${escapeHtml(j.job_id)}">
+            <div class="ds-infer-job-top">
+              <span class="ds-infer-job-title" title="${escapeHtml(j.model_name || "AI 解译任务")}">${escapeHtml(j.model_name || "AI 解译任务")}</span>
+              <button type="button" class="btn btn-xs danger-outline btn-stop-infer-job" data-stop-infer-job="${escapeHtml(j.job_id)}">停止</button>
+            </div>
+            <div class="ds-infer-job-meta">
+              <span>${escapeHtml(stTxt)}</span>
+            </div>
+            <div class="ds-infer-job-bar"><div class="ds-infer-job-fill" style="width:${pct.toFixed(1)}%"></div></div>
+          </div>
+        `;
+      })
+      .join("");
+
+    const formatJobTime = (iso) => {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return "";
+      const mm = String(d.getMonth() + 1).padStart(2, "0");
+      const dd = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mi = String(d.getMinutes()).padStart(2, "0");
+      return `${mm}-${dd} ${hh}:${mi}`;
+    };
+
+    const statusMeta = (st) => {
+      if (st === "COMPLETED") return { label: "已完成", cls: "is-ok" };
+      if (st === "FAILED") return { label: "失败", cls: "is-err" };
+      if (st === "STOPPED") return { label: "已停止", cls: "is-muted" };
+      return { label: st || "未知", cls: "is-muted" };
+    };
+
+    const historyOpen = Boolean(trState.inferJobsHistoryOpen);
+    const historyHtml =
+      historyJobs.length > 0
+        ? `
+          <details class="ds-infer-jobs-history"${historyOpen ? " open" : ""}>
+            <summary class="ds-infer-jobs-history-sum">
+              <span>解译任务列表 (${historyJobs.length})</span>
+              <span class="ds-infer-jobs-history-hint">点击展开 / 删除记录</span>
+            </summary>
+            <div class="ds-infer-jobs-history-list">
+              ${historyJobs
+                .slice(0, 12)
+                .map((j) => {
+                  const sm = statusMeta(j.status);
+                  const subParts = [];
+                  if (j.total_tiles) {
+                    subParts.push(`${j.processed_tiles || 0}/${j.total_tiles} 块`);
+                  }
+                  if (j.status === "COMPLETED" || j.detected_count > 0) {
+                    subParts.push(`${j.detected_count || 0} 图斑`);
+                  }
+                  const tStr = formatJobTime(j.finished_at || j.updated_at || j.created_at);
+                  if (tStr) subParts.push(tStr);
+                  const errLine =
+                    j.status === "FAILED" && j.error_message
+                      ? `<div class="ds-infer-job-hist-err" title="${escapeHtml(j.error_message)}">${escapeHtml(j.error_message)}</div>`
+                      : "";
+                  return `
+                    <div class="ds-infer-job-hist-row" data-infer-job-id="${escapeHtml(j.job_id)}">
+                      <div class="ds-infer-job-hist-main">
+                        <div class="ds-infer-job-hist-head">
+                          <span class="ds-infer-job-hist-name" title="${escapeHtml(j.model_name || "AI 解译任务")}">${escapeHtml(j.model_name || "AI 解译任务")}</span>
+                          <span class="ds-infer-job-badge ${sm.cls}">${sm.label}</span>
+                        </div>
+                        <div class="ds-infer-job-hist-sub">${escapeHtml(subParts.join(" · "))}</div>
+                        ${errLine}
+                      </div>
+                      <button type="button" class="btn btn-xs danger-outline" data-del-infer-job="${escapeHtml(j.job_id)}" title="删除此解译任务记录">删除</button>
+                    </div>
+                  `;
+                })
+                .join("")}
+            </div>
+          </details>
+        `
+        : "";
+
+    box.innerHTML = runningHtml + historyHtml;
+
+    const detailsEl = box.querySelector(".ds-infer-jobs-history");
+    detailsEl?.addEventListener("toggle", () => {
+      trState.inferJobsHistoryOpen = detailsEl.open;
+    });
+
+    box.querySelectorAll("[data-stop-infer-job]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const jid = btn.dataset.stopInferJob;
+        btn.disabled = true;
+        try {
+          await apiJson(`/api/v1/ai-inference/jobs/${encodeURIComponent(jid)}/stop`, {
+            method: "POST",
+          });
+          showToast("已发送停止解译指令");
+        } catch (err) {
+          showToast(err.message);
+          btn.disabled = false;
+        }
+      });
+    });
+    box.querySelectorAll("[data-del-infer-job]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const jid = btn.dataset.delInferJob;
+        btn.disabled = true;
+        try {
+          await apiJson(`/api/v1/ai-inference/jobs/${encodeURIComponent(jid)}`, {
+            method: "DELETE",
+          });
+          const cur = (trState.inferJobsByDs.get(dsCode) || []).filter((x) => x.job_id !== jid);
+          trState.inferJobsByDs.set(dsCode, cur);
+          renderDatasetAiInferJobsBox(dsCode);
+          showToast("已删除解译任务记录");
+        } catch (err) {
+          showToast(err.message || "删除解译任务失败");
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  async function openDatasetAiInferModal(preferModelId = null, opts = {}) {
+    if (!requireLogin()) return;
+    const isFromProject = Boolean(opts?.projectId);
+    let allDs = Array.isArray(state.modelDatasets) && state.modelDatasets.length > 0
+      ? state.modelDatasets
+      : Array.isArray(state.datasetsAll) && state.datasetsAll.length > 0
+        ? state.datasetsAll
+        : [];
+    if (allDs.length === 0) {
+      try {
+        const raw = await apiJson("/api/v1/model/datasets?limit=200");
+        allDs = Array.isArray(raw) ? raw : Array.isArray(raw?.datasets) ? raw.datasets : [];
+        state.datasetsAll = allDs;
+      } catch {}
+    }
+
+    let dsCode = opts?.datasetCode || state.activeMosaicDatasetCode || (isFromProject ? allDs[0]?.code || "" : "");
+    if (!dsCode) {
+      showToast("请先打开或创建一个数据集");
+      return;
+    }
+    trState.inferTargetProjectId = opts?.projectId || null;
+    trState.inferSelectedDatasetCode = dsCode;
     $("ds-ai-infer-err")?.classList.add("hidden");
+
+    const t1Wrap = $("wrap-ds-ai-infer-t1");
+    const t1Sel = $("sel-ds-ai-infer-t1");
+    if (t1Wrap && t1Sel) {
+      t1Wrap.classList.toggle("hidden", !isFromProject);
+      if (isFromProject) {
+        t1Sel.innerHTML = allDs
+          .map((d) => {
+            const cnt = d.item_count != null ? ` · ${d.item_count}景` : "";
+            return `<option value="${escapeHtml(d.code)}">${escapeHtml(d.name)}${cnt} (${escapeHtml(
+              d.code
+            )})</option>`;
+          })
+          .join("");
+        if (dsCode && Array.from(t1Sel.options).some((o) => o.value === dsCode)) {
+          t1Sel.value = dsCode;
+        }
+        t1Sel.onchange = async () => {
+          trState.inferSelectedDatasetCode = t1Sel.value;
+          if (typeof window.__activateDatasetMosaicForInfer === "function") {
+            await window.__activateDatasetMosaicForInfer(t1Sel.value);
+          }
+          populateT2Select(t1Sel.value, "");
+          updateDatasetAiInferEstimate();
+        };
+      }
+    }
+
+    const populateT2Select = (baseCode, preferT2 = "") => {
+      const t2Sel = $("sel-ds-ai-infer-t2");
+      if (!t2Sel) return;
+      const baseDs = allDs.find((d) => d && d.code === baseCode) || null;
+      const curBbox =
+        (Array.isArray(baseDs?.bbox) && baseDs.bbox.length === 4 ? baseDs.bbox : null) ||
+        (Array.isArray(state.activeMosaicDatasetBbox) && state.activeMosaicDatasetBbox.length === 4
+          ? state.activeMosaicDatasetBbox
+          : null);
+      const others = allDs.filter((d) => d && d.code !== baseCode);
+      const overlapping = [];
+      const nonOverlapping = [];
+      for (const d of others) {
+        const b = Array.isArray(d.bbox) && d.bbox.length === 4 ? d.bbox : null;
+        if (curBbox && b && intersectBbox(curBbox, b)) {
+          overlapping.push(d);
+        } else {
+          nonOverlapping.push(d);
+        }
+      }
+      const renderOpt = (d) => {
+        const cnt = d.item_count != null ? ` · ${d.item_count}景` : "";
+        return `<option value="${escapeHtml(d.code)}">${escapeHtml(d.name)}${cnt} (${escapeHtml(
+          d.code
+        )})</option>`;
+      };
+      let html = `<option value="">（不选，仅使用当前单时相）</option>`;
+      if (overlapping.length > 0) {
+        html += `<optgroup label="同区域空间重叠数据集（推荐配对）">${overlapping
+          .map(renderOpt)
+          .join("")}</optgroup>`;
+      }
+      if (nonOverlapping.length > 0) {
+        html += `<optgroup label="其他区域数据集">${nonOverlapping
+          .map(renderOpt)
+          .join("")}</optgroup>`;
+      }
+      t2Sel.innerHTML = html;
+      if (preferT2 && Array.from(t2Sel.options).some((o) => o.value === preferT2)) {
+        t2Sel.value = preferT2;
+      }
+    };
+
     if ($("ds-ai-infer-summary")) {
-      $("ds-ai-infer-summary").innerHTML = `<div>目标数据集：<strong>${escapeHtml(
-        state.activeMosaicDatasetName || dsCode
-      )}</strong> <code translate="no">${escapeHtml(dsCode)}</code></div>`;
+      if (isFromProject) {
+        $("ds-ai-infer-summary").innerHTML = `<div>所属解译项目：<strong>${escapeHtml(
+          opts.projectName || "AI 解译项目"
+        )}</strong></div>`;
+      } else {
+        $("ds-ai-infer-summary").innerHTML = `<div>目标数据集：<strong>${escapeHtml(
+          opts?.datasetName || state.activeMosaicDatasetName || dsCode
+        )}</strong> <code translate="no">${escapeHtml(dsCode)}</code></div>`;
+      }
+    }
+
+    if (isFromProject && dsCode && state.activeMosaicDatasetCode !== dsCode) {
+      if (typeof window.__activateDatasetMosaicForInfer === "function") {
+        await window.__activateDatasetMosaicForInfer(dsCode);
+      }
     }
 
     try {
@@ -2986,6 +3429,7 @@ export function initModelTrainingModule(ctx) {
       activeModels.sort(
         (a, b) => (a.source_kind === "TRAINED" ? -1 : 1) - (b.source_kind === "TRAINED" ? -1 : 1)
       );
+      trState.inferModels = activeModels;
       const sel = $("sel-ds-ai-infer-model");
       if (sel) {
         sel.innerHTML = activeModels
@@ -3003,31 +3447,60 @@ export function initModelTrainingModule(ctx) {
         }
       }
 
-      const t2Sel = $("sel-ds-ai-infer-t2");
-      if (t2Sel) {
-        const allDs = Array.isArray(state.modelDatasets) ? state.modelDatasets : [];
-        t2Sel.innerHTML = allDs
-          .filter((d) => d.code !== dsCode)
-          .map(
-            (d) =>
-              `<option value="${escapeHtml(d.code)}">${escapeHtml(d.name)} (${escapeHtml(
-                d.code
-              )})</option>`
-          )
-          .join("");
+      populateT2Select(dsCode, opts?.compareDatasetCode || "");
+      const threshEl = $("inp-ds-ai-infer-thresh");
+      const threshValEl = $("ds-ai-infer-thresh-val");
+      if (threshEl && threshValEl) {
+        threshValEl.textContent = Number(threshEl.value || 0.45).toFixed(2);
       }
       syncDatasetInferT2Visibility();
+      setDatasetAiInferAoiMode(trState.inferCustomBbox ? "custom_bbox" : "viewport");
       openModal("modal-ds-ai-infer");
     } catch (err) {
       showToast(`加载可用 AI 模型列表失败: ${err.message}`);
     }
   }
 
+  function isBitemporalCapableModel(model) {
+    if (!model) return false;
+    if (model.task_type === "change_detection") return true;
+    if (model.input_spec?.supports_bitemporal) return true;
+    const wp = String(model.weights_path || "").toLowerCase();
+    const code = String(model.code || "").toLowerCase();
+    return wp.includes("ftw") || wp.includes("efnet") || wp.includes("prue") || code.includes("ftw");
+  }
+
   function syncDatasetInferT2Visibility() {
     const sel = $("sel-ds-ai-infer-model");
-    const opt = sel?.selectedOptions?.[0];
-    const isCd = opt?.dataset?.task === "change_detection";
-    $("wrap-ds-ai-infer-t2")?.classList.toggle("hidden", !isCd);
+    const model = trState.inferModels.find((m) => m.model_id === sel?.value) || null;
+    const isCd = model?.task_type === "change_detection";
+    const supportsT2 = isBitemporalCapableModel(model);
+    const wrap = $("wrap-ds-ai-infer-t2");
+    if (wrap) {
+      wrap.classList.toggle("hidden", !supportsT2);
+      const lbl = wrap.querySelector("span");
+      if (lbl) {
+        lbl.textContent = isCd
+          ? "对比后时相 (T2) 数据集（双时相变化检测必填）"
+          : "对比第二时相 (T2) 数据集（FTW 推荐选跨季哨兵/多光谱数据集，双时相切块精度提升 6×）";
+      }
+    }
+    const patchSel = $("sel-ds-ai-infer-patch-size");
+    const modelPatch = Number(model?.input_spec?.patch_size);
+    if (patchSel && Number.isFinite(modelPatch) && modelPatch > 0) {
+      const nearest = [256, 512, 1024, 2048].reduce((best, v) =>
+        Math.abs(v - modelPatch) < Math.abs(best - modelPatch) ? v : best
+      );
+      patchSel.value = String(nearest);
+    }
+    const defThresh = Number(model?.input_spec?.default_threshold);
+    const threshEl = $("inp-ds-ai-infer-thresh");
+    const threshValEl = $("ds-ai-infer-thresh-val");
+    if (threshEl && Number.isFinite(defThresh) && defThresh >= 0.1 && defThresh <= 0.9) {
+      threshEl.value = defThresh.toFixed(2);
+      if (threshValEl) threshValEl.textContent = defThresh.toFixed(2);
+    }
+    updateDatasetAiInferEstimate();
   }
 
   // ---------------------------------------------------------------------------
@@ -4113,41 +4586,89 @@ export function initModelTrainingModule(ctx) {
     $("btn-ss-generate-confirm")?.addEventListener("click", generateSampleSetFromActiveSampleProject);
     $("btn-ds-ai-infer-open")?.addEventListener("click", () => openDatasetAiInferModal(null));
     $("sel-ds-ai-infer-model")?.addEventListener("change", syncDatasetInferT2Visibility);
+    $("inp-ds-ai-infer-thresh")?.addEventListener("input", (e) => {
+      const valEl = $("ds-ai-infer-thresh-val");
+      if (valEl) valEl.textContent = Number(e.target.value || 0.45).toFixed(2);
+    });
+    $("sel-ds-ai-infer-gsd-mode")?.addEventListener("change", updateDatasetAiInferEstimate);
+    $("sel-ds-ai-infer-patch-size")?.addEventListener("change", updateDatasetAiInferEstimate);
+    $("sel-ds-ai-infer-overlap")?.addEventListener("change", updateDatasetAiInferEstimate);
+    document.querySelectorAll("#ds-ai-infer-aoi-seg [data-infer-aoi]").forEach((btn) => {
+      btn.addEventListener("click", () => setDatasetAiInferAoiMode(btn.dataset.inferAoi));
+    });
+    $("btn-ds-ai-infer-draw-aoi")?.addEventListener("click", () => {
+      if (typeof startDatasetAiInferDrawAoi === "function") {
+        startDatasetAiInferDrawAoi();
+      }
+    });
 
     $("form-ds-ai-infer")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (!requireLogin()) return;
-      const dsCode = state.activeMosaicDatasetCode;
+      const dsCode =
+        (trState.inferTargetProjectId && $("sel-ds-ai-infer-t1")?.value) ||
+        trState.inferSelectedDatasetCode ||
+        state.activeMosaicDatasetCode;
       if (!dsCode) return;
       const errEl = $("ds-ai-infer-err");
       errEl?.classList.add("hidden");
+      const effBbox = resolveInferEffectiveBbox();
+      if (!effBbox) {
+        if (errEl) {
+          errEl.textContent = "当前解译范围无效或与数据集无交集，请重新调整视野或框选 AOI";
+          errEl.classList.remove("hidden");
+        }
+        return;
+      }
       const btn = $("btn-ds-ai-infer-submit");
-      const origTxt = btn?.textContent || "开始全图解译";
+      const origTxt = btn?.textContent || "提交原生分辨率解译";
       if (btn) {
         btn.disabled = true;
-        btn.textContent = "ib-modules 正在滑窗推理解译…";
+        btn.textContent = "正在提交异步解译任务…";
       }
       try {
         const sel = $("sel-ds-ai-infer-model");
-        const isCd = sel?.selectedOptions?.[0]?.dataset?.task === "change_detection";
+        const model = trState.inferModels.find((m) => m.model_id === sel?.value) || null;
+        const supportsT2 = isBitemporalCapableModel(model);
+        const t2Code = supportsT2 ? String($("sel-ds-ai-infer-t2")?.value || "").trim() : "";
         const res = await apiJson(
           `/api/v1/model/datasets/${encodeURIComponent(dsCode)}/ai-infer`,
           {
             method: "POST",
             body: {
               model_id: sel.value,
-              compare_dataset_code: isCd ? $("sel-ds-ai-infer-t2").value : undefined,
+              project_id: trState.inferTargetProjectId || undefined,
+              compare_dataset_code: t2Code || undefined,
+              aoi_mode: trState.inferAoiMode,
+              aoi_bbox: effBbox,
+              gsd_mode: $("sel-ds-ai-infer-gsd-mode")?.value || "model_gsd",
+              patch_size: Number($("sel-ds-ai-infer-patch-size")?.value) || undefined,
+              overlap_px: Number($("sel-ds-ai-infer-overlap")?.value ?? 64),
               threshold: Number($("inp-ds-ai-infer-thresh").value) || 0.45,
-              max_tiles: Number($("sel-ds-ai-infer-tiles").value) || 16,
+              merge_seam_polygons: true,
               title: $("inp-ds-ai-infer-title").value.trim() || undefined,
             },
           }
         );
         closeModal("modal-ds-ai-infer");
-        showToast(`全图 AI 解译完成，提取 ${res.detected_count ?? 0} 个矢量图斑并已挂载至解译成果！`);
-        if (typeof reloadActiveDatasetAssets === "function") {
-          await reloadActiveDatasetAssets(dsCode, res.asset?.asset_id);
+        if (trState.inferTargetProjectId && typeof window.__onInferenceProjectJobSubmitted === "function") {
+          window.__onInferenceProjectJobSubmitted(trState.inferTargetProjectId, res.job || null, dsCode);
+        } else if (typeof switchDatasetInspectorTab === "function") {
+          switchDatasetInspectorTab("inferences");
         }
+        if (res.job) {
+          handleDatasetInferRealtimeEvent({
+            job_id: res.job.job_id,
+            dataset_code: dsCode,
+            model_name: res.job.model_name,
+            status: res.job.status,
+            progress_pct: res.job.progress_pct || 0,
+            processed_tiles: res.job.processed_tiles || 0,
+            total_tiles: res.job.params?.estimated_tiles || res.job.total_tiles || 0,
+            detected_count: 0,
+          });
+        }
+        showToast("已提交原生分辨率 AI 解译任务，算力节点正在后台执行并实时回传进度");
       } catch (err) {
         if (errEl) {
           errEl.textContent = err.message;
@@ -4210,6 +4731,13 @@ export function initModelTrainingModule(ctx) {
     },
     refreshPublishedModelsInSampleExtractSelect,
     refreshTrainingWorkspace,
+    refreshDatasetAiInferJobs,
+    openDatasetAiInferModal,
+    onDatasetAiInferAoiDrawn(bbox) {
+      trState.inferCustomBbox = bbox;
+      setDatasetAiInferAoiMode("custom_bbox");
+      openModal("modal-ds-ai-infer");
+    },
     onRealtimeEvent: handleRealtimeEvent,
     onRealtimeWsStateChanged(isConnected, isReconnect) {
       trState.wsConnected = Boolean(isConnected);

@@ -5934,6 +5934,8 @@ struct RasterTileStyleQuery {
     decloud: Option<String>,
     /// 可选：逗号分隔的隐藏景 UUID 列表（用于在数据集「影像」面板按景勾选控制显隐）
     exclude_items: Option<String>,
+    /// 可选：设为 1/true 时按数据集关联的行政区划边界透明裁剪瓦片
+    clip_region: Option<String>,
     access_token: Option<String>,
     token: Option<String>,
 }
@@ -6024,6 +6026,25 @@ async fn tile_dataset_mosaic_xyz(
         })
         .unwrap_or_default();
 
+    let coord = XyzTileCoord { z, x, y };
+    let want_clip_region = matches!(
+        style.clip_region.as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    if want_clip_region {
+        if let Some(ref aoi) = ds.aoi_geojson {
+            if !catalog_tile::tile_intersects_geojson_bbox(coord, aoi) {
+                let empty = catalog_tile::empty_tile_bytes(fmt)?;
+                return Ok((
+                    StatusCode::OK,
+                    [(header::CONTENT_TYPE, fmt.content_type())],
+                    empty,
+                )
+                    .into_response());
+            }
+        }
+    }
+
     let (cache_prefix, hrefs) = repo
         .resolve_dataset_mosaic_tile_sources(&code_or_id, z, x, y, &exclude_ids)
         .await?;
@@ -6035,10 +6056,22 @@ async fn tile_dataset_mosaic_xyz(
         }
     }
 
-    let bytes = state
+    let mut bytes = state
         .tiles
-        .get_or_render_mosaic_xyz_tile(&cache_prefix, paths, XyzTileCoord { z, x, y }, fmt, spec)
+        .get_or_render_mosaic_xyz_tile(&cache_prefix, paths, coord, fmt, spec)
         .await?;
+
+    if want_clip_region {
+        if let Some(ref aoi) = ds.aoi_geojson {
+            let aoi_owned = aoi.clone();
+            let raw_bytes = bytes;
+            bytes = tokio::task::spawn_blocking(move || {
+                catalog_tile::clip_tile_bytes_to_geojson(&raw_bytes, coord, fmt, &aoi_owned)
+            })
+            .await
+            .map_err(|e| CatalogError::Internal(format!("区划瓦片裁剪线程异常: {e}")))??;
+        }
+    }
 
     Ok((
         StatusCode::OK,

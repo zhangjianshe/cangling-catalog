@@ -694,6 +694,10 @@ pub struct CompleteTrainingRunInput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiInferenceJob {
     pub job_id: Uuid,
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
+    #[serde(default)]
+    pub run_number: i32,
     pub dataset_id: Uuid,
     pub dataset_code: Option<String>,
     pub compare_dataset_id: Option<Uuid>,
@@ -716,6 +720,55 @@ pub struct AiInferenceJob {
     pub finished_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InferenceProject {
+    pub project_id: Uuid,
+    pub code: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub dataset_id: Option<Uuid>,
+    pub dataset_code: Option<String>,
+    pub dataset_name: Option<String>,
+    pub compare_dataset_id: Option<Uuid>,
+    pub compare_dataset_code: Option<String>,
+    pub compare_dataset_name: Option<String>,
+    pub default_model_id: Option<Uuid>,
+    pub default_model_name: Option<String>,
+    pub default_model_version: Option<String>,
+    pub aoi_mode: String,
+    pub aoi_bbox: Option<[f64; 4]>,
+    pub run_count: i64,
+    pub asset_count: i64,
+    pub latest_status: Option<String>,
+    pub created_by: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInferenceProjectInput {
+    pub code: Option<String>,
+    pub name: String,
+    pub description: Option<String>,
+    pub dataset_id: Option<Uuid>,
+    pub compare_dataset_id: Option<Uuid>,
+    pub default_model_id: Option<Uuid>,
+    pub aoi_mode: Option<String>,
+    pub aoi_bbox: Option<[f64; 4]>,
+    pub created_by: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct UpdateInferenceProjectInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub dataset_id: Option<Uuid>,
+    pub compare_dataset_id: Option<Option<Uuid>>,
+    pub default_model_id: Option<Option<Uuid>>,
+    pub aoi_mode: Option<String>,
+    pub aoi_bbox: Option<Option<[f64; 4]>>,
 }
 
 /// 校验并归一化模型/样本集代码标识

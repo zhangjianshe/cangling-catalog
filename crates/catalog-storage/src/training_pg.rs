@@ -1,9 +1,10 @@
 use catalog_core::{
     AiInferenceJob, AiModelRecord, AiWorkerHeartbeatInput, AiWorkerNode, CatalogError,
-    CompleteTrainingRunInput, CreateSampleSetRecordInput, CreateTrainingProjectInput,
-    CreateTrainingRunInput, DatasetLabelClass, RemoteSensingModelArchSpec, SampleSet,
-    SampleSetGrant, TrainingProject, TrainingRun, TrainingRunEventInput,
-    UpdateTrainingProjectInput, UpsertSampleSetGrantInput, builtin_remote_sensing_model_catalog,
+    CompleteTrainingRunInput, CreateInferenceProjectInput, CreateSampleSetRecordInput,
+    CreateTrainingProjectInput, CreateTrainingRunInput, DatasetLabelClass, InferenceProject,
+    RemoteSensingModelArchSpec, SampleSet, SampleSetGrant, TrainingProject, TrainingRun,
+    TrainingRunEventInput, UpdateInferenceProjectInput, UpdateTrainingProjectInput,
+    UpsertSampleSetGrantInput, builtin_remote_sensing_model_catalog,
     default_hyperparams_for_arch, hyperparams_from_arch_spec, normalize_resource_code,
     normalize_sample_task_type, primary_metric_for_task,
 };
@@ -344,7 +345,86 @@ impl CatalogRepository {
         viewer_username: Option<&str>,
         is_admin: bool,
     ) -> Result<Vec<SampleSet>, CatalogError> {
+        let (items, _) = self
+            .list_sample_sets_paged(
+                task_type,
+                source_project_id,
+                for_training_project_id,
+                None,
+                None,
+                None,
+                viewer_username,
+                is_admin,
+            )
+            .await?;
+        Ok(items)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn list_sample_sets_paged(
+        &self,
+        task_type: Option<&str>,
+        source_project_id: Option<Uuid>,
+        for_training_project_id: Option<Uuid>,
+        query_text: Option<&str>,
+        limit: Option<i64>,
+        offset: Option<i64>,
+        viewer_username: Option<&str>,
+        is_admin: bool,
+    ) -> Result<(Vec<SampleSet>, i64), CatalogError> {
         let viewer = viewer_username.unwrap_or("");
+        let task_filter = task_type
+            .map(str::trim)
+            .filter(|t| !t.is_empty() && *t != "all");
+        let kw_pattern = query_text
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("%{}%", q));
+
+        let total: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*)::bigint
+            FROM cc_sample_sets s
+            WHERE ($2::text IS NULL OR s.task_type = $2)
+              AND ($3::uuid IS NULL OR s.source_project_id = $3)
+              AND (
+                  $6::text IS NULL
+                  OR s.name ILIKE $6
+                  OR s.code ILIKE $6
+                  OR COALESCE(s.source_project_code, '') ILIKE $6
+                  OR COALESCE(s.source_project_name, '') ILIKE $6
+                  OR s.created_by ILIKE $6
+              )
+              AND (
+                  $5 = TRUE
+                  OR s.is_public = TRUE
+                  OR s.created_by = $1
+                  OR EXISTS(
+                      SELECT 1 FROM cc_sample_set_grants g
+                      WHERE g.sample_set_id = s.sample_set_id
+                        AND (
+                            (g.grant_type = 'USER' AND g.grantee_username = $1)
+                            OR ($4::uuid IS NOT NULL AND g.grant_type = 'TRAINING_PROJECT' AND g.grantee_project_id = $4)
+                            OR (g.grant_type = 'TRAINING_PROJECT' AND EXISTS(
+                                SELECT 1 FROM cc_training_projects tp
+                                WHERE tp.training_project_id = g.grantee_project_id AND tp.created_by = $1
+                            ))
+                        )
+                        AND (g.expires_at IS NULL OR g.expires_at > NOW())
+                  )
+              )
+            "#,
+        )
+        .bind(viewer)
+        .bind(task_filter)
+        .bind(source_project_id)
+        .bind(for_training_project_id)
+        .bind(is_admin)
+        .bind(kw_pattern.as_deref())
+        .fetch_one(self.pool())
+        .await
+        .map_err(|e| db_err("统计样本集总数失败", e))?;
+
         let rows = sqlx::query(
             r#"
             SELECT s.*,
@@ -375,6 +455,14 @@ impl CatalogRepository {
             WHERE ($2::text IS NULL OR s.task_type = $2)
               AND ($3::uuid IS NULL OR s.source_project_id = $3)
               AND (
+                  $6::text IS NULL
+                  OR s.name ILIKE $6
+                  OR s.code ILIKE $6
+                  OR COALESCE(s.source_project_code, '') ILIKE $6
+                  OR COALESCE(s.source_project_name, '') ILIKE $6
+                  OR s.created_by ILIKE $6
+              )
+              AND (
                   $5 = TRUE
                   OR s.is_public = TRUE
                   OR s.created_by = $1
@@ -393,21 +481,27 @@ impl CatalogRepository {
                   )
               )
             ORDER BY s.updated_at DESC, s.version DESC
+            LIMIT $7 OFFSET $8
             "#,
         )
         .bind(viewer)
-        .bind(task_type.filter(|t| !t.trim().is_empty() && *t != "all"))
+        .bind(task_filter)
         .bind(source_project_id)
         .bind(for_training_project_id)
         .bind(is_admin)
+        .bind(kw_pattern.as_deref())
+        .bind(limit)
+        .bind(offset.unwrap_or(0).max(0))
         .fetch_all(self.pool())
         .await
         .map_err(|e| db_err("查询样本集列表失败", e))?;
 
-        Ok(rows
-            .iter()
-            .map(|r| Self::map_sample_set_row(r, viewer_username, is_admin))
-            .collect())
+        Ok((
+            rows.iter()
+                .map(|r| Self::map_sample_set_row(r, viewer_username, is_admin))
+                .collect(),
+            total,
+        ))
     }
 
     pub async fn update_sample_set_meta(
@@ -1626,7 +1720,7 @@ impl CatalogRepository {
         supported_archs: &[String],
         lease_seconds: i64,
     ) -> Result<Option<TrainingRun>, CatalogError> {
-        let lease_until = Utc::now() + Duration::seconds(lease_seconds.max(60));
+        let lease_until = Utc::now() + Duration::seconds(lease_seconds.max(600));
         let claimed_id: Option<Uuid> = sqlx::query_scalar(
             r#"
             WITH next_run AS (
@@ -1709,7 +1803,7 @@ impl CatalogRepository {
             .preview_images
             .as_ref()
             .map(|v| serde_json::to_value(v).unwrap_or_else(|_| json!([])));
-        let lease_until = Utc::now() + Duration::seconds(lease_seconds.max(60));
+        let lease_until = Utc::now() + Duration::seconds(lease_seconds.max(600));
 
         let status: String = sqlx::query_scalar(
             r#"
@@ -2088,22 +2182,36 @@ impl CatalogRepository {
         Ok(res.rows_affected() > 0)
     }
 
-    pub async fn create_ai_inference_job(
+    pub async fn create_ai_inference_job_with_project(
         &self,
+        project_id: Option<Uuid>,
         dataset_id: Uuid,
         compare_dataset_id: Option<Uuid>,
         model_id: Uuid,
         params: &Value,
         created_by: &str,
     ) -> Result<AiInferenceJob, CatalogError> {
+        let run_number: i32 = if let Some(pid) = project_id {
+            sqlx::query_scalar(
+                "SELECT COALESCE(MAX(run_number), 0)::INT + 1 FROM cc_ai_inference_jobs WHERE project_id = $1",
+            )
+            .bind(pid)
+            .fetch_one(self.pool())
+            .await
+            .map_err(|e| db_err("计算解译项目执行序号失败", e))?
+        } else {
+            1
+        };
         let job_id: Uuid = sqlx::query_scalar(
             r#"
             INSERT INTO cc_ai_inference_jobs (
-                dataset_id, compare_dataset_id, model_id, params, status, created_by
-            ) VALUES ($1, $2, $3, $4, 'QUEUED', $5)
+                project_id, run_number, dataset_id, compare_dataset_id, model_id, params, status, created_by
+            ) VALUES ($1, $2, $3, $4, $5, $6, 'QUEUED', $7)
             RETURNING job_id
             "#,
         )
+        .bind(project_id)
+        .bind(run_number)
         .bind(dataset_id)
         .bind(compare_dataset_id)
         .bind(model_id)
@@ -2113,9 +2221,68 @@ impl CatalogRepository {
         .await
         .map_err(|e| db_err("创建全图 AI 解译任务失败", e))?;
 
+        if let Some(pid) = project_id {
+            let _ = sqlx::query(
+                "UPDATE cc_inference_projects SET dataset_id = COALESCE(dataset_id, $2), updated_at = NOW() WHERE project_id = $1",
+            )
+            .bind(pid)
+            .bind(dataset_id)
+            .execute(self.pool())
+            .await;
+        }
+
         self.get_ai_inference_job(job_id)
             .await?
             .ok_or_else(|| CatalogError::Internal("创建全图解译任务后读取失败".into()))
+    }
+
+    pub async fn create_ai_inference_job(
+        &self,
+        dataset_id: Uuid,
+        compare_dataset_id: Option<Uuid>,
+        model_id: Uuid,
+        params: &Value,
+        created_by: &str,
+    ) -> Result<AiInferenceJob, CatalogError> {
+        self.create_ai_inference_job_with_project(
+            None,
+            dataset_id,
+            compare_dataset_id,
+            model_id,
+            params,
+            created_by,
+        )
+        .await
+    }
+
+    fn map_ai_inference_job_row(r: &sqlx::postgres::PgRow) -> AiInferenceJob {
+        AiInferenceJob {
+            job_id: r.get("job_id"),
+            project_id: r.try_get("project_id").ok().flatten(),
+            run_number: r.try_get("run_number").unwrap_or(1),
+            dataset_id: r.get("dataset_id"),
+            dataset_code: r.get("dataset_code"),
+            compare_dataset_id: r.get("compare_dataset_id"),
+            compare_dataset_code: r.get("compare_dataset_code"),
+            model_id: r.get("model_id"),
+            model_code: r.get("model_code"),
+            model_version: r.get("model_version"),
+            model_name: r.get("model_name"),
+            params: r.get("params"),
+            status: r.get("status"),
+            worker_id: r.get("worker_id"),
+            progress_pct: r.get("progress_pct"),
+            processed_tiles: r.get("processed_tiles"),
+            total_tiles: r.get("total_tiles"),
+            detected_count: r.get("detected_count"),
+            result_asset_id: r.get("result_asset_id"),
+            error_message: r.get("error_message"),
+            created_by: r.get("created_by"),
+            started_at: r.get("started_at"),
+            finished_at: r.get("finished_at"),
+            created_at: r.get("created_at"),
+            updated_at: r.get("updated_at"),
+        }
     }
 
     pub async fn get_ai_inference_job(
@@ -2142,31 +2309,223 @@ impl CatalogRepository {
         .await
         .map_err(|e| db_err("查询全图解译任务详情失败", e))?;
 
-        Ok(row.map(|r| AiInferenceJob {
-            job_id: r.get("job_id"),
-            dataset_id: r.get("dataset_id"),
-            dataset_code: r.get("dataset_code"),
-            compare_dataset_id: r.get("compare_dataset_id"),
-            compare_dataset_code: r.get("compare_dataset_code"),
-            model_id: r.get("model_id"),
-            model_code: r.get("model_code"),
-            model_version: r.get("model_version"),
-            model_name: r.get("model_name"),
-            params: r.get("params"),
-            status: r.get("status"),
-            worker_id: r.get("worker_id"),
-            progress_pct: r.get("progress_pct"),
-            processed_tiles: r.get("processed_tiles"),
-            total_tiles: r.get("total_tiles"),
-            detected_count: r.get("detected_count"),
-            result_asset_id: r.get("result_asset_id"),
-            error_message: r.get("error_message"),
-            created_by: r.get("created_by"),
-            started_at: r.get("started_at"),
-            finished_at: r.get("finished_at"),
-            created_at: r.get("created_at"),
-            updated_at: r.get("updated_at"),
-        }))
+        Ok(row.as_ref().map(Self::map_ai_inference_job_row))
+    }
+
+    pub async fn list_dataset_ai_inference_jobs(
+        &self,
+        dataset_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<AiInferenceJob>, CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT j.*,
+                   d1.code AS dataset_code,
+                   d2.code AS compare_dataset_code,
+                   m.code AS model_code,
+                   m.version AS model_version,
+                   m.name AS model_name
+            FROM cc_ai_inference_jobs j
+            JOIN cc_model_datasets d1 ON d1.dataset_id = j.dataset_id
+            LEFT JOIN cc_model_datasets d2 ON d2.dataset_id = j.compare_dataset_id
+            JOIN cc_ai_models m ON m.model_id = j.model_id
+            WHERE j.dataset_id = $1
+            ORDER BY j.created_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(dataset_id)
+        .bind(limit.clamp(1, 50))
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("查询数据集解译任务列表失败", e))?;
+
+        Ok(rows.iter().map(Self::map_ai_inference_job_row).collect())
+    }
+
+    pub async fn list_dataset_inference_scene_geoms(
+        &self,
+        dataset_id: Uuid,
+    ) -> Result<(Vec<Value>, Option<f64>), CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT ST_AsGeoJSON(i.footprint)::jsonb AS fp_json,
+                   i.gsd::double precision AS gsd_m
+            FROM cc_model_dataset_items di
+            JOIN cc_imagery_items i
+              ON i.id = di.item_id AND i.acquisition_time = di.item_acq_time
+            WHERE di.dataset_id = $1
+              AND i.footprint IS NOT NULL
+            "#,
+        )
+        .bind(dataset_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("查询数据集景轮廓与分辨率失败", e))?;
+
+        let mut fps = Vec::with_capacity(rows.len());
+        let mut gsds: Vec<f64> = Vec::new();
+        for r in rows {
+            if let Ok(fp) = r.try_get::<Value, _>("fp_json")
+                && !fp.is_null()
+            {
+                fps.push(fp);
+            }
+            if let Ok(Some(g)) = r.try_get::<Option<f64>, _>("gsd_m")
+                && g.is_finite()
+                && g > 0.0
+            {
+                gsds.push(g);
+            }
+        }
+        gsds.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median_gsd = if gsds.is_empty() {
+            None
+        } else {
+            Some(gsds[gsds.len() / 2])
+        };
+        Ok((fps, median_gsd))
+    }
+
+    pub async fn claim_next_queued_ai_inference_job(
+        &self,
+        worker_id: &str,
+        lease_seconds: i64,
+    ) -> Result<Option<AiInferenceJob>, CatalogError> {
+        let lease_until = Utc::now() + Duration::seconds(lease_seconds.max(600));
+        let claimed_id: Option<Uuid> = sqlx::query_scalar(
+            r#"
+            WITH next_job AS (
+                SELECT job_id
+                FROM cc_ai_inference_jobs
+                WHERE status = 'QUEUED'
+                ORDER BY created_at ASC
+                FOR UPDATE SKIP LOCKED
+                LIMIT 1
+            )
+            UPDATE cc_ai_inference_jobs j
+            SET status = 'RUNNING',
+                worker_id = $1,
+                lease_expires_at = $2,
+                started_at = COALESCE(j.started_at, NOW()),
+                updated_at = NOW()
+            FROM next_job
+            WHERE j.job_id = next_job.job_id
+            RETURNING j.job_id
+            "#,
+        )
+        .bind(worker_id.trim())
+        .bind(lease_until)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| db_err("认领异步 AI 解译任务失败", e))?;
+
+        match claimed_id {
+            Some(id) => self.get_ai_inference_job(id).await,
+            None => Ok(None),
+        }
+    }
+
+    pub async fn update_ai_inference_job_progress(
+        &self,
+        job_id: Uuid,
+        processed_tiles: i32,
+        total_tiles: i32,
+        detected_count: i32,
+        progress_pct: f64,
+        lease_seconds: i64,
+    ) -> Result<String, CatalogError> {
+        let lease_until = Utc::now() + Duration::seconds(lease_seconds.max(600));
+        let status: String = sqlx::query_scalar(
+            r#"
+            UPDATE cc_ai_inference_jobs
+            SET processed_tiles = GREATEST(0, $2),
+                total_tiles = GREATEST(0, $3),
+                detected_count = GREATEST(0, $4),
+                progress_pct = $5,
+                lease_expires_at = $6,
+                updated_at = NOW()
+            WHERE job_id = $1
+            RETURNING status
+            "#,
+        )
+        .bind(job_id)
+        .bind(processed_tiles)
+        .bind(total_tiles)
+        .bind(detected_count)
+        .bind(progress_pct.clamp(0.0, 99.9))
+        .bind(lease_until)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|e| db_err("更新异步 AI 解译任务进度失败", e))?;
+
+        Ok(if status == "STOPPING" || status == "STOPPED" {
+            "STOP".into()
+        } else {
+            "CONTINUE".into()
+        })
+    }
+
+    pub async fn request_stop_ai_inference_job(
+        &self,
+        job_id: Uuid,
+    ) -> Result<Option<AiInferenceJob>, CatalogError> {
+        sqlx::query(
+            r#"
+            UPDATE cc_ai_inference_jobs
+            SET status = CASE
+                    WHEN status = 'QUEUED' THEN 'STOPPED'
+                    WHEN status = 'RUNNING' THEN 'STOPPING'
+                    ELSE status
+                END,
+                finished_at = CASE WHEN status = 'QUEUED' THEN NOW() ELSE finished_at END,
+                lease_expires_at = CASE WHEN status = 'QUEUED' THEN NULL ELSE lease_expires_at END,
+                updated_at = NOW()
+            WHERE job_id = $1
+            "#,
+        )
+        .bind(job_id)
+        .execute(self.pool())
+        .await
+        .map_err(|e| db_err("请求中止异步 AI 解译任务失败", e))?;
+
+        self.get_ai_inference_job(job_id).await
+    }
+
+    pub async fn reclaim_expired_ai_inference_jobs(
+        &self,
+    ) -> Result<Vec<(Uuid, Uuid, Option<String>, String)>, CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            UPDATE cc_ai_inference_jobs j
+            SET status = 'FAILED',
+                error_message = COALESCE(j.error_message, '解译容器心跳租约超时中断'),
+                lease_expires_at = NULL,
+                finished_at = NOW(),
+                updated_at = NOW()
+            FROM cc_model_datasets d
+            WHERE d.dataset_id = j.dataset_id
+              AND j.status IN ('RUNNING', 'STOPPING')
+              AND j.lease_expires_at IS NOT NULL
+              AND j.lease_expires_at < NOW() - INTERVAL '30 seconds'
+            RETURNING j.job_id, j.dataset_id, d.code AS dataset_code, j.created_by
+            "#,
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("回收超时 AI 解译任务失败", e))?;
+
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                (
+                    r.get::<Uuid, _>("job_id"),
+                    r.get::<Uuid, _>("dataset_id"),
+                    r.try_get::<Option<String>, _>("dataset_code").unwrap_or(None),
+                    r.get::<String, _>("created_by"),
+                )
+            })
+            .collect())
     }
 
     pub async fn complete_ai_inference_job(
@@ -2189,6 +2548,7 @@ impl CatalogRepository {
                 detected_count = $5,
                 result_asset_id = $6,
                 error_message = $7,
+                lease_expires_at = NULL,
                 started_at = COALESCE(started_at, NOW()),
                 finished_at = NOW(),
                 updated_at = NOW()
@@ -2205,6 +2565,919 @@ impl CatalogRepository {
         .execute(self.pool())
         .await
         .map_err(|e| db_err("更新全图解译任务完成状态失败", e))?;
+        Ok(())
+    }
+
+    pub async fn delete_ai_inference_job(&self, job_id: Uuid) -> Result<bool, CatalogError> {
+        let res = sqlx::query("DELETE FROM cc_ai_inference_jobs WHERE job_id = $1")
+            .bind(job_id)
+            .execute(self.pool())
+            .await
+            .map_err(|e| db_err("删除 AI 解译任务记录失败", e))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    // -----------------------------------------------------------------------
+    // 大规模 AI 解译矢量成果 PostGIS 空间特征库 (cc_inference_features)
+    // -----------------------------------------------------------------------
+
+    pub async fn count_inference_features(&self, asset_id: Uuid) -> Result<i64, CatalogError> {
+        let cnt: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM cc_inference_features WHERE asset_id = $1",
+        )
+        .bind(asset_id)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|e| db_err("统计解译矢量特征数量失败", e))?;
+        Ok(cnt)
+    }
+
+    /// 批量将 GeoJSON Feature 数组入库至 `cc_inference_features`（自动 ST_MakeValid + RFC 7946 CCW + 椭球面积计算）。
+    pub async fn bulk_insert_inference_features(
+        &self,
+        asset_id: Uuid,
+        dataset_id: Uuid,
+        features: &[Value],
+    ) -> Result<i64, CatalogError> {
+        if features.is_empty() {
+            return Ok(0);
+        }
+        let mut tx = self
+            .pool()
+            .begin()
+            .await
+            .map_err(|e| db_err("开启解译图斑入库事务失败", e))?;
+
+        let mut inserted_total: i64 = 0;
+        for chunk in features.chunks(400) {
+            let mut class_ids: Vec<i32> = Vec::with_capacity(chunk.len());
+            let mut class_names: Vec<Option<String>> = Vec::with_capacity(chunk.len());
+            let mut confs: Vec<Option<f64>> = Vec::with_capacity(chunk.len());
+            let mut geom_strs: Vec<String> = Vec::with_capacity(chunk.len());
+            let mut props_list: Vec<Value> = Vec::with_capacity(chunk.len());
+
+            for f in chunk {
+                let Some(geom) = f.get("geometry") else {
+                    continue;
+                };
+                let Ok(g_str) = serde_json::to_string(geom) else {
+                    continue;
+                };
+                let props = f.get("properties").cloned().unwrap_or_else(|| json!({}));
+                let cid = props
+                    .get("class_id")
+                    .or_else(|| props.get("category_id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1) as i32;
+                let cname = props
+                    .get("class_name")
+                    .or_else(|| props.get("class"))
+                    .or_else(|| props.get("label"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let conf = props.get("confidence").and_then(Value::as_f64);
+                class_ids.push(cid);
+                class_names.push(cname);
+                confs.push(conf);
+                geom_strs.push(g_str);
+                props_list.push(props);
+            }
+            if geom_strs.is_empty() {
+                continue;
+            }
+            let res = sqlx::query(
+                r#"
+                WITH raw_rows AS (
+                    SELECT
+                        cid,
+                        cname,
+                        conf,
+                        props,
+                        ST_Multi(
+                            ST_CollectionExtract(
+                                ST_ForcePolygonCCW(
+                                    ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON(g_txt), 4326))
+                                ),
+                                3
+                            )
+                        ) AS norm_geom
+                    FROM UNNEST(
+                        $3::INT[],
+                        $4::TEXT[],
+                        $5::DOUBLE PRECISION[],
+                        $6::TEXT[],
+                        $7::JSONB[]
+                    ) AS t(cid, cname, conf, g_txt, props)
+                )
+                INSERT INTO cc_inference_features (
+                    asset_id, dataset_id, class_id, class_name, confidence, area_m2, geom, properties
+                )
+                SELECT
+                    $1,
+                    $2,
+                    cid,
+                    cname,
+                    conf,
+                    COALESCE(ST_Area(norm_geom::geography), 0.0),
+                    norm_geom,
+                    props
+                FROM raw_rows
+                WHERE norm_geom IS NOT NULL AND NOT ST_IsEmpty(norm_geom)
+                "#,
+            )
+            .bind(asset_id)
+            .bind(dataset_id)
+            .bind(&class_ids)
+            .bind(&class_names)
+            .bind(&confs)
+            .bind(&geom_strs)
+            .bind(&props_list)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| db_err("批量写入 cc_inference_features 失败", e))?;
+            inserted_total += res.rows_affected() as i64;
+        }
+
+        tx.commit()
+            .await
+            .map_err(|e| db_err("提交解译图斑入库事务失败", e))?;
+        Ok(inserted_total)
+    }
+
+    /// 按视口 `bbox` + 服务端 `ST_SimplifyPreserveTopology` LOD 抽稀查询图斑（命中 GiST 索引，按面积降序）。
+    pub async fn query_inference_features_viewport(
+        &self,
+        asset_id: Uuid,
+        bbox: Option<[f64; 4]>,
+        simplify_deg: f64,
+        strip_holes: bool,
+        limit: i64,
+    ) -> Result<(Vec<Value>, i64), CatalogError> {
+        let lim = limit.clamp(1, 2000);
+        let simp = simplify_deg.clamp(0.0, 0.05);
+        let total_cnt = self.count_inference_features(asset_id).await?;
+        if total_cnt == 0 {
+            return Ok((Vec::new(), 0));
+        }
+
+        let (has_bbox, w, s, e, n) = match bbox {
+            Some([w, s, e, n]) if w < e && s < n => (true, w, s, e, n),
+            _ => (false, -180.0, -90.0, 180.0, 90.0),
+        };
+
+        let rows = sqlx::query(
+            r#"
+            WITH filtered AS (
+                SELECT
+                    feature_id,
+                    class_id,
+                    class_name,
+                    confidence,
+                    area_m2,
+                    properties,
+                    geom
+                FROM cc_inference_features
+                WHERE asset_id = $1
+                  AND ($2 = FALSE OR ST_Intersects(geom, ST_MakeEnvelope($3, $4, $5, $6, 4326)))
+                ORDER BY area_m2 DESC
+                LIMIT $7
+            ),
+            lod AS (
+                SELECT
+                    feature_id,
+                    class_id,
+                    class_name,
+                    confidence,
+                    area_m2,
+                    properties,
+                    CASE
+                        WHEN $9 THEN (
+                            SELECT ST_Multi(ST_Collect(ST_MakePolygon(ST_ExteriorRing(d.geom))))
+                            FROM ST_Dump(
+                                CASE WHEN $8 > 0 THEN ST_SimplifyPreserveTopology(filtered.geom, $8) ELSE filtered.geom END
+                            ) AS d
+                            WHERE GeometryType(d.geom) = 'POLYGON'
+                        )
+                        ELSE (
+                            CASE WHEN $8 > 0 THEN ST_SimplifyPreserveTopology(filtered.geom, $8) ELSE filtered.geom END
+                        )
+                    END AS out_geom
+                FROM filtered
+            )
+            SELECT
+                feature_id,
+                class_id,
+                class_name,
+                confidence,
+                area_m2,
+                properties,
+                ST_AsGeoJSON(ST_ForcePolygonCCW(out_geom), 6)::JSONB AS geom_json
+            FROM lod
+            WHERE out_geom IS NOT NULL AND NOT ST_IsEmpty(out_geom)
+            "#,
+        )
+        .bind(asset_id)
+        .bind(has_bbox)
+        .bind(w)
+        .bind(s)
+        .bind(e)
+        .bind(n)
+        .bind(lim)
+        .bind(simp)
+        .bind(strip_holes)
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("视口空间查询 cc_inference_features 失败", e))?;
+
+        let mut features = Vec::with_capacity(rows.len());
+        for r in rows {
+            let fid: Uuid = r.get("feature_id");
+            let cid: i32 = r.get("class_id");
+            let cname: Option<String> = r.try_get("class_name").ok().flatten();
+            let conf: Option<f64> = r.try_get("confidence").ok().flatten();
+            let area_m2: f64 = r.get("area_m2");
+            let mut props: Value = r.try_get("properties").unwrap_or_else(|_| json!({}));
+            let geom_json: Value = r.get("geom_json");
+            if let Some(map) = props.as_object_mut() {
+                map.insert("feature_id".into(), json!(fid));
+                map.insert("class_id".into(), json!(cid));
+                if let Some(cn) = cname {
+                    map.insert("class_name".into(), json!(cn));
+                }
+                if let Some(cf) = conf {
+                    map.insert("confidence".into(), json!(cf));
+                }
+                map.insert("area_m2".into(), json!((area_m2 * 100.0).round() / 100.0));
+            }
+            features.push(json!({
+                "type": "Feature",
+                "id": fid,
+                "properties": props,
+                "geometry": geom_json,
+            }));
+        }
+
+        Ok((features, total_cnt))
+    }
+
+    /// PostGIS 原生 `ST_AsMVT` 矢量瓦片渲染（EPSG:3857 切片，支持任意标准 MVT 客户端 / QGIS / MapLibre）。
+    pub async fn render_inference_asset_mvt(
+        &self,
+        asset_id: Uuid,
+        z: i32,
+        x: i32,
+        y: i32,
+    ) -> Result<Vec<u8>, CatalogError> {
+        let tile: Option<Vec<u8>> = sqlx::query_scalar(
+            r#"
+            WITH bounds AS (
+                SELECT ST_TileEnvelope($2, $3, $4) AS env3857
+            ),
+            mvtgeom AS (
+                SELECT
+                    f.feature_id::TEXT AS feature_id,
+                    f.class_id,
+                    COALESCE(f.class_name, '') AS class_name,
+                    ROUND(f.area_m2::NUMERIC, 2)::DOUBLE PRECISION AS area_m2,
+                    ST_AsMVTGeom(
+                        ST_Transform(f.geom, 3857),
+                        bounds.env3857,
+                        4096,
+                        64,
+                        true
+                    ) AS geom
+                FROM cc_inference_features f, bounds
+                WHERE f.asset_id = $1
+                  AND f.geom && ST_Transform(bounds.env3857, 4326)
+                  AND ST_Intersects(f.geom, ST_Transform(bounds.env3857, 4326))
+            )
+            SELECT ST_AsMVT(mvtgeom.*, 'inference', 4096, 'geom')
+            FROM mvtgeom
+            WHERE geom IS NOT NULL
+            "#,
+        )
+        .bind(asset_id)
+        .bind(z)
+        .bind(x)
+        .bind(y)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|e| db_err("生成解译矢量 MVT 瓦片失败", e))?;
+        Ok(tile.unwrap_or_default())
+    }
+
+    /// 在线编辑单条解译图斑（修改类别、属性或几何边界并重算椭球面积）。
+    pub async fn update_inference_feature(
+        &self,
+        asset_id: Uuid,
+        feature_id: Uuid,
+        class_id: Option<i32>,
+        class_name: Option<&str>,
+        geom_geojson: Option<&Value>,
+        properties_patch: Option<&Value>,
+    ) -> Result<Option<Value>, CatalogError> {
+        let geom_str = match geom_geojson {
+            Some(g) => Some(
+                serde_json::to_string(g)
+                    .map_err(|e| CatalogError::InvalidInput(format!("无效 GeoJSON 几何: {e}")))?,
+            ),
+            None => None,
+        };
+        let row = sqlx::query(
+            r#"
+            WITH next_geom AS (
+                SELECT
+                    CASE
+                        WHEN $5::TEXT IS NOT NULL THEN ST_Multi(
+                            ST_CollectionExtract(
+                                ST_ForcePolygonCCW(
+                                    ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5), 4326))
+                                ),
+                                3
+                            )
+                        )
+                        ELSE NULL
+                    END AS g
+            )
+            UPDATE cc_inference_features f
+            SET class_id = COALESCE($3, f.class_id),
+                class_name = COALESCE($4, f.class_name),
+                geom = COALESCE(ng.g, f.geom),
+                area_m2 = CASE WHEN ng.g IS NOT NULL THEN COALESCE(ST_Area(ng.g::geography), f.area_m2) ELSE f.area_m2 END,
+                properties = CASE WHEN $6::JSONB IS NOT NULL THEN f.properties || $6::JSONB ELSE f.properties END,
+                updated_at = NOW()
+            FROM next_geom ng
+            WHERE f.asset_id = $1 AND f.feature_id = $2
+            RETURNING
+                f.feature_id,
+                f.class_id,
+                f.class_name,
+                f.confidence,
+                f.area_m2,
+                f.properties,
+                ST_AsGeoJSON(ST_ForcePolygonCCW(f.geom), 6)::JSONB AS geom_json
+            "#,
+        )
+        .bind(asset_id)
+        .bind(feature_id)
+        .bind(class_id)
+        .bind(class_name)
+        .bind(geom_str.as_deref())
+        .bind(properties_patch)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| db_err("更新解译图斑失败", e))?;
+
+        Ok(row.map(|r| {
+            let fid: Uuid = r.get("feature_id");
+            let cid: i32 = r.get("class_id");
+            let cname: Option<String> = r.try_get("class_name").ok().flatten();
+            let area_m2: f64 = r.get("area_m2");
+            let mut props: Value = r.try_get("properties").unwrap_or_else(|_| json!({}));
+            if let Some(map) = props.as_object_mut() {
+                map.insert("feature_id".into(), json!(fid));
+                map.insert("class_id".into(), json!(cid));
+                if let Some(cn) = cname {
+                    map.insert("class_name".into(), json!(cn));
+                }
+                map.insert("area_m2".into(), json!((area_m2 * 100.0).round() / 100.0));
+            }
+            json!({
+                "type": "Feature",
+                "id": fid,
+                "properties": props,
+                "geometry": r.get::<Value, _>("geom_json"),
+            })
+        }))
+    }
+
+    /// 删除单条误检解译图斑并同步更新 `cc_dataset_assets.feature_count`。
+    pub async fn delete_inference_feature(
+        &self,
+        asset_id: Uuid,
+        feature_id: Uuid,
+    ) -> Result<(bool, i64), CatalogError> {
+        let res = sqlx::query(
+            "DELETE FROM cc_inference_features WHERE asset_id = $1 AND feature_id = $2",
+        )
+        .bind(asset_id)
+        .bind(feature_id)
+        .execute(self.pool())
+        .await
+        .map_err(|e| db_err("删除解译图斑失败", e))?;
+        let deleted = res.rows_affected() > 0;
+        let remaining = self.count_inference_features(asset_id).await?;
+        if deleted {
+            let _ = sqlx::query(
+                "UPDATE cc_dataset_assets SET feature_count = $2 WHERE asset_id = $1",
+            )
+            .bind(asset_id)
+            .bind(remaining as i32)
+            .execute(self.pool())
+            .await;
+        }
+        Ok((deleted, remaining))
+    }
+
+    /// 全量从 PostGIS 导出最新修编后的 RFC 7946 CCW GeoJSON Features（供 GeoJSON / GPKG / FGB 多格式下载）。
+    pub async fn export_inference_features_geojson(
+        &self,
+        asset_id: Uuid,
+    ) -> Result<Vec<Value>, CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                feature_id,
+                class_id,
+                class_name,
+                confidence,
+                area_m2,
+                properties,
+                ST_AsGeoJSON(ST_ForcePolygonCCW(geom), 6)::JSONB AS geom_json
+            FROM cc_inference_features
+            WHERE asset_id = $1
+            ORDER BY area_m2 DESC
+            "#,
+        )
+        .bind(asset_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("导出解译矢量图斑失败", e))?;
+
+        let mut features = Vec::with_capacity(rows.len());
+        for r in rows {
+            let fid: Uuid = r.get("feature_id");
+            let cid: i32 = r.get("class_id");
+            let cname: Option<String> = r.try_get("class_name").ok().flatten();
+            let conf: Option<f64> = r.try_get("confidence").ok().flatten();
+            let area_m2: f64 = r.get("area_m2");
+            let mut props: Value = r.try_get("properties").unwrap_or_else(|_| json!({}));
+            if let Some(map) = props.as_object_mut() {
+                map.insert("feature_id".into(), json!(fid));
+                map.insert("class_id".into(), json!(cid));
+                if let Some(cn) = cname {
+                    map.insert("class_name".into(), json!(cn));
+                }
+                if let Some(cf) = conf {
+                    map.insert("confidence".into(), json!(cf));
+                }
+                map.insert("area_m2".into(), json!((area_m2 * 100.0).round() / 100.0));
+            }
+            features.push(json!({
+                "type": "Feature",
+                "id": fid,
+                "properties": props,
+                "geometry": r.get::<Value, _>("geom_json"),
+            }));
+        }
+        Ok(features)
+    }
+
+    /// 手绘补画单条解译图斑并写入 PostGIS `cc_inference_features`，同步递增 `cc_dataset_assets.feature_count`。
+    pub async fn insert_single_inference_feature(
+        &self,
+        asset_id: Uuid,
+        dataset_id: Uuid,
+        class_id: i32,
+        class_name: Option<&str>,
+        geom_geojson: &Value,
+        properties: &Value,
+    ) -> Result<(Value, i64), CatalogError> {
+        let g_str = serde_json::to_string(geom_geojson)
+            .map_err(|e| CatalogError::InvalidInput(format!("无效 GeoJSON 几何: {e}")))?;
+        let row = sqlx::query(
+            r#"
+            WITH norm AS (
+                SELECT ST_Multi(
+                    ST_CollectionExtract(
+                        ST_ForcePolygonCCW(
+                            ST_MakeValid(ST_SetSRID(ST_GeomFromGeoJSON($5), 4326))
+                        ),
+                        3
+                    )
+                ) AS g
+            )
+            INSERT INTO cc_inference_features (
+                asset_id, dataset_id, class_id, class_name, confidence, area_m2, geom, properties
+            )
+            SELECT
+                $1,
+                $2,
+                $3,
+                $4,
+                1.0,
+                COALESCE(ST_Area(norm.g::geography), 0.0),
+                norm.g,
+                $6
+            FROM norm
+            WHERE norm.g IS NOT NULL AND NOT ST_IsEmpty(norm.g)
+            RETURNING
+                feature_id,
+                class_id,
+                class_name,
+                confidence,
+                area_m2,
+                properties,
+                ST_AsGeoJSON(ST_ForcePolygonCCW(geom), 6)::JSONB AS geom_json
+            "#,
+        )
+        .bind(asset_id)
+        .bind(dataset_id)
+        .bind(class_id)
+        .bind(class_name)
+        .bind(&g_str)
+        .bind(properties)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| db_err("写入手绘解译图斑失败", e))?
+        .ok_or_else(|| CatalogError::InvalidInput("多边形几何无效或面积为空".into()))?;
+
+        let total = self.count_inference_features(asset_id).await?;
+        let _ = sqlx::query("UPDATE cc_dataset_assets SET feature_count = $2 WHERE asset_id = $1")
+            .bind(asset_id)
+            .bind(total as i32)
+            .execute(self.pool())
+            .await;
+
+        let fid: Uuid = row.get("feature_id");
+        let cid: i32 = row.get("class_id");
+        let cname: Option<String> = row.try_get("class_name").ok().flatten();
+        let area_m2: f64 = row.get("area_m2");
+        let mut props: Value = row.try_get("properties").unwrap_or_else(|_| json!({}));
+        if let Some(map) = props.as_object_mut() {
+            map.insert("feature_id".into(), json!(fid));
+            map.insert("class_id".into(), json!(cid));
+            if let Some(cn) = cname {
+                map.insert("class_name".into(), json!(cn));
+            }
+            map.insert("area_m2".into(), json!((area_m2 * 100.0).round() / 100.0));
+        }
+        let feat = json!({
+            "type": "Feature",
+            "id": fid,
+            "properties": props,
+            "geometry": row.get::<Value, _>("geom_json"),
+        });
+        Ok((feat, total))
+    }
+
+    // -----------------------------------------------------------------------
+    // 独立一级模块「AI 解译」项目管理 (cc_inference_projects)
+    // -----------------------------------------------------------------------
+
+    fn map_inference_project_row(r: &sqlx::postgres::PgRow) -> InferenceProject {
+        let raw_bbox: Option<Vec<f64>> = r.try_get("aoi_bbox").ok().flatten();
+        let aoi_bbox = raw_bbox.and_then(|v| {
+            if v.len() == 4 {
+                Some([v[0], v[1], v[2], v[3]])
+            } else {
+                None
+            }
+        });
+        InferenceProject {
+            project_id: r.get("project_id"),
+            code: r.get("code"),
+            name: r.get("name"),
+            description: r.try_get("description").ok().flatten(),
+            dataset_id: r.try_get("dataset_id").ok().flatten(),
+            dataset_code: r.try_get("dataset_code").ok().flatten(),
+            dataset_name: r.try_get("dataset_name").ok().flatten(),
+            compare_dataset_id: r.try_get("compare_dataset_id").ok().flatten(),
+            compare_dataset_code: r.try_get("compare_dataset_code").ok().flatten(),
+            compare_dataset_name: r.try_get("compare_dataset_name").ok().flatten(),
+            default_model_id: r.try_get("default_model_id").ok().flatten(),
+            default_model_name: r.try_get("default_model_name").ok().flatten(),
+            default_model_version: r.try_get("default_model_version").ok().flatten(),
+            aoi_mode: r.get("aoi_mode"),
+            aoi_bbox,
+            run_count: r.try_get("run_count").unwrap_or(0),
+            asset_count: r.try_get("asset_count").unwrap_or(0),
+            latest_status: r.try_get("latest_status").ok().flatten(),
+            created_by: r.get("created_by"),
+            created_at: r.get("created_at"),
+            updated_at: r.get("updated_at"),
+        }
+    }
+
+    pub async fn list_inference_projects(
+        &self,
+        username: &str,
+        is_admin: bool,
+        dataset_id_filter: Option<Uuid>,
+        q: Option<&str>,
+    ) -> Result<Vec<InferenceProject>, CatalogError> {
+        let q_like = q
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_lowercase()));
+        let rows = sqlx::query(
+            r#"
+            SELECT
+                p.project_id,
+                p.code,
+                p.name,
+                p.description,
+                p.dataset_id,
+                d1.code AS dataset_code,
+                d1.name AS dataset_name,
+                p.compare_dataset_id,
+                d2.code AS compare_dataset_code,
+                d2.name AS compare_dataset_name,
+                p.default_model_id,
+                m.name AS default_model_name,
+                m.version AS default_model_version,
+                p.aoi_mode,
+                p.aoi_bbox,
+                (SELECT COUNT(*)::BIGINT FROM cc_ai_inference_jobs j WHERE j.project_id = p.project_id) AS run_count,
+                (SELECT COUNT(*)::BIGINT FROM cc_dataset_assets a WHERE a.inference_project_id = p.project_id) AS asset_count,
+                (SELECT j.status FROM cc_ai_inference_jobs j WHERE j.project_id = p.project_id ORDER BY j.created_at DESC LIMIT 1) AS latest_status,
+                p.created_by,
+                p.created_at,
+                p.updated_at
+            FROM cc_inference_projects p
+            LEFT JOIN cc_model_datasets d1 ON d1.dataset_id = p.dataset_id
+            LEFT JOIN cc_model_datasets d2 ON d2.dataset_id = p.compare_dataset_id
+            LEFT JOIN cc_ai_models m ON m.model_id = p.default_model_id
+            WHERE ($1 = TRUE OR p.created_by = $2)
+              AND ($3::UUID IS NULL OR p.dataset_id = $3 OR p.compare_dataset_id = $3)
+              AND (
+                    $4::TEXT IS NULL
+                    OR LOWER(p.name) LIKE $4
+                    OR LOWER(p.code) LIKE $4
+                    OR LOWER(COALESCE(d1.name, '')) LIKE $4
+                    OR LOWER(COALESCE(p.description, '')) LIKE $4
+                  )
+            ORDER BY p.updated_at DESC, p.created_at DESC
+            LIMIT 200
+            "#,
+        )
+        .bind(is_admin)
+        .bind(username)
+        .bind(dataset_id_filter)
+        .bind(q_like.as_deref())
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("查询 AI 解译项目列表失败", e))?;
+
+        Ok(rows.iter().map(Self::map_inference_project_row).collect())
+    }
+
+    pub async fn get_inference_project(
+        &self,
+        id_or_code: &str,
+    ) -> Result<Option<InferenceProject>, CatalogError> {
+        let trimmed = id_or_code.trim();
+        let by_uuid = Uuid::parse_str(trimmed).ok();
+        let row = sqlx::query(
+            r#"
+            SELECT
+                p.project_id,
+                p.code,
+                p.name,
+                p.description,
+                p.dataset_id,
+                d1.code AS dataset_code,
+                d1.name AS dataset_name,
+                p.compare_dataset_id,
+                d2.code AS compare_dataset_code,
+                d2.name AS compare_dataset_name,
+                p.default_model_id,
+                m.name AS default_model_name,
+                m.version AS default_model_version,
+                p.aoi_mode,
+                p.aoi_bbox,
+                (SELECT COUNT(*)::BIGINT FROM cc_ai_inference_jobs j WHERE j.project_id = p.project_id) AS run_count,
+                (SELECT COUNT(*)::BIGINT FROM cc_dataset_assets a WHERE a.inference_project_id = p.project_id) AS asset_count,
+                (SELECT j.status FROM cc_ai_inference_jobs j WHERE j.project_id = p.project_id ORDER BY j.created_at DESC LIMIT 1) AS latest_status,
+                p.created_by,
+                p.created_at,
+                p.updated_at
+            FROM cc_inference_projects p
+            LEFT JOIN cc_model_datasets d1 ON d1.dataset_id = p.dataset_id
+            LEFT JOIN cc_model_datasets d2 ON d2.dataset_id = p.compare_dataset_id
+            LEFT JOIN cc_ai_models m ON m.model_id = p.default_model_id
+            WHERE ($1::UUID IS NOT NULL AND p.project_id = $1)
+               OR LOWER(p.code) = LOWER($2)
+            LIMIT 1
+            "#,
+        )
+        .bind(by_uuid)
+        .bind(trimmed)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| db_err("查询 AI 解译项目详情失败", e))?;
+
+        Ok(row.as_ref().map(Self::map_inference_project_row))
+    }
+
+    pub async fn create_inference_project(
+        &self,
+        input: &CreateInferenceProjectInput,
+    ) -> Result<InferenceProject, CatalogError> {
+        let name = input.name.trim();
+        if name.is_empty() {
+            return Err(CatalogError::InvalidInput("解译项目名称不能为空".into()));
+        }
+        let code = normalize_resource_code(
+            input.code.as_deref().unwrap_or(name),
+            "inf-proj",
+        )?;
+        let aoi_mode = match input.aoi_mode.as_deref().unwrap_or("viewport") {
+            "custom_bbox" => "custom_bbox",
+            "full_dataset" => "full_dataset",
+            _ => "viewport",
+        };
+        let bbox_vec: Option<Vec<f64>> = input.aoi_bbox.map(|b| b.to_vec());
+        let project_id: Uuid = sqlx::query_scalar(
+            r#"
+            INSERT INTO cc_inference_projects (
+                code, name, description, dataset_id, compare_dataset_id,
+                default_model_id, aoi_mode, aoi_bbox, created_by
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            RETURNING project_id
+            "#,
+        )
+        .bind(&code)
+        .bind(name)
+        .bind(input.description.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .bind(input.dataset_id)
+        .bind(input.compare_dataset_id)
+        .bind(input.default_model_id)
+        .bind(aoi_mode)
+        .bind(bbox_vec)
+        .bind(&input.created_by)
+        .fetch_one(self.pool())
+        .await
+        .map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("cc_inference_projects_code_key") {
+                CatalogError::Conflict(format!("解译项目编码已存在: {code}"))
+            } else {
+                db_err("创建 AI 解译项目失败", e)
+            }
+        })?;
+
+        self.get_inference_project(&project_id.to_string())
+            .await?
+            .ok_or_else(|| CatalogError::Internal("创建解译项目后读取失败".into()))
+    }
+
+    pub async fn update_inference_project(
+        &self,
+        project_id: Uuid,
+        input: &UpdateInferenceProjectInput,
+    ) -> Result<Option<InferenceProject>, CatalogError> {
+        let cur = match self.get_inference_project(&project_id.to_string()).await? {
+            Some(p) => p,
+            None => return Ok(None),
+        };
+        let next_name = input
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&cur.name);
+        let next_desc = match &input.description {
+            Some(d) => {
+                let t = d.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            }
+            None => cur.description.clone(),
+        };
+        let next_ds = input.dataset_id.or(cur.dataset_id);
+        let next_cmp = match input.compare_dataset_id {
+            Some(v) => v,
+            None => cur.compare_dataset_id,
+        };
+        let next_model = match input.default_model_id {
+            Some(v) => v,
+            None => cur.default_model_id,
+        };
+        let next_mode = input.aoi_mode.as_deref().unwrap_or(&cur.aoi_mode);
+        let next_bbox: Option<Vec<f64>> = match input.aoi_bbox {
+            Some(opt) => opt.map(|b| b.to_vec()),
+            None => cur.aoi_bbox.map(|b| b.to_vec()),
+        };
+
+        sqlx::query(
+            r#"
+            UPDATE cc_inference_projects
+            SET name = $2,
+                description = $3,
+                dataset_id = $4,
+                compare_dataset_id = $5,
+                default_model_id = $6,
+                aoi_mode = $7,
+                aoi_bbox = $8,
+                updated_at = NOW()
+            WHERE project_id = $1
+            "#,
+        )
+        .bind(project_id)
+        .bind(next_name)
+        .bind(next_desc.as_deref())
+        .bind(next_ds)
+        .bind(next_cmp)
+        .bind(next_model)
+        .bind(next_mode)
+        .bind(next_bbox)
+        .execute(self.pool())
+        .await
+        .map_err(|e| db_err("更新 AI 解译项目失败", e))?;
+
+        self.get_inference_project(&project_id.to_string()).await
+    }
+
+    pub async fn delete_inference_project(&self, project_id: Uuid) -> Result<bool, CatalogError> {
+        let res = sqlx::query("DELETE FROM cc_inference_projects WHERE project_id = $1")
+            .bind(project_id)
+            .execute(self.pool())
+            .await
+            .map_err(|e| db_err("删除 AI 解译项目失败", e))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn list_user_ai_inference_jobs(
+        &self,
+        username: &str,
+        is_admin: bool,
+        dataset_id_filter: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<AiInferenceJob>, CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT j.*,
+                   d1.code AS dataset_code,
+                   d2.code AS compare_dataset_code,
+                   m.code AS model_code,
+                   m.version AS model_version,
+                   m.name AS model_name
+            FROM cc_ai_inference_jobs j
+            JOIN cc_model_datasets d1 ON d1.dataset_id = j.dataset_id
+            LEFT JOIN cc_model_datasets d2 ON d2.dataset_id = j.compare_dataset_id
+            JOIN cc_ai_models m ON m.model_id = j.model_id
+            WHERE ($1 = TRUE OR j.created_by = $2)
+              AND ($3::UUID IS NULL OR j.dataset_id = $3 OR j.compare_dataset_id = $3)
+            ORDER BY j.created_at DESC
+            LIMIT $4
+            "#,
+        )
+        .bind(is_admin)
+        .bind(username)
+        .bind(dataset_id_filter)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("查询用户 AI 解译任务列表失败", e))?;
+
+        Ok(rows.iter().map(Self::map_ai_inference_job_row).collect())
+    }
+
+    pub async fn list_project_ai_inference_jobs(
+        &self,
+        project_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<AiInferenceJob>, CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT j.*,
+                   d1.code AS dataset_code,
+                   d2.code AS compare_dataset_code,
+                   m.code AS model_code,
+                   m.version AS model_version,
+                   m.name AS model_name
+            FROM cc_ai_inference_jobs j
+            JOIN cc_model_datasets d1 ON d1.dataset_id = j.dataset_id
+            LEFT JOIN cc_model_datasets d2 ON d2.dataset_id = j.compare_dataset_id
+            JOIN cc_ai_models m ON m.model_id = j.model_id
+            WHERE j.project_id = $1
+            ORDER BY j.created_at DESC
+            LIMIT $2
+            "#,
+        )
+        .bind(project_id)
+        .bind(limit.clamp(1, 100))
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("查询解译项目任务历史失败", e))?;
+
+        Ok(rows.iter().map(Self::map_ai_inference_job_row).collect())
+    }
+
+    pub async fn set_asset_inference_project(
+        &self,
+        asset_id: Uuid,
+        project_id: Uuid,
+    ) -> Result<(), CatalogError> {
+        sqlx::query(
+            "UPDATE cc_dataset_assets SET inference_project_id = $2 WHERE asset_id = $1",
+        )
+        .bind(asset_id)
+        .bind(project_id)
+        .execute(self.pool())
+        .await
+        .map_err(|e| db_err("关联解译资产至解译项目失败", e))?;
         Ok(())
     }
 }

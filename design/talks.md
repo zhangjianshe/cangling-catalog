@@ -2629,3 +2629,366 @@
 - **核心修复**：
   1. **租约与鉴权分离 + 节点重启即时回收（`training_pg.rs` / `training_api.rs` / `realtime_ws.rs`）**：将心跳租约 `TRAIN_HEARTBEAT_LEASE_SECS` 缩短为 `90s`（签名令牌 `TRAIN_TOKEN_TTL_SECS` 保持 `86400s`），每次 5s 节点心跳自动为 `active_run_id` 续期 90s（长 Epoch 永不误判超时）；当同一 `worker_id` 上报空闲或切换任务超过 `15s` 时立即将残留孤儿任务标记为 `FAILED` 并通过 WebSocket 实时推送 `training.run_updated`；后台 4s 巡检协程 `spawn_realtime_watchdog` 同步调用 `reclaim_expired_training_runs()` 兜底回收失联节点任务并广播。
   2. **训练启动阶段实时回传日志（`ib-modules` `trainer.py` / `worker_daemon.py`）**：在样本集加载完成、模型就绪进入训练循环时即刻通过 `on_event` 推送 `progress_pct` 与日志行；修复 FP16 梯度溢出时 `scheduler.step()` 先于 `optimizer.step()` 的 PyTorch 警告，并在 `worker_daemon.py` 中校验 `/complete` 回调状态码。
+
+
+---
+
+## #235 — 未登录全量展示顶栏主 TAB（点击验证登录并自动跳转）与训练项目数字后内嵌收起/展开图标按钮
+
+- **时间**：2026-12-29
+- **议题**：
+  1. 未登录状态下顶栏主 TAB 菜单全部展示（不再隐藏「模型训练」），点击需登录的 TAB 时触发登录验证并在登录成功后自动跳转进入。
+  2. 将左侧训练项目列表的收起/展开按钮内嵌到「训练项目」TAB 的计数徽标之后，避免独立占格像第四个页签。
+- **核心结论与变更**：
+  1. **主 TAB 常显 + 登录拦截自动回跳（`index.html` / `app.js` / `design/07-ui-design-guidelines.md`）**：移除 `#nav-tab-training` 的未登录隐藏逻辑；在 `switchTab("training")` 中拦截未登录点击并记录 `state.pendingTabAfterLogin = "training"`，登录弹窗验证成功后自动调用 `switchTab(pendingTab)` 跳转进入。
+  2. **内嵌「训练项目」数字后的 `22×22` 收起/展开图标按钮（`index.html` / `styles.css` / `training.js`）**：将 `#tr-subtab-group-projects` 统一为单一 TAB 单元格（共用激活态底色与底部蓝条，仅在右侧与「AI 模型库」间保留一根 `1px solid var(--line)` 分割线），`#btn-tr-toggle-projects-sidebar` 紧随 `#tr-count-projects` 数字徽标之后以紧凑 `22×22` 图标按钮呈现。
+
+
+---
+
+## #236 — 精简新建/编辑数据集表单并升级「数据集用途」预设下拉框
+
+- **时间**：2026-12-29
+- **议题**：数据集与样本工程已彻底解耦，移除新建/编辑数据集弹窗中早期遗留的切片尺寸与重叠宽度输入，将自由文本「任务用途」优化为面向影像资产管理的「数据集用途」下拉预设。
+- **核心结论与变更**：
+  1. 移除 `#modal-dataset` 与 `#modal-edit-dataset` 中的 `训练小图尺寸 (像素)`、`相邻重叠宽度 (像素)` 表单项（后端 API 兼容默认 `patch_spec` 且编辑时不覆盖历史值）。
+  2. 将 `#ds-task` / `#edit-ds-task` 升级为标准 `<select>` 下拉框（`区域底图镶嵌`、`多时相变化监测`、`遥感专题解译`、`AI 样本底图源`、`应急与灾害监测`、`其他归档影像`），编辑历史数据集时自动兼容保留原有旧值选项；同步优化示例与锁定提示文案。
+
+
+---
+
+## #237 — 「打开数据集」选择器移除行内编辑/删除按钮并优化列表排版与等高检索栏
+
+- **时间**：2026-12-29
+- **议题**：移除「打开数据集」对话框每行右侧的编辑与删除按钮（统一收口至打开后的左侧数据集详情卡操作），并同步优化选择器整体视觉层级与对齐。
+- **核心结论与变更**：
+  1. **移除行内编辑/删除图标（`app.js`）**：清理 `renderModelDatasetsList` 中的编辑与删除按钮，聚焦高效检索与点选打开。
+  2. **检索栏同行等高与双行信息重构（`styles.css` / `app.js`）**：将顶部「全部 / 我的」范围切换按钮高度由 `24px` 统一对齐至 `var(--control-h)`（`30px`）与搜索框严格等高；第一行呈现「锁定图标 + 名称 + 用途标签 + 创建日期 / 已打开标识」，第二行去除繁杂小图标，以等宽编码、`N 景 · 体积`、区划覆盖度、`@创建人` 及 `开放/私有` 徽标清晰分层展示，弹窗宽度适度拓宽至 `630px`。
+
+
+---
+
+## #238 — 优化新建/编辑模型训练项目弹窗布局（加宽、同行等高样本集选择、精简底部说明）
+
+- **时间**：2026-12-29
+- **议题**：加宽「新建/编辑模型训练项目」弹窗（`#modal-tr-project`），将「检索选择样本集」按钮与只读输入框并排置于同一行并删除底部冗长说明。
+- **核心结论与变更**：
+  1. 弹窗宽度由 `560px` 拓宽至 `min(680px, 94vw)`，精简「项目标识码（留空自动生成）」标签避免换行错位，使第一行左右输入框严格水平对齐。
+  2. 新增 `.tr-proj-ss-row` 将 `#inp-tr-proj-ss-display` 与 `#btn-tr-proj-pick-ss` 并排同行且严格等高（`var(--control-h)` = `30px`）。
+  3. 删除底部账号隔离说明段落，整体表单更紧凑清爽。
+
+
+---
+
+## #239 — 精简训练项目头部展示（项目说明收口为标题悬停 Tip、去除样本集/网络结构描边底色与切分 TAG）
+
+- **时间**：2026-12-29
+- **议题**：精简模型训练项目头部区域：将项目说明改为项目标题的 `title` 悬停提示；将「绑定样本集」改名为「样本集」并移除其后的训练/验证 TAG；样本集与网络结构描述文字去掉边框与背景。
+- **核心结论与变更**：
+  1. 移除 `#tr-proj-desc` 独立行，将 `proj.description` 绑定至 `#tr-proj-title` / `#tr-proj-code` 的 `title` 提示，进一步压缩头部纵向占用高度。
+  2. 将标签 `绑定样本集` 改为 `样本集`（`.tr-bound-ss-label` 统一 `min-width: 56px` 与 `网络结构` 左对齐），移除 `#tr-bound-ss-splits` 训练/验证切分标签，并将 `.tr-bound-ss-info` 改为无边框透明底纯文本样式。
+
+
+---
+
+## #240 — 样本集列表接口与「浏览样本集」左栏新增后端分页与关键字检索
+
+- **时间**：2026-12-29
+- **议题**：为「浏览样本集」左侧列表及后端 `GET /api/v1/model/sample-sets` 增加分页查询能力。
+- **核心结论与变更**：
+  1. **后端分页与模糊搜索（`training_pg.rs` / `training_api.rs`）**：新增 `list_sample_sets_paged` 并在 `GET /api/v1/model/sample-sets` 中支持 `page`、`page_size`（`1..=100`，默认 `12`）、`q`（按名称/编码/来源工程/创建人 `ILIKE` 检索）与 `task_type` 参数，返回 `total`、`page`、`page_size`、`total_pages`；不传 `page`/`page_size` 时完全向后兼容原有全量返回。
+  2. **「浏览样本集」左栏分页条（`index.html` / `styles.css` / `app.js`）**：左栏底部新增 `#ssb-set-pagination`（`共 N 个 · 第 X / Y 页` + `上一页` / `下一页`，与右侧切片分页底栏对齐）；输入关键词（`200ms` 防抖）或切换任务分类时自动重置回第 1 页并触发服务端分页查询。
+
+
+---
+
+## #241 — 原生像素 GSD 对齐、重叠去缝与异步全图 AI 解译架构设计
+
+- **时间**：2026-12-29
+- **议题**：解决当前按 `max_tiles` 等分大幅面导致的尺度域偏移（GSD 不匹配）、无重叠拼缝与同步 HTTP 阻塞超时问题，先完成架构设计。
+- **核心结论与变更**：
+  - 新增设计文档 [`design/09-native-gsd-sliding-window-inference.md`](./09-native-gsd-sliding-window-inference.md)：
+    1. 按模型训练 GSD（`target_gsd_m`）或影像原生 GSD 锁定物理滑窗尺寸，结合 `64px/128px` 重叠步长、Footprint/NoData 空块剪枝、中心核区裁剪、`unary_union` 跨块融合与 OBB/HBB 全局 NMS，消除尺度偏差与拼缝。
+    2. 复用 `cc_ai_inference_jobs` 与 `ib-modules` Worker 租约认领机制，将数据集解译改造为异步队列（`202 Accepted`）+ WebSocket `dataset.ai_inference_updated` 实时进度推送与平滑急停。
+    3. 前端解译弹窗升级为「当前地球视野 / 地图框选 AOI / 整个数据集全幅面」三选一 + GSD 尺度比对与实时分块/耗时预估，并在「解译成果」页签顶部实时展示进度条与完成后自动叠加。
+
+
+---
+
+## #242 — 落地原生像素 GSD 对齐、重叠去缝与异步 WebSocket 进度全图 AI 解译
+
+- **时间**：2026-12-29
+- **议题**：按 [`design/09-native-gsd-sliding-window-inference.md`](./09-native-gsd-sliding-window-inference.md) 完成 Phase 1~3 全栈实现与联调。
+- **核心结论与变更**：
+  1. **Phase 1（后端异步解译队列与 WebSocket 实时推送）**：在 `training_pg.rs` / `training_api.rs` / `realtime_ws.rs` 落地 `POST /api/v1/model/datasets/{code}/ai-infer`（`202 Accepted` 异步入队）、`GET .../ai-infer/jobs`、`POST /api/v1/ai-inference/jobs/{claim,progress,complete,stop}`、Watchdog 租约超时自动回收与 `dataset.ai_inference_updated` 主题广播。
+  2. **Phase 2（`ib-modules` 原生 GSD 重叠滑窗与去缝引擎）**：升级 `inferencer.py` 与 `worker_daemon.py`，实现按模型/影像原生 GSD 锁定物理滑窗、Footprint 空块剪枝、内部重叠核区裁剪、`shapely.unary_union` 跨块无缝融合、OBB/HBB 地理空间 NMS 去重以及每 `4` 块/`1.5s` 流式进度与急停回传。
+  3. **Phase 3（前端弹窗与实时进度条）**：升级 `#modal-ds-ai-infer`（当前地球视野 / 地图框选 AOI / 整个数据集全幅面 + 模型/影像 GSD 尺度比对与实时分块估算 + 重叠去缝边距选择），并在数据集卡片「解译成果」页签顶部展示进行中任务的实时进度条与「停止」按钮，完成后自动刷新并叠加新矢量图层。
+
+
+---
+
+## #243 — 优化原生解译弹窗：连体按钮组、可调滑窗切片尺寸与放开大任务提交限制
+
+- **时间**：2026-12-29
+- **议题**：
+  1. 解译空间范围三项切换改为单行连体边框按钮组（避免原 2 列网格导致第三项换行）。
+  2. 支持用户自主选择滑窗切片尺寸（`256 / 512 / 1024 / 2048 px`），大幅面全图解译可增大切片显著减少块数与耗时。
+  3. 取消 `> 4096` 块禁止提交的硬阻断，改为大范围异步后台任务提示（支持随时点击「停止」中止）。
+- **核心结论与变更**：
+  1. 新增 `.ds-infer-aoi-group` / `.ds-infer-aoi-btn` 单行三等分连体按钮组，与「AI 全图解译 | + 上传成果」风格完全一致。
+  2. 前端与后端（`training_api.rs`）新增 `patch_size` 可选覆盖参数（`128 ~ 2048 px`），切换模型时默认回填模型训练切片尺寸，并支持实时重算预计分块数与耗时。
+  3. 移除前后端 `4096` 块硬性报错阻断，大范围任务仅显示非阻塞提示并允许正常入队异步执行。
+
+
+---
+
+## #244 — 「打开数据集」列表升级为「最近打开时间优先 + 创建日期次序」排序
+
+- **时间**：2026-12-29
+- **议题**：优化「打开数据集」弹窗的默认排序，优先展示当前用户最近打开使用过的数据集，其余未打开过的按创建日期倒序排列。
+- **核心结论与变更**：
+  - 在 `app.js` 中按用户账号隔离记录最近打开时间戳（`cangling_catalog_recent_datasets_v1:<username>`，最多保留最近 200 条）；`activateDatasetMosaic` 打开数据集时自动刷新时间戳，`renderDatasetsListAndPagination` 按 `最近打开时间 DESC -> 创建时间 DESC` 双级排序。
+
+---
+
+## #245 — 固定数据集 AI 解译弹窗估算区域高度防止切换范围跳动
+
+- **时间**：2026-12-29
+- **议题**：在「数据集 AI 智能解译（原生分辨率）」弹窗中切换「当前地球视野 / 地图框选 AOI / 整个数据集全幅面」时，弹窗高度随估算与提示文案行数变化而上下跳动。
+- **核心结论与变更**：
+  1. **锁定估算信息栏固定高度**（`styles.css`）：为 `.ds-ai-infer-gsd-bar` 设定固定高度 `height: 98px`（`min-height/max-height: 98px; overflow-y: auto; justify-content: flex-start; flex-shrink: 0`），确保切换任意解译空间范围、切片尺寸或触发大范围/尺度提醒时，弹窗整体尺寸与上方指标行位置均保持稳定不跳动。
+  2. **静态资源版本更新**（`index.html`）：更新 `/ui/styles.css?v=257`。
+
+---
+
+## #246 — 修复 `ib-modules` 滑窗推理未透传 `patch_size` 的 Bug 并启用 FP16 与显存保护
+
+- **时间**：2026-12-29
+- **议题**：保留前端 `256/512/1024/2048px` 滑窗切片选项以适配未来大显存 GPU，修复后端 `infer_window_with_published_model()` 忽略用户所选 `patch_size` 而回退到训练 `meta["img_size"]` 导致大窗口被下采样破坏原生 GSD 对齐的 Bug。
+- **核心结论与变更**：
+  1. **透传 `infer_img_size=patch_px`**（`ib-modules/ib_modules/engine/inferencer.py`）：`infer_dataset_native_sliding_window()` 将用户选择的 `patch_px` 透传给 `infer_window_with_published_model()`；分割、检测、变化检测及内置基座均按真实 `patch_px` 读取 1:1 原生像素进行推理（场景分类保持模型固定 `meta["img_size"]`），并按面积比例同步放宽单片目标/多边形数量上限。
+  2. **CUDA FP16 自动混合精度与 OOM 友好提示**：PyTorch 推理阶段在 CUDA 上启用 `torch.amp.autocast("cuda", dtype=torch.float16)` 降低显存占用；捕获 CUDA OOM 后自动清理显存缓存并返回中文可操作提示。
+
+---
+
+## #247 — 优化数据集「解译」成果列表行布局
+
+- **时间**：2026-12-29
+- **议题**：数据集浮卡「解译」Tab 列表中，较长的模型名称徽章与成果标题挤在同一行且不截断，导致标题被挤压折成多行竖排、模型徽章溢出右侧并遮挡定位/下载/删除按钮。
+- **核心结论与变更**：
+  1. **重构为三层防溢出结构**（`app.js` / `styles.css`）：
+     - 左侧图层显隐眼睛按钮 `.ds-eye-btn` 顶部对齐首行；
+     - 首行 `.ds-infer-head`：左侧单行省略标题 `.ds-infer-title`（悬停 `title` 提示完整名称）+ 右侧固定不挤压的操作按钮组 `.ds-row-actions`；
+     - 次行 `.ds-infer-tags`：承载格式徽章（`矢量图斑`/`栅格掩膜`）与支持单行省略截断的模型徽章 `.ds-badge-mini.is-model`（悬停显示完整模型名）；
+     - 末行 `.ds-infer-sub-line`：完整通栏展示图斑数、面积、文件大小与生成时间。
+  2. **静态资源版本更新**（`index.html`）：更新 `/ui/styles.css?v=258` 与 `/ui/app.js?v=261`。
+
+---
+
+## #248 — 修复矢量解译 GeoJSON 拉取失败（含 0 图斑空结果）并将主标题「数据资产」更名为「影像工厂」
+
+- **时间**：2026-12-29
+- **议题**：
+  1. 点击解译成果（含 0 图斑空 GeoJSON 结果）眼睛按钮叠加图层时弹出「拉取矢量解译 GeoJSON 失败」；
+  2. 将前端主品牌标题「数据资产」统一更名为「影像工厂」。
+- **核心结论与变更**：
+  1. **修复同源相对路径与凭据拉取**（`app.js`）：后端早已为 0 图斑成果正确落盘 `{"type":"FeatureCollection","features":[]}`（42 B），前端报错是因为 `toggleDatasetAssetOverlay()` 与下载链接优先使用了后端拼出的绝对 `downloadUrl`（`http://127.0.0.1:7605/...`），在通过 `localhost`/局域网 IP/代理域名访问时触发跨源且未携带 `credentials: "same-origin"`。现统一改为同源相对路径 `/api/v1/model/datasets/{code}/assets/{id}/download` + `{ credentials: "same-origin" }`，并在 0 图斑空结果加载成功时友好提示「已加载解译结果（共 0 个图斑，空结果）」。
+  2. **品牌更名「影像工厂」**（`index.html` / `app.js`）：同步更新页面 `<title>`、顶栏 `<h1>`、登录弹窗标题及系统状态面板服务名称为「影像工厂」，并更新 `/ui/app.js?v=262`。
+
+---
+
+## #249 — 导入武汉大学 LoveDA 中国农田 0.6m 耕地地块分割样本集（200 张）
+
+- **时间**：2026-12-29
+- **议题**：面向 GF-7（0.65m）耕地地块分割预训练与泛化验证，下载公开亚米级中国农村耕地分割样本并组装为平台标准样本集。
+- **核心结论与变更**：
+  1. **新增导入脚本**（`scripts/import_loveda_farmland.py`）：从 HuggingFace `chloechia/loveda` 并发筛选耕地像素占比 `18%–90%` 的高代表性中国农村切片，共采集 **160 张训练 + 40 张验证 = 200 张切片**（102.0 MB）。
+  2. **1:1 尺度对齐与双头边界掩膜**：将原始 `1024×1024 @ 0.30m` 重采样至 `512×512 @ 0.60m`（与 GF-7 `0.65m` 几乎 1:1 对齐），重映射为二分类耕地掩膜（`1=旱地耕地 dry_farmland (id=12)`，`0=背景`，`255=Ignore`）并自动提取 3×3 形态学地块边界掩膜（`boundaries/`），可直接用于 `SegFormer-B2` / `UNet++ ConvNeXt 双头` / `UPerNet` / `DeepLabV3+` 训练。
+  3. **入库注册**：写入 `test/runtime-data/ai-shared/sample-sets/openrs-loveda-farmland_v1/` 并注册为公开 `READY` 样本集 `openrs-loveda-farmland (v1)`，已通过 API 校验。
+
+---
+
+## #250 — 修复 AI 解译前端 WebSocket 进度丢失与 S3 COG 无法被算力节点读取的双重 Bug
+
+- **时间**：2026-12-29
+- **议题**：提交异步原生分辨率 AI 解译任务后，前端进度卡片始终停留在「排队等待算力节点」收不到实时进度消息；且 2600 块滑窗仅用 5 秒便以 `0 图斑` 结束。
+- **核心结论与变更**：
+  1. **修复前端 WS 事件变量名笔误**（`training.js`）：`handleRealtimeEvent()` 内解构变量名为 `p`，但处理 `dataset.ai_inference_updated` 时误写为未定义的 `payload`，导致每条实时进度推送均抛出 `ReferenceError` 而中断更新。已修正为 `handleDatasetInferRealtimeEvent(p)`，并同步更新 `training.js?v=243`、`app.js?v=263`。
+  2. **修复 S3 COG 路径无法被独立算力节点读取的 Bug**（`training_api.rs` / `ib-modules/ib_modules/models/foundation.py`）：此前 `api_claim_ai_inference_job()` 直接下发 `/vsis3/...`，独立算力节点无 S3 凭据导致 `rasterio.open` 全部静默失败、2600 块被空跳过（0 图斑）。现改为对 `s3://` 资产下发 4 小时预签名 `/vsicurl/{presigned_url}`，并在 `ib-modules` `warp_mosaic_bands()` 中配置 `rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", CPL_VSIL_CURL_USE_HEAD="NO", GDAL_HTTP_PROXY="")`，无需在 Worker 暴露任何 S3 密钥即可按 Range 高速读取云端 COG 原图。
+
+---
+
+## #251 — 自动清理历史失败解译任务卡片并提升地图矢量图斑渲染上限
+
+- **时间**：2026-12-29
+- **议题**：新的原生分辨率 AI 解译成功完成后（如提取 3644 个耕地图斑），旧的 `FAILED` 任务卡片仍残留在新结果上方；且前端单层矢量渲染上限 `2500` 会截断大范围解译结果。
+- **核心结论与变更**：
+  1. **历史失败卡片自动收起**（`training.js`）：`renderDatasetAiInferJobsBox()` 改为仅展示活跃任务（`QUEUED/RUNNING/STOPPING`），且仅当最新一条记录本身为 `FAILED` 时才展示失败提示，一旦有新任务提交或成功完成即自动隐藏历史失败卡片。
+  2. **提升解译图斑渲染上限**（`app.js`）：将 `buildDatasetInferenceAndSampleVectorLayers()` 的 `maxRender` 由 `2500` 提升至 `12000`，确保数千级耕地图斑完整呈现。
+  3. **静态资源版本更新**（`index.html` / `app.js`）：更新 `training.js?v=244`、`app.js?v=264`。
+
+---
+
+## #252 — 为大规模 AI 解译矢量图斑增加视口裁剪、LOD 抽稀与 WebGL 顶点数预算保护
+
+- **时间**：2026-12-29
+- **议题**：打开 `3644 图斑`（11.1 MB、35.7 万顶点、974 个带孔多边形）的矢量解译成果时，直接整体送入 `ImageBot Earth` 触发 WebGL/WASM 矢量缓冲上限导致地球上看不到任何图斑。
+- **核心结论与变更**：
+  1. **首次加载预建空间包围盒与面积索引**（`app.js`）：新增 `computeGeojsonFeatureBbox()` 与 `getPreparedInferenceFeatures()`，按面积降序预排图斑，远景优先显示主要大地块、近景按视口完整呈现所有细碎图斑。
+  2. **视口裁剪 + 随视距自适应 LOD + 顶点数预算**（`app.js`）：在 `buildDatasetInferenceAndSampleVectorLayers()` 中按 `clipBox` 剔除视口外图斑，按相机高度动态抽稀多边形顶点数（`20 / 36 / 72 / 140` 顶点/图斑，高空 `> 8 km` 自动忽略亚像素内孔），并将单色层总顶点数稳定控制在 `22,000` 以内，彻底避免 WebGL `Uint16` 缓冲溢出并保持流畅帧率；同时微调填充不透明度至 `0.28` 提升绿地叠加辨识度。
+  3. **静态资源版本更新**（`index.html`）：更新 `/ui/app.js?v=265`。
+
+---
+
+## #253 — 修复 AI 解译矢量多边形顺时针绕序（CW）导致三维地球背面剔除不可见的问题
+
+- **时间**：2026-12-29
+- **议题**：打开 `3644 图斑` 矢量解译成果开关后地球上仍看不到结果。经核查发现全部 3644 个多边形外环均为顺时针绕序（CW=100%, CCW=0%），原因是 `cv2.findContours` 像素坐标 Y 轴向下映射到地理纬度向上时发生翻转，触发三维地球 WebGL 背面剔除；且开启结果开关时未自动定位到成果空间范围。
+- **核心结论与变更**：
+  1. **前端自动归一化为 RFC 7946 逆时针绕序（CCW）**（`app.js`）：新增 `signedRingArea()`、`orientLinearRing()`、`normalizeGeojsonPolygonWinding()`，加载解译 GeoJSON 时自动将所有外环统一转为 CCW、内孔转为 CW，并将填充不透明度提升至 `0.32`、描边 `1.0`。
+  2. **打开图层自动定位至成果范围**（`app.js`）：在 `toggleDatasetAssetOverlay()` 中交互式开启矢量解译图层时，若资产带有 `bbox`，自动调用 `flyEarthToSampleOrAssetBbox(asset.bbox)` 飞至成果区域。
+  3. **静态资源版本更新**（`index.html`）：更新 `/ui/app.js?v=266`。
+
+---
+
+## #254 — 适配 ImageBot Earth WASM 填充与网格预算上限并增加纯描边自动降级
+
+- **时间**：2026-12-29
+- **议题**：核查 `ImageBot Earth` WASM 发现其内置 `polygon fill budget exceeded` / `GeoJSON mesh limit exceeded` / `polygon triangulation failed` 硬限制，22,000 顶点的大规模解译图斑触发该异常导致整个 `vector_scene` 被拒（连带区划蓝线与景框黄线一并消失）。
+- **核心结论与变更**：
+  1. **紧贴可见屏幕裁剪 + 严格网格预算**（`app.js`）：解译图层采用紧贴屏幕的裁剪框（`0.42× clipBox`），总预算控制在 `4,200` 顶点 / `240` 图斑以内、统一剥离复杂内孔并抽稀重排为 CCW，避免触发 `earcutr` 剖分失败与 WASM 填充预算超限。
+  2. **自动降级兜底**（`app.js`）：`syncEarthVectorScene()` 捕获 `earth.setVectorScene()` 异常时，自动将 `ds-infer-vec-*` 降级为无填充纯描边模式（`fillOpacity: 0.0`）重试，保证解译图斑必然可见且绝不牵连其他矢量图层。
+  3. **静态资源版本更新**（`index.html`）：更新 `/ui/app.js?v=267`。
+
+---
+
+## #255 — 升级大规模 AI 解译成果为 PostGIS 空间主库 + 视口流式抽稀 + MVT 矢量瓦片 + GPKG/FGB 导出与在线修编
+
+- **时间**：2026-12-29
+- **议题**：按工业级 GIS 分层存储思路升级大范围 AI 解译矢量成果，彻底告别浏览器整包拉取十余 MB GeoJSON，并支持在线修编与桌面 GIS（QGIS/ArcGIS）多格式导出。
+- **核心结论与变更**：
+  1. **设计文档与迁移 `0036`**（`design/10-postgis-inference-features.md`、`migrations/0036_postgis_inference_features.sql`）：新建 `cc_inference_features`（`GEOMETRY(MultiPolygon, 4326)` + `idx_cc_inf_feat_geom_gist` + `idx_cc_inf_feat_asset_area`），入库强制 `ST_MakeValid` + `ST_ForcePolygonCCW` + 椭球面积 `ST_Area(::geography)`。
+  2. **PostGIS 存储层与存量懒回填**（`training_pg.rs`、`training_api.rs`）：
+     - 解译完成时自动批量写入 `cc_inference_features`；存量历史 GeoJSON 资产首次访问时自动从 S3/POSIX 懒回填至 PostGIS；
+     - 新增 `GET .../assets/{id}/features`（视口 GiST 索引查询 + `ST_SimplifyPreserveTopology` 服务端 LOD 抽稀 + 可选去内孔）；
+     - 新增 `GET /tiles/dataset-asset-mvt/{code}/{id}/{z}/{x}/{y}.pbf`（PostGIS 原生 `ST_AsMVT` 矢量瓦片）；
+     - 新增 `PATCH/DELETE .../assets/{id}/features/{fid}`（单图斑在线改类/修编/删误检并同步更新 `feature_count`）；
+     - 新增 `GET .../assets/{id}/export?format=geojson|gpkg|fgb`（借助 `ogr2ogr` 实时导出 GeoPackage `.gpkg` / FlatGeobuf `.fgb` / 最新修编版 GeoJSON）。
+  3. **前端视口流式加载与快捷修编**（`app.js`、`index.html`）：点击 👁 开关改为按视口防抖流式请求 `/features`（单次仅 ~30–100 KB），成果行新增一键 `GPKG` 导出按钮，地图点选提示条新增「删除图斑」在线修编按钮，更新 `/ui/app.js?v=268`。
+
+---
+
+## #256 — 为 8-bit RGB 模型推理 16-bit 高分原图增加 2%–98% 百分位辐射拉伸对齐
+
+- **时间**：2026-12-29
+- **议题**：使用 8-bit RGB 样本（如 LoveDA）训练的分割/检测模型直接推理 16-bit GF-7 原图时，按固定高分母归一化会导致画面整体发暗、田埂对比度偏低，出现明显域偏移。
+- **核心结论与变更**：
+  1. **逐波段 2%–98% 线性拉伸对齐**（`ib-modules/ib_modules/engine/inferencer.py`）：在 `_prepare_window_tensor()` 中，当模型为 `rgb_8bit` 且输入 COG 为 16-bit（`p99.5 > 255`）时，基于有效像元按波段计算 `[p2, p98]` 并线性映射至 `[0.0, 1.0]`（含最小动态跨度保护防暗区噪声放大），与前端影像渲染对比度保持一致；`multiband_16bit` 原生多光谱模型保持原有 16-bit 辐射归一化不变。
+  2. 已重启 `ib-modules` 算力节点生效。
+
+---
+
+## #257 — 修复重复解译覆盖旧成果的问题并新增可删除的「解译任务列表」
+
+- **时间**：2026-12-29
+- **议题**：同一数据集使用同一模型再次提交 AI 解译时，旧解译成果被覆盖消失；且缺少可查看并删除历史解译任务的列表。
+- **核心结论与变更**：
+  1. **每次解译生成独立成果记录**（`training_api.rs`）：默认 `version_tag`（`asset_key`）由 `{model.code}-{model.version}` 升级为带精确时间戳 `{model.code}-{model.version}-YYYYMMDDHHMMSS`，避免 `upsert_dataset_asset` 触发同 key 覆盖，历次解译成果全部保留在「解译」列表中供独立显隐对比与删除。
+  2. **新增删除解译任务接口与可折叠任务列表**（`training_pg.rs`、`training_api.rs`、`training.js`、`styles.css`）：新增 `DELETE /api/v1/ai-inference/jobs/{job_id}`（支持删除已完成/失败/已停止任务）；在数据集「解译」面板顶部展示运行中任务卡片及可展开的「解译任务列表 (N)」，每条记录显示状态徽章、分块数、图斑数、时间与「删除」按钮。
+  3. **静态资源版本更新**（`index.html` / `app.js`）：更新 `styles.css?v=259`、`training.js?v=245`、`app.js?v=269`。
+
+---
+
+## #258 — 通过动态插件机制接入 SAM2.1 Hiera-UNet LoRA 并编写模型插件接入指南
+
+- **时间**：2026-12-29
+- **议题**：以 Meta SAM 2.1 为基础分割底座进行 LoRA 少样本微调，并借此沉淀完整的动态模型插件接入规范文档。
+- **核心结论与变更**：
+  1. **动态插件接入 `sam2_hiera_unet_lora`**（`test/runtime-data/ai-shared/model-plugins/sam2_hiera_unet_lora.py`）：
+     - 1:1 映射加载本地 `sam2.1_b.pt` 全部 298 个 Hiera-Base+ 骨干张量（零缺失、离线可用），自动适配多波段 16-bit 输入；
+     - 冻结主干并向 48 个注意力 `qkv/proj` 层注入 LoRA 低秩适配器（`r=8, alpha=16`，仅 `4.05M / 72.73M` 可训练参数），挂载 4 级多尺度 UNet 解码器与地块边界防粘连双头（`has_boundary_head=True`）；
+     - RTX 4060 实测 `512×512, batch=4` FP16 训练峰值显存仅 `~4.48 GB`，`1024×1024` 推理流畅通过；零代码修改自动热发现上报 `cangling-catalog`。
+  2. **沉淀模型插件接入指南**（`design/11-model-plugin-integration-guide.md`）：完整记录声明式 YAML/JSON 与自定义 PyTorch `@register_model` 插件开发契约、SAM2.1 LoRA 实战范例与 4 步上线验证清单。
+
+---
+
+## #259 — 优化模型架构选择卡片排版与底部规格栏
+
+- **时间**：2026-12-29
+- **议题**：在「更换网络模型」与「发起新训练实验」弹窗中，长模型名称（如 `SAM2.1 Hiera-UNet LoRA`）与 `插件扩展`、`arch_id`、`结构图` 挤在同一行，导致标题被挤压竖排折成 6–7 行，且 `插件扩展` 标签重复出现、过多参数徽章视觉杂乱。
+- **核心结论与变更**：
+  1. **分层卡片骨架**（`training.js`、`styles.css`）：
+     - 首行 `.tr-arch-card-head`：仅放模型名称（全宽不挤压）+ 右上角 `结构图` 按钮；
+     - 次行 `.tr-arch-card-sub`：独立展示等宽 `arch_id` 与状态徽章（`当前默认` / `插件扩展`），并自动去重 `tags` 中重复的 `插件扩展`；
+     - 中段 `.tr-arch-desc` + 语义特性标签 `.tr-arch-tags`（`flex: 1` 撑齐同行两列卡片高度）；
+     - 底部规格栏 `.tr-arch-card-foot`：以浅分割线收口展示显存要求、评价指标与推荐超参（`512px · 25 轮 · lr=0.0003`）。
+  2. **静态资源版本更新**：`styles.css?v=260`、`training.js?v=246`、`app.js?v=270`。
+
+---
+
+## #260 — 导入 Fields of The World (FTW) 高标准独立耕地地块边界样本集（182 张 / 6,947 独立地块）
+
+- **时间**：2026-12-30
+- **议题**：解决 LoveDA 粗粒度农田掩膜导致相邻地块粘连的问题，下载真正具备官方地籍级独立边界的耕地地块数据集并组装入库。
+- **核心结论与变更**：
+  1. **新增 FTW 高速导入脚本**（`scripts/import_ftw_parcels.py`）：直连 Source Cooperative CDN（`kerner-lab/fields-of-the-world`），筛选荷兰/丹麦/法国/奥地利规整平原高边界密度 `semantic_3class` 切片，共采集 **145 训练 + 37 验证 = 182 张切片**（含 **6,947 个独立耕地地块**，平均每张切片 38 块清晰分离的农田，总大小 `61.1 MB`）。
+  2. **原生三类防粘连监督**：`masks/` 仅保留独立地块内部（将原始地籍边界类 `2` 留作物理分离间隙，避免连片粘连），`boundaries/` 直接写入真实地籍田埂边界监督掩膜，完美匹配 `SAM2.1 Hiera-UNet LoRA` 与 `UNet++ ConvNeXt 双头` 模型；影像按 2%–98% 拉伸并重采样至 `512×512 @ 3.0m`。
+  3. **入库注册**：写入 `test/runtime-data/ai-shared/sample-sets/openrs-ftw-parcels_v1/` 并注册为公开 `READY` 样本集 `openrs-ftw-parcels (v1)`，已通过 API 校验。
+
+---
+
+## #261 — 升级内置 FTW 耕地基座支持真双时相（T1+T2）数据集滑窗解译与 10m 原生尺度对齐
+
+- **时间**：2026-12-30
+- **议题**：商河县 10m Sentinel-2 实测表明 FTW 真双时相（2024-05 + 2024-08）零样本切出 542 块独立田块，远胜单时相兜底（87 块）；同时排查发现 `builtin://prue_efnetb3_ccby_checkpoint.ckpt` 此前未匹配 `"ftw" in b_key` 路由且缺少 `target_gsd_m=10.0`。
+- **核心结论与变更**：
+  1. **升级 `ib-modules` FTW 真双时相引擎**（`foundation.py` / `inferencer.py`）：`extract_ftw_farmland()` 支持传入 `cog_t2` 与动态 `out_dim`（256~2048px）并启用 CUDA FP16，传入 T2 时执行真 8 通道 `[T1_RGBN, T2_RGBN]` 推理，未传 T2 时平滑降级单时相；修复 `prue/efnet/ftw` 内置权重路由匹配。
+  2. **后端与数据库配置**（`training_api.rs`、`cc_ai_models`）：`api_run_dataset_ai_inference()` 放开任意双时相能力模型（含 FTW）可选传入 `compare_dataset_code`；更新 `ftw-farmland-efnetb3` 的 `input_spec` 补充 `target_gsd_m: 10.0` 与 `supports_bitemporal: true`。
+  3. **前端弹窗支持 FTW 选第二时相数据集**（`training.js`、`app.js`、`index.html`）：选中 FTW 基座时自动展开「对比第二时相 (T2) 数据集」可选下拉框，并默认按 10m 模型 GSD 估算滑窗分块数，更新 `training.js?v=247`、`app.js?v=271`。
+
+---
+
+## #262 — 数据集 AI 解译置信度改为滑块样式并优化第二时相 (T2) 数据集空间重叠分组
+
+- **时间**：2026-12-30
+- **议题**：将「数据集 AI 智能解译」弹窗中的置信度阈值数字框改为滑块交互，并优化第二时相 (T2) 数据集选择体验。
+- **核心结论与变更**：
+  1. **置信度滑块控件**（`index.html`、`styles.css`、`training.js`）：替换为等高（`30px`）滑块条（`0.10 ~ 0.90`，步长 `0.05`）+ 实时数值读数，切换模型时自动同步模型 `default_threshold`，并与右侧成果标题输入框严格同行等高对齐。
+  2. **第二时相 (T2) 空间重叠智能分组**（`training.js`）：下拉框自动按与当前数据集 `bbox` 的空间相交关系分组，将「同区域空间重叠数据集（推荐配对）」置顶并标注景数，方便快速配对跨季双时相数据集。
+  3. **静态资源版本更新**：`styles.css?v=261`、`training.js?v=248`、`app.js?v=272`。
+
+### #263 — 2026-12-30
+- **议题**：将「AI 解译」升级为独立一级模块，按用户隔离管理解译项目、支持同一项目多次解译及在线结果预览与修编，并在数据集「解译」Tab 反向列出参与项目直达跳转。
+- **核心结论与变更**：
+  1. **设计文档与数据库**：新增 `design/12-ai-inference-module.md` 与 `migrations/0037_inference_projects.sql`（新建 `cc_inference_projects` 表及索引 `idx_cc_inf_proj_owner/dataset/cmp_dataset`，为 `cc_ai_inference_jobs` 增加 `project_id`/`run_number`，为 `cc_dataset_assets` 增加 `inference_project_id`）。
+  2. **后端 REST API**：在 `crates/catalog-core/src/training.rs`、`crates/catalog-storage/src/training_pg.rs`、`crates/catalog-server/src/training_api.rs` 新增 `/api/v1/inference/projects` 完整 CRUD（按 `created_by` 用户隔离、管理员可查看全部、支持 `?dataset_code=` 反查参与项目），并在 `POST /api/v1/model/datasets/{code}/assets/{asset_id}/features` 支持在线补画多边形入库（`ST_MakeValid` + `ST_ForcePolygonCCW` + 椭球面积计算）。
+  3. **前端一级工作台（对齐「样本工程」布局）**：在 `index.html`、`styles.css?v=263`、`app.js?v=274`、`training.js?v=250` 新增顶栏「AI 解译」一级 Tab、左上角 HUD「打开 / 创建」按钮、左侧浮动工作台卡片 `#inference-project-card`（展示 T1/T2 与默认模型、实时任务进度、多轮解译成果列表与 👁 叠加/GPKG 导出）、浮动在线修编工具条 `#inf-edit-dock`（点选改类/删误检 + 地图手绘补画多边形）以及数据集「解译」Tab 参与项目直达入口。
+
+### #264 — 2026-12-30
+- **议题**：精简「新建 AI 解译项目」弹窗（仅保留项目名称与说明），并将「打开 AI 解译项目」统一为全局固定尺寸分页对话框模式（去新建按钮 + 顶部过滤 + 分页列表 + 底部固定分页 Bar）。
+- **核心结论与变更**：
+  1. 新增迁移 `migrations/0038_inference_projects_optional_dataset.sql` 将 `cc_inference_projects.dataset_id` 设为可空，更新 `catalog-core`/`catalog-storage`/`catalog-server` 支持仅凭「项目名称 + 说明」创建项目，并在首次发起解译选择目标数据集时自动回填绑定。
+  2. 重构 `#modal-inf-project` 为精简双字段表单（项目名称 + 说明）+ `.modal-foot`；重构 `#modal-inf-project-picker` 复用 `.ds-picker-modal` 固定尺寸（`630×600px`），移除右上角新建按钮，统一顶部 `.ds-index-bar` 过滤栏、中间滚动分页列表与底部常驻 `.ds-pagination` 分页条。
+  3. 在 `#modal-ds-ai-infer` 新增项目模式下的目标数据集 `T1` 下拉选择，切换时自动同步三维地球底图与空间重叠 `T2` 推荐列表。
+
+### #265 — 2026-12-30
+- **议题**：将「AI 解译」项目内每次解译任务升级为手绘草图风格的可视化流水线节点卡片（`D1 / D2 / 范围 → Model / 参数 → 进度 / 提示 → 目标数 / 完成`），支持点击各节点弹出专属配置框。
+- **核心结论与变更**：
+  1. 在 `index.html`、`styles.css?v=266`、`app.js?v=277` 中将 `#inference-project-card` 升级为 `556px` 宽度的可视化流水线列表 `#inf-proj-pipeline-list`，每张任务卡横向呈现 4 阶段节点与 SVG 汇聚箭头。
+  2. 新增 4 个轻量节点弹窗：`#modal-inf-pick-dataset`（D1/D2 数据集选择，D2 自动按空间重叠置顶推荐且支持一键清除）、`#modal-inf-pick-aoi`（当前视野 / 地图框选 AOI / 全幅面，联动三维地球拉框）、`#modal-inf-pick-model`（训练模型与基座模型选择）、`#modal-inf-pick-params`（GSD 对齐、滑窗尺寸、重叠去缝、全局 Primer 置信度滑块）。
+  3. 进度条支持运行中动态斜纹与实时百分比（如 `38%`），完成后显示 `100%` 与绿色「完成」状态标；右侧结果圆形节点展示提取目标个数（如 `380个`），点击直接切换三维地球结果叠加预览，底部保留修编 / 定位 / GPKG / 复用 / 删除快捷操作。
+
+### #266 — 2026-12-30
+- **议题**：去掉多余的「AI 解译项目」容器外壳，将一级模块「AI 解译」扁平化为开箱即用的按用户隔离解译任务工作台（方案 1）。
+- **核心结论与变更**：
+  1. 后端在 `training_pg.rs` / `training_api.rs` 新增 `GET /api/v1/ai-inference/jobs`（按当前登录用户隔离，支持 `?dataset_code=` 反查，并一次性关联返回成果资产列表）。
+  2. 前端移除顶栏 HUD 的「打开 / 创建」按钮以及 `#modal-inf-project-picker`、`#modal-inf-project` 两个项目弹窗；切换至「AI 解译」Tab 直接展开当前用户的解译任务卡片（含检索、全部/进行中/完成筛选及标题旁「+ 新建解译任务」按钮）。
+  3. 点击「+ 新建解译任务」或任一历史任务直接打开靠上定位、可拖动的非模式「AI 解译流水线」浮窗；「数据集 → 解译」Tab 改为直接展示关联 AI 解译任务并支持一键跳转打开流水线。
+
+### #267 — 2026-12-30
+- **议题**：完善「AI 解译」可拖动 Anatomy 流水线、多时相数据集检索预览、农情月旬与主粮物候期选择器、GPU 推理心跳租约加固、行政区划瓦片裁剪与哨兵标准色阶默认策略，准备发布 `v0.2.17`。
+- **核心结论与变更**：
+  1. **可拖动流水线与交互体验**：将「浏览任务」「新建解译任务」收口至顶栏 HUD，流水线顶栏改造为无底框通栏 `move` 拖动条；点击任务行直接定位影像与行政区划，点击「流水线」按钮作为显示/隐藏 Toggle；任务列表与流水线均提供 `D1` / `D2` 一键切底图按钮；删除任务统一使用全局自定义确认弹窗并在后端 `DELETE /api/v1/ai-inference/jobs/{job_id}` 级联清理成果资产、矢量图斑及受管文件。
+  2. **数据集预览加景 & 农情时间选择器**：点击流水线中已选数据集标题弹出无地图双栏预览与影像检索添加对话框；全局中文时间选择器新增 12 个月上/中/下旬可拖动月旬时间轴与「主粮下拉（冬小麦/夏玉米/单季稻/大豆/棉花）+ 播种期/旺长期/收割期」快捷预设；新建数据集自动以「行政区划简称 + 采集日期」填充中文名。
+  3. **行政区划范围与像素级裁剪**：解译范围新增「数据集行政区划 (`dataset_region`)」并设为缺省；`catalog-tile` 与 `/tiles/dataset/{code}/{z}/{x}/{y}.webp?clip_region=1` 新增行政区划多边形 Alpha 透明裁剪（地图「图层显示」默认勾选「按区划裁剪」）；加载 Sentinel-2 影像/数据集时自动应用「哨兵标准色阶 (`s2`)」保持自然真彩色跨期同尺度。
+  4. **大范围推理可靠性与诊断日志**：新增 GPU 算力解译日志诊断弹窗；`training_pg.rs` 与 `ib-modules`（`v0.2.1`）加固 600s 租约下限、边缘融合分批进度上报与 12s 后台心跳续租线程，杜绝全县级大范围推理入库超时中断。

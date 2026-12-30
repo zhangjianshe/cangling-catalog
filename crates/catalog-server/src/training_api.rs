@@ -13,10 +13,11 @@ use axum::{
     routing::{delete, get, post},
 };
 use catalog_core::{
-    AiWorkerHeartbeatInput, CatalogError, CompleteTrainingRunInput, CreateSampleSetRecordInput,
-    CreateTrainingProjectInput, CreateTrainingRunInput, DatasetGridCell, DatasetLabelClass,
-    DatasetSampleFeature, PublishTrainingRunInput, SampleSet, TrainingRunEventInput,
-    UpdateTrainingProjectInput, UpsertDatasetAssetInput, UpsertSampleSetGrantInput, hex_encode,
+    AiWorkerHeartbeatInput, CatalogError, CompleteTrainingRunInput, CreateInferenceProjectInput,
+    CreateSampleSetRecordInput, CreateTrainingProjectInput, CreateTrainingRunInput,
+    DatasetGridCell, DatasetLabelClass, DatasetSampleFeature, PublishTrainingRunInput, SampleSet,
+    TrainingRunEventInput, UpdateInferenceProjectInput, UpdateTrainingProjectInput,
+    UpsertDatasetAssetInput, UpsertSampleSetGrantInput, hex_encode,
     merge_remote_sensing_architectures, normalize_resource_code, scan_shared_model_plugin_specs,
 };
 use catalog_tile::{
@@ -148,6 +149,64 @@ pub(crate) fn build_training_routes() -> Router<AppState> {
         .route(
             "/api/v1/model/datasets/{code_or_id}/ai-infer",
             post(api_run_dataset_ai_inference),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/ai-infer/jobs",
+            get(api_list_dataset_ai_inference_jobs),
+        )
+        .route(
+            "/api/v1/ai-inference/jobs",
+            get(api_list_user_ai_inference_jobs),
+        )
+        .route(
+            "/api/v1/ai-inference/jobs/{job_id}/stop",
+            post(api_stop_ai_inference_job),
+        )
+        .route(
+            "/api/v1/ai-inference/jobs/{job_id}",
+            delete(api_delete_ai_inference_job),
+        )
+        .route(
+            "/api/v1/ai-inference/jobs/claim",
+            post(api_claim_ai_inference_job),
+        )
+        .route(
+            "/api/v1/ai-inference/jobs/{job_id}/progress",
+            post(api_report_ai_inference_job_progress),
+        )
+        .merge(
+            Router::new()
+                .route(
+                    "/api/v1/ai-inference/jobs/{job_id}/complete",
+                    post(api_complete_ai_inference_job),
+                )
+                .layer(DefaultBodyLimit::max(64 * 1024 * 1024)),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets/{asset_id}/features",
+            get(api_query_inference_asset_features).post(api_create_inference_feature),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets/{asset_id}/features/{feature_id}",
+            axum::routing::patch(api_update_inference_feature).delete(api_delete_inference_feature),
+        )
+        .route(
+            "/api/v1/inference/projects",
+            get(api_list_inference_projects).post(api_create_inference_project),
+        )
+        .route(
+            "/api/v1/inference/projects/{id_or_code}",
+            get(api_get_inference_project)
+                .patch(api_update_inference_project)
+                .delete(api_delete_inference_project),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/assets/{asset_id}/export",
+            get(api_export_inference_asset_format),
+        )
+        .route(
+            "/tiles/dataset-asset-mvt/{code_or_id}/{asset_id}/{z}/{x}/{y_pbf}",
+            get(api_tile_inference_asset_mvt),
         )
         .merge(weights_upload_route)
 }
@@ -1351,6 +1410,9 @@ struct ListSampleSetsQuery {
     task_type: Option<String>,
     source_project_id: Option<Uuid>,
     training_project_id: Option<Uuid>,
+    q: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
 }
 
 async fn api_list_sample_sets(
@@ -1362,17 +1424,42 @@ async fn api_list_sample_sets(
     let principal = try_resolve_request_principal(&headers, &state).await?;
     let viewer = principal.as_ref().map(|p| p.username.as_str());
     let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
-    let items = repo
-        .list_sample_sets(
+
+    let is_paged = q.page.is_some() || q.page_size.is_some();
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size_opt = if is_paged {
+        Some(q.page_size.unwrap_or(12).clamp(1, 100))
+    } else {
+        None
+    };
+    let offset_opt = page_size_opt.map(|ps| (page - 1) * ps);
+
+    let (items, total) = repo
+        .list_sample_sets_paged(
             q.task_type.as_deref(),
             q.source_project_id,
             q.training_project_id,
+            q.q.as_deref(),
+            page_size_opt,
+            offset_opt,
             viewer,
             is_admin,
         )
         .await?;
+
+    let eff_page_size = page_size_opt.unwrap_or_else(|| total.max(1));
+    let total_pages = if total <= 0 {
+        1
+    } else {
+        (total + eff_page_size - 1) / eff_page_size
+    };
+
     Ok(Json(json!({
         "sample_sets": items,
+        "total": total,
+        "page": if is_paged { page } else { 1 },
+        "page_size": eff_page_size,
+        "total_pages": total_pages,
         "shared_ai_dir": state.ai_shared_dir.display().to_string(),
     })))
 }
@@ -3094,12 +3181,65 @@ async fn api_delete_ai_model(
 
 #[derive(Debug, Deserialize)]
 struct RunDatasetAiInferencePayload {
+    #[serde(default)]
+    project_id: Option<Uuid>,
     model_id: String,
     compare_dataset_code: Option<String>,
     title: Option<String>,
     version_tag: Option<String>,
     threshold: Option<f64>,
-    max_tiles: Option<usize>,
+    #[serde(default)]
+    aoi_mode: Option<String>,
+    #[serde(default)]
+    aoi_bbox: Option<[f64; 4]>,
+    #[serde(default)]
+    gsd_mode: Option<String>,
+    #[serde(default)]
+    patch_size: Option<i32>,
+    #[serde(default)]
+    overlap_px: Option<i32>,
+    #[serde(default)]
+    merge_seam_polygons: Option<bool>,
+}
+
+fn intersect_wgs84_bbox(a: [f64; 4], b: [f64; 4]) -> Option<[f64; 4]> {
+    let w = a[0].max(b[0]);
+    let s = a[1].max(b[1]);
+    let e = a[2].min(b[2]);
+    let n = a[3].min(b[3]);
+    if w.is_finite() && s.is_finite() && e.is_finite() && n.is_finite() && w < e && s < n {
+        Some([w, s, e, n])
+    } else {
+        None
+    }
+}
+
+fn estimate_native_gsd_grid(
+    bbox: [f64; 4],
+    target_gsd_m: f64,
+    patch_px: i32,
+    overlap_px: i32,
+) -> (usize, usize, usize) {
+    let [w, s, e, n] = bbox;
+    let mid_lat = 0.5 * (s + n);
+    let cos_lat = mid_lat.to_radians().cos().abs().max(0.15);
+    let span_w_m = (e - w).abs() * 111_320.0 * cos_lat;
+    let span_h_m = (n - s).abs() * 110_540.0;
+    let gsd = target_gsd_m.clamp(0.05, 500.0);
+    let p_m = (patch_px.max(64) as f64) * gsd;
+    let stride_px = (patch_px - overlap_px).max(64) as f64;
+    let stride_m = stride_px * gsd;
+    let cols = if span_w_m <= p_m {
+        1
+    } else {
+        1 + ((span_w_m - p_m) / stride_m).ceil().max(0.0) as usize
+    };
+    let rows = if span_h_m <= p_m {
+        1
+    } else {
+        1 + ((span_h_m - p_m) / stride_m).ceil().max(0.0) as usize
+    };
+    (cols, rows, cols.saturating_mul(rows))
 }
 
 async fn api_run_dataset_ai_inference(
@@ -3117,7 +3257,7 @@ async fn api_run_dataset_ai_inference(
     let grant = authorize_dataset_access(&state, repo, &ds, &headers, None, true).await?;
     if !grant.perms.can_edit_imagery() && !principal.is_admin() {
         return Err(
-            CatalogError::Forbidden("需要数据集影像编辑权限方可执行全图 AI 解译并写入成果资产".into())
+            CatalogError::Forbidden("需要数据集影像编辑权限方可执行 AI 解译并写入成果资产".into())
                 .into(),
         );
     }
@@ -3133,11 +3273,8 @@ async fn api_run_dataset_ai_inference(
     {
         return Err(CatalogError::Forbidden("无权调用其他用户私有发布的 AI 模型".into()).into());
     }
-    let base_url = state.ai_extract_url.as_ref().ok_or_else(|| {
-        CatalogError::Conflict("当前未连接 ib-modules AI 推理服务 (CATALOG_AI_EXTRACT_URL)".into())
-    })?;
 
-    let (bbox, hrefs_t1) = repo
+    let (ds_bbox, hrefs_t1) = repo
         .resolve_dataset_mosaic_window_sources(&ds.code, None)
         .await?;
     let mut paths_t1 = Vec::new();
@@ -3147,13 +3284,36 @@ async fn api_run_dataset_ai_inference(
         }
     }
     if paths_t1.is_empty() {
-        return Err(CatalogError::Conflict("当前数据集暂无本地归档 COG 原图，请先完成原图入库".into()).into());
+        return Err(
+            CatalogError::Conflict("当前数据集暂无本地归档 COG 原图，请先完成原图入库".into())
+                .into(),
+        );
     }
 
-    let mut paths_t2 = Vec::new();
+    let aoi_mode = match req.aoi_mode.as_deref().unwrap_or("viewport") {
+        "custom_bbox" => "custom_bbox",
+        "full_dataset" => "full_dataset",
+        _ => "viewport",
+    };
+    let effective_bbox = if aoi_mode == "full_dataset" {
+        ds_bbox
+    } else if let Some(b) = req.aoi_bbox {
+        intersect_wgs84_bbox(ds_bbox, b).ok_or_else(|| {
+            CatalogError::InvalidInput("当前视野或框选范围与数据集影像无空间交集，请调整视野后重试".into())
+        })?
+    } else {
+        ds_bbox
+    };
+
     let mut cmp_ds_id = None;
+    let mut cmp_ds_code = None;
+    let raw_cmp_code = req
+        .compare_dataset_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     if model.task_type == "change_detection" {
-        let cmp_code = req.compare_dataset_code.as_deref().ok_or_else(|| {
+        let cmp_code = raw_cmp_code.ok_or_else(|| {
             CatalogError::InvalidInput("变化检测模型解译需指定后时相 (T2) 对比数据集".into())
         })?;
         let cmp_ds = repo
@@ -3161,30 +3321,101 @@ async fn api_run_dataset_ai_inference(
             .await?
             .ok_or_else(|| CatalogError::NotFound(format!("未找到对比数据集: {cmp_code}")))?;
         cmp_ds_id = Some(cmp_ds.dataset_id);
-        let (_, hrefs_t2) = repo
-            .resolve_dataset_mosaic_window_sources(&cmp_ds.code, None)
-            .await?;
-        for h in &hrefs_t2 {
-            if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
-                paths_t2.push(p.to_string_lossy().into_owned());
-            }
-        }
+        cmp_ds_code = Some(cmp_ds.code.clone());
+    } else if let Some(cmp_code) = raw_cmp_code {
+        // 支持 FTW 等可选双时相分割基座传入跨季第二时相 (T2) 数据集以显著提升田块边界切分精度
+        let cmp_ds = repo
+            .get_model_dataset(cmp_code)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到第二时相数据集: {cmp_code}")))?;
+        cmp_ds_id = Some(cmp_ds.dataset_id);
+        cmp_ds_code = Some(cmp_ds.code.clone());
     }
 
-    let weights_full_path = if model.weights_path.starts_with("builtin://") {
-        model.weights_path.clone()
+    let (_, native_gsd_m) = repo
+        .list_dataset_inference_scene_geoms(ds.dataset_id)
+        .await?;
+    let model_gsd_m = model
+        .input_spec
+        .get("target_gsd_m")
+        .and_then(Value::as_f64)
+        .filter(|g| g.is_finite() && *g > 0.0);
+    let gsd_mode = if req.gsd_mode.as_deref() == Some("native_imagery") {
+        "native_imagery"
     } else {
-        resolve_safe_shared_subpath(&state.ai_shared_dir, &model.weights_path)?
-            .display()
-            .to_string()
+        "model_gsd"
     };
+    let target_gsd_m = match gsd_mode {
+        "native_imagery" => native_gsd_m.or(model_gsd_m).unwrap_or(0.65),
+        _ => model_gsd_m.or(native_gsd_m).unwrap_or(0.65),
+    };
+    let default_patch_size = model
+        .input_spec
+        .get("patch_size")
+        .and_then(Value::as_i64)
+        .unwrap_or(512)
+        .clamp(128, 2048) as i32;
+    let patch_size = req
+        .patch_size
+        .unwrap_or(default_patch_size)
+        .clamp(128, 2048);
+    let overlap_px = if model.task_type == "classification" {
+        0
+    } else {
+        req.overlap_px.unwrap_or(64).clamp(0, patch_size / 2)
+    };
+    let (_est_cols, _est_rows, est_tiles) =
+        estimate_native_gsd_grid(effective_bbox, target_gsd_m, patch_size, overlap_px);
+
+    let threshold = req.threshold.unwrap_or(0.45).clamp(0.05, 0.95);
+    let merge_seam_polygons = req.merge_seam_polygons.unwrap_or(true);
+    let ver_tag = req
+        .version_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            format!(
+                "{}-{}-{}",
+                model.code,
+                model.version,
+                Utc::now().format("%Y%m%d%H%M%S")
+            )
+        });
+    let scope_label = match aoi_mode {
+        "viewport" => "视野原生解译",
+        "custom_bbox" => "框选 AOI 解译",
+        _ => "全幅面原生解译",
+    };
+    let asset_title = req
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("{} ({}) {}", model.name, model.version, scope_label));
 
     let params = json!({
-        "threshold": req.threshold.unwrap_or(0.5),
-        "max_tiles": req.max_tiles.unwrap_or(36).clamp(1, 256),
+        "aoi_mode": aoi_mode,
+        "aoi_bbox": effective_bbox,
+        "gsd_mode": gsd_mode,
+        "target_gsd_m": target_gsd_m,
+        "native_gsd_m": native_gsd_m,
+        "model_gsd_m": model_gsd_m,
+        "patch_size": patch_size,
+        "overlap_px": overlap_px,
+        "threshold": threshold,
+        "merge_seam_polygons": merge_seam_polygons,
+        "estimated_tiles": est_tiles,
+        "title": asset_title,
+        "version_tag": ver_tag,
+        "compare_dataset_code": cmp_ds_code,
     });
+
     let infer_job = repo
-        .create_ai_inference_job(
+        .create_ai_inference_job_with_project(
+            req.project_id,
             ds.dataset_id,
             cmp_ds_id,
             model.model_id,
@@ -3193,13 +3424,238 @@ async fn api_run_dataset_ai_inference(
         )
         .await?;
 
-    let payload = json!({
-        "job_id": infer_job.job_id,
+    state.realtime.emit_owner_or_admin(
+        "dataset.ai_inference_updated",
+        &infer_job.created_by,
+        json!({
+            "job_id": infer_job.job_id,
+            "project_id": infer_job.project_id,
+            "run_number": infer_job.run_number,
+            "dataset_id": infer_job.dataset_id,
+            "dataset_code": ds.code,
+            "model_name": model.name,
+            "status": infer_job.status,
+            "progress_pct": 0.0,
+            "processed_tiles": 0,
+            "total_tiles": est_tiles,
+            "detected_count": 0,
+            "action": "queued",
+        }),
+    );
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "async": true,
+            "job": infer_job,
+        })),
+    ))
+}
+
+async fn api_list_dataset_ai_inference_jobs(
+    State(state): State<AppState>,
+    AxumPath(code_or_id): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let _ = authorize_dataset_access(&state, repo, &ds, &headers, None, false).await?;
+    let jobs = repo
+        .list_dataset_ai_inference_jobs(ds.dataset_id, 15)
+        .await?;
+    Ok(Json(json!({ "jobs": jobs })))
+}
+
+async fn api_stop_ai_inference_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let existing = repo
+        .get_ai_inference_job(job_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到解译任务: {job_id}")))?;
+    if !principal.is_admin() && existing.created_by != principal.username {
+        return Err(CatalogError::Forbidden("仅任务发起人或管理员可中止解译任务".into()).into());
+    }
+    let updated = repo.request_stop_ai_inference_job(job_id).await?;
+    if let Some(ref j) = updated {
+        state.realtime.emit_owner_or_admin(
+            "dataset.ai_inference_updated",
+            &j.created_by,
+            json!({
+                "job_id": j.job_id,
+                "dataset_id": j.dataset_id,
+                "dataset_code": j.dataset_code,
+                "model_name": j.model_name,
+                "status": j.status,
+                "progress_pct": j.progress_pct,
+                "processed_tiles": j.processed_tiles,
+                "total_tiles": j.total_tiles,
+                "detected_count": j.detected_count,
+                "action": "stop_requested",
+            }),
+        );
+    }
+    Ok(Json(json!({ "job": updated })))
+}
+
+async fn api_delete_ai_inference_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<Uuid>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let job = repo
+        .get_ai_inference_job(job_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到解译任务: {job_id}")))?;
+    if !principal.is_admin() && job.created_by != principal.username {
+        return Err(CatalogError::Forbidden("仅任务发起人或管理员可删除解译任务记录".into()).into());
+    }
+    if matches!(job.status.as_str(), "QUEUED" | "RUNNING" | "STOPPING") {
+        return Err(CatalogError::Conflict("任务仍在执行中，请先停止后再删除".into()).into());
+    }
+    let mut removed_asset = false;
+    let mut removed_file = false;
+    if let Some(asset_id) = job.result_asset_id {
+        if let Ok(deleted_asset) = repo.delete_dataset_asset(job.dataset_id, asset_id).await {
+            removed_asset = true;
+            removed_file = state
+                .storage
+                .delete_managed_href(&deleted_asset.href)
+                .await
+                .unwrap_or(false);
+        }
+    }
+    let deleted = repo.delete_ai_inference_job(job_id).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": deleted,
+        "removed_asset": removed_asset,
+        "removed_file": removed_file,
+        "job_id": job_id,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct ClaimAiInferenceJobPayload {
+    worker_id: String,
+}
+
+fn resolve_worker_cog_path(state: &AppState, href: &str) -> Result<String, CatalogError> {
+    if href.trim().starts_with("s3://")
+        && let Some(s3) = state.storage.s3()
+    {
+        let signed = s3.presign_get_href(href, 14_400)?;
+        return Ok(format!("/vsicurl/{signed}"));
+    }
+    Ok(state
+        .storage
+        .resolve_gdal_dataset_path(href)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+async fn api_claim_ai_inference_job(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ClaimAiInferenceJobPayload>,
+) -> Result<Response, ApiError> {
+    verify_machine_or_admin(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let Some(job) = repo
+        .claim_next_queued_ai_inference_job(&req.worker_id, TRAIN_HEARTBEAT_LEASE_SECS)
+        .await?
+    else {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    };
+
+    let ds_code = job
+        .dataset_code
+        .clone()
+        .ok_or_else(|| CatalogError::Internal("解译任务缺少数据集编码".into()))?;
+    let aoi_bbox: Option<[f64; 4]> = job
+        .params
+        .get("aoi_bbox")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let (bbox, hrefs_t1) = repo
+        .resolve_dataset_mosaic_window_sources(&ds_code, aoi_bbox)
+        .await?;
+    let mut paths_t1 = Vec::new();
+    for h in &hrefs_t1 {
+        if let Ok(p) = resolve_worker_cog_path(&state, h) {
+            paths_t1.push(p);
+        }
+    }
+    let mut paths_t2 = Vec::new();
+    if let Some(ref cmp_code) = job.compare_dataset_code
+        && let Ok((_, hrefs_t2)) = repo
+            .resolve_dataset_mosaic_window_sources(cmp_code, Some(bbox))
+            .await
+    {
+        for h in &hrefs_t2 {
+            if let Ok(p) = resolve_worker_cog_path(&state, h) {
+                paths_t2.push(p);
+            }
+        }
+    }
+
+    let (footprints, _) = repo
+        .list_dataset_inference_scene_geoms(job.dataset_id)
+        .await?;
+
+    let model = repo
+        .get_ai_model(&job.model_id.to_string())
+        .await?
+        .ok_or_else(|| CatalogError::NotFound("解译任务关联 AI 模型不存在".into()))?;
+    let weights_full_path = if model.weights_path.starts_with("builtin://") {
+        model.weights_path.clone()
+    } else {
+        resolve_safe_shared_subpath(&state.ai_shared_dir, &model.weights_path)?
+            .display()
+            .to_string()
+    };
+
+    let exp_unix = Utc::now().timestamp() + TRAIN_TOKEN_TTL_SECS;
+    let lease_token = state
+        .lease_signer
+        .issue(job.job_id, "infer_job", exp_unix)?;
+
+    state.realtime.emit_owner_or_admin(
+        "dataset.ai_inference_updated",
+        &job.created_by,
+        json!({
+            "job_id": job.job_id,
+            "project_id": job.project_id,
+            "run_number": job.run_number,
+            "dataset_id": job.dataset_id,
+            "dataset_code": ds_code,
+            "model_name": model.name,
+            "status": "RUNNING",
+            "worker_id": req.worker_id,
+            "progress_pct": 0.0,
+            "processed_tiles": 0,
+            "total_tiles": job.params.get("estimated_tiles").and_then(Value::as_i64).unwrap_or(0),
+            "detected_count": 0,
+            "action": "claimed",
+        }),
+    );
+
+    Ok(Json(json!({
+        "job": job,
+        "lease_token": lease_token,
         "bbox": bbox,
         "t1_cog_paths": paths_t1,
         "t2_cog_paths": paths_t2,
-        "threshold": req.threshold.unwrap_or(0.5),
-        "max_tiles": req.max_tiles.unwrap_or(36).clamp(1, 256),
+        "footprints": footprints,
         "published_model": {
             "model_id": model.model_id,
             "code": model.code,
@@ -3211,129 +3667,911 @@ async fn api_run_dataset_ai_inference(
             "input_spec": model.input_spec,
             "label_classes": model.label_classes,
         }
-    });
+    }))
+    .into_response())
+}
 
-    let endpoint = format!("{base_url}/v1/infer-mosaic");
-    let resp = state
-        .ai_http_client
-        .post(&endpoint)
-        .timeout(std::time::Duration::from_secs(300))
-        .json(&payload)
-        .send()
-        .await
-        .map_err(|e| CatalogError::Internal(format!("请求 ib-modules 解译引擎失败: {e}")))?;
-    let val: Value = resp
-        .json()
-        .await
-        .map_err(|e| CatalogError::Internal(format!("解析解译响应失败: {e}")))?;
-    if !val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        let err_msg = val
-            .get("error")
+#[derive(Debug, Deserialize)]
+struct ReportAiInferenceProgressPayload {
+    lease_token: Option<String>,
+    processed_tiles: i32,
+    total_tiles: i32,
+    detected_count: i32,
+    progress_pct: f64,
+}
+
+async fn api_report_ai_inference_job_progress(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<ReportAiInferenceProgressPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    if verify_machine_or_admin(&headers, &state).await.is_err() {
+        let tok = req.lease_token.as_deref().unwrap_or("");
+        state.lease_signer.verify(tok, job_id, "infer_job", Utc::now().timestamp())?;
+    }
+    let repo = require_repo(&state)?;
+    let cmd = repo
+        .update_ai_inference_job_progress(
+            job_id,
+            req.processed_tiles,
+            req.total_tiles,
+            req.detected_count,
+            req.progress_pct,
+            TRAIN_HEARTBEAT_LEASE_SECS,
+        )
+        .await?;
+    if let Ok(Some(j)) = repo.get_ai_inference_job(job_id).await {
+        state.realtime.emit_owner_or_admin(
+            "dataset.ai_inference_updated",
+            &j.created_by,
+            json!({
+                "job_id": j.job_id,
+                "dataset_id": j.dataset_id,
+                "dataset_code": j.dataset_code,
+                "model_name": j.model_name,
+                "status": j.status,
+                "progress_pct": j.progress_pct,
+                "processed_tiles": j.processed_tiles,
+                "total_tiles": j.total_tiles,
+                "detected_count": j.detected_count,
+                "action": "progress",
+            }),
+        );
+    }
+    Ok(Json(json!({ "ok": true, "command": cmd })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CompleteAiInferenceJobPayload {
+    lease_token: Option<String>,
+    status: String,
+    processed_tiles: Option<i32>,
+    total_tiles: Option<i32>,
+    #[serde(default)]
+    features: Vec<Value>,
+    inference_ms: Option<f64>,
+    error_message: Option<String>,
+}
+
+async fn api_complete_ai_inference_job(
+    State(state): State<AppState>,
+    AxumPath(job_id): AxumPath<Uuid>,
+    headers: HeaderMap,
+    Json(req): Json<CompleteAiInferenceJobPayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    if verify_machine_or_admin(&headers, &state).await.is_err() {
+        let tok = req.lease_token.as_deref().unwrap_or("");
+        state.lease_signer.verify(tok, job_id, "infer_job", Utc::now().timestamp())?;
+    }
+    let repo = require_repo(&state)?;
+    let job = repo
+        .get_ai_inference_job(job_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到解译任务: {job_id}")))?;
+    let ds_code = job
+        .dataset_code
+        .clone()
+        .ok_or_else(|| CatalogError::Internal("解译任务缺少数据集编码".into()))?;
+    let final_status = match req.status.to_ascii_uppercase().as_str() {
+        "COMPLETED" => "COMPLETED",
+        "STOPPED" => "STOPPED",
+        _ => "FAILED",
+    };
+    let processed = req.processed_tiles.unwrap_or(job.processed_tiles);
+    let total = req.total_tiles.unwrap_or(job.total_tiles).max(processed);
+    let feat_cnt = req.features.len();
+
+    let mut saved_asset_id = None;
+    if final_status == "COMPLETED" || (final_status == "STOPPED" && feat_cnt > 0) {
+        let model = repo.get_ai_model(&job.model_id.to_string()).await?;
+        let fc_doc = json!({
+            "type": "FeatureCollection",
+            "features": req.features,
+        });
+        let fc_bytes = serde_json::to_vec(&fc_doc)
+            .map_err(|e| CatalogError::Internal(format!("序列化解译 GeoJSON 失败: {e}")))?;
+        let mut hasher = Sha256::new();
+        hasher.update(&fc_bytes);
+        let sha = hex_encode(&hasher.finalize());
+
+        let asset_id = Uuid::new_v4();
+        let ver_tag = job
+            .params
+            .get("version_tag")
             .and_then(Value::as_str)
-            .unwrap_or("全图 AI 解译执行失败");
-        return Err(CatalogError::Internal(err_msg.to_string()).into());
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("infer-{}", &asset_id.to_string()[..8]));
+        let asset_title = job
+            .params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "{} 自动解译成果",
+                    job.model_name.as_deref().unwrap_or("AI 模型")
+                )
+            });
+        let aoi_bbox: Option<[f64; 4]> = job
+            .params
+            .get("aoi_bbox")
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        let rel_asset_path = format!(
+            "datasets/{}/inferences/{asset_id}_ai_infer.geojson",
+            ds_code
+        );
+        let (stored_href, _, _) = state
+            .storage
+            .write_managed_bytes(&rel_asset_path, &fc_bytes)
+            .await?;
+        let (saved_asset, _) = repo
+            .upsert_dataset_asset(&UpsertDatasetAssetInput {
+                asset_id,
+                dataset_id: job.dataset_id,
+                asset_category: "INFERENCE".into(),
+                asset_key: ver_tag,
+                title: asset_title,
+                data_format: "VECTOR".into(),
+                model_name: model
+                    .as_ref()
+                    .map(|m| format!("{} {}", m.name, m.version))
+                    .or_else(|| job.model_name.clone()),
+                source_item_id: None,
+                footprint_geojson: None,
+                bbox: aoi_bbox,
+                feature_count: Some(feat_cnt as i32),
+                storage_backend: state.storage.active_backend_kind(),
+                href: stored_href,
+                mime_type: "application/geo+json".into(),
+                file_size_bytes: Some(fc_bytes.len() as i64),
+                checksum_sha256: Some(sha),
+                raster_meta: None,
+                extra_metadata: json!({
+                    "job_id": job.job_id,
+                    "model_id": job.model_id,
+                    "arch_id": model.as_ref().map(|m| m.arch_id.as_str()),
+                    "aoi_mode": job.params.get("aoi_mode"),
+                    "target_gsd_m": job.params.get("target_gsd_m"),
+                    "overlap_px": job.params.get("overlap_px"),
+                    "processed_tiles": processed,
+                    "total_tiles": total,
+                    "detected_features": feat_cnt,
+                    "inference_ms": req.inference_ms,
+                }),
+                created_by: Some(job.created_by.clone()),
+            })
+            .await?;
+        if let Some(pid) = job.project_id {
+            let _ = repo.set_asset_inference_project(saved_asset.asset_id, pid).await;
+        }
+        if !req.features.is_empty() {
+            if let Err(err) = repo
+                .bulk_insert_inference_features(saved_asset.asset_id, job.dataset_id, &req.features)
+                .await
+            {
+                tracing::warn!(
+                    asset_id = %saved_asset.asset_id,
+                    "同步解译图斑至 PostGIS cc_inference_features 失败: {err}"
+                );
+            }
+        }
+        saved_asset_id = Some(saved_asset.asset_id);
     }
 
-    let features = val
-        .get("features")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let feat_cnt = features.len();
-    let fc_doc = json!({
-        "type": "FeatureCollection",
-        "features": features,
-    });
-    let fc_bytes = serde_json::to_vec(&fc_doc)
-        .map_err(|e| CatalogError::Internal(format!("序列化解译 GeoJSON 失败: {e}")))?;
-    let mut hasher = Sha256::new();
-    hasher.update(&fc_bytes);
-    let sha = hex_encode(&hasher.finalize());
+    repo.complete_ai_inference_job(
+        job_id,
+        final_status,
+        processed,
+        total,
+        feat_cnt as i32,
+        saved_asset_id,
+        req.error_message.as_deref(),
+    )
+    .await?;
 
-    let asset_id = Uuid::new_v4();
-    let ver_tag = req
-        .version_tag
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("{}-{}", model.code, model.version));
-    let asset_title = req
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("{} ({}) 自动解译成果", model.name, model.version));
-
-    let rel_asset_path = format!(
-        "datasets/{}/inferences/{asset_id}_ai_infer.geojson",
-        ds.code
-    );
-    let (stored_href, _, _) = state
-        .storage
-        .write_managed_bytes(&rel_asset_path, &fc_bytes)
-        .await?;
-
-    let (saved_asset, _) = repo
-        .upsert_dataset_asset(&UpsertDatasetAssetInput {
-            asset_id,
-            dataset_id: ds.dataset_id,
-            asset_category: "INFERENCE".into(),
-            asset_key: ver_tag,
-            title: asset_title,
-            data_format: "VECTOR".into(),
-            model_name: Some(format!("{} {}", model.name, model.version)),
-            source_item_id: None,
-            footprint_geojson: None,
-            bbox: Some(bbox),
-            feature_count: Some(feat_cnt as i32),
-            storage_backend: state.storage.active_backend_kind(),
-            href: stored_href,
-            mime_type: "application/geo+json".into(),
-            file_size_bytes: Some(fc_bytes.len() as i64),
-            checksum_sha256: Some(sha),
-            raster_meta: None,
-            extra_metadata: json!({
-                "model_id": model.model_id,
-                "arch_id": model.arch_id,
-                "detected_features": feat_cnt,
-                "inference_ms": val.get("inference_ms"),
-            }),
-            created_by: Some(principal.username),
-        })
-        .await?;
-
-    let processed_tiles = val
-        .get("processed_tiles")
-        .and_then(Value::as_i64)
-        .unwrap_or(1) as i32;
-    let _ = repo
-        .complete_ai_inference_job(
-            infer_job.job_id,
-            "COMPLETED",
-            processed_tiles,
-            processed_tiles,
-            feat_cnt as i32,
-            Some(saved_asset.asset_id),
-            None,
-        )
-        .await;
-
-    state.realtime.emit_authenticated(
-        "dataset.ai_inference_completed",
+    state.realtime.emit_owner_or_admin(
+        "dataset.ai_inference_updated",
+        &job.created_by,
         json!({
-            "dataset_id": ds.dataset_id,
-            "dataset_code": ds.code,
-            "asset_id": saved_asset.asset_id,
-            "feature_count": feat_cnt,
+            "job_id": job.job_id,
+            "project_id": job.project_id,
+            "run_number": job.run_number,
+            "dataset_id": job.dataset_id,
+            "dataset_code": ds_code,
+            "model_name": job.model_name,
+            "status": final_status,
+            "progress_pct": if final_status == "COMPLETED" { 100.0 } else { job.progress_pct },
+            "processed_tiles": processed,
+            "total_tiles": total,
+            "detected_count": feat_cnt,
+            "asset_id": saved_asset_id,
+            "error_message": req.error_message,
+            "action": "completed",
         }),
     );
 
     Ok(Json(json!({
         "ok": true,
-        "feature_count": feat_cnt,
+        "job_id": job_id,
+        "status": final_status,
+        "asset_id": saved_asset_id,
         "detected_count": feat_cnt,
-        "asset": saved_asset,
     })))
+}
+
+// ===========================================================================
+// PostGIS 空间解译图斑（cc_inference_features）：懒回填 / 视口抽稀 / MVT / 修编 / 多格式导出
+// ===========================================================================
+
+async fn ensure_inference_features_hydrated(
+    state: &AppState,
+    repo: &catalog_storage::CatalogRepository,
+    dataset_id: Uuid,
+    asset: &catalog_core::DatasetAsset,
+) -> Result<i64, CatalogError> {
+    let existing = repo.count_inference_features(asset.asset_id).await?;
+    if existing > 0 {
+        return Ok(existing);
+    }
+    if !asset.data_format.eq_ignore_ascii_case("VECTOR") {
+        return Ok(0);
+    }
+    if asset.feature_count.unwrap_or(0) <= 0 {
+        return Ok(0);
+    }
+    // 存量资产懒回填：从 S3 / POSIX 读取历史 GeoJSON 一次性导入 PostGIS
+    let raw = state.storage.read_all(&asset.href).await?;
+    let parsed: Value = serde_json::from_slice(&raw)
+        .map_err(|e| CatalogError::Internal(format!("解析历史解译 GeoJSON 失败: {e}")))?;
+    let feats: Vec<Value> = if let Some(arr) = parsed.get("features").and_then(Value::as_array) {
+        arr.clone()
+    } else if parsed.get("type").and_then(Value::as_str) == Some("Feature") {
+        vec![parsed]
+    } else {
+        Vec::new()
+    };
+    if feats.is_empty() {
+        return Ok(0);
+    }
+    repo.bulk_insert_inference_features(asset.asset_id, dataset_id, &feats)
+        .await
+}
+
+fn parse_bbox_csv(raw: &str) -> Option<[f64; 4]> {
+    let nums: Vec<f64> = raw
+        .split(',')
+        .filter_map(|s| s.trim().parse::<f64>().ok())
+        .collect();
+    if nums.len() == 4
+        && nums.iter().all(|v| v.is_finite())
+        && nums[0] < nums[2]
+        && nums[1] < nums[3]
+    {
+        Some([nums[0], nums[1], nums[2], nums[3]])
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct QueryInferenceFeaturesParams {
+    bbox: Option<String>,
+    simplify_deg: Option<f64>,
+    strip_holes: Option<bool>,
+    limit: Option<i64>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_query_inference_asset_features(
+    State(state): State<AppState>,
+    AxumPath((code_or_id, asset_id)): AxumPath<(String, Uuid)>,
+    Query(q): Query<QueryInferenceFeaturesParams>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let _grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+
+    let _ = ensure_inference_features_hydrated(&state, repo, ds.dataset_id, &asset).await?;
+    let bbox = q.bbox.as_deref().and_then(parse_bbox_csv);
+    let simplify_deg = q.simplify_deg.unwrap_or(0.0);
+    let strip_holes = q.strip_holes.unwrap_or(false);
+    let limit = q.limit.unwrap_or(220);
+
+    let (features, total_count) = repo
+        .query_inference_features_viewport(asset_id, bbox, simplify_deg, strip_holes, limit)
+        .await?;
+
+    Ok(Json(json!({
+        "type": "FeatureCollection",
+        "asset_id": asset_id,
+        "total_count": total_count,
+        "returned_count": features.len(),
+        "features": features,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateInferenceFeaturePayload {
+    class_id: Option<i32>,
+    class_name: Option<String>,
+    geometry: Option<Value>,
+    properties: Option<Value>,
+}
+
+async fn api_update_inference_feature(
+    State(state): State<AppState>,
+    AxumPath((code_or_id, asset_id, feature_id)): AxumPath<(String, Uuid, Uuid)>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateInferenceFeaturePayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let _grant = authorize_dataset_access(&state, repo, &ds, &headers, None, true).await?;
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    let _ = ensure_inference_features_hydrated(&state, repo, ds.dataset_id, &asset).await?;
+
+    let updated = repo
+        .update_inference_feature(
+            asset_id,
+            feature_id,
+            req.class_id,
+            req.class_name.as_deref(),
+            req.geometry.as_ref(),
+            req.properties.as_ref(),
+        )
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到解译图斑: {feature_id}")))?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "feature": updated,
+    })))
+}
+
+async fn api_delete_inference_feature(
+    State(state): State<AppState>,
+    AxumPath((code_or_id, asset_id, feature_id)): AxumPath<(String, Uuid, Uuid)>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let _grant = authorize_dataset_access(&state, repo, &ds, &headers, None, true).await?;
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    let _ = ensure_inference_features_hydrated(&state, repo, ds.dataset_id, &asset).await?;
+
+    let (deleted, remaining) = repo.delete_inference_feature(asset_id, feature_id).await?;
+    if !deleted {
+        return Err(CatalogError::NotFound(format!("未找到解译图斑: {feature_id}")).into());
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "deleted": true,
+        "feature_id": feature_id,
+        "remaining_count": remaining,
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ExportInferenceAssetQuery {
+    format: Option<String>,
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_export_inference_asset_format(
+    State(state): State<AppState>,
+    AxumPath((code_or_id, asset_id)): AxumPath<(String, Uuid)>,
+    Query(q): Query<ExportInferenceAssetQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let _grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+
+    let _ = ensure_inference_features_hydrated(&state, repo, ds.dataset_id, &asset).await?;
+    let features = repo.export_inference_features_geojson(asset_id).await?;
+    let fc_bytes = serde_json::to_vec(&json!({
+        "type": "FeatureCollection",
+        "features": features,
+    }))
+    .map_err(|e| CatalogError::Internal(format!("序列化导出 GeoJSON 失败: {e}")))?;
+
+    let fmt = q
+        .format
+        .as_deref()
+        .unwrap_or("geojson")
+        .trim()
+        .to_ascii_lowercase();
+    let safe_stem = normalize_resource_code(&asset.asset_key, &asset_id.to_string()[..8])
+        .unwrap_or_else(|_| format!("infer-{}", &asset_id.to_string()[..8]));
+
+    if fmt == "geojson" || fmt == "json" {
+        let disp = format!("attachment; filename=\"{safe_stem}.geojson\"");
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/geo+json; charset=utf-8")
+            .header(header::CONTENT_DISPOSITION, disp)
+            .body(axum::body::Body::from(fc_bytes))
+            .map_err(|e| CatalogError::Internal(format!("构造导出响应失败: {e}")).into());
+    }
+
+    let (driver, ext, mime) = match fmt.as_str() {
+        "gpkg" | "geopackage" => ("GPKG", "gpkg", "application/geopackage+sqlite3"),
+        "fgb" | "flatgeobuf" => ("FlatGeobuf", "fgb", "application/octet-stream"),
+        _ => {
+            return Err(CatalogError::InvalidInput(format!(
+                "不支持的导出格式: {fmt}（支持 geojson / gpkg / fgb）"
+            ))
+            .into());
+        }
+    };
+
+    let out_bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, CatalogError> {
+        let tmp_dir = std::env::temp_dir().join(format!("cc_export_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir)
+            .map_err(|e| CatalogError::Internal(format!("创建临时导出目录失败: {e}")))?;
+        let src_path = tmp_dir.join("input.geojson");
+        let dst_path = tmp_dir.join(format!("output.{ext}"));
+        std::fs::write(&src_path, &fc_bytes)
+            .map_err(|e| CatalogError::Internal(format!("写入临时 GeoJSON 失败: {e}")))?;
+        let status = std::process::Command::new("ogr2ogr")
+            .arg("-f")
+            .arg(driver)
+            .arg(&dst_path)
+            .arg(&src_path)
+            .arg("-nln")
+            .arg("inference")
+            .output()
+            .map_err(|e| CatalogError::Internal(format!("调用 ogr2ogr 转换 {driver} 失败: {e}")))?;
+        let res = if status.status.success() {
+            std::fs::read(&dst_path)
+                .map_err(|e| CatalogError::Internal(format!("读取转换后 {driver} 文件失败: {e}")))
+        } else {
+            let stderr = String::from_utf8_lossy(&status.stderr);
+            Err(CatalogError::Internal(format!(
+                "ogr2ogr 转换 {driver} 失败: {stderr}"
+            )))
+        };
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        res
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("导出任务调度失败: {e}")))??;
+
+    let disp = format!("attachment; filename=\"{safe_stem}.{ext}\"");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_DISPOSITION, disp)
+        .body(axum::body::Body::from(out_bytes))
+        .map_err(|e| CatalogError::Internal(format!("构造 {driver} 导出响应失败: {e}")).into())
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct MvtTileQuery {
+    access_token: Option<String>,
+    token: Option<String>,
+}
+
+async fn api_tile_inference_asset_mvt(
+    State(state): State<AppState>,
+    AxumPath((code_or_id, asset_id, z, x, y_pbf)): AxumPath<(String, Uuid, i32, i32, String)>,
+    Query(q): Query<MvtTileQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let Some(y_str) = y_pbf.strip_suffix(".pbf") else {
+        return Err(CatalogError::NotFound("仅支持 .pbf 矢量瓦片后缀".into()).into());
+    };
+    let y: i32 = y_str
+        .parse()
+        .map_err(|_| CatalogError::InvalidInput("无效瓦片 Y 坐标".into()))?;
+    if !(0..=22).contains(&z) || x < 0 || y < 0 {
+        return Err(CatalogError::InvalidInput("瓦片坐标越界".into()).into());
+    }
+
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let _grant = authorize_dataset_access(&state, repo, &ds, &headers, q_tok, false).await?;
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    let _ = ensure_inference_features_hydrated(&state, repo, ds.dataset_id, &asset).await?;
+
+    let pbf = repo.render_inference_asset_mvt(asset_id, z, x, y).await?;
+    if pbf.is_empty() {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/vnd.mapbox-vector-tile")
+        .header(header::CACHE_CONTROL, "public, max-age=60")
+        .body(axum::body::Body::from(pbf))
+        .map_err(|e| CatalogError::Internal(format!("构造 MVT 响应失败: {e}")).into())
+}
+
+// ===========================================================================
+// 独立一级模块「AI 解译」项目管理与在线补画 API
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+struct CreateInferenceFeaturePayload {
+    class_id: Option<i32>,
+    class_name: Option<String>,
+    geometry: Value,
+    properties: Option<Value>,
+}
+
+async fn api_create_inference_feature(
+    State(state): State<AppState>,
+    AxumPath((code_or_id, asset_id)): AxumPath<(String, Uuid)>,
+    headers: HeaderMap,
+    Json(req): Json<CreateInferenceFeaturePayload>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let _grant = authorize_dataset_access(&state, repo, &ds, &headers, None, true).await?;
+    let asset = repo
+        .get_dataset_asset(ds.dataset_id, asset_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集资产: {asset_id}")))?;
+    let _ = ensure_inference_features_hydrated(&state, repo, ds.dataset_id, &asset).await?;
+
+    let cid = req.class_id.unwrap_or(12);
+    let props = req
+        .properties
+        .unwrap_or_else(|| json!({ "manual_added": true, "ai_extracted": false }));
+    let (feature, total_count) = repo
+        .insert_single_inference_feature(
+            asset_id,
+            ds.dataset_id,
+            cid,
+            req.class_name.as_deref(),
+            &req.geometry,
+            &props,
+        )
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "feature": feature,
+            "total_count": total_count,
+        })),
+    ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListUserInferenceJobsQuery {
+    dataset_code: Option<String>,
+    mine: Option<bool>,
+    limit: Option<i64>,
+}
+
+async fn api_list_user_ai_inference_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ListUserInferenceJobsQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds_filter = if let Some(ref code) = q.dataset_code {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            repo.get_model_dataset(trimmed).await?.map(|d| d.dataset_id)
+        }
+    } else {
+        None
+    };
+    let show_all = principal.is_admin() && !q.mine.unwrap_or(false);
+    let jobs = repo
+        .list_user_ai_inference_jobs(
+            &principal.username,
+            show_all,
+            ds_filter,
+            q.limit.unwrap_or(100),
+        )
+        .await?;
+
+    let mut ds_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    let mut job_asset_ids: std::collections::HashSet<Uuid> = std::collections::HashSet::new();
+    for j in &jobs {
+        if let Some(aid) = j.result_asset_id {
+            ds_ids.insert(j.dataset_id);
+            job_asset_ids.insert(aid);
+        }
+    }
+    let mut assets = Vec::new();
+    for ds_id in ds_ids {
+        if let Ok(list) = repo.list_dataset_assets(ds_id, Some("INFERENCE")).await {
+            for a in list {
+                if job_asset_ids.contains(&a.asset_id) {
+                    assets.push(a);
+                }
+            }
+        }
+    }
+
+    Ok(Json(json!({
+        "jobs": jobs,
+        "assets": assets,
+        "total": jobs.len(),
+    })))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ListInferenceProjectsQuery {
+    dataset_code: Option<String>,
+    q: Option<String>,
+}
+
+async fn api_list_inference_projects(
+    State(state): State<AppState>,
+    Query(q): Query<ListInferenceProjectsQuery>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds_filter = if let Some(ref code) = q.dataset_code {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            repo.get_model_dataset(trimmed).await?.map(|d| d.dataset_id)
+        }
+    } else {
+        None
+    };
+    let projects = repo
+        .list_inference_projects(
+            &principal.username,
+            principal.is_admin(),
+            ds_filter,
+            q.q.as_deref(),
+        )
+        .await?;
+    Ok(Json(json!({
+        "projects": projects,
+        "total": projects.len(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateInferenceProjectBody {
+    code: Option<String>,
+    name: String,
+    description: Option<String>,
+    dataset_code: Option<String>,
+    compare_dataset_code: Option<String>,
+    default_model_id: Option<Uuid>,
+    aoi_mode: Option<String>,
+    aoi_bbox: Option<[f64; 4]>,
+}
+
+async fn api_create_inference_project(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateInferenceProjectBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let ds_id = if let Some(ds_code) = req
+        .dataset_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let ds = repo
+            .get_model_dataset(ds_code)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到主时相数据集: {ds_code}")))?;
+        let _ = authorize_dataset_access(&state, repo, &ds, &headers, None, false).await?;
+        Some(ds.dataset_id)
+    } else {
+        None
+    };
+
+    let cmp_ds_id = if let Some(cmp_code) = req
+        .compare_dataset_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cmp = repo
+            .get_model_dataset(cmp_code)
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到第二时相数据集: {cmp_code}")))?;
+        Some(cmp.dataset_id)
+    } else {
+        None
+    };
+
+    let proj = repo
+        .create_inference_project(&CreateInferenceProjectInput {
+            code: req.code,
+            name: req.name,
+            description: req.description,
+            dataset_id: ds_id,
+            compare_dataset_id: cmp_ds_id,
+            default_model_id: req.default_model_id,
+            aoi_mode: req.aoi_mode,
+            aoi_bbox: req.aoi_bbox,
+            created_by: principal.username,
+        })
+        .await?;
+    Ok((StatusCode::CREATED, Json(json!({ "project": proj }))))
+}
+
+async fn api_get_inference_project(
+    State(state): State<AppState>,
+    AxumPath(id_or_code): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let proj = repo
+        .get_inference_project(&id_or_code)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到解译项目: {id_or_code}")))?;
+    if !principal.is_admin() && proj.created_by != principal.username {
+        return Err(CatalogError::Forbidden("无权访问其他用户的解译项目".into()).into());
+    }
+    let jobs = repo.list_project_ai_inference_jobs(proj.project_id, 50).await?;
+    let project_assets = if let Some(ds_id) = proj.dataset_id {
+        let all_ds_assets = repo.list_dataset_assets(ds_id, Some("INFERENCE")).await?;
+        let job_asset_ids: std::collections::HashSet<Uuid> = jobs
+            .iter()
+            .filter_map(|j| j.result_asset_id)
+            .collect();
+        all_ds_assets
+            .into_iter()
+            .filter(|a| job_asset_ids.contains(&a.asset_id))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    Ok(Json(json!({
+        "project": proj,
+        "jobs": jobs,
+        "assets": project_assets,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateInferenceProjectBody {
+    name: Option<String>,
+    description: Option<String>,
+    dataset_code: Option<String>,
+    compare_dataset_code: Option<String>,
+    default_model_id: Option<String>,
+    aoi_mode: Option<String>,
+    aoi_bbox: Option<[f64; 4]>,
+}
+
+async fn api_update_inference_project(
+    State(state): State<AppState>,
+    AxumPath(id_or_code): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<UpdateInferenceProjectBody>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let cur = repo
+        .get_inference_project(&id_or_code)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到解译项目: {id_or_code}")))?;
+    if !principal.is_admin() && cur.created_by != principal.username {
+        return Err(CatalogError::Forbidden("仅项目创建人或管理员可编辑解译项目".into()).into());
+    }
+    let next_ds_id = if let Some(ref code) = req.dataset_code {
+        let ds = repo
+            .get_model_dataset(code.trim())
+            .await?
+            .ok_or_else(|| CatalogError::NotFound(format!("未找到主时相数据集: {code}")))?;
+        Some(ds.dataset_id)
+    } else {
+        None
+    };
+    let next_cmp_id = if let Some(ref raw_cmp) = req.compare_dataset_code {
+        let trimmed = raw_cmp.trim();
+        if trimmed.is_empty() {
+            Some(None)
+        } else {
+            let cmp = repo
+                .get_model_dataset(trimmed)
+                .await?
+                .ok_or_else(|| CatalogError::NotFound(format!("未找到第二时相数据集: {trimmed}")))?;
+            Some(Some(cmp.dataset_id))
+        }
+    } else {
+        None
+    };
+    let next_model_id = if let Some(ref raw_m) = req.default_model_id {
+        let trimmed = raw_m.trim();
+        if trimmed.is_empty() {
+            Some(None)
+        } else {
+            let mid = Uuid::parse_str(trimmed)
+                .map_err(|_| CatalogError::InvalidInput("无效默认模型 ID".into()))?;
+            Some(Some(mid))
+        }
+    } else {
+        None
+    };
+
+    let updated = repo
+        .update_inference_project(
+            cur.project_id,
+            &UpdateInferenceProjectInput {
+                name: req.name,
+                description: req.description,
+                dataset_id: next_ds_id,
+                compare_dataset_id: next_cmp_id,
+                default_model_id: next_model_id,
+                aoi_mode: req.aoi_mode,
+                aoi_bbox: req.aoi_bbox.map(Some),
+            },
+        )
+        .await?
+        .ok_or_else(|| CatalogError::NotFound("解译项目不存在".into()))?;
+    Ok(Json(json!({ "project": updated })))
+}
+
+async fn api_delete_inference_project(
+    State(state): State<AppState>,
+    AxumPath(id_or_code): AxumPath<String>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+    let cur = repo
+        .get_inference_project(&id_or_code)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到解译项目: {id_or_code}")))?;
+    if !principal.is_admin() && cur.created_by != principal.username {
+        return Err(CatalogError::Forbidden("仅项目创建人或管理员可删除解译项目".into()).into());
+    }
+    let deleted = repo.delete_inference_project(cur.project_id).await?;
+    Ok(Json(json!({ "ok": true, "deleted": deleted, "project_id": cur.project_id })))
 }

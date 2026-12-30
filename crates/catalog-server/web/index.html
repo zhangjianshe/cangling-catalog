@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>数据资产 — ImageBot 卫星影像管理与检索中心</title>
+  <title>影像工厂 — ImageBot 卫星影像管理与检索中心</title>
   <link rel="icon" type="image/svg+xml" href="/ui/logo.svg" />
   <link rel="preload" href="/ui/fonts/Iosevka-Regular.woff2" as="font" type="font/woff2" crossorigin />
   <link rel="preload" href="/ui/fonts/Iosevka-SemiBold.woff2" as="font" type="font/woff2" crossorigin />
@@ -16,7 +16,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=249" />
+  <link rel="stylesheet" href="/ui/styles.css?v=284" />
 </head>
 <body>
   <div class="app">
@@ -32,7 +32,7 @@
             <path d="M 55.29 22.09 L 59.39 26.19 L 55.29 30.29 L 51.19 26.19 Z" fill="var(--logo-accent)" />
           </svg>
           <div class="brand-copy">
-            <h1>数据资产</h1>
+            <h1>影像工厂</h1>
             <span id="app-ver" class="app-ver">v0.2.16</span>
           </div>
         </a>
@@ -72,13 +72,23 @@
             </svg>
             样本工程
           </button>
-          <button type="button" id="nav-tab-training" class="btn tab hidden" data-tab="training" title="遥感 AI 模型训练项目管理、授权样本集引用、独立容器训练监控与模型发布">
+          <button type="button" id="nav-tab-training" class="btn tab" data-tab="training" title="遥感 AI 模型训练项目管理、授权样本集引用、独立容器训练监控与模型发布">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="5" y="5" width="14" height="14" />
               <rect x="9" y="9" width="6" height="6" />
               <path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3" />
             </svg>
             模型训练<span id="nav-active-train-badge" class="nav-job-badge hidden">0</span>
+          </button>
+          <button type="button" id="nav-tab-inference" class="btn tab" data-tab="inference" title="独立遥感 AI 解译工作台：可视化流水线配置、实时进度追踪、结果预览与在线图斑修编">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8" />
+              <path d="M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8" />
+              <path d="M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16" />
+              <path d="M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16" />
+              <path d="M12 7.2 13.4 10.6 16.8 12l-3.4 1.4L12 16.8l-1.4-3.4L7.2 12l3.4-1.4L12 7.2Z" />
+            </svg>
+            AI 解译
           </button>
           <button type="button" class="btn tab" data-tab="dict" title="查看支持的卫星名录与实时三维轨道预报">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -306,9 +316,9 @@
         </div>
       </section>
 
-      <!-- 模型训练专属顶部全宽通栏子页签（按内容自适应宽度 + 训练项目右侧收起/展开左栏按钮） -->
+      <!-- 模型训练专属顶部全宽通栏子页签（按内容自适应宽度 + 训练项目数字后紧跟收起/展开图标按钮） -->
       <div id="tr-top-subtabs" class="tr-top-subtabs hidden" role="tablist" aria-label="模型训练视图切换">
-        <div class="tr-subtab-group">
+        <div id="tr-subtab-group-projects" class="tr-subtab-group active">
           <button type="button" class="tr-side-subtab active" role="tab" aria-selected="true" data-tr-subtab="projects">
             训练项目<span id="tr-count-projects" class="tr-subtab-count">0</span>
           </button>
@@ -317,14 +327,14 @@
             id="btn-tr-toggle-projects-sidebar"
             class="tr-subtab-collapse-btn"
             aria-expanded="true"
+            aria-label="收起左侧训练项目列表"
             title="收起左侧训练项目列表"
           >
-            <svg class="tr-collapse-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <svg class="tr-collapse-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="1.5" y="2.25" width="13" height="11.5" />
               <path d="M5.75 2.25v11.5" />
               <path id="tr-collapse-chevron-path" d="M10.75 6 8.5 8l2.25 2" />
             </svg>
-            <span id="tr-toggle-projects-label">收起</span>
           </button>
         </div>
         <button type="button" class="tr-side-subtab" role="tab" aria-selected="false" data-tr-subtab="models">
@@ -733,6 +743,20 @@
               <span>浏览样本集</span>
             </button>
           </div>
+          <div id="hud-inference-actions" class="hud-datasets-actions hidden" role="group" aria-label="AI 解译操作">
+            <button id="btn-inf-browse-jobs" type="button" class="btn btn-xs hud-ds-action-btn" title="显示或收起左侧 AI 解译任务列表">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M2.5 4h11M2.5 8h11M2.5 12h7.5" />
+              </svg>
+              <span>浏览任务</span>
+            </button>
+            <button id="btn-inf-create-job" type="button" class="btn btn-xs primary hud-ds-action-btn" title="打开可拖动 AI 解译流水线窗口配置并运行新任务">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                <path d="M8 3v10M3 8h10" />
+              </svg>
+              <span>新建解译任务</span>
+            </button>
+          </div>
           <span id="hud-datasets-div" class="hud-divider hidden" aria-hidden="true"></span>
           <div id="hud-layers-dropdown" class="hud-layers-dropdown">
             <button
@@ -749,7 +773,7 @@
                 <polyline points="1.8 11.1 8 14.4 14.2 11.1" />
               </svg>
               <span class="hud-layers-label">图层显示</span>
-              <span id="hud-layers-count" class="hud-layers-count">6/9</span>
+              <span id="hud-layers-count" class="hud-layers-count">7/10</span>
               <svg class="hud-layers-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M2.5 4.5 6 8l3.5-3.5" />
               </svg>
@@ -770,6 +794,10 @@
               <label class="hud-layer-menu-item" title="数据集多景镶嵌时自动识别并穿透顶层云团与云阴影，利用下层无云历史影像软羽化无缝补洞">
                 <input id="chk-layer-decloud" type="checkbox" checked />
                 <span>去云融合</span>
+              </label>
+              <label class="hud-layer-menu-item" title="当数据集已关联行政区划边界时，仅渲染区划范围内的影像像素，区划外透明裁剪">
+                <input id="chk-layer-clip-region" type="checkbox" checked />
+                <span>按区划裁剪</span>
               </label>
               <div class="hud-layer-menu-sep" role="separator"></div>
               <label class="hud-layer-menu-item" title="在三维地球上显示全国省市县多级行政边界线">
@@ -1075,12 +1103,34 @@
             </div>
           </div>
 
-          <!-- 地图点选解译图斑快捷属性与一键回流样本悬浮条 -->
+          <!-- 地图点选解译图斑快捷属性、在线改类、删图斑与一键回流样本悬浮条 -->
           <div id="infer-pick-banner" class="infer-pick-banner hidden" role="status" aria-live="polite">
             <span id="infer-pick-dot" class="infer-pick-dot" aria-hidden="true"></span>
             <span id="infer-pick-summary" class="infer-pick-summary"></span>
+            <select id="sel-infer-pick-class" class="infer-pick-class-sel hidden" aria-label="修改图斑类别" title="选择新的地物类别"></select>
+            <button type="button" id="btn-infer-pick-reclass" class="btn btn-xs hidden" title="将当前选中图斑更新为所选类别并持久化至矢量库">改类</button>
             <button type="button" id="btn-infer-pick-promote" class="btn btn-xs primary">采纳为样本</button>
+            <button type="button" id="btn-infer-pick-delete" class="btn btn-xs danger-outline hidden" title="从解译结果中删除此误检图斑 (Delete / X)">删除图斑</button>
             <button type="button" id="btn-infer-pick-close" class="close-btn infer-pick-close" aria-label="关闭选中解译图斑提示" title="关闭">×</button>
+          </div>
+
+          <!-- AI 解译在线修编浮动工具条（仅在 AI 解译项目开启某成果的在线编辑模式时展示） -->
+          <div id="inf-edit-dock" class="inf-edit-dock hidden" role="toolbar" aria-label="解译结果在线修编工具栏">
+            <span class="inf-edit-dock-badge">修编</span>
+            <span id="inf-edit-asset-label" class="inf-edit-asset-label"></span>
+            <span class="inf-edit-sep" aria-hidden="true"></span>
+            <button type="button" class="btn btn-xs inf-edit-tool-btn active" data-inf-edit-tool="pick" title="点选地图上的解译图斑进行改类或删除">点选修编</button>
+            <button type="button" class="btn btn-xs inf-edit-tool-btn" data-inf-edit-tool="draw-poly" title="在地图上连续点击顶点补画漏检多边形，按 Enter / 空格或点击「完成闭合」落库">补画多边形</button>
+            <span id="inf-edit-draw-controls" class="inf-edit-draw-controls hidden">
+              <input id="inp-inf-edit-class" type="text" list="dl-inf-edit-classes" class="inf-edit-class-input" value="耕地" placeholder="图斑类别名" title="新补画图斑的类别名称" />
+              <datalist id="dl-inf-edit-classes"></datalist>
+              <span id="inf-edit-draw-pts-cnt" class="inf-edit-pts-cnt">0 点</span>
+              <button type="button" id="btn-inf-edit-draw-finish" class="btn btn-xs primary" disabled title="闭合当前多边形并写入矢量库 (Enter / Space)">完成闭合</button>
+              <button type="button" id="btn-inf-edit-draw-undo" class="btn btn-xs" disabled title="撤销上一个顶点">撤销</button>
+              <button type="button" id="btn-inf-edit-draw-cancel" class="btn btn-xs" title="取消当前绘制">取消</button>
+            </span>
+            <span class="inf-edit-sep" aria-hidden="true"></span>
+            <button type="button" id="btn-inf-edit-exit" class="btn btn-xs" title="退出在线修编模式 (Esc)">退出修编</button>
           </div>
 
           <!-- 样本工程标注悬浮层（仅当样本工程卡片显示且处于“标注作业”TAB 时展示：样本工具靠样本工程卡片右侧，样本类型竖排靠地图右侧） -->
@@ -1443,6 +1493,7 @@
                     </div>
                   </div>
                 </div>
+                <div id="ds-ai-infer-jobs-box" class="ds-ai-infer-jobs-box hidden"></div>
                 <div id="ds-insp-inferences-list" class="ds-inferences-list"></div>
               </div>
 
@@ -1456,6 +1507,42 @@
                   <div id="ds-insp-history-page-controls" class="ds-page-controls"></div>
                 </div>
               </div>
+            </div>
+          </aside>
+
+          <!-- 独立 AI 解译工作台卡片（仅在“AI 解译”模式下浮动于地图左侧，打开即展示当前用户的解译任务列表） -->
+          <aside id="inference-project-card" class="inspector-card dataset-float-card inference-project-float-card hidden" aria-label="AI 解译任务工作台">
+            <div class="inspector-header ds-inspector-header inf-inspector-header">
+              <div class="inspector-heading">
+                <div class="insp-title-row">
+                  <h3 id="inf-proj-card-title">AI 解译任务</h3>
+                </div>
+              </div>
+              <div class="inf-card-head-actions">
+                <button id="btn-inf-wb-refresh" type="button" class="insp-icon-btn" title="刷新解译任务列表" aria-label="刷新解译任务列表">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+                </button>
+                <button id="btn-inf-wb-close" type="button" class="close-btn" title="收起任务列表（可点击上方「浏览任务」重新打开）" aria-label="收起任务列表">
+                  <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="inf-wb-filter-bar">
+              <div class="ds-search-wrap">
+                <svg class="ds-search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="7" cy="7" r="4.8" />
+                  <path d="m10.6 10.6 3.2 3.2" />
+                </svg>
+                <input id="inf-jobs-query" type="text" placeholder="按模型、数据集或成果名称过滤…" autocomplete="off" spellcheck="false" />
+              </div>
+              <div class="days-range-tabs" role="tablist" aria-label="按任务状态筛选">
+                <button type="button" class="day-range-btn inf-job-filter-btn active" data-inf-job-filter="all">全部</button>
+                <button type="button" class="day-range-btn inf-job-filter-btn" data-inf-job-filter="running">进行中</button>
+                <button type="button" class="day-range-btn inf-job-filter-btn" data-inf-job-filter="done">完成</button>
+              </div>
+            </div>
+            <div class="inspector-scroll ds-inspector-scroll">
+              <div id="inf-proj-pipeline-list" class="ds-infer-list"></div>
             </div>
           </aside>
 
@@ -1878,7 +1965,6 @@
                   <h2 id="tr-proj-title">模型训练项目</h2>
                   <code id="tr-proj-code" class="mono-text" translate="no"></code>
                 </div>
-                <div id="tr-proj-desc" class="tr-proj-desc"></div>
               </div>
               <div class="tr-proj-header-actions">
                 <button type="button" id="btn-tr-edit-project" class="btn">编辑项目</button>
@@ -1889,9 +1975,8 @@
             </div>
             <div class="tr-proj-resource-rows">
               <div class="tr-bound-ss-bar">
-                <span class="tr-bound-ss-label">绑定样本集</span>
+                <span class="tr-bound-ss-label">样本集</span>
                 <span id="tr-bound-ss-info" class="tr-bound-ss-info">尚未绑定训练样本集</span>
-                <span id="tr-bound-ss-splits" class="tr-bound-ss-splits"></span>
                 <button type="button" id="btn-tr-preview-bound-ss" class="btn btn-xs hidden" title="打开样本集浏览器检视当前绑定样本集的切片与掩膜">浏览切片</button>
               </div>
               <div class="tr-bound-ss-bar">
@@ -2149,7 +2234,7 @@
   <div id="modal-login" class="overlay hidden">
     <div class="modal modal-sm">
       <div class="modal-head">
-        <h3>数据资产账号登录</h3>
+        <h3>影像工厂账号登录</h3>
         <button type="button" class="close-btn" data-close-modal="modal-login" aria-label="关闭" title="关闭">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
         </button>
@@ -2235,27 +2320,24 @@
             <div class="field-grid-2">
               <label class="field">
                 <span>数据集英文代号</span>
-                <input id="ds-code" type="text" placeholder="如: zhengzhou-farmland-v1…" autocomplete="off" spellcheck="false" />
+                <input id="ds-code" type="text" placeholder="如: zhengzhou-mosaic-2026…" autocomplete="off" spellcheck="false" />
               </label>
               <label class="field">
                 <span>数据集中文名称</span>
-                <input id="ds-name" type="text" placeholder="如: 郑州耕地提取训练集…" autocomplete="off" />
+                <input id="ds-name" type="text" placeholder="如: 郑州 2026 夏季高分底图…" autocomplete="off" />
               </label>
             </div>
-            <div class="field-grid-3">
-              <label class="field">
-                <span>任务用途</span>
-                <input id="ds-task" type="text" value="地物分割" autocomplete="off" />
-              </label>
-              <label class="field">
-                <span>训练小图尺寸 (像素)</span>
-                <input id="ds-tile-size" type="number" min="64" max="4096" value="512" />
-              </label>
-              <label class="field">
-                <span>相邻重叠宽度 (像素)</span>
-                <input id="ds-overlap" type="number" min="0" max="1024" value="64" />
-              </label>
-            </div>
+            <label class="field">
+              <span>数据集用途</span>
+              <select id="ds-task">
+                <option value="区域底图镶嵌">区域底图镶嵌（多景正射底图与视觉检视）</option>
+                <option value="多时相变化监测">多时相变化监测（双期 / 多期动态对比）</option>
+                <option value="遥感专题解译">遥感专题解译（耕地 / 建筑 / 水体 / 林草）</option>
+                <option value="AI 样本底图源">AI 样本底图源（为样本工程提供底图采区）</option>
+                <option value="应急与灾害监测">应急与灾害监测（洪涝 / 火情 / 滑坡评估）</option>
+                <option value="其他归档影像">其他归档影像</option>
+              </select>
+            </label>
             <div class="field ds-region-field">
               <div style="display:flex;align-items:baseline;justify-content:space-between;gap:8px">
                 <span>关联行政区划（可选，用于计算覆盖度与重叠度）</span>
@@ -2271,7 +2353,7 @@
             </div>
             <label class="field">
               <span>备注说明（可选）</span>
-              <input id="ds-desc" type="text" maxlength="200" placeholder="可选：记录数据采集区域、标注批次或模型实验用途…" autocomplete="off" />
+              <input id="ds-desc" type="text" maxlength="200" placeholder="可选：记录影像采集区域、时相批次或覆盖范围说明…" autocomplete="off" />
             </label>
             <label class="checkbox-inline">
               <input id="ds-public" type="checkbox" />
@@ -2279,7 +2361,7 @@
             </label>
             <label class="checkbox-inline">
               <input id="ds-freeze" type="checkbox" checked />
-              <span>创建后立即锁定版本（防止后续样本变动影响训练复现）</span>
+              <span>创建后立即锁定版本（防止后续影像增删影响下游引用与成果复现）</span>
             </label>
           </div>
 
@@ -2606,19 +2688,15 @@
                 <input id="edit-ds-name" type="text" autocomplete="off" required />
               </label>
               <label class="field">
-                <span>任务用途</span>
-                <input id="edit-ds-task" type="text" autocomplete="off" required />
-              </label>
-            </div>
-
-            <div class="field-grid-2">
-              <label class="field">
-                <span>训练小图尺寸 (像素)</span>
-                <input id="edit-ds-tile-size" type="number" min="64" max="4096" value="512" />
-              </label>
-              <label class="field">
-                <span>相邻重叠宽度 (像素)</span>
-                <input id="edit-ds-overlap" type="number" min="0" max="1024" value="64" />
+                <span>数据集用途</span>
+                <select id="edit-ds-task" required>
+                  <option value="区域底图镶嵌">区域底图镶嵌</option>
+                  <option value="多时相变化监测">多时相变化监测</option>
+                  <option value="遥感专题解译">遥感专题解译</option>
+                  <option value="AI 样本底图源">AI 样本底图源</option>
+                  <option value="应急与灾害监测">应急与灾害监测</option>
+                  <option value="其他归档影像">其他归档影像</option>
+                </select>
               </label>
             </div>
 
@@ -2920,9 +2998,21 @@
         <button type="button" class="dt-preset-btn" data-preset="7d">最近 7 天</button>
         <button type="button" class="dt-preset-btn" data-preset="30d">最近 30 天</button>
         <button type="button" class="dt-preset-btn" data-preset="90d">最近 90 天</button>
-        <button type="button" class="dt-preset-btn" data-preset="180d">最近半年</button>
-        <button type="button" class="dt-preset-btn" data-preset="1y">最近 1 年</button>
-        <button type="button" class="dt-preset-btn" data-preset="ytd">今年以来</button>
+        <div class="dt-preset-sep" role="separator"></div>
+        <div class="dt-crop-preset-box">
+          <select id="sel-dt-crop-preset" class="dt-crop-select" aria-label="选择主粮作物">
+            <option value="winter_wheat">冬小麦（华北）</option>
+            <option value="summer_corn">夏玉米（华北）</option>
+            <option value="spring_corn">春玉米（东北）</option>
+            <option value="soybean">大豆（东北）</option>
+            <option value="single_rice">一季稻（东北/江淮）</option>
+            <option value="early_rice">早稻（南方）</option>
+            <option value="late_rice">晚稻（南方）</option>
+          </select>
+          <button type="button" class="dt-preset-btn dt-crop-stage-btn" data-crop-stage="planting">播种期</button>
+          <button type="button" class="dt-preset-btn dt-crop-stage-btn" data-crop-stage="growing">旺长期</button>
+          <button type="button" class="dt-preset-btn dt-crop-stage-btn" data-crop-stage="harvest">收割期</button>
+        </div>
       </div>
 
       <div class="dt-range-main">
@@ -2952,6 +3042,22 @@
             </div>
             <div id="dt-days-right" class="dt-days"></div>
           </div>
+        </div>
+
+        <!-- 按月份上/中/下旬可拖动时间轴 -->
+        <div id="dt-dekad-bar" class="dt-dekad-bar" aria-label="按月上中下旬拖动选择时间轴">
+          <div class="dt-dekad-head">
+            <div class="dt-dekad-head-left">
+              <span class="dt-dekad-title">月旬时间轴</span>
+              <div class="dt-dekad-year-ctrl">
+                <button type="button" id="dt-dekad-prev-year" class="dt-nav-btn" title="上一年">‹</button>
+                <span id="dt-dekad-year-label" class="dt-dekad-year-label">2026年</span>
+                <button type="button" id="dt-dekad-next-year" class="dt-nav-btn" title="下一年">›</button>
+              </div>
+            </div>
+            <span id="dt-dekad-readout" class="dt-dekad-readout">点击或按住拖动选择上/中/下旬</span>
+          </div>
+          <div id="dt-dekad-track" class="dt-dekad-track" role="grid" aria-label="12个月上中下旬时间轴"></div>
         </div>
 
         <div class="dt-time-bar">
@@ -4479,7 +4585,7 @@
 
   <!-- 模态框：新建 / 编辑遥感模型训练项目 -->
   <div id="modal-tr-project" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-tr-project-title">
-    <div class="modal modal-md" style="width: min(560px, 100%)">
+    <div class="modal modal-md" style="width: min(680px, 94vw)">
       <div class="modal-head">
         <h3 id="modal-tr-project-title">新建模型训练项目</h3>
         <button type="button" class="close-btn" data-close-modal="modal-tr-project" aria-label="关闭" title="关闭">
@@ -4494,8 +4600,8 @@
               <input id="inp-tr-proj-name" type="text" required maxlength="100" placeholder="如：高分耕地图斑语义分割模型" />
             </label>
             <label class="field">
-              <span>项目标识码（英文/数字/短横线，留空自动生成）</span>
-              <input id="inp-tr-proj-code" type="text" maxlength="64" placeholder="如：gf-farmland-seg" spellcheck="false" />
+              <span>项目标识码（留空自动生成）</span>
+              <input id="inp-tr-proj-code" type="text" maxlength="64" placeholder="英文/数字/短横线，如：gf-farmland-seg" spellcheck="false" />
             </label>
           </div>
           <div class="field-grid-2">
@@ -4514,20 +4620,17 @@
             </label>
           </div>
           <div class="field">
-            <div class="field-label-row">
-              <span>引用训练样本集（仅显示已获授权或公开的同任务样本集）</span>
-              <button type="button" id="btn-tr-proj-pick-ss" class="btn btn-xs">检索选择样本集</button>
+            <span>引用训练样本集（仅显示已获授权或公开的同任务样本集）</span>
+            <div class="tr-proj-ss-row">
+              <input id="inp-tr-proj-ss-display" type="text" readonly placeholder="未绑定（可创建项目后绑定，或点击右侧检索已授权样本集）" />
+              <button type="button" id="btn-tr-proj-pick-ss" class="btn">检索选择样本集</button>
             </div>
-            <input id="inp-tr-proj-ss-display" type="text" readonly placeholder="未绑定（可创建项目后绑定，或点击右上角检索已授权样本集）" />
             <input id="inp-tr-proj-ss-id" type="hidden" />
           </div>
           <label class="field">
             <span>项目说明（可选）</span>
             <input id="inp-tr-proj-desc" type="text" maxlength="240" placeholder="适用卫星传感器、目标分辨率 GSD 或业务解译场景说明…" />
           </label>
-          <div class="muted-text" style="font-size: 11.5px; line-height: 1.5">
-            训练项目与当前登录账号绑定隔离；训练完成后固化发布为 AI 模型时，可单独设置全平台公开共享或仅个人可用。
-          </div>
           <div id="tr-proj-modal-err" class="flash err hidden"></div>
         </div>
         <div class="modal-foot">
@@ -4677,11 +4780,11 @@
     </div>
   </div>
 
-  <!-- 模态框：数据集全图 AI 批量解译（直接调用已发布训练模型或预置基座模型） -->
+  <!-- 模态框：数据集原生像素 GSD 对齐 AI 智能解译（支持当前视野 / 框选 AOI / 全幅面异步队列） -->
   <div id="modal-ds-ai-infer" class="overlay hidden" style="z-index: 66" role="dialog" aria-modal="true" aria-labelledby="modal-ds-ai-infer-title">
-    <div class="modal modal-md" style="width: min(520px, 100%)">
+    <div class="modal modal-md" style="width: min(600px, 94vw)">
       <div class="modal-head">
-        <h3 id="modal-ds-ai-infer-title">数据集全图 AI 智能解译</h3>
+        <h3 id="modal-ds-ai-infer-title">数据集 AI 智能解译（原生分辨率）</h3>
         <button type="button" class="close-btn" data-close-modal="modal-ds-ai-infer" aria-label="关闭" title="关闭">
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
         </button>
@@ -4689,6 +4792,10 @@
       <form id="form-ds-ai-infer" autocomplete="off">
         <div class="modal-body-pad">
           <div id="ds-ai-infer-summary" class="pull-summary-box"></div>
+          <label id="wrap-ds-ai-infer-t1" class="field hidden">
+            <span>目标解译数据集 (T1)</span>
+            <select id="sel-ds-ai-infer-t1"></select>
+          </label>
           <label class="field">
             <span>选择解译 AI 模型（含您训练发布的自定义模型与预置基座）</span>
             <select id="sel-ds-ai-infer-model" required></select>
@@ -4697,30 +4804,66 @@
             <span>对比后时相 (T2) 数据集（仅双时相变化检测模型需要）</span>
             <select id="sel-ds-ai-infer-t2"></select>
           </label>
-          <div class="field-grid-2">
+          <div class="field">
+            <div class="field-label-row">
+              <span>解译空间范围</span>
+              <button type="button" id="btn-ds-ai-infer-draw-aoi" class="btn btn-xs" title="暂时收起弹窗并在三维地球上框选自定义解译区域">在地球上框选 AOI</button>
+            </div>
+            <div id="ds-ai-infer-aoi-seg" class="ds-infer-aoi-group" role="radiogroup" aria-label="解译空间范围">
+              <button type="button" class="ds-infer-aoi-btn active" data-infer-aoi="viewport">当前地球视野</button>
+              <button type="button" class="ds-infer-aoi-btn" data-infer-aoi="custom_bbox">地图框选 AOI</button>
+              <button type="button" class="ds-infer-aoi-btn" data-infer-aoi="full_dataset">整个数据集全幅面</button>
+            </div>
+          </div>
+          <div id="ds-ai-infer-gsd-bar" class="ds-ai-infer-gsd-bar"></div>
+          <div class="field-grid-3">
             <label class="field">
-              <span>置信度阈值 (0.1 ~ 0.9)</span>
-              <input id="inp-ds-ai-infer-thresh" type="number" step="0.05" min="0.1" max="0.9" value="0.45" />
+              <span>分辨率对齐策略</span>
+              <select id="sel-ds-ai-infer-gsd-mode">
+                <option value="model_gsd" selected>按模型训练 GSD（推荐）</option>
+                <option value="native_imagery">按影像原生 GSD (1:1)</option>
+              </select>
             </label>
             <label class="field">
-              <span>最大滑窗分块数</span>
-              <select id="sel-ds-ai-infer-tiles">
-                <option value="9">9 块 (3×3 快速解译)</option>
-                <option value="16" selected>16 块 (4×4 标准精度)</option>
-                <option value="36">36 块 (6×6 精细滑窗)</option>
-                <option value="64">64 块 (8×8 大幅面细粒度)</option>
+              <span>滑窗切片尺寸</span>
+              <select id="sel-ds-ai-infer-patch-size">
+                <option value="256">256 × 256 px</option>
+                <option value="512" selected>512 × 512 px</option>
+                <option value="1024">1024 × 1024 px（大幅面提速）</option>
+                <option value="2048">2048 × 2048 px（超大窗）</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>滑窗重叠去缝</span>
+              <select id="sel-ds-ai-infer-overlap">
+                <option value="64" selected>64 px（去缝推荐）</option>
+                <option value="128">128 px（高精度去缝）</option>
+                <option value="0">0 px（无重叠）</option>
               </select>
             </label>
           </div>
-          <label class="field">
-            <span>输出解译成果标题</span>
-            <input id="inp-ds-ai-infer-title" type="text" maxlength="100" placeholder="留空按模型名称与版本号自动命名" />
-          </label>
+          <div class="field-grid-2">
+            <div class="field">
+              <div class="field-label-row">
+                <span>置信度阈值</span>
+                <span id="ds-ai-infer-thresh-val" class="mono-text ds-infer-thresh-val">0.45</span>
+              </div>
+              <div class="ds-infer-thresh-wrap">
+                <span class="ds-infer-thresh-bound mono-text">0.10</span>
+                <input id="inp-ds-ai-infer-thresh" type="range" step="0.05" min="0.10" max="0.90" value="0.45" />
+                <span class="ds-infer-thresh-bound mono-text">0.90</span>
+              </div>
+            </div>
+            <label class="field">
+              <span>输出解译成果标题</span>
+              <input id="inp-ds-ai-infer-title" type="text" maxlength="100" placeholder="留空按模型名称与范围自动命名" />
+            </label>
+          </div>
           <div id="ds-ai-infer-err" class="flash err hidden"></div>
         </div>
         <div class="modal-foot">
           <button type="button" class="btn" data-close-modal="modal-ds-ai-infer">取消</button>
-          <button type="submit" id="btn-ds-ai-infer-submit" class="btn primary">开始全图解译并叠加图层</button>
+          <button type="submit" id="btn-ds-ai-infer-submit" class="btn primary">提交原生分辨率解译</button>
         </div>
       </form>
     </div>
@@ -4954,6 +5097,13 @@
           <div id="ssb-set-list" class="ssb-set-list" role="listbox" aria-label="样本集列表">
             <div class="empty-hint">加载中...</div>
           </div>
+          <div id="ssb-set-pagination" class="ssb-set-pagination" aria-label="样本集列表分页导航">
+            <span id="ssb-set-page-info" class="ssb-set-page-info">第 1 / 1 页</span>
+            <div class="ssb-set-page-btns">
+              <button type="button" id="btn-ssb-set-prev" class="btn btn-xs" disabled>上一页</button>
+              <button type="button" id="btn-ssb-set-next" class="btn btn-xs" disabled>下一页</button>
+            </div>
+          </div>
         </aside>
 
         <!-- 右栏：多任务自适应样本切片检视工作区 -->
@@ -4999,8 +5149,330 @@
     </div>
   </div>
 
+  <!-- 独立可拖动非模式「AI 解译流水线」浮窗（靠上定位，不遮挡三维地球交互） -->
+  <div id="modal-inf-pipeline" class="inf-pipeline-modeless-win anatomy-pipeline-plate anatomy-plate-panel hidden" role="dialog" aria-modal="false" aria-labelledby="modal-inf-pipeline-title">
+    <div id="inf-pipe-win-drag-handle" class="anat-plate-bar anat-plate-top inf-anat-win-head" title="按住顶栏可自由拖动窗口位置">
+      <div class="anat-corner anat-corner-fig">
+        <svg class="inf-anat-win-grip" viewBox="0 0 10 14" width="10" height="14" fill="currentColor" aria-hidden="true">
+          <circle cx="2.5" cy="2.5" r="1.15" />
+          <circle cx="7.5" cy="2.5" r="1.15" />
+          <circle cx="2.5" cy="7" r="1.15" />
+          <circle cx="7.5" cy="7" r="1.15" />
+          <circle cx="2.5" cy="11.5" r="1.15" />
+          <circle cx="7.5" cy="11.5" r="1.15" />
+        </svg>
+        <h3 id="modal-inf-pipeline-title" class="anat-fig-name">AI 解译流水线</h3>
+      </div>
+      <div class="anat-corner anat-corner-ctrl">
+        <code id="inf-pipe-win-proj-code" class="anat-watch-code"></code>
+        <div id="inf-pipe-win-btn-group" class="anat-btn-group" role="group" aria-label="解译流水线操作">
+          <button type="button" id="btn-inf-pipe-win-run" class="anat-btn inf-anat-btn-primary">开始解译</button>
+          <button type="button" id="btn-inf-pipe-win-stop" class="anat-btn hidden">停止任务</button>
+          <button type="button" id="btn-inf-pipe-win-clone" class="anat-btn hidden">复用配置</button>
+          <button type="button" id="btn-inf-pipe-win-close" class="anat-btn" data-close-modal="modal-inf-pipeline">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="inf-pipeline-plate-stage" class="inf-anat-stage" role="region" aria-label="AI 解译拓扑流水线图"></div>
+
+    <div class="anat-plate-bar anat-plate-bottom">
+      <div id="inf-pipe-win-hint" class="anat-corner anat-corner-hint">点击节点配置数据集、空间范围、模型与推理参数</div>
+      <div id="inf-pipe-win-readout" class="anat-corner anat-corner-readout">01 GPU 引擎 · 待命</div>
+    </div>
+  </div>
+
+  <!-- 解译流水线节点弹窗 1：数据集选择框 (D1 / D2) -->
+  <div id="modal-inf-pick-dataset" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-inf-pick-dataset-title">
+    <div class="modal modal-md inf-node-picker-modal">
+      <div class="modal-head">
+        <h3 id="modal-inf-pick-dataset-title">选择主解译数据集 (D1)</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-inf-pick-dataset" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="ds-index-bar">
+        <div class="ds-search-wrap">
+          <svg class="ds-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" />
+            <path d="m10.6 10.6 3.2 3.2" />
+          </svg>
+          <input id="inf-pick-ds-query" type="text" placeholder="检索数据集名称或编码…" autocomplete="off" spellcheck="false" />
+        </div>
+        <button type="button" id="btn-inf-pick-ds-clear-d2" class="btn btn-xs hidden" title="取消选择第二时相数据集，恢复单时相解译">不使用 D2</button>
+      </div>
+      <div id="inf-pick-ds-list" class="datasets-list ds-picker-list"></div>
+      <div id="inf-pick-ds-pagination" class="ds-pagination" aria-label="数据集分页导航">
+        <span id="inf-pick-ds-page-info" class="ds-page-info">共 0 个 · 第 1/1 页</span>
+        <div id="inf-pick-ds-page-controls" class="ds-page-controls"></div>
+      </div>
+      <div class="modal-foot" style="justify-content: space-between">
+        <button type="button" id="btn-inf-pick-ds-create" class="btn primary">+ 创建数据集</button>
+        <button type="button" class="btn" data-close-modal="modal-inf-pick-dataset">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 解译流水线节点弹窗 1b：数据集预览与影像检索添加对话框（无地图纯列表模式） -->
+  <div id="modal-inf-dataset-preview" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-inf-dsp-title">
+    <div class="modal inf-dsp-modal">
+      <div class="modal-head">
+        <div class="inf-dsp-head-left">
+          <h3 id="modal-inf-dsp-title">数据集预览</h3>
+          <code id="inf-dsp-code" class="inf-dsp-code"></code>
+          <span id="inf-dsp-region" class="ds-badge-mini hidden"></span>
+        </div>
+        <button type="button" class="close-btn" data-close-modal="modal-inf-dataset-preview" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="inf-dsp-body">
+        <!-- 左栏：当前数据集已有影像 -->
+        <section class="inf-dsp-col inf-dsp-col-left" aria-label="数据集已有影像">
+          <div class="inf-dsp-col-head">
+            <strong id="inf-dsp-existing-title">数据集已有影像 (0 景)</strong>
+          </div>
+          <div id="inf-dsp-existing-list" class="inf-dsp-list"></div>
+        </section>
+
+        <!-- 右栏：直接检索影像并添加至数据集（无需地图） -->
+        <section class="inf-dsp-col inf-dsp-col-right" aria-label="检索并添加影像">
+          <div class="inf-dsp-col-head">
+            <strong>检索影像并添加至数据集</strong>
+            <span id="inf-dsp-scope-tag" class="inf-dsp-scope-tag"></span>
+          </div>
+          <form id="form-inf-dsp-search" class="inf-dsp-search-form" autocomplete="off">
+            <div class="inf-dsp-inline-row is-time-row">
+              <span class="inf-dsp-lbl">拍摄时间</span>
+              <div id="inf-dsp-dt-bar" class="dt-range-bar inf-dsp-dt-bar">
+                <input id="inp-inf-dsp-start" type="text" class="dt-range-input" data-dt-role="start" placeholder="开始时间" autocomplete="off" spellcheck="false" aria-label="开始拍摄时间" />
+                <span class="dt-range-sep" aria-hidden="true">至</span>
+                <input id="inp-inf-dsp-end" type="text" class="dt-range-input" data-dt-role="end" placeholder="结束时间" autocomplete="off" spellcheck="false" aria-label="结束拍摄时间" />
+                <button type="button" id="inf-dsp-dt-clear" class="dt-inline-clear hidden" aria-label="清空拍摄时间范围" title="清空时间范围">
+                  <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+                </button>
+                <button type="button" id="inf-dsp-dt-trigger" class="dt-trigger-btn" aria-label="打开拍摄时间范围选择器" title="选择拍摄时间范围">
+                  <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M4.75 0a.75.75 0 0 1 .75.75V2h5V.75a.75.75 0 0 1 1.5 0V2h1.25c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 13.25 16H2.75A1.75 1.75 0 0 1 1 14.25V3.75C1 2.784 1.784 2 2.75 2H4V.75A.75.75 0 0 1 4.75 0ZM2.5 7.5v6.75c0 .138.112.25.25.25h10.5a.25.25 0 0 0 .25-.25V7.5Zm10.75-4H2.75a.25.25 0 0 0-.25.25V6h11V3.75a.25.25 0 0 0-.25-.25Z"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="inf-dsp-inline-row is-time-row">
+              <label class="inf-dsp-inline-field">
+                <span class="inf-dsp-lbl">卫星系列</span>
+                <select id="sel-inf-dsp-constellation" class="inf-dsp-sel-const">
+                  <option value="">全部卫星系列</option>
+                </select>
+              </label>
+              <label class="inf-dsp-inline-field">
+                <span class="inf-dsp-lbl">成像类型</span>
+                <select id="sel-inf-dsp-sensor" class="inf-dsp-sel-sensor">
+                  <option value="">全部类型</option>
+                  <option value="OPTICAL">光学可见光</option>
+                  <option value="SAR">雷达影像</option>
+                  <option value="HYPERSPECTRAL">高光谱影像</option>
+                </select>
+              </label>
+            </div>
+            <div class="inf-dsp-inline-row is-time-row">
+              <label class="inf-dsp-inline-field">
+                <span class="inf-dsp-lbl">分辨率 ≤</span>
+                <input id="inp-inf-dsp-gsd" class="inf-dsp-num-inp" type="number" step="0.1" min="0" value="12" placeholder="12" />
+                <span class="inf-dsp-unit">米</span>
+              </label>
+              <label class="inf-dsp-inline-field">
+                <span class="inf-dsp-lbl">云量 ≤</span>
+                <input id="inp-inf-dsp-cloud" class="inf-dsp-num-inp" type="number" step="1" min="0" max="100" value="20" placeholder="20" />
+                <span class="inf-dsp-unit">%</span>
+              </label>
+              <label class="inf-dsp-inline-field">
+                <span class="inf-dsp-lbl">最多显示</span>
+                <input id="inp-inf-dsp-limit" class="inf-dsp-num-inp" type="number" min="1" max="200" value="50" />
+                <span class="inf-dsp-unit">条</span>
+              </label>
+            </div>
+            <div class="filter-footer">
+              <div class="filter-checks">
+                <label class="checkbox-inline" title="仅检索本地磁盘已存有高清原图的影像">
+                  <input id="chk-inf-dsp-local" type="checkbox" />
+                  <span>只看本地有原图</span>
+                </label>
+                <label class="checkbox-inline" title="同步联网检索外部公开卫星目录并与本地库结果合并展示">
+                  <input id="chk-inf-dsp-online" type="checkbox" checked />
+                  <span>联网查询</span>
+                </label>
+                <span id="inf-dsp-search-count" class="inf-dsp-search-count"></span>
+              </div>
+              <button type="submit" id="btn-inf-dsp-search" class="btn btn-xs primary" style="height: 28px; padding: 0 14px">查询影像</button>
+            </div>
+          </form>
+          <div id="inf-dsp-search-list" class="inf-dsp-list"></div>
+          <div class="inf-dsp-right-foot">
+            <span id="inf-dsp-checked-info" class="inf-dsp-checked-info">已勾选 0 景</span>
+            <button type="button" id="btn-inf-dsp-batch-add" class="btn btn-xs primary" disabled>批量添加至数据集</button>
+          </div>
+        </section>
+      </div>
+      <div class="modal-foot" style="justify-content: space-between">
+        <span class="insp-section-meta">添加或移除影像后自动同步至 AI 解译流水线</span>
+        <button type="button" class="btn" data-close-modal="modal-inf-dataset-preview">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 解译流水线节点弹窗 2：解译空间范围选择框 -->
+  <div id="modal-inf-pick-aoi" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-inf-pick-aoi-title">
+    <div class="modal modal-sm" style="width: min(460px, 94vw)">
+      <div class="modal-head">
+        <h3 id="modal-inf-pick-aoi-title">选择解译空间范围</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-inf-pick-aoi" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="modal-body-pad">
+        <div class="inf-aoi-option-list" role="radiogroup" aria-label="解译空间范围选项">
+          <button type="button" class="inf-aoi-opt-card active" data-inf-pipe-aoi="viewport">
+            <div class="inf-aoi-opt-title">当前地球视野</div>
+            <div class="inf-aoi-opt-sub">仅对当前三维地球可视窗口与主数据集的交集范围进行快速解译</div>
+          </button>
+          <button type="button" class="inf-aoi-opt-card" data-inf-pipe-aoi="custom_bbox">
+            <div class="inf-aoi-opt-title">地图框选 AOI</div>
+            <div id="inf-pick-aoi-bbox-sub" class="inf-aoi-opt-sub">在三维地球上拉框指定精确解译区域</div>
+          </button>
+          <button type="button" class="inf-aoi-opt-card" data-inf-pipe-aoi="dataset_region">
+            <div class="inf-aoi-opt-title">数据集定义的行政区划</div>
+            <div id="inf-pick-aoi-region-sub" class="inf-aoi-opt-sub">按主数据集 D1 关联的行政区划范围精准解译，跳过区划外冗余影像</div>
+          </button>
+          <button type="button" class="inf-aoi-opt-card" data-inf-pipe-aoi="full_dataset">
+            <div class="inf-aoi-opt-title">数据集全幅面</div>
+            <div class="inf-aoi-opt-sub">对主数据集 D1 的完整空间范围执行分块滑窗全图解译</div>
+          </button>
+        </div>
+        <div style="margin-top: 10px; display: flex; justify-content: flex-end">
+          <button type="button" id="btn-inf-pick-aoi-draw" class="btn btn-xs">在三维地球上拉框选择 AOI</button>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-inf-pick-aoi">取消</button>
+        <button type="button" id="btn-inf-pick-aoi-ok" class="btn primary">确定范围</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 解译流水线节点弹窗 3：AI 模型选择框 -->
+  <div id="modal-inf-pick-model" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-inf-pick-model-title">
+    <div class="modal modal-md inf-node-picker-modal">
+      <div class="modal-head">
+        <h3 id="modal-inf-pick-model-title">选择解译 AI 模型</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-inf-pick-model" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="ds-index-bar">
+        <div class="ds-search-wrap">
+          <svg class="ds-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" />
+            <path d="m10.6 10.6 3.2 3.2" />
+          </svg>
+          <input id="inf-pick-model-query" type="text" placeholder="检索模型名称、架构或任务类型…" autocomplete="off" spellcheck="false" />
+        </div>
+      </div>
+      <div id="inf-pick-model-list" class="datasets-list ds-picker-list"></div>
+      <div class="modal-foot">
+        <button type="button" class="btn" data-close-modal="modal-inf-pick-model">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 解译流水线节点弹窗 4：解译参数配置框 -->
+  <div id="modal-inf-pick-params" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-inf-pick-params-title">
+    <div class="modal modal-sm" style="width: min(480px, 94vw)">
+      <div class="modal-head">
+        <h3 id="modal-inf-pick-params-title">配置模型解译参数</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-inf-pick-params" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <form id="form-inf-pick-params" autocomplete="off">
+        <div class="modal-body-pad">
+          <label class="field">
+            <span>分辨率对齐策略</span>
+            <select id="sel-inf-param-gsd">
+              <option value="model_gsd">按模型训练 GSD（推荐）</option>
+              <option value="native_imagery">按影像原生 GSD (1:1)</option>
+            </select>
+          </label>
+          <div class="field-grid-2">
+            <label class="field">
+              <span>滑窗切片尺寸</span>
+              <select id="sel-inf-param-patch">
+                <option value="256">256 × 256 px</option>
+                <option value="512" selected>512 × 512 px</option>
+                <option value="1024">1024 × 1024 px</option>
+                <option value="2048">2048 × 2048 px</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>滑窗重叠去缝</span>
+              <select id="sel-inf-param-overlap">
+                <option value="64" selected>64 px（推荐）</option>
+                <option value="128">128 px（高精度）</option>
+                <option value="0">0 px（无重叠）</option>
+              </select>
+            </label>
+          </div>
+          <div class="field">
+            <div class="field-label-row">
+              <span>置信度阈值</span>
+              <span id="inf-param-thresh-val" class="mono-text ds-infer-thresh-val">0.45</span>
+            </div>
+            <div class="ds-infer-thresh-wrap">
+              <span class="ds-infer-thresh-bound mono-text">0.10</span>
+              <input id="inp-inf-param-thresh" type="range" step="0.05" min="0.10" max="0.90" value="0.45" />
+              <span class="ds-infer-thresh-bound mono-text">0.90</span>
+            </div>
+          </div>
+          <label class="field">
+            <span>输出成果标题（可选）</span>
+            <input id="inp-inf-param-title" type="text" maxlength="120" placeholder="留空按模型与时间自动命名" />
+          </label>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="modal-inf-pick-params">取消</button>
+          <button type="submit" class="btn primary">保存参数</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- 解译流水线节点弹窗 5：GPU 算力解译日志与诊断对话框 -->
+  <div id="modal-inf-job-log" class="overlay hidden" style="z-index: 64" role="dialog" aria-modal="true" aria-labelledby="modal-inf-job-log-title">
+    <div class="modal inf-log-modal">
+      <div class="modal-head">
+        <div class="inf-dsp-head-left">
+          <h3 id="modal-inf-job-log-title">GPU 算力解译日志</h3>
+          <span id="inf-job-log-status-badge" class="inf-anat-badge">待运行</span>
+        </div>
+        <button type="button" class="close-btn" data-close-modal="modal-inf-job-log" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <div class="inf-log-body">
+        <div id="inf-job-log-error-box" class="inf-log-error-box hidden"></div>
+        <div id="inf-job-log-meta-grid" class="inf-log-meta-grid"></div>
+        <pre id="inf-job-log-terminal" class="tr-log-terminal inf-log-terminal"></pre>
+      </div>
+      <div class="modal-foot" style="justify-content: space-between">
+        <div style="display:flex;gap:8px">
+          <button type="button" id="btn-inf-job-log-copy" class="btn btn-xs">复制日志</button>
+          <button type="button" id="btn-inf-job-log-refresh" class="btn btn-xs">刷新状态</button>
+        </div>
+        <button type="button" class="btn" data-close-modal="modal-inf-job-log">关闭</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=252"></script>
+  <script type="module" src="/ui/app.js?v=302"></script>
 </body>
 </html>

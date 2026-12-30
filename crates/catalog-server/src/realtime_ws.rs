@@ -364,22 +364,37 @@ pub(crate) fn spawn_realtime_watchdog(state: AppState) {
                 );
             }
 
-            // 2. 自动回收租约超时的僵尸训练任务并通过 WebSocket 即时推送给前端
-            if let Some(ref repo) = state.repo
-                && let Ok(reclaimed) = repo.reclaim_expired_training_runs().await
-            {
-                for (rid, pid, rnum, owner) in reclaimed {
-                    state.realtime.emit_owner_or_admin(
-                        "training.run_updated",
-                        &owner,
-                        json!({
-                            "run_id": rid,
-                            "training_project_id": pid,
-                            "run_number": rnum,
-                            "status": "FAILED",
-                            "action": "reclaimed",
-                        }),
-                    );
+            // 2. 自动回收租约超时的僵尸训练任务与异步解译任务并通过 WebSocket 即时推送给前端
+            if let Some(ref repo) = state.repo {
+                if let Ok(reclaimed) = repo.reclaim_expired_training_runs().await {
+                    for (rid, pid, rnum, owner) in reclaimed {
+                        state.realtime.emit_owner_or_admin(
+                            "training.run_updated",
+                            &owner,
+                            json!({
+                                "run_id": rid,
+                                "training_project_id": pid,
+                                "run_number": rnum,
+                                "status": "FAILED",
+                                "action": "reclaimed",
+                            }),
+                        );
+                    }
+                }
+                if let Ok(reclaimed_inf) = repo.reclaim_expired_ai_inference_jobs().await {
+                    for (jid, did, dcode, owner) in reclaimed_inf {
+                        state.realtime.emit_owner_or_admin(
+                            "dataset.ai_inference_updated",
+                            &owner,
+                            json!({
+                                "job_id": jid,
+                                "dataset_id": did,
+                                "dataset_code": dcode,
+                                "status": "FAILED",
+                                "action": "reclaimed",
+                            }),
+                        );
+                    }
                 }
             }
 
