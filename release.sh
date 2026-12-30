@@ -140,11 +140,15 @@ fi
 if [[ -f "deploy/README.md" ]]; then
   sed -i "s/cangling\/cangling-catalog:[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*/cangling\/cangling-catalog:${NEW_VERSION}/g" deploy/README.md
 fi
+if [[ -f "scripts/build_web.mjs" ]] && command -v node >/dev/null 2>&1; then
+  echo "==> 执行 esbuild 前端静态资源打包与压缩..."
+  node scripts/build_web.mjs
+fi
 if [[ -f "Cargo.toml" ]]; then
   sed -i "0,/^version = \"[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\"/s//version = \"${NEW_VERSION}\"/" Cargo.toml
   echo "==> 执行 Cargo 编译、单元测试与 Release 二进制构建..."
   cargo check --workspace
-  cargo test --workspace --locked
+  cargo test --workspace
   cargo build --release -p catalog-server
 fi
 
