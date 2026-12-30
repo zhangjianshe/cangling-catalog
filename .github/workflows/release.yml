@@ -1,0 +1,129 @@
+name: Multi-Arch Release & Deploy
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：手动指定发布的语义化版本标签（例如 v0.2.19；留空则读取 VERSION）"
+        required: false
+        default: ""
+      trigger_deploy:
+        description: "镜像推送完成后触发 10.0.0.150 Webhook 自动部署"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  HARBOR_REGISTRY: harbor.cangling.cn:22002
+  HARBOR_IMAGE: harbor.cangling.cn:22002/cangling/cangling-catalog
+  GDAL_BASE_IMAGE: docker.io/mapway/gdal-base:v4.2.37
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.tag }}" ]]; then
+            RAW_TAG="${{ inputs.tag }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            RAW_TAG="${GITHUB_REF#refs/tags/}"
+          else
+            RAW_TAG="v$(tr -d '[:space:]' < VERSION)"
+          fi
+          CLEAN_VER="${RAW_TAG#v}"
+          echo "tag=v${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: v${CLEAN_VER}"
+
+      - name: Setup Node.js and bundle frontend with esbuild
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Build minified frontend assets
+        run: node scripts/build_web.mjs
+
+      - name: Set up QEMU (linux/arm64 emulation)
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Harbor Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.HARBOR_REGISTRY }}
+          username: ${{ secrets.HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.HARBOR_IMAGE }}:${{ steps.ver.outputs.version }}
+            ${{ env.HARBOR_IMAGE }}:latest
+          build-args: |
+            GDAL_BASE_IMAGE=${{ env.GDAL_BASE_IMAGE }}
+            APP_VERSION=${{ steps.ver.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create or update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.ver.outputs.tag }}"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "cangling-catalog ${TAG}" --generate-notes
+          fi
+
+      - name: Trigger 10.0.0.150 Deploy Webhook (HMAC-SHA256)
+        if: ${{ secrets.DEPLOY_WEBHOOK_SECRET != '' && (github.event_name != 'workflow_dispatch' || inputs.trigger_deploy) }}
+        env:
+          DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL || 'https://catalog.cangling.cn/_deploy/webhook' }}
+          DEPLOY_WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}
+          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, hmac, json, os, urllib.request
+
+          url = os.environ["DEPLOY_WEBHOOK_URL"].strip()
+          secret = os.environ["DEPLOY_WEBHOOK_SECRET"].strip().encode("utf-8")
+          tag = os.environ["RELEASE_TAG"].strip()
+
+          payload = json.dumps({
+              "action": "published",
+              "release": {"tag_name": tag, "draft": False},
+          }, separators=(",", ":")).encode("utf-8")
+
+          sig = "sha256=" + hmac.new(secret, payload, hashlib.sha256).hexdigest()
+          req = urllib.request.Request(
+              url,
+              data=payload,
+              method="POST",
+              headers={
+                  "Content-Type": "application/json",
+                  "X-GitHub-Event": "release",
+                  "X-Hub-Signature-256": sig,
+              },
+          )
+          with urllib.request.urlopen(req, timeout=30) as resp:
+              body = resp.read().decode("utf-8", errors="replace")
+              print(f"Webhook HTTP {resp.status}: {body}")
+          PY

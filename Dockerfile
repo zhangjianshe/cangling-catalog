@@ -1,16 +1,18 @@
 # syntax=docker/dockerfile:1
-# 直接复用 cangling-base 构建的 Ubuntu 26.04 LTS + GDAL 3.13.4 统一空间底座镜像（免去重复编译 GDAL，Builder 与 Runtime 保持 100% 同源 GLIBC 2.43 与 libgdal.so.39 ABI）
-# 构建命令（需挂载 GitHub SSH Agent 以拉取组内 cangling-gdal 依赖）:
-#   DOCKER_BUILDKIT=1 docker build --ssh default -t harbor.cangling.cn:22002/cangling/cangling-catalog:latest .
+# 直接复用 cangling-base 构建的 Ubuntu 26.04 LTS + GDAL 3.13.4 统一空间底座镜像（免去重复编译 GDAL，Builder 与 Runtime 保持 100% 同源 GLIBC 与 libgdal ABI）
+# 支持多平台 (linux/amd64, linux/arm64) 无密构建：
+#   docker buildx build --platform linux/amd64,linux/arm64 \
+#     --build-arg GDAL_BASE_IMAGE=docker.io/mapway/gdal-base:v4.2.37 \
+#     -t harbor.cangling.cn:22002/cangling/cangling-catalog:latest --push .
 
-ARG GDAL_BASE_IMAGE=harbor.cangling.cn:22002/cangling/gdal-base:v4.2.37
+ARG GDAL_BASE_IMAGE=docker.io/mapway/gdal-base:v4.2.37
 FROM ${GDAL_BASE_IMAGE} AS builder
 
 ARG RUST_TOOLCHAIN=stable
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential clang curl git libclang-dev openssh-client pkg-config \
+    build-essential clang curl git libclang-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 ENV RUSTUP_HOME=/usr/local/rustup \
@@ -22,8 +24,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_TOOLCHAIN}" \
     && rustc --version && cargo --version
 
-RUN mkdir -p -m 0700 /root/.ssh \
-    && ssh-keyscan github.com >> /root/.ssh/known_hosts
+# cangling-gdal / cangling-auth 均为 GitHub 公开仓库，统一改写为 HTTPS 拉取以兼容多平台 CI 无密构建
+RUN git config --global url."https://github.com/".insteadOf "ssh://git@github.com/"
 
 WORKDIR /src
 COPY .cargo ./.cargo
@@ -31,17 +33,20 @@ COPY Cargo.toml Cargo.lock VERSION ./
 COPY migrations ./migrations
 COPY crates ./crates
 
-RUN --mount=type=ssh \
-    --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
     cargo build --release --locked -p catalog-server \
     && cp /src/target/release/cangling-catalog /usr/local/bin/cangling-catalog
 
 FROM ${GDAL_BASE_IMAGE} AS runtime
+ARG APP_VERSION=0.0.0
+LABEL org.opencontainers.image.title="cangling-catalog" \
+      org.opencontainers.image.version="${APP_VERSION}"
+
 RUN useradd --system --uid 10001 --home-dir /app --create-home app \
-    && mkdir -p /app/data \
-    && chown -R app:app /app
+    && mkdir -p /app/data /app/data/ai-shared /data/ingest /cangling-base-data \
+    && chown -R app:app /app /data/ingest
 
 COPY --from=builder /usr/local/bin/cangling-catalog /usr/local/bin/cangling-catalog
 
