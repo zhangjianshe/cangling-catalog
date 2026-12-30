@@ -68,7 +68,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::sync::RwLock;
-use tower_http::{limit::RequestBodyLimitLayer, trace::TraceLayer};
+use tower_http::{
+    compression::CompressionLayer, limit::RequestBodyLimitLayer, trace::TraceLayer,
+};
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -118,6 +120,10 @@ struct Cli {
     /// 本地 / NFS / Samba 共享物理存储根目录（启用 S3 时亦作为分片上传与转码暂存目录）
     #[arg(long, env = "CATALOG_DATA_DIR", default_value = "./data")]
     data_dir: PathBuf,
+
+    /// 可选：开发期前端静态资源磁盘热读取目录（设置后优先从磁盘读取，无需重新编译 Rust；留空则使用内嵌单二进制资源）
+    #[arg(long, env = "CATALOG_WEB_DIR")]
+    web_dir: Option<PathBuf>,
 
     /// 可选：启用内部 S3 对象存储归档引擎（适配 RustFS / MinIO / Ceph / 云 OSS，如 http://127.0.0.1:9000）
     #[arg(long, env = "CATALOG_S3_ENDPOINT")]
@@ -998,6 +1004,7 @@ pub struct AppState {
     pub ai_shared_dir: PathBuf,
     pub ai_http_client: reqwest::Client,
     pub realtime: RealtimeEventHub,
+    pub web_dir: Option<PathBuf>,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
 }
 
@@ -1490,6 +1497,11 @@ async fn async_main(cli: Cli) -> Result<()> {
     let gf_workers = Arc::new(GfWorkerRegistry::default());
     gf_workers.attach_realtime(realtime.clone());
 
+    let web_dir = cli.web_dir.filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = &web_dir {
+        tracing::info!(web_dir = %dir.display(), "开发期前端磁盘热读取已启用 (CATALOG_WEB_DIR)");
+    }
+
     let state = AppState {
         repo,
         storage,
@@ -1514,6 +1526,7 @@ async fn async_main(cli: Cli) -> Result<()> {
         ai_shared_dir,
         ai_http_client,
         realtime,
+        web_dir,
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
     };
 
@@ -2052,6 +2065,7 @@ pub fn build_router(state: AppState) -> Router {
             state.clone(),
             track_client_presence_middleware,
         ))
+        .layer(CompressionLayer::new())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
@@ -2067,16 +2081,99 @@ async fn track_client_presence_middleware(
     next.run(req).await
 }
 
-async fn ui_index(headers: HeaderMap) -> Response {
-    serve_embedded_file("index.html", &headers)
+async fn ui_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    serve_web_file(&state, "index.html", &headers).await
 }
 
-async fn ui_asset(Path(path): Path<String>, headers: HeaderMap) -> Response {
-    serve_embedded_file(&path, &headers)
+async fn ui_asset(
+    State(state): State<AppState>,
+    Path(path): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    serve_web_file(&state, &path, &headers).await
+}
+
+fn sanitize_web_rel_path(path: &str) -> Option<PathBuf> {
+    let trimmed = path.trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        return None;
+    }
+    let mut rel = PathBuf::new();
+    for comp in std::path::Path::new(trimmed).components() {
+        match comp {
+            std::path::Component::Normal(seg) => rel.push(seg),
+            _ => return None,
+        }
+    }
+    Some(rel)
+}
+
+async fn serve_web_file(state: &AppState, path: &str, req_headers: &HeaderMap) -> Response {
+    if let Some(web_dir) = &state.web_dir
+        && let Some(rel) = sanitize_web_rel_path(path)
+    {
+        let disk_path = web_dir.join(rel);
+        if let Ok(bytes) = tokio::fs::read(&disk_path).await {
+            let hash = Sha256::digest(&bytes);
+            let etag = format!("\"{}\"", hex_encode(&hash[..16]));
+            let cache_control = "no-cache";
+            if let Some(inm) = req_headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                && inm.split(',').any(|tag| tag.trim() == etag)
+            {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::ETAG, etag),
+                        (header::CACHE_CONTROL, cache_control.to_string()),
+                    ],
+                )
+                    .into_response();
+            }
+            let is_wasm = path.ends_with(".wasm");
+            let content_type = if is_wasm {
+                "application/wasm".to_string()
+            } else {
+                mime_guess::from_path(path)
+                    .first_or_octet_stream()
+                    .as_ref()
+                    .to_string()
+            };
+            let raw_len_str = bytes.len().to_string();
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::ETAG, etag),
+                    (header::CACHE_CONTROL, cache_control.to_string()),
+                    (
+                        axum::http::HeaderName::from_static("x-uncompressed-length"),
+                        raw_len_str,
+                    ),
+                    (
+                        axum::http::HeaderName::from_static("x-web-source"),
+                        "disk".to_string(),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
+    serve_embedded_file(path, req_headers)
 }
 
 fn serve_embedded_file(path: &str, req_headers: &HeaderMap) -> Response {
-    match EmbeddedWebAssets::get(path) {
+    // 生产单二进制模式下，若存在 esbuild 构建的压缩产物 dist/*.min.*，则透明优先提供压缩包
+    let resolved_path = match path {
+        "app.js" if EmbeddedWebAssets::get("dist/app.min.js").is_some() => "dist/app.min.js",
+        "styles.css" if EmbeddedWebAssets::get("dist/styles.min.css").is_some() => {
+            "dist/styles.min.css"
+        }
+        _ => path,
+    };
+    match EmbeddedWebAssets::get(resolved_path) {
         Some(file) => {
             let is_wasm = path.ends_with(".wasm");
             let etag = format!("\"{}\"", hex_encode(&file.metadata.sha256_hash()[..16]));
@@ -16287,6 +16384,7 @@ mod tests {
             ai_shared_dir: tmp.path().join("ai-shared"),
             ai_http_client: reqwest::Client::new(),
             realtime: RealtimeEventHub::new(),
+            web_dir: None,
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
         };
         (build_router(state), tmp)

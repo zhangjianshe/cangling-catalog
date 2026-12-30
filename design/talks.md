@@ -2992,3 +2992,11 @@
   2. **数据集预览加景 & 农情时间选择器**：点击流水线中已选数据集标题弹出无地图双栏预览与影像检索添加对话框；全局中文时间选择器新增 12 个月上/中/下旬可拖动月旬时间轴与「主粮下拉（冬小麦/夏玉米/单季稻/大豆/棉花）+ 播种期/旺长期/收割期」快捷预设；新建数据集自动以「行政区划简称 + 采集日期」填充中文名。
   3. **行政区划范围与像素级裁剪**：解译范围新增「数据集行政区划 (`dataset_region`)」并设为缺省；`catalog-tile` 与 `/tiles/dataset/{code}/{z}/{x}/{y}.webp?clip_region=1` 新增行政区划多边形 Alpha 透明裁剪（地图「图层显示」默认勾选「按区划裁剪」）；加载 Sentinel-2 影像/数据集时自动应用「哨兵标准色阶 (`s2`)」保持自然真彩色跨期同尺度。
   4. **大范围推理可靠性与诊断日志**：新增 GPU 算力解译日志诊断弹窗；`training_pg.rs` 与 `ib-modules`（`v0.2.1`）加固 600s 租约下限、边缘融合分批进度上报与 12s 后台心跳续租线程，杜绝全县级大范围推理入库超时中断。
+
+### #268 — 2026-12-30
+- **议题**：前端架构三阶段性能优化（Brotli/Gzip + `CATALOG_WEB_DIR` 热读取 + 原生 ES Modules 拆分 + `esbuild` 打包压缩）、将「算力资源」独立为一级模块并优化 AI 解译任务列表交互，发布 `v0.2.18`。
+- **核心结论与变更**：
+  1. **服务端压缩与热读取**：`Cargo.toml` 与 `main.rs` 启用 `tower-http` `CompressionLayer`（Brotli + Gzip），并新增 `CATALOG_WEB_DIR` 开发期磁盘直读开关；生产模式透明优先提供 `esbuild` 压缩产物 `dist/app.min.js` 与 `dist/styles.min.css`，首屏总传输体积从 `2.48 MB` 降至 `419 KB`（下降 **83.1%**）。
+  2. **原生 ES Modules 模块化拆分与构建脚本**：建立 `crates/catalog-server/web/js/` 目录，从 `app.js` 拆出 `js/core/utils.js`、`js/modules/date_picker.js`、`js/modules/inference.js` 与 `js/modules/compute.js`，并新增极速构建脚本 `scripts/build_web.mjs`（JS/CSS 压缩耗时 < 100ms）。
+  3. **独立一级模块「算力资源」**：顶栏新增「算力资源」一级 Tab 及在线节点实时徽标，从「模型训练」移出冗余子页；工作台新增集群显存总览、实时训练/解译任务负载、节点迷你显存预警条、支持架构过滤及 Tab 收口版接入指南，并接入 WebSocket 实时推送。
+  4. **AI 解译任务列表细节完善**：任务删除按钮换为垃圾桶 SVG 图标、`GPKG` 改为「导出」，并修复退出在线修编后「修编中」按钮状态未及时恢复的问题。

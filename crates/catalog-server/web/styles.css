@@ -2566,9 +2566,6 @@ th {
   font-size: 12px;
   font-weight: 600;
 }
-  color: var(--accent);
-  background: var(--bg-active);
-}
 
 .hud-expand-sidebar-btn svg {
   width: 14px;
@@ -13346,6 +13343,119 @@ th {
 .shell.mode-training.tr-projects-collapsed > main.map-stage,
 .shell.mode-training.tr-projects-collapsed > .training-main-stage {
   grid-column: 1;
+}
+
+/* 独立一级模块「算力资源」双栏全宽监控工作台 */
+.shell.mode-compute {
+  position: relative;
+  grid-template-columns: 312px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+}
+
+.shell.mode-compute > aside.sidebar {
+  grid-column: 1;
+  grid-row: 1;
+  display: flex !important;
+  border-right: 1px solid var(--line);
+  min-height: 0;
+}
+
+.shell.mode-compute > main.map-stage {
+  grid-column: 2;
+  grid-row: 1;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.compute-main-stage {
+  grid-column: 2;
+  grid-row: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  background: var(--bg);
+  z-index: 38;
+  overflow: hidden;
+}
+
+.compute-main-stage.hidden {
+  display: none;
+}
+
+.compute-mini-vram {
+  margin-top: 5px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.compute-mini-vram .tr-vram-bar {
+  flex: 1;
+  height: 5px;
+}
+
+.tr-vram-fill.is-warn {
+  background: var(--warn, #d29922);
+}
+
+.tr-vram-fill.is-crit {
+  background: var(--danger, #cf222e);
+}
+
+.compute-guide-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 0;
+  border: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+
+.compute-guide-tab {
+  appearance: none;
+  border: none;
+  border-right: 1px solid var(--line);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 11.5px;
+  height: 26px;
+  padding: 0 11px;
+  cursor: pointer;
+}
+
+.compute-guide-tab:last-child {
+  border-right: none;
+}
+
+.compute-guide-tab.active {
+  background: var(--bg);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.compute-arch-filter {
+  height: 24px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+  color: var(--text);
+  width: 180px;
+}
+
+.compute-active-job-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  font-size: 12px;
+}
+
+.compute-active-job-row:last-child {
+  border-bottom: none;
 }
 
 /* 顶部全宽通栏子页签（按内容宽度自然排列 + 训练项目右侧收起/展开左栏按钮） */

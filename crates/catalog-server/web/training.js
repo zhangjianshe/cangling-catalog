@@ -5,7 +5,7 @@
 import {
   buildArchitectureTopologyBlueprint,
   renderTopologySvgMarkup,
-} from "/ui/arch_topology.js?v=2";
+} from "./arch_topology.js";
 
 const TASK_LABELS = {
   segmentation: "地物分割",

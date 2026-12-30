@@ -40,3 +40,6 @@ dist/
 build/
 target/
 node_modules/
+
+# Generated esbuild production frontend bundles (rebuilt via node scripts/build_web.mjs)
+crates/catalog-server/web/dist/

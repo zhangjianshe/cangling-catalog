@@ -16,7 +16,7 @@
       document.documentElement.setAttribute("data-theme", theme);
     })();
   </script>
-  <link rel="stylesheet" href="/ui/styles.css?v=284" />
+  <link rel="stylesheet" href="/ui/styles.css?v=285" />
 </head>
 <body>
   <div class="app">
@@ -89,6 +89,16 @@
               <path d="M12 7.2 13.4 10.6 16.8 12l-3.4 1.4L12 16.8l-1.4-3.4L7.2 12l3.4-1.4L12 7.2Z" />
             </svg>
             AI 解译
+          </button>
+          <button type="button" id="nav-tab-compute" class="btn tab" data-tab="compute" title="独立 GPU 算力资源监控中心：在线节点探测、显存实时负载、容器扩容接入与动态模型插件管理">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3.5" width="18" height="6.5" rx="1.2" />
+              <rect x="3" y="14" width="18" height="6.5" rx="1.2" />
+              <circle cx="7" cy="6.75" r="0.9" fill="currentColor" />
+              <circle cx="7" cy="17.25" r="0.9" fill="currentColor" />
+              <path d="M11 6.75h6M11 17.25h6" />
+            </svg>
+            算力资源<span id="nav-online-workers-badge" class="nav-job-badge hidden">0</span>
           </button>
           <button type="button" class="btn tab" data-tab="dict" title="查看支持的卫星名录与实时三维轨道预报">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -339,9 +349,6 @@
         </div>
         <button type="button" class="tr-side-subtab" role="tab" aria-selected="false" data-tr-subtab="models">
           AI 模型库<span id="tr-count-models" class="tr-subtab-count">0</span>
-        </button>
-        <button type="button" class="tr-side-subtab" role="tab" aria-selected="false" data-tr-subtab="workers">
-          算力资源<span id="tr-count-workers" class="tr-subtab-count">0</span>
         </button>
       </div>
 
@@ -656,21 +663,22 @@
               <div class="empty-hint">加载 AI 模型库中…</div>
             </div>
           </div>
+        </section>
 
-          <!-- 左栏子页 3：ib-modules 算力资源节点列表（与右侧算力节点详情与接入检视台严格联动） -->
-          <div id="tr-side-pane-workers" class="tr-side-subpane" role="tabpanel" hidden>
-            <div class="tr-side-toolbar">
-              <input id="inp-tr-worker-search" type="search" placeholder="搜索节点 / GPU / 主机…" autocomplete="off" spellcheck="false" />
-              <select id="sel-tr-worker-status" aria-label="按节点在线状态筛选">
-                <option value="">全部</option>
-                <option value="online">在线</option>
-                <option value="offline">离线</option>
-              </select>
-              <button type="button" id="btn-tr-refresh-workers" class="btn btn-xs" title="立即探测算力节点最新心跳状态">探测</button>
-            </div>
-            <div id="tr-workers-list" class="tr-side-list">
-              <div class="empty-hint">探测算力节点中…</div>
-            </div>
+        <!-- Tab 3d: 独立一级模块「算力资源」左侧 GPU 节点列表导航栏 -->
+        <section id="tab-compute" class="tab-pane tr-sidebar-pane">
+          <div class="tr-side-toolbar">
+            <input id="inp-compute-worker-search" type="search" placeholder="搜索节点 / GPU / 主机…" autocomplete="off" spellcheck="false" />
+            <select id="sel-compute-worker-status" aria-label="按节点状态筛选">
+              <option value="">全部</option>
+              <option value="idle">空闲</option>
+              <option value="busy">繁忙</option>
+              <option value="offline">离线</option>
+            </select>
+            <button type="button" id="btn-compute-refresh" class="btn btn-xs" title="立即探测算力节点最新心跳状态">探测</button>
+          </div>
+          <div id="compute-workers-list" class="tr-side-list">
+            <div class="empty-hint">探测算力节点中…</div>
           </div>
         </section>
 
@@ -2146,9 +2154,11 @@
 
         <!-- 视图 B：左栏切换到「AI 模型库」时同步联动的模型规格与溯源检视台 -->
         <div id="tr-model-workspace" class="tr-model-workspace hidden"></div>
+      </section>
 
-        <!-- 视图 C：左栏切换到「算力资源」时同步联动的 GPU / 容器节点监控与接入工作台 -->
-        <div id="tr-worker-workspace" class="tr-model-workspace hidden"></div>
+      <!-- 独立一级模块「算力资源」右侧全宽 GPU 集群监控与接入工作台 -->
+      <section id="compute-main-stage" class="compute-main-stage hidden" aria-label="GPU 算力资源监控工作台">
+        <div id="compute-workspace" class="tr-model-workspace"></div>
       </section>
     </div>
   </div>
@@ -5473,6 +5483,6 @@
 
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=302"></script>
+  <script type="module" src="/ui/app.js?v=303"></script>
 </body>
 </html>
