@@ -1397,6 +1397,14 @@
                   </svg>
                 </button>
                 <span class="ds-float-sep" data-task-modes="segmentation,detection,change_detection,classification" aria-hidden="true"></span>
+                <button type="button" id="btn-ds-ml-assist" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,detection,change_detection" disabled aria-label="机器学习辅助标注 (K-Means / 随机森林)" data-tip="机器学习辅助标注：K-Means 光谱聚类冷启动 & 随机森林少样本快标">
+                  <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="4.5" cy="5" r="2.1" />
+                    <circle cx="11.5" cy="4.8" r="2.1" />
+                    <circle cx="8" cy="11.5" r="2.1" />
+                    <path d="M6.4 5.4h3M5.6 6.9l1.4 2.7M10.4 6.9 9 9.6" stroke-dasharray="1.4 1.3" />
+                  </svg>
+                </button>
                 <button type="button" id="btn-ds-ai-extract" class="ds-tool-btn ds-float-icon-btn is-action-btn is-ai-extract-btn" data-task-modes="segmentation,detection,change_detection,classification" disabled aria-label="AI 自动提取选中责任格 (A)" data-tip="AI 自动提取：请先点选一个可编辑的责任格（左键立即提取 · 右键配置模型与灵敏度 · A）">
                   <svg class="ai-sparkle-svg" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M7.3 1.8 8.6 5.4 12.2 6.7 8.6 8 7.3 11.6 6 8 2.4 6.7 6 5.4 7.3 1.8Z" fill="currentColor" fill-opacity="0.22" />
@@ -4087,102 +4095,7 @@
         <div class="modal-body-pad sp-modal-body">
           <div class="field">
             <span>标注任务范式（决定专属标绘工具与导出训练集结构）</span>
-            <div id="sp-task-cards" class="sp-task-cards" role="radiogroup" aria-label="选择标注任务类型">
-              <button type="button" class="sp-task-card active" data-sp-task="segmentation" role="radio" aria-checked="true">
-                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
-                  <rect width="76" height="56" class="sp-thumb-canvas" />
-                  <path d="M0 18h76M0 38h76M26 0v56M52 0v56" class="sp-thumb-grid" stroke-width="0.7" />
-                  <!-- 耕地多边形 + 防粘连边界 -->
-                  <polygon points="6,8 35,6 32,29 8,32" fill="rgba(26,127,55,0.20)" stroke="#1a7f37" stroke-width="1.25" />
-                  <polygon points="38,7 69,10 66,31 35,28" fill="rgba(45,164,78,0.14)" stroke="#2da44e" stroke-width="1.2" />
-                  <!-- 河道水体 -->
-                  <path d="M4,44 Q24,35 44,43 T74,39 L74,51 Q48,54 28,48 T4,53 Z" fill="rgba(9,105,218,0.18)" stroke="#0969da" stroke-width="1.15" />
-                  <!-- 一刀切/顶点控制点 -->
-                  <line x1="36.5" y1="5" x2="33.5" y2="31" class="sp-thumb-ink" stroke-width="1" stroke-dasharray="2 1.5" />
-                  <circle cx="6" cy="8" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
-                  <circle cx="35" cy="6" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
-                  <circle cx="32" cy="29" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
-                  <circle cx="8" cy="32" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
-                </svg>
-                <div class="sp-task-card-body">
-                  <strong>地物分割</strong>
-                  <span>多边形/斜框/路宽/一刀切 · 输出掩膜 + 防粘连边界</span>
-                </div>
-              </button>
-              <button type="button" class="sp-task-card" data-sp-task="detection" role="radio" aria-checked="false">
-                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
-                  <rect width="76" height="56" class="sp-thumb-canvas" />
-                  <line x1="0" y1="44" x2="76" y2="12" class="sp-thumb-runway" stroke-width="5" />
-                  <line x1="0" y1="44" x2="76" y2="12" class="sp-thumb-grid" stroke-width="0.9" stroke-dasharray="4 3" />
-                  <!-- 有向旋转框 OBB #1（飞机） -->
-                  <g transform="translate(23 23) rotate(-26)">
-                    <rect x="-12" y="-8" width="24" height="16" fill="rgba(191,135,0,0.14)" stroke="#bf8700" stroke-width="1.25" />
-                    <path d="M-7,0 L7,0 M0,-5.5 L2,0 L0,5.5 M-5,-2.5 L-3.5,0 L-5,2.5" class="sp-thumb-ink" stroke-width="1.25" stroke-linecap="round" />
-                    <circle cx="12" cy="0" r="1.7" fill="#bf8700" />
-                  </g>
-                  <!-- 有向旋转框 OBB #2（舰船/车辆） -->
-                  <g transform="translate(54 36) rotate(22)">
-                    <rect x="-11" y="-5.5" width="22" height="11" fill="rgba(9,105,218,0.13)" stroke="#0969da" stroke-width="1.25" />
-                    <polygon points="-7,-2 4,-2 8,0 4,2 -7,2" class="sp-thumb-ink-fill" />
-                    <circle cx="11" cy="0" r="1.6" fill="#0969da" />
-                  </g>
-                  <!-- 正框 HBB -->
-                  <rect x="49" y="6" width="20" height="14" fill="rgba(130,80,223,0.12)" stroke="#8250df" stroke-width="1.15" stroke-dasharray="2.5 1.5" />
-                  <rect x="53" y="10" width="12" height="6" fill="rgba(130,80,223,0.28)" />
-                </svg>
-                <div class="sp-task-card-body">
-                  <strong>目标检测</strong>
-                  <span>有向旋转框 OBB / 正框 HBB · 输出 YOLO-OBB + DOTA</span>
-                </div>
-              </button>
-              <button type="button" class="sp-task-card" data-sp-task="change_detection" role="radio" aria-checked="false">
-                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
-                  <rect width="76" height="56" class="sp-thumb-canvas" />
-                  <!-- 左半 T1 前时相 -->
-                  <rect x="0" y="0" width="38" height="56" fill="rgba(26,127,55,0.06)" />
-                  <path d="M5 17 L34 13 L34 44 L7 46 Z" fill="rgba(26,127,55,0.16)" stroke="#2da44e" stroke-width="1" />
-                  <!-- 右半 T2 后时相（新增变化目标） -->
-                  <rect x="38" y="0" width="38" height="56" fill="rgba(9,105,218,0.04)" />
-                  <polygon points="43,15 69,13 67,38 44,41" fill="rgba(207,34,46,0.18)" stroke="#cf222e" stroke-width="1.25" />
-                  <path d="M46 21 L65 19 M46 27 L64 25 M47 33 L63 31" stroke="rgba(207,34,46,0.45)" stroke-width="0.95" />
-                  <!-- 卷帘中缝与 T1/T2 徽标 -->
-                  <line x1="38" y1="0" x2="38" y2="56" class="sp-thumb-divider" stroke-width="1.3" />
-                  <circle cx="38" cy="28" r="5.5" fill="var(--bg)" class="sp-thumb-divider" stroke-width="1.15" />
-                  <path d="M35.5 28h5M36.8 26.5 35.2 28l1.6 1.5M39.2 26.5 40.8 28l-1.6 1.5" fill="none" class="sp-thumb-ink" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
-                  <rect x="3" y="3" width="15" height="10" class="sp-thumb-pill" />
-                  <text x="10.5" y="10.2" text-anchor="middle" fill="#1a7f37" font-size="7" font-family="monospace" font-weight="700">T1</text>
-                  <rect x="58" y="3" width="15" height="10" class="sp-thumb-pill" />
-                  <text x="65.5" y="10.2" text-anchor="middle" fill="#cf222e" font-size="7" font-family="monospace" font-weight="700">T2</text>
-                </svg>
-                <div class="sp-task-card-body">
-                  <strong>变化检测</strong>
-                  <span>绑定 T1↔T2 双时相卷帘/闪现 · 输出 A/ + B/ + label/</span>
-                </div>
-              </button>
-              <button type="button" class="sp-task-card" data-sp-task="classification" role="radio" aria-checked="false">
-                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
-                  <rect width="76" height="56" class="sp-thumb-canvas" />
-                  <!-- 3x3 网格场景分类块 -->
-                  <rect x="5" y="5" width="20" height="14" fill="rgba(26,127,55,0.22)" stroke="#2da44e" stroke-width="1" />
-                  <rect x="28" y="5" width="20" height="14" fill="rgba(26,127,55,0.22)" stroke="#2da44e" stroke-width="1" />
-                  <rect x="51" y="5" width="20" height="14" fill="rgba(191,135,0,0.20)" stroke="#bf8700" stroke-width="1" />
-                  <rect x="5" y="21" width="20" height="14" fill="rgba(9,105,218,0.18)" stroke="#0969da" stroke-width="1" />
-                  <rect x="28" y="21" width="20" height="14" fill="rgba(26,127,55,0.22)" stroke="#2da44e" stroke-width="1" />
-                  <rect x="51" y="21" width="20" height="14" fill="rgba(191,135,0,0.20)" stroke="#bf8700" stroke-width="1" />
-                  <rect x="5" y="37" width="20" height="14" fill="rgba(9,105,218,0.18)" stroke="#0969da" stroke-width="1" />
-                  <rect x="28" y="37" width="20" height="14" fill="rgba(130,80,223,0.18)" stroke="#8250df" stroke-width="1" />
-                  <rect x="51" y="37" width="20" height="14" fill="rgba(130,80,223,0.18)" stroke="#8250df" stroke-width="1" />
-                  <!-- 框选刷类高亮框 -->
-                  <rect x="3.5" y="3.5" width="46" height="33" fill="none" stroke="#0969da" stroke-width="1.2" stroke-dasharray="3 2" />
-                  <circle cx="44" cy="10" r="3.6" fill="#0969da" stroke="var(--bg)" stroke-width="0.9" />
-                  <path d="M42.3 10l1.2 1.2 2.3-2.4" fill="none" stroke="#ffffff" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-                <div class="sp-task-card-body">
-                  <strong>场景分类</strong>
-                  <span>网格点选/框选刷类（支持多标签） · 输出 ImageFolder</span>
-                </div>
-              </button>
-            </div>
+            <div id="sp-task-paradigm-dropdown"></div>
           </div>
 
           <div class="field-grid-2">
@@ -4721,15 +4634,11 @@
             </label>
           </div>
           <div class="field-grid-2">
-            <label class="field">
+            <div class="field">
               <span>遥感模型任务大类</span>
-              <select id="sel-tr-proj-form-task">
-                <option value="segmentation">地物语义与地块分割 (Segmentation)</option>
-                <option value="detection">有向旋转框目标检测 (OBB / HBB)</option>
-                <option value="change_detection">双时相变化检测 (Change Detection)</option>
-                <option value="classification">遥感格网场景分类 (Classification)</option>
-              </select>
-            </label>
+              <div id="tr-task-paradigm-dropdown"></div>
+              <input id="sel-tr-proj-form-task" type="hidden" value="segmentation" />
+            </div>
             <label class="field">
               <span>默认候选模型架构</span>
               <select id="sel-tr-proj-form-arch"></select>
@@ -5703,7 +5612,94 @@
     </div>
   </div>
 
-  <div id="toast-container" class="toast-container"></div>
+          <div id="map-ml-assist-card" class="ml-assist-card hidden" role="dialog" aria-label="机器学习辅助标注">
+            <div id="ml-assist-drag-head" class="ml-assist-head">
+              <span class="ml-assist-title">机器学习辅助标注</span>
+              <span id="ml-assist-cell-badge" class="ml-cell-badge mono-text">未选责任格</span>
+              <button type="button" id="btn-ml-assist-close" class="close-btn" title="关闭机器学习辅助标注 (Esc)" aria-label="关闭">
+                <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+              </button>
+            </div>
+            <div class="ml-assist-tabs">
+              <button type="button" class="ml-tab-btn active" data-ml-tab="kmeans">K-Means 光谱聚类</button>
+              <button type="button" class="ml-tab-btn" data-ml-tab="rf">随机森林 (RF)</button>
+            </div>
+            <div id="ml-assist-modality" class="ml-modality-bar">自动适配多光谱 / RGB / 全色 / SAR 雷达与双时相特征</div>
+
+            <div id="ml-pane-kmeans" class="ml-pane">
+              <div class="ml-ctrl-row">
+                <label class="ml-ctrl-inline">
+                  <span>簇数 K</span>
+                  <select id="sel-ml-kmeans-k">
+                    <option value="3">3</option>
+                    <option value="4">4</option>
+                    <option value="5">5</option>
+                    <option value="6" selected>6</option>
+                    <option value="8">8</option>
+                    <option value="10">10</option>
+                    <option value="12">12</option>
+                  </select>
+                </label>
+                <label class="ml-ctrl-inline">
+                  <span>最小面积</span>
+                  <input id="inp-ml-kmeans-min-area" type="number" min="0" step="5" value="25" />
+                </label>
+                <button type="button" id="btn-ml-run-kmeans" class="btn primary">运行聚类</button>
+              </div>
+              <label class="ml-chk-row">
+                <input id="chk-ml-kmeans-texture" type="checkbox" checked />
+                <span>融合局部空间纹理（区分建筑/林地与光滑水面/耕地）</span>
+              </label>
+              <div id="ml-kmeans-clusters" class="ml-cluster-list"></div>
+              <div class="ml-pane-foot">
+                <div id="ml-km-target-cls" class="ml-target-cls"></div>
+                <div class="ml-foot-btns">
+                  <button type="button" id="btn-ml-clear-kmeans" class="btn">清空</button>
+                  <button type="button" id="btn-ml-commit-kmeans" class="btn primary" disabled>采纳所选簇</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="ml-pane-rf" class="ml-pane hidden">
+              <div class="ml-ctrl-row">
+                <label class="ml-ctrl-inline">
+                  <span>树数</span>
+                  <select id="sel-ml-rf-trees">
+                    <option value="32">32</option>
+                    <option value="64" selected>64</option>
+                    <option value="96">96</option>
+                    <option value="128">128</option>
+                  </select>
+                </label>
+                <label class="ml-ctrl-inline">
+                  <span>最小面积</span>
+                  <input id="inp-ml-rf-min-area" type="number" min="0" step="5" value="25" />
+                </label>
+                <button type="button" id="btn-ml-run-rf" class="btn primary">训练并预测当前格</button>
+              </div>
+              <label class="ml-chk-row">
+                <input id="chk-ml-rf-texture" type="checkbox" checked />
+                <span>融合局部空间纹理</span>
+              </label>
+              <div id="ml-rf-stats" class="ml-rf-stats hidden"></div>
+              <div class="ml-slider-row">
+                <span>置信度过滤</span>
+                <input id="rng-ml-rf-conf" type="range" min="30" max="95" value="55" />
+                <span id="ml-rf-conf-val" class="mono-text">55%</span>
+              </div>
+              <div id="ml-rf-classes" class="ml-cluster-list"></div>
+              <div id="ml-rf-batch-list" class="ml-batch-list hidden"></div>
+              <div class="ml-pane-foot">
+                <button type="button" id="btn-ml-rf-uncertainty" class="btn" disabled title="使用当前已训练模型评估其余未完成责任格的不确定性熵">熵排序推荐</button>
+                <div class="ml-foot-btns">
+                  <button type="button" id="btn-ml-clear-rf" class="btn">清空</button>
+                  <button type="button" id="btn-ml-commit-rf" class="btn primary" disabled>采纳预测图斑</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="toast-container" class="toast-container"></div>
 
   <script type="module" src="/ui/app.js?v=304"></script>
 </body>

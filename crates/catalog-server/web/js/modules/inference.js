@@ -568,15 +568,21 @@ function renderInferenceProjectPipelineList() {
       }
       renderInferenceProjectPipelineList();
       const dsCode = job.dataset_code || "";
+      const d2Code = job.compare_dataset_code || job.params?.compare_dataset_code || "";
       const dsMeta = resolveInfDatasetMeta(dsCode);
       const savedAssets = Array.isArray(state.activeInferenceProjectAssets)
         ? state.activeInferenceProjectAssets.slice()
         : null;
-      if (dsCode && state.activeMosaicDatasetCode !== dsCode) {
+      const alreadyOnJobBase = Boolean(
+        (dsCode && state.activeMosaicDatasetCode === dsCode) ||
+        (d2Code && state.activeMosaicDatasetCode === d2Code)
+      );
+      if (dsCode && !alreadyOnJobBase) {
         await activateDatasetMosaic(dsCode, {
           preserveCamera: false,
           silent: false,
           forInferenceProject: true,
+          preserveVectorAssets: true,
         });
         if (savedAssets && savedAssets.length > 0) {
           state.dsAssets = savedAssets;
@@ -623,6 +629,7 @@ function renderInferenceProjectPipelineList() {
           preserveCamera: Boolean(samePair),
           silent: false,
           forInferenceProject: true,
+          preserveVectorAssets: true,
         });
         if (savedAssets && savedAssets.length > 0) {
           state.dsAssets = savedAssets;
@@ -679,16 +686,24 @@ function renderInferenceProjectPipelineList() {
   }
   listEl.querySelectorAll("[data-inf-asset-toggle]").forEach((btn) => {
     btn.addEventListener("click", async () => {
+      const aid = btn.dataset.infAssetToggle;
       const dsCode = btn.dataset.infJobDs;
-      if (dsCode && state.activeMosaicDatasetCode !== dsCode) {
+      const job = allJobs.find((x) => x.result_asset_id === aid);
+      const jobD2 = job?.compare_dataset_code || job?.params?.compare_dataset_code || "";
+      const alreadyOnJobBase = Boolean(
+        (dsCode && state.activeMosaicDatasetCode === dsCode) ||
+        (jobD2 && state.activeMosaicDatasetCode === jobD2)
+      );
+      if (dsCode && !alreadyOnJobBase) {
         await activateDatasetMosaic(dsCode, {
           preserveCamera: false,
           silent: false,
           forInferenceProject: true,
+          preserveVectorAssets: true,
         });
         state.dsAssets = state.activeInferenceProjectAssets.slice();
       }
-      await toggleDatasetAssetOverlay(btn.dataset.infAssetToggle);
+      await toggleDatasetAssetOverlay(aid);
       renderInferenceProjectPipelineList();
       if (!$("modal-inf-pipeline")?.classList.contains("hidden")) renderInfPipelineWindow();
     });
@@ -697,11 +712,18 @@ function renderInferenceProjectPipelineList() {
     btn.addEventListener("click", async () => {
       const aid = btn.dataset.infAssetEdit;
       const dsCode = btn.dataset.infJobDs;
-      if (dsCode && state.activeMosaicDatasetCode !== dsCode) {
+      const job = allJobs.find((x) => x.result_asset_id === aid);
+      const jobD2 = job?.compare_dataset_code || job?.params?.compare_dataset_code || "";
+      const alreadyOnJobBase = Boolean(
+        (dsCode && state.activeMosaicDatasetCode === dsCode) ||
+        (jobD2 && state.activeMosaicDatasetCode === jobD2)
+      );
+      if (dsCode && !alreadyOnJobBase) {
         await activateDatasetMosaic(dsCode, {
           preserveCamera: false,
           silent: false,
           forInferenceProject: true,
+          preserveVectorAssets: true,
         });
         state.dsAssets = state.activeInferenceProjectAssets.slice();
       }
@@ -1181,6 +1203,7 @@ function renderInfPipelineWindow() {
         preserveCamera: true,
         silent: false,
         forInferenceProject: true,
+        preserveVectorAssets: true,
       });
       if (savedAssets && savedAssets.length > 0) {
         state.dsAssets = savedAssets;

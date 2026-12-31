@@ -3000,3 +3000,10 @@
   2. **原生 ES Modules 模块化拆分与构建脚本**：建立 `crates/catalog-server/web/js/` 目录，从 `app.js` 拆出 `js/core/utils.js`、`js/modules/date_picker.js`、`js/modules/inference.js` 与 `js/modules/compute.js`，并新增极速构建脚本 `scripts/build_web.mjs`（JS/CSS 压缩耗时 < 100ms）。
   3. **独立一级模块「算力资源」**：顶栏新增「算力资源」一级 Tab 及在线节点实时徽标，从「模型训练」移出冗余子页；工作台新增集群显存总览、实时训练/解译任务负载、节点迷你显存预警条、支持架构过滤及 Tab 收口版接入指南，并接入 WebSocket 实时推送。
   4. **AI 解译任务列表细节完善**：任务删除按钮换为垃圾桶 SVG 图标、`GPKG` 改为「导出」，并修复退出在线修编后「修编中」按钮状态未及时恢复的问题。
+
+### #269 — 2027-01-01
+- **议题**：规划内置纯 Rust 机器学习辅助样本标注引擎（K-Means 无监督聚类冷启动 + 随机森林少样本快标与跨责任格批量预标），输出联合设计文档。
+- **核心结论与变更**：
+  1. 新增联合设计文档 `design/13-rust-ml-assisted-sample-annotation.md`，明确在 `crates/catalog-tile/src/ml_assist/` 下以纯 Rust（`unsafe_code = "deny"`、零 Python/GPU 依赖）内置统一多波段遥感特征栈（原生 16-bit COG 光谱 + NDVI/NDWI/NDBI + 积分图局部纹理 + 双时相差分）、K-Means++ 聚类引擎与 32-bin 直方图 CART 随机森林引擎。
+  2. 确立分期实施路径：Phase 1 落地「当前责任格 K-Means 聚类选区归类」，Phase 2 落地「随机森林格内少样本快标（含种子笔刷、OOB 精度、置信度/面积实时滑块过滤）」，Phase 3 扩展「跨责任格批量预标、变化检测差分去伪变化与基于预测熵的主动学习派单」。
+  3. 明确 API 契约（`/ml-assist/kmeans`、`/ml-assist/rf/train-predict`、`/ml-assist/rf/predict-cells`）、并发信号量与内存 LRU 模型缓存护栏（无需新增数据库表）。

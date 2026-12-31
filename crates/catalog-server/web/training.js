@@ -6,6 +6,7 @@ import {
   buildArchitectureTopologyBlueprint,
   renderTopologySvgMarkup,
 } from "./arch_topology.js";
+import { createTaskParadigmDropdown } from "./js/core/task_paradigm_select.js";
 
 const TASK_LABELS = {
   segmentation: "地物分割",
@@ -45,6 +46,8 @@ export function initModelTrainingModule(ctx) {
     startDatasetAiInferDrawAoi,
     switchDatasetInspectorTab,
   } = ctx;
+
+  let trTaskParadigmDropdown = null;
 
   const trState = {
     initialized: false,
@@ -2452,9 +2455,11 @@ export function initModelTrainingModule(ctx) {
       $("inp-tr-proj-name").value = proj.name || "";
       codeInp.value = proj.code || "";
       codeInp.disabled = true;
-      taskSel.value = proj.task_type || "segmentation";
-      taskSel.disabled = true;
-      populateFormArchOptions(proj.task_type, proj.default_arch_id);
+      const editTask = proj.task_type || "segmentation";
+      taskSel.value = editTask;
+      trTaskParadigmDropdown?.setValue(editTask, { silent: true });
+      trTaskParadigmDropdown?.setDisabled(true);
+      populateFormArchOptions(editTask, proj.default_arch_id);
       $("inp-tr-proj-ss-id").value = proj.sample_set_id || "";
       $("inp-tr-proj-ss-display").value = proj.sample_set_name
         ? `${proj.sample_set_name} (v${proj.sample_set_version || 1})`
@@ -2470,7 +2475,8 @@ export function initModelTrainingModule(ctx) {
       codeInp.value = prebindSampleSet ? `${prebindSampleSet.code}-model` : "";
       codeInp.disabled = false;
       taskSel.value = initTask;
-      taskSel.disabled = false;
+      trTaskParadigmDropdown?.setValue(initTask, { silent: true });
+      trTaskParadigmDropdown?.setDisabled(false);
       populateFormArchOptions(initTask, null);
       $("inp-tr-proj-ss-id").value = prebindSampleSet ? prebindSampleSet.sample_set_id : "";
       $("inp-tr-proj-ss-display").value = prebindSampleSet
@@ -4283,10 +4289,15 @@ export function initModelTrainingModule(ctx) {
       if (p) openTrainingProjectModal("edit", p);
     });
 
-    $("sel-tr-proj-form-task")?.addEventListener("change", (e) => {
-      populateFormArchOptions(e.target.value, null);
-      $("inp-tr-proj-ss-id").value = "";
-      $("inp-tr-proj-ss-display").value = "";
+    trTaskParadigmDropdown = createTaskParadigmDropdown($("tr-task-paradigm-dropdown"), {
+      value: "segmentation",
+      ariaLabel: "选择遥感模型任务大类",
+      onChange: (nextTask) => {
+        if ($("sel-tr-proj-form-task")) $("sel-tr-proj-form-task").value = nextTask;
+        populateFormArchOptions(nextTask, null);
+        $("inp-tr-proj-ss-id").value = "";
+        $("inp-tr-proj-ss-display").value = "";
+      },
     });
 
     $("btn-tr-proj-pick-ss")?.addEventListener("click", () => {

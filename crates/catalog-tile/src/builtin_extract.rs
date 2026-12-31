@@ -98,7 +98,7 @@ fn percentile_sorted(sorted: &[f32], q: f32) -> f32 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-fn median_and_iqr(vals: &[f32], mask: &[bool]) -> (f32, f32) {
+pub(crate) fn median_and_iqr(vals: &[f32], mask: &[bool]) -> (f32, f32) {
     let mut v: Vec<f32> = vals
         .iter()
         .zip(mask.iter())
@@ -187,7 +187,7 @@ fn dilate_bool_3x3(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     out
 }
 
-fn morph_open_close(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
+pub(crate) fn morph_open_close(mask: &[bool], w: usize, h: usize) -> Vec<bool> {
     // Open (erode -> dilate) removes isolated speckle; Close (dilate -> erode) fills small pinholes.
     let opened = dilate_bool_3x3(&erode_bool_3x3(mask, w, h), w, h);
     erode_bool_3x3(&dilate_bool_3x3(&opened, w, h), w, h)
@@ -618,7 +618,7 @@ fn ring_to_pca_obb(closed_ring: &[[f64; 2]]) -> Option<([[f64; 2]; 4], f64, f64,
     Some((corners, width_m, height_m, angle_deg))
 }
 
-fn mask_to_geojson_features(
+pub(crate) fn mask_to_geojson_features(
     fg_mask: &[bool],
     score_field: &[f32],
     w: usize,

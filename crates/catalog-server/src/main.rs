@@ -982,6 +982,11 @@ fn apply_system_params_runtime(params: &SystemParamsStored, tiles: &CatalogTileS
     );
 }
 
+struct CachedRfModelEntry {
+    model: Arc<catalog_tile::TrainedRfModel>,
+    last_used: std::time::Instant,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub repo: Option<CatalogRepository>,
@@ -1006,6 +1011,8 @@ pub struct AppState {
     pub realtime: RealtimeEventHub,
     pub web_dir: Option<PathBuf>,
     upload_sessions: Arc<RwLock<HashMap<Uuid, UploadSessionMem>>>,
+    rf_model_cache: Arc<RwLock<HashMap<Uuid, CachedRfModelEntry>>>,
+    ml_assist_sem: Arc<tokio::sync::Semaphore>,
 }
 
 fn main() -> Result<()> {
@@ -1528,6 +1535,8 @@ async fn async_main(cli: Cli) -> Result<()> {
         realtime,
         web_dir,
         upload_sessions: Arc::new(RwLock::new(HashMap::new())),
+        rf_model_cache: Arc::new(RwLock::new(HashMap::new())),
+        ml_assist_sem: Arc::new(tokio::sync::Semaphore::new(2)),
     };
 
     spawn_realtime_watchdog(state.clone());
@@ -2002,6 +2011,18 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/model/datasets/{code_or_id}/grid/cells/{cell_id}/ai-extract",
             post(api_ai_extract_dataset_grid_cell),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/ml-assist/kmeans",
+            post(api_ml_assist_kmeans),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/ml-assist/rf/train-predict",
+            post(api_ml_assist_rf_train_predict),
+        )
+        .route(
+            "/api/v1/model/datasets/{code_or_id}/ml-assist/rf/predict-cells",
+            post(api_ml_assist_rf_predict_cells),
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/samples/{sample_id}",
@@ -13969,6 +13990,574 @@ async fn api_assign_unassigned_dataset_grid(
     })))
 }
 
+#[derive(Debug, Deserialize)]
+struct MlAssistKMeansRequest {
+    cell_id: Uuid,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    k: Option<usize>,
+    #[serde(default)]
+    include_texture: Option<bool>,
+    #[serde(default)]
+    min_area_m2: Option<f64>,
+    #[serde(default)]
+    max_dim: Option<usize>,
+    #[serde(default)]
+    sensor_hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MlAssistScribbleInput {
+    class_id: i32,
+    geometry: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct MlAssistRfTrainPredictRequest {
+    cell_id: Uuid,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    scribbles: Vec<MlAssistScribbleInput>,
+    #[serde(default)]
+    n_trees: Option<usize>,
+    #[serde(default)]
+    min_confidence: Option<f32>,
+    #[serde(default)]
+    min_area_m2: Option<f64>,
+    #[serde(default)]
+    max_dim: Option<usize>,
+    #[serde(default)]
+    include_texture: Option<bool>,
+    #[serde(default)]
+    sensor_hint: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MlAssistRfPredictCellsRequest {
+    model_token: Uuid,
+    cell_ids: Vec<Uuid>,
+    #[serde(default)]
+    project_id: Option<Uuid>,
+    #[serde(default)]
+    source_id: Option<Uuid>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    min_confidence: Option<f32>,
+    #[serde(default)]
+    min_area_m2: Option<f64>,
+    #[serde(default)]
+    max_dim: Option<usize>,
+    #[serde(default)]
+    include_texture: Option<bool>,
+    #[serde(default)]
+    sensor_hint: Option<String>,
+}
+
+fn build_ml_sensor_hint(explicit: Option<&str>, ds: &ModelDataset) -> String {
+    let mut parts = Vec::new();
+    if let Some(s) = explicit
+        && !s.trim().is_empty()
+    {
+        parts.push(s.trim().to_string());
+    }
+    if !ds.name.trim().is_empty() {
+        parts.push(ds.name.clone());
+    }
+    if let Some(ref desc) = ds.description
+        && !desc.trim().is_empty()
+    {
+        parts.push(desc.clone());
+    }
+    parts.join(" ")
+}
+
+async fn resolve_ml_cell_raster_paths(
+    state: &AppState,
+    repo: &CatalogRepository,
+    ds: &ModelDataset,
+    ctx: &ResolvedSampleProjectContext,
+    cell: &DatasetGridCell,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>, String, f64), CatalogError> {
+    let [cw, cs, ce, cn] = cell.core_bbox;
+    if !(cw.is_finite() && cs.is_finite() && ce.is_finite() && cn.is_finite())
+        || cw >= ce
+        || cs >= cn
+    {
+        return Err(CatalogError::InvalidInput("责任格空间范围 core_bbox 非法".into()));
+    }
+    let mid_lat = 0.5 * (cs + cn);
+    let cell_width_m = (ce - cw).abs() * 111_320.0 * mid_lat.to_radians().cos().max(0.15);
+    let gsd_m = (cell_width_m / (cell.block_px.max(64) as f64)).clamp(0.1, 100.0);
+
+    let effective_source_id = cell.source_id.or(ctx.source_id);
+    let matched_source = ctx.project.as_ref().and_then(|p| {
+        if let Some(sid) = effective_source_id {
+            p.sources.iter().find(|s| s.source_id == sid)
+        } else {
+            p.sources
+                .iter()
+                .find(|s| s.dataset_id == ctx.anchor_dataset.dataset_id)
+        }
+    });
+    let task_type = ctx
+        .project
+        .as_ref()
+        .map(|p| p.task_type.as_str())
+        .unwrap_or(ctx.anchor_dataset.task_type.as_str())
+        .trim()
+        .to_ascii_lowercase();
+    let t1_code = matched_source
+        .map(|s| s.dataset_code.clone())
+        .unwrap_or_else(|| ctx.anchor_dataset.code.clone());
+    let t2_code = matched_source
+        .and_then(|s| s.compare_dataset_code.clone())
+        .or_else(|| {
+            if ds.code != t1_code {
+                Some(ds.code.clone())
+            } else {
+                None
+            }
+        });
+
+    let (_, hrefs_t1) = repo
+        .resolve_dataset_mosaic_window_sources(&t1_code, Some(cell.core_bbox))
+        .await?;
+    let mut paths_t1 = Vec::with_capacity(hrefs_t1.len());
+    for h in &hrefs_t1 {
+        if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
+            paths_t1.push(p);
+        }
+    }
+    if paths_t1.is_empty() {
+        return Err(CatalogError::NotFound(format!(
+            "责任格 {} 覆盖范围内未找到可用的本地归档 COG 影像（数据集 {}）",
+            cell.cell_code, t1_code
+        )));
+    }
+
+    let mut paths_t2 = Vec::new();
+    if task_type == "change_detection"
+        && let Some(cmp_code) = t2_code.as_deref()
+        && let Ok((_, hrefs_t2)) = repo
+            .resolve_dataset_mosaic_window_sources(cmp_code, Some(cell.core_bbox))
+            .await
+    {
+        for h in &hrefs_t2 {
+            if let Ok(p) = state.storage.resolve_gdal_dataset_path(h) {
+                paths_t2.push(p);
+            }
+        }
+    }
+
+    Ok((paths_t1, paths_t2, task_type, gsd_m))
+}
+
+async fn api_ml_assist_kmeans(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<MlAssistKMeansRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    let cell = ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        Some(req.cell_id),
+        &grant,
+    )
+    .await?
+    .ok_or_else(|| CatalogError::NotFound(format!("未找到目标责任格: {}", req.cell_id)))?;
+
+    let (paths_t1, paths_t2, task_type, gsd_m) =
+        resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await?;
+    let sensor_hint = build_ml_sensor_hint(req.sensor_hint.as_deref(), &ds);
+    let max_dim = req.max_dim.unwrap_or(512).clamp(128, 1024);
+    let include_texture = req.include_texture.unwrap_or(true);
+    let k = req.k.unwrap_or(6).clamp(2, 12);
+    let min_area_m2 = req.min_area_m2.unwrap_or(25.0).max(0.0);
+    let bbox = cell.core_bbox;
+    let as_obb = task_type == "detection";
+
+    let _permit = state
+        .ml_assist_sem
+        .acquire()
+        .await
+        .map_err(|e| CatalogError::Internal(format!("获取 ML 计算许可失败: {e}")))?;
+
+    let km_res = tokio::task::spawn_blocking(move || {
+        let t2_opt = if paths_t2.is_empty() {
+            None
+        } else {
+            Some(paths_t2.as_slice())
+        };
+        let stack = catalog_tile::extract_cell_feature_stack(
+            &paths_t1,
+            t2_opt,
+            bbox,
+            &sensor_hint,
+            max_dim,
+            include_texture,
+        )?;
+        catalog_tile::run_kmeans_clustering(
+            &stack,
+            &catalog_tile::KMeansConfig {
+                k,
+                min_area_m2,
+                gsd_m,
+                as_obb,
+                ..Default::default()
+            },
+        )
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("K-Means 聚类线程异常: {e}")))??;
+
+    Ok(Json(json!({
+        "ok": true,
+        "cellId": cell.cell_id,
+        "cellCode": cell.cell_code,
+        "engine": km_res.engine,
+        "modality": km_res.modality,
+        "modalityLabel": km_res.modality_label,
+        "bandCount": km_res.band_count,
+        "bitemporal": km_res.bitemporal,
+        "featureNames": km_res.feature_names,
+        "k": km_res.k,
+        "iterations": km_res.iterations,
+        "elapsedMs": km_res.elapsed_ms,
+        "clusters": km_res.clusters,
+        "featureCollection": {
+            "type": "FeatureCollection",
+            "features": km_res.features,
+        }
+    })))
+}
+
+async fn api_ml_assist_rf_train_predict(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<MlAssistRfTrainPredictRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+    let cell = ensure_grid_cell_editable_if_specified(
+        repo,
+        ctx.anchor_dataset.dataset_id,
+        ctx.project_id,
+        Some(req.cell_id),
+        &grant,
+    )
+    .await?
+    .ok_or_else(|| CatalogError::NotFound(format!("未找到目标责任格: {}", req.cell_id)))?;
+
+    let (paths_t1, paths_t2, task_type, gsd_m) =
+        resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await?;
+    let existing_samples = repo
+        .list_dataset_samples_scoped(
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            Some(cell.core_bbox),
+        )
+        .await?;
+
+    let polygons: Vec<(i32, Value)> = existing_samples
+        .into_iter()
+        .filter(|s| s.feature_kind != "ROI_BOX" && (1..=254).contains(&s.class_id))
+        .map(|s| (s.class_id, s.geometry))
+        .collect();
+    let scribbles: Vec<(i32, Value)> = req
+        .scribbles
+        .into_iter()
+        .filter(|s| (1..=254).contains(&s.class_id))
+        .map(|s| (s.class_id, s.geometry))
+        .collect();
+
+    let sensor_hint = build_ml_sensor_hint(req.sensor_hint.as_deref(), &ds);
+    let max_dim = req.max_dim.unwrap_or(512).clamp(128, 1024);
+    let include_texture = req.include_texture.unwrap_or(true);
+    let n_trees = req.n_trees.unwrap_or(64).clamp(16, 128);
+    let min_confidence = req.min_confidence.unwrap_or(0.50).clamp(0.1, 0.99);
+    let min_area_m2 = req.min_area_m2.unwrap_or(25.0).max(0.0);
+    let bbox = cell.core_bbox;
+    let as_obb = task_type == "detection";
+
+    let _permit = state
+        .ml_assist_sem
+        .acquire()
+        .await
+        .map_err(|e| CatalogError::Internal(format!("获取 ML 计算许可失败: {e}")))?;
+
+    let (trained_model, pred_res) = tokio::task::spawn_blocking(move || {
+        let t2_opt = if paths_t2.is_empty() {
+            None
+        } else {
+            Some(paths_t2.as_slice())
+        };
+        let stack = catalog_tile::extract_cell_feature_stack(
+            &paths_t1,
+            t2_opt,
+            bbox,
+            &sensor_hint,
+            max_dim,
+            include_texture,
+        )?;
+        let labels = catalog_tile::rasterize_training_labels_on_grid(
+            bbox,
+            stack.w,
+            stack.h,
+            &polygons,
+            &scribbles,
+        );
+        let cfg = catalog_tile::RfTrainConfig {
+            n_trees,
+            min_confidence,
+            min_area_m2,
+            gsd_m,
+            as_obb,
+            ..Default::default()
+        };
+        let (model, train_counts) = catalog_tile::train_random_forest(&stack, &labels, &cfg)?;
+        let pred = catalog_tile::predict_with_random_forest(
+            &model,
+            &stack,
+            Some(&train_counts),
+            min_confidence,
+            min_area_m2,
+            gsd_m,
+            as_obb,
+            false,
+        )?;
+        Ok::<_, CatalogError>((model, pred))
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("随机森林训练推理线程异常: {e}")))??;
+
+    // 写入会话级 LRU 缓存（上限 32 个模型，TTL 30 分钟）
+    let model_token = Uuid::new_v4();
+    {
+        let mut cache = state.rf_model_cache.write().await;
+        let now = std::time::Instant::now();
+        cache.retain(|_, v| now.duration_since(v.last_used).as_secs() <= 1800);
+        if cache.len() >= 32
+            && let Some(oldest_key) = cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k)
+        {
+            cache.remove(&oldest_key);
+        }
+        cache.insert(
+            model_token,
+            CachedRfModelEntry {
+                model: Arc::new(trained_model),
+                last_used: now,
+            },
+        );
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "modelToken": model_token,
+        "cellId": cell.cell_id,
+        "cellCode": cell.cell_code,
+        "engine": pred_res.engine,
+        "modality": pred_res.modality,
+        "modalityLabel": pred_res.modality_label,
+        "bandCount": pred_res.band_count,
+        "bitemporal": pred_res.bitemporal,
+        "featureNames": pred_res.feature_names,
+        "nTrees": pred_res.n_trees,
+        "oobAccuracy": pred_res.oob_accuracy,
+        "trainSampleCount": pred_res.train_sample_count,
+        "meanConfidence": pred_res.mean_confidence,
+        "meanEntropy": pred_res.mean_entropy,
+        "elapsedMs": pred_res.elapsed_ms,
+        "classSummaries": pred_res.class_summaries,
+        "featureCollection": {
+            "type": "FeatureCollection",
+            "features": pred_res.features,
+        }
+    })))
+}
+
+async fn api_ml_assist_rf_predict_cells(
+    State(state): State<AppState>,
+    Path(code_or_id): Path<String>,
+    Query(q): Query<DatasetAccessTokenQuery>,
+    headers: HeaderMap,
+    Json(req): Json<MlAssistRfPredictCellsRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let ds = repo
+        .get_model_dataset(&code_or_id)
+        .await?
+        .ok_or_else(|| CatalogError::NotFound(format!("未找到数据集: {code_or_id}")))?;
+    let q_tok = q.access_token.as_deref().or(q.token.as_deref());
+    let grant = authorize_sample_or_dataset_access(
+        &state,
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        &headers,
+        q_tok,
+        true,
+    )
+    .await?;
+    let ctx = resolve_sample_project_context(
+        repo,
+        &ds,
+        req.project_id.or(q.project_id),
+        req.source_id.or(q.source_id),
+    )
+    .await?;
+
+    let cached_model = {
+        let mut cache = state.rf_model_cache.write().await;
+        let entry = cache.get_mut(&req.model_token).ok_or_else(|| {
+            CatalogError::NotFound("随机森林会话模型已过期或不存在，请重新训练".into())
+        })?;
+        entry.last_used = std::time::Instant::now();
+        entry.model.clone()
+    };
+
+    if req.cell_ids.is_empty() {
+        return Err(CatalogError::InvalidInput("请至少指定 1 个待预测责任格".into()).into());
+    }
+    let sensor_hint = build_ml_sensor_hint(req.sensor_hint.as_deref(), &ds);
+    let max_dim = req.max_dim.unwrap_or(512).clamp(128, 1024);
+    let include_texture = req.include_texture.unwrap_or(true);
+    let min_confidence = req.min_confidence.unwrap_or(0.55).clamp(0.1, 0.99);
+    let min_area_m2 = req.min_area_m2.unwrap_or(25.0).max(0.0);
+    let uncertainty_only = req.mode.as_deref() == Some("uncertainty_only");
+
+    let _permit = state
+        .ml_assist_sem
+        .acquire()
+        .await
+        .map_err(|e| CatalogError::Internal(format!("获取 ML 计算许可失败: {e}")))?;
+
+    let mut results = Vec::new();
+    for &cid in req.cell_ids.iter().take(20) {
+        let Ok(Some(cell)) = ensure_grid_cell_editable_if_specified(
+            repo,
+            ctx.anchor_dataset.dataset_id,
+            ctx.project_id,
+            Some(cid),
+            &grant,
+        )
+        .await
+        else {
+            continue;
+        };
+        let Ok((paths_t1, paths_t2, task_type, gsd_m)) =
+            resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await
+        else {
+            continue;
+        };
+        let model_clone = cached_model.clone();
+        let hint_clone = sensor_hint.clone();
+        let bbox = cell.core_bbox;
+        let as_obb = task_type == "detection";
+        let pred = tokio::task::spawn_blocking(move || {
+            let t2_opt = if paths_t2.is_empty() {
+                None
+            } else {
+                Some(paths_t2.as_slice())
+            };
+            let stack = catalog_tile::extract_cell_feature_stack(
+                &paths_t1,
+                t2_opt,
+                bbox,
+                &hint_clone,
+                max_dim,
+                include_texture,
+            )?;
+            catalog_tile::predict_with_random_forest(
+                &model_clone,
+                &stack,
+                None,
+                min_confidence,
+                min_area_m2,
+                gsd_m,
+                as_obb,
+                uncertainty_only,
+            )
+        })
+        .await
+        .map_err(|e| CatalogError::Internal(format!("跨格随机森林推理线程异常: {e}")))??;
+
+        results.push(json!({
+            "cellId": cell.cell_id,
+            "cellCode": cell.cell_code,
+            "featureCount": pred.features.len(),
+            "meanConfidence": pred.mean_confidence,
+            "meanEntropy": pred.mean_entropy,
+            "elapsedMs": pred.elapsed_ms,
+            "features": pred.features,
+        }));
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "modelToken": req.model_token,
+        "results": results,
+    })))
+}
+
 #[derive(Debug, Deserialize, Default)]
 struct DeleteDatasetGridCellsQuery {
     #[serde(default)]
@@ -16670,6 +17259,8 @@ mod tests {
             realtime: RealtimeEventHub::new(),
             web_dir: None,
             upload_sessions: Arc::new(RwLock::new(HashMap::new())),
+            rf_model_cache: Arc::new(RwLock::new(HashMap::new())),
+            ml_assist_sem: Arc::new(tokio::sync::Semaphore::new(2)),
         };
         (build_router(state), tmp)
     }

@@ -73,9 +73,11 @@ const rawJsSize =
   fs.statSync(path.join(webDir, "training.js")).size +
   fs.statSync(path.join(webDir, "arch_topology.js")).size +
   fs.statSync(path.join(webDir, "js/core/utils.js")).size +
+  fs.statSync(path.join(webDir, "js/core/task_paradigm_select.js")).size +
   fs.statSync(path.join(webDir, "js/modules/date_picker.js")).size +
   fs.statSync(path.join(webDir, "js/modules/inference.js")).size +
   fs.statSync(path.join(webDir, "js/modules/compute.js")).size +
+  fs.statSync(path.join(webDir, "js/modules/ml_assist.js")).size +
   fs.statSync(path.join(webDir, "js/modules/sample_set_import.js")).size;
 const rawCssSize = fs.statSync(path.join(webDir, "styles.css")).size;
 

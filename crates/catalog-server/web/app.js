@@ -16,11 +16,18 @@ import {
 import { initInferenceModule } from "./js/modules/inference.js";
 import { initComputeModule } from "./js/modules/compute.js";
 import { initSampleSetImportModule } from "./js/modules/sample_set_import.js";
+import { initMlAssistModule } from "./js/modules/ml_assist.js";
 import { openOidcPopup, shouldUseOidcPopup, OIDC_LOGIN_URL } from "./js/core/oidc_popup.js";
+import {
+  createTaskParadigmDropdown,
+  closeAllTaskParadigmDropdowns,
+} from "./js/core/task_paradigm_select.js";
 
 const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
 let trainingModule = null;
 let computeModule = null;
+let mlAssistModule = null;
+let spTaskParadigmDropdown = null;
 const EARTH_CUSTOM_BASEMAP_STORAGE_KEY = "cangling_catalog_earth_custom_basemap_v1";
 const EARTH_TIANDITU_TK_STORAGE_KEY = "cangling_catalog_tianditu_tk_v1";
 const THEME_STORAGE_KEY = "cangling-catalog-theme";
@@ -215,6 +222,7 @@ const state = {
   dsMagicWandTolerance: 22,
   dsMagicWandPreviewGeom: null,
   dsMagicWandRasterCache: null,
+  mlAssistPreviewLayers: [],
   dsSnapEnabled: true,
   dsAvoidOverlap: false,
   dsSnapHit: null, // { lon, lat, kind: "vertex" | "edge" }
@@ -534,6 +542,7 @@ function openModal(id) {
 }
 
 function closeModal(id) {
+  closeAllTaskParadigmDropdowns();
   const el = $(id);
   if (el) {
     el.classList.add("hidden");
@@ -2196,19 +2205,39 @@ async function ensureCdDatasetMosaicBounds(dsCode) {
       name: info.name || dsCode,
       hasSentinel2,
     });
-    if (getActiveChangeDetectionPair()) {
+    const cdPair = getActiveChangeDetectionPair();
+    if (cdPair) {
       const curHud = readHudRasterStyleInputs();
-      if (
-        hasSentinel2 &&
-        !curHud.stretch &&
-        !state.cdStyleT1.stretch &&
-        !state.cdStyleT2.stretch
-      ) {
-        const nextS2 = { ...curHud, stretch: "s2" };
-        state.cdStyleT1 = { ...nextS2 };
-        state.cdStyleT2 = { ...nextS2 };
-        state.cdAutoAppliedS2 = true;
-        writeHudRasterStyleInputs(nextS2);
+      const isT1 = dsCode === cdPair.t1Code;
+      const isT2 = dsCode === cdPair.t2Code;
+      let styleChanged = false;
+      if (hasSentinel2 && !state.userPinnedStretch) {
+        if (isT1 && !state.cdStyleT1.stretch) {
+          state.cdStyleT1 = { ...state.cdStyleT1, stretch: "s2" };
+          state.cdAutoAppliedS2 = true;
+          styleChanged = true;
+        }
+        if (isT2 && !state.cdStyleT2.stretch) {
+          state.cdStyleT2 = { ...state.cdStyleT2, stretch: "s2" };
+          state.cdAutoAppliedS2 = true;
+          styleChanged = true;
+        }
+        const t1Meta = state.cdMosaicInfoCache.get(cdPair.t1Code);
+        const t2Meta = state.cdMosaicInfoCache.get(cdPair.t2Code);
+        if (t1Meta?.hasSentinel2 && t2Meta?.hasSentinel2 && !curHud.stretch) {
+          writeHudRasterStyleInputs({ ...curHud, stretch: "s2" });
+        }
+      } else if (!hasSentinel2 && !state.userPinnedStretch) {
+        if (isT1 && state.cdStyleT1.stretch === "s2") {
+          state.cdStyleT1 = { ...state.cdStyleT1, stretch: "" };
+          styleChanged = true;
+        }
+        if (isT2 && state.cdStyleT2.stretch === "s2") {
+          state.cdStyleT2 = { ...state.cdStyleT2, stretch: "" };
+          styleChanged = true;
+        }
+      }
+      if (styleChanged) {
         syncCdRasterTargetUi();
         syncEarthBaseLayers();
       }
@@ -6919,6 +6948,7 @@ async function activateDatasetMosaic(
     silent = false,
     forSampleProject = false,
     forInferenceProject = false,
+    preserveVectorAssets = false,
   } = {}
 ) {
   const isSampleProjectMode =
@@ -7068,9 +7098,11 @@ async function activateDatasetMosaic(
         state.dsFocusedGridCellId = null;
       }
       state.pendingFocusGridCellId = null;
-      state.dsAssets = [];
-      state.dsVisibleAssetIds.clear();
-      state.dsLoadedVectorAssets.clear();
+      if (!preserveVectorAssets) {
+        state.dsAssets = [];
+        state.dsVisibleAssetIds.clear();
+        state.dsLoadedVectorAssets.clear();
+      }
       if (!isSampleProjectMode) {
         state.mosaicInspectorTab = "scenes";
       }
@@ -7166,25 +7198,29 @@ function syncChangeDetectionDualCompareMode() {
     ensureCdDatasetMosaicBounds(cdPair.t1Code);
     ensureCdDatasetMosaicBounds(cdPair.t2Code);
     if (keyChanged) {
-      // 跨时相 Sentinel-2 变化检测默认采用统一物理反射率色阶 (s2)，避免两期各自 2%~98% 分位数自适应导致色调漂移
-      const hasSentinel2 = (state.activeMosaicScenes || []).some((sc) =>
+      // 跨时相 Sentinel-2 变化检测按期次分别判断，仅对自身为 Sentinel-2 的期次采用统一物理反射率色阶 (s2)，避免非哨兵影像（如 GF-7）被压黑
+      const t1HasSentinel2 = (state.activeMosaicScenes || []).some((sc) =>
         /^S2[ABC]?$/i.test(String(sc?.satellite_id || "").trim())
       );
+      const t2HasSentinel2 = Boolean(state.cdMosaicInfoCache.get(cdPair.t2Code)?.hasSentinel2);
       const curHud = readHudRasterStyleInputs();
-      if (
-        hasSentinel2 &&
-        !curHud.stretch &&
-        !state.cdStyleT1.stretch &&
-        !state.cdStyleT2.stretch
-      ) {
-        const nextS2 = { ...curHud, stretch: "s2" };
-        state.cdStyleT1 = { ...nextS2 };
-        state.cdStyleT2 = { ...nextS2 };
-        state.cdAutoAppliedS2 = true;
-        writeHudRasterStyleInputs(nextS2);
-      } else if (!prevCdActive) {
-        state.cdStyleT1 = { ...curHud };
-        state.cdStyleT2 = { ...curHud };
+      const baseNoAutoS2 =
+        !state.userPinnedStretch && curHud.stretch === "s2"
+          ? { ...curHud, stretch: "" }
+          : { ...curHud };
+      if (!prevCdActive || !state.userPinnedStretch) {
+        state.cdStyleT1 = t1HasSentinel2
+          ? { ...baseNoAutoS2, stretch: "s2" }
+          : { ...baseNoAutoS2 };
+        state.cdStyleT2 = t2HasSentinel2
+          ? { ...baseNoAutoS2, stretch: "s2" }
+          : { ...baseNoAutoS2 };
+        state.cdAutoAppliedS2 = t1HasSentinel2 || t2HasSentinel2;
+        if (t1HasSentinel2 && t2HasSentinel2) {
+          writeHudRasterStyleInputs({ ...baseNoAutoS2, stretch: "s2" });
+        } else if (!t1HasSentinel2 && curHud.stretch === "s2" && !state.userPinnedStretch) {
+          writeHudRasterStyleInputs(baseNoAutoS2);
+        }
       }
     }
     if (!state.overlaySwipeEnabled && keyChanged) {
@@ -7784,6 +7820,7 @@ function switchSampleProjectInspectorTab(tabName) {
   if (paneSources) paneSources.hidden = validTab !== "sources";
   if (paneMembers) paneMembers.hidden = validTab !== "members";
   if (paneInfo) paneInfo.hidden = validTab !== "info";
+  if (validTab === "work") renderDatasetInspectorSamplesPane();
   if (validTab === "sources") renderSampleProjectSourcesPane();
   if (validTab === "members") {
     renderSampleProjectMembersPane();
@@ -19952,6 +19989,11 @@ function renderDatasetGridPanel() {
         : "";
       const splitKey = normalizeSampleSplitKey(c.sample_split);
       const splitLabel = formatSampleSplitLabel(splitKey);
+      const isEmptyCell = isClsTask
+        ? clsObjs.length === 0
+        : (Number(c.annotation_count) || 0) === 0;
+      const canDeleteEmptyCell =
+        isAdminUser() && !isActiveDatasetFrozen() && isEmptyCell;
 
       if (isGridView) {
         return `<div class="ds-grid-cell-tile${isDone ? " is-done" : ""}${
@@ -19990,6 +20032,13 @@ function renderDatasetGridPanel() {
                     }" data-grid-approve="${escapeHtml(c.cell_id)}" title="${
                       isApproved ? "已通过质检审核（点击退回）" : "质检审核通过"
                     }">${isApproved ? "✓审" : "审"}</button>`
+                  : ""
+              }
+              ${
+                canDeleteEmptyCell
+                  ? `<button type="button" class="insp-icon-btn is-danger" data-grid-del="${escapeHtml(
+                      c.cell_id
+                    )}" aria-label="删除空白责任格" title="管理员删除该无数据责任格">${DS_TRASH_ICON}</button>`
                   : ""
               }
             </div>
@@ -20038,6 +20087,13 @@ function renderDatasetGridPanel() {
                 }">${isApproved ? "✓ 已审核" : "审核通过"}</button>`
               : ""
           }
+          ${
+            canDeleteEmptyCell
+              ? `<button type="button" class="insp-icon-btn is-danger" data-grid-del="${escapeHtml(
+                  c.cell_id
+                )}" aria-label="删除空白责任格" title="管理员删除该无数据责任格">${DS_TRASH_ICON}</button>`
+              : ""
+          }
         </div>
       </div>`;
     })
@@ -20053,6 +20109,54 @@ function renderDatasetGridPanel() {
   cellsListEl.querySelectorAll("[data-grid-fly]").forEach((btn) => {
     btn.addEventListener("click", () => {
       focusDatasetGridCell(btn.dataset.gridFly, { flyTo: true });
+    });
+  });
+
+  cellsListEl.querySelectorAll("[data-grid-del]").forEach((btn) => {
+    btn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      const cid = btn.dataset.gridDel;
+      const cell = cells.find((x) => x.cell_id === cid);
+      if (!cell || !state.activeMosaicDatasetCode) return;
+      const confirmed = await showConfirmDialog({
+        title: "删除无数据责任格",
+        message: `确认删除责任格 ${cell.cell_code}？（该责任格当前暂无标注数据）`,
+        confirmText: "删除",
+        danger: true,
+      });
+      if (!confirmed) return;
+      btn.disabled = true;
+      try {
+        const resp = await fetch(
+          withSampleProjectQuery(
+            `/api/v1/model/datasets/${encodeURIComponent(state.activeMosaicDatasetCode)}/grid/cells`
+          ),
+          {
+            method: "DELETE",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ cell_ids: [cid] }),
+          }
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(data.error || `删除责任格失败 (${resp.status})`);
+          return;
+        }
+        if (state.dsFocusedGridCellId === cid) {
+          unfocusDatasetGridCell();
+        }
+        await fetchDatasetSamplesAndGridForActiveProject(state.activeMosaicDatasetCode, {
+          reloadAssets: false,
+        });
+        updateDatasetSampleAndInferenceTabCounts();
+        renderDatasetInspectorSamplesPane();
+        syncEarthVectorScene();
+        showToast(`已删除空白责任格 ${cell.cell_code}`);
+      } catch (err) {
+        showToast(`删除责任格失败: ${err}`);
+      } finally {
+        btn.disabled = false;
+      }
     });
   });
 
@@ -20306,6 +20410,7 @@ function updateExportPatchesEstimateHint() {
 }
 
 function unfocusDatasetGridCell() {
+  mlAssistModule?.onCellChanged();
   if (!state.dsFocusedGridCellId && (state.dsSamples || []).length === 0) return;
   state.dsFocusedGridCellId = null;
   state.dsCellFetchSeq += 1;
@@ -20360,6 +20465,7 @@ async function focusDatasetGridCell(cellId, { flyTo = true, toggleIfSame = false
     state.dsActiveClassId = Number(cell.class_ids[0]);
   }
   if (switchedCell) {
+    mlAssistModule?.onCellChanged();
     state.dsSamples = [];
     setSelectedSampleIds([]);
     state.dsSampleUndoStack = [];
@@ -20686,6 +20792,7 @@ function renderDatasetInspectorSamplesPane() {
     btn.addEventListener("click", async () => {
       const nextCid = Number(btn.dataset.sampleClassId);
       state.dsActiveClassId = nextCid;
+      mlAssistModule?.onClassChanged();
       if (
         taskType === "classification" &&
         state.dsSampleTool === "none" &&
@@ -20751,6 +20858,9 @@ function renderDatasetInspectorSamplesPane() {
       !canWrite ||
       ((state.dsSampleUndoStack || []).length === 0 &&
         (state.dsSampleDraftCoords || []).length === 0);
+  }
+  if ($("btn-ds-ml-assist")) {
+    $("btn-ds-ml-assist").disabled = !canWrite || state.dsAiExtracting;
   }
   const aiBtn = $("btn-ds-ai-extract");
   if (aiBtn) {
@@ -22082,6 +22192,21 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
         fillOpacity: draftFillOpacity,
       },
       data: { type: "FeatureCollection", features: draftFeats },
+    });
+  }
+
+  for (const mlLayer of state.mlAssistPreviewLayers || []) {
+    if (!mlLayer?.geojson?.features?.length) continue;
+    out.push({
+      path: mlLayer.path,
+      visible: true,
+      style: {
+        strokeColor: mlLayer.color || "#2da44e",
+        strokeOpacity: 1.0,
+        fillColor: mlLayer.color || "#2da44e",
+        fillOpacity: Number.isFinite(mlLayer.fillOpacity) ? mlLayer.fillOpacity : 0.24,
+      },
+      data: mlLayer.geojson,
     });
   }
 
@@ -26590,11 +26715,7 @@ function selectSpModalTaskCard(nextTask) {
       state.spModalState.labelClasses = getRecommendedClassesForTaskClient(taskType);
     }
   }
-  document.querySelectorAll("#sp-task-cards [data-sp-task]").forEach((btn) => {
-    const active = btn.dataset.spTask === taskType;
-    btn.classList.toggle("active", active);
-    btn.setAttribute("aria-checked", active ? "true" : "false");
-  });
+  spTaskParadigmDropdown?.setValue(taskType, { silent: true });
   const headEl = $("sp-sources-heading");
   if (headEl) {
     headEl.textContent =
@@ -27091,10 +27212,10 @@ function bindDatasetSamplesAndInferencesEvents() {
   $("btn-ds-edit-sample-project")?.addEventListener("click", () => {
     openSampleProjectModal("edit");
   });
-  document.querySelectorAll("#sp-task-cards [data-sp-task]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      selectSpModalTaskCard(btn.dataset.spTask);
-    });
+  spTaskParadigmDropdown = createTaskParadigmDropdown($("sp-task-paradigm-dropdown"), {
+    value: "segmentation",
+    ariaLabel: "选择标注任务类型",
+    onChange: (val) => selectSpModalTaskCard(val),
   });
   $("btn-sp-add-source")?.addEventListener("click", () => {
     if (!state.spModalState) return;
@@ -27220,7 +27341,10 @@ function bindDatasetSamplesAndInferencesEvents() {
     openAiExtractSettingsModal();
   });
   document.querySelector(".ds-float-toolbar")?.addEventListener("contextmenu", (e) => {
-    const aiBtn = $("btn-ds-ai-extract");
+    if ($("btn-ds-ml-assist")) {
+    $("btn-ds-ml-assist").disabled = !canWrite || state.dsAiExtracting;
+  }
+  const aiBtn = $("btn-ds-ai-extract");
     if (!aiBtn || aiBtn.classList.contains("hidden")) return;
     const rect = aiBtn.getBoundingClientRect();
     if (
@@ -33665,6 +33789,19 @@ computeModule = initComputeModule({
   state,
   showToast,
   switchTab,
+});
+mlAssistModule = initMlAssistModule({
+  state,
+  $,
+  escapeHtml,
+  showToast,
+  withSampleProjectQuery,
+  activeSampleProjectBodyFields,
+  getFocusedGridCellEditStatus,
+  fetchSamplesForFocusedGridCell,
+  syncEarthVectorScene,
+  renderDatasetInspectorSamplesPane,
+  updateDatasetSampleAndInferenceTabCounts,
 });
 initSampleSetImportModule({
   state,

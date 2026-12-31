@@ -33,6 +33,7 @@ use sha2::{Digest, Sha256};
 pub mod analytics;
 pub mod builtin_extract;
 pub mod cloud_mask;
+pub mod ml_assist;
 
 pub use analytics::{
     BandHistogramStats, BandProbeSample, CogStructureProfile, RasterAnalyticsReport,
@@ -41,6 +42,12 @@ pub use analytics::{
 };
 pub use builtin_extract::{
     BuiltinExtractRequest, BuiltinExtractResult, extract_cell_features_builtin_from_png,
+};
+pub use ml_assist::{
+    FeatureStack, ImageryModality, KMeansClusterSummary, KMeansConfig, KMeansResult,
+    RfClassSummary, RfPredictResult, RfTrainConfig, TrainedRfModel, extract_cell_feature_stack,
+    predict_with_random_forest, rasterize_training_labels_on_grid, run_kmeans_clustering,
+    train_random_forest,
 };
 
 type PercentileMap = HashMap<(PathBuf, usize), [f32; 2]>;
