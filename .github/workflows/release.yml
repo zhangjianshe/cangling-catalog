@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "可选：手动指定发布的语义化版本标签（例如 v0.2.19；留空则读取 VERSION）"
+        description: "可选：手动指定发布的语义化版本标签（例如 v0.2.22；留空则读取 VERSION）"
         required: false
         default: ""
       trigger_deploy:
@@ -24,8 +24,11 @@ env:
   GDAL_BASE_IMAGE: docker.io/mapway/gdal-base:v4.2.37
 
 jobs:
-  build-and-release:
+  prepare:
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      version: ${{ steps.ver.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -46,6 +49,23 @@ jobs:
           echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
           echo "Resolved release version: v${CLEAN_VER}"
 
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
       - name: Setup Node.js and bundle frontend with esbuild
         uses: actions/setup-node@v4
         with:
@@ -53,9 +73,6 @@ jobs:
 
       - name: Build minified frontend assets
         run: node scripts/build_web.mjs
-
-      - name: Set up QEMU (linux/arm64 emulation)
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -67,28 +84,74 @@ jobs:
           username: ${{ secrets.HARBOR_USERNAME }}
           password: ${{ secrets.HARBOR_PASSWORD }}
 
-      - name: Build and push multi-arch image (linux/amd64, linux/arm64)
+      - name: Native build & push (${{ matrix.platform }}) by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ env.HARBOR_IMAGE }}:${{ steps.ver.outputs.version }}
-            ${{ env.HARBOR_IMAGE }}:latest
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.HARBOR_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           build-args: |
             GDAL_BASE_IMAGE=${{ env.GDAL_BASE_IMAGE }}
-            APP_VERSION=${{ steps.ver.outputs.version }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+            APP_VERSION=${{ needs.prepare.outputs.version }}
+          cache-from: type=gha,scope=build-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
+
+      - name: Export image digest
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-and-deploy:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Harbor Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.HARBOR_REGISTRY }}
+          username: ${{ secrets.HARBOR_USERNAME }}
+          password: ${{ secrets.HARBOR_PASSWORD }}
+
+      - name: Create multi-arch manifest list and push tags
+        working-directory: /tmp/digests
+        run: |
+          VER="${{ needs.prepare.outputs.version }}"
+          docker buildx imagetools create \
+            -t "${{ env.HARBOR_IMAGE }}:${VER}" \
+            -t "${{ env.HARBOR_IMAGE }}:latest" \
+            $(printf '${{ env.HARBOR_IMAGE }}@sha256:%s ' *)
+          docker buildx imagetools inspect "${{ env.HARBOR_IMAGE }}:${VER}"
 
       - name: Create or update GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.ver.outputs.tag }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "cangling-catalog ${TAG}" --generate-notes
           fi
@@ -98,7 +161,7 @@ jobs:
         env:
           DEPLOY_WEBHOOK_URL: ${{ secrets.DEPLOY_WEBHOOK_URL || 'https://catalog.cangling.cn/_deploy/webhook' }}
           DEPLOY_WEBHOOK_SECRET: ${{ secrets.DEPLOY_WEBHOOK_SECRET }}
-          RELEASE_TAG: ${{ steps.ver.outputs.tag }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
         run: |
           if [[ -z "$DEPLOY_WEBHOOK_SECRET" ]]; then
             echo "DEPLOY_WEBHOOK_SECRET 未配置，跳过 Webhook 触发"
