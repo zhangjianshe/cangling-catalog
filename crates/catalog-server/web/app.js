@@ -935,8 +935,9 @@ function renderMetaPanel() {
       }`
     : "访客只读";
 
+  const fullVer = h.git_sha ? `v${h.version}-${h.git_sha}` : `v${h.version}`;
   metaEl.innerHTML =
-    `<div class="meta-row"><span>服务版本</span><b>影像工厂 v${escapeHtml(h.version)}</b></div>` +
+    `<div class="meta-row"><span>服务版本</span><b>影像工厂 ${escapeHtml(fullVer)}</b></div>` +
     `<div class="meta-row"><span>空间数据库</span><b class="${dbOk ? "ok" : "bad"}">${escapeHtml(dbDesc)}</b></div>` +
     `<div class="meta-row"><span>存储引擎</span><b>${escapeHtml(storageDesc)}</b></div>` +
     `<div class="meta-row"><span>行政区划库</span><b>${escapeHtml(adminRegionDesc)}</b></div>` +
@@ -3923,7 +3924,7 @@ async function refreshHealthAndAuth() {
     const h = await hResp.json();
     state.health = h;
 
-    const verLabel = `v${h.version}`;
+    const verLabel = h.git_sha ? `v${h.version}-${h.git_sha}` : `v${h.version}`;
     if ($("app-ver")) $("app-ver").textContent = verLabel;
 
     if (aResp.ok) {

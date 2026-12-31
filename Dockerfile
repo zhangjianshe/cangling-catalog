@@ -33,6 +33,9 @@ COPY Cargo.toml Cargo.lock VERSION ./
 COPY migrations ./migrations
 COPY crates ./crates
 
+ARG GIT_COMMIT_SHA=""
+ENV GIT_COMMIT_SHA=${GIT_COMMIT_SHA}
+
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/src/target \
@@ -41,8 +44,10 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 
 FROM ${GDAL_BASE_IMAGE} AS runtime
 ARG APP_VERSION=0.0.0
+ARG GIT_COMMIT_SHA=""
 LABEL org.opencontainers.image.title="cangling-catalog" \
-      org.opencontainers.image.version="${APP_VERSION}"
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.revision="${GIT_COMMIT_SHA}"
 
 RUN useradd --system --uid 10001 --home-dir /app --create-home app \
     && mkdir -p /app/data /app/data/ai-shared /data/ingest /cangling-base-data \

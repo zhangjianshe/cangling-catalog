@@ -2447,6 +2447,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
         "status": "ok",
         "service": "cangling-catalog",
         "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": option_env!("CATALOG_GIT_SHA").filter(|s| !s.is_empty()),
         "database_connected": db_ok,
         "database_name": db_info.as_ref().map(|d| d.database_name.as_str()),
         "postgres_version": db_info.as_ref().map(|d| d.postgres_version.as_str()),

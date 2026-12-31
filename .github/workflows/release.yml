@@ -29,6 +29,7 @@ jobs:
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
       version: ${{ steps.ver.outputs.version }}
+      git_sha: ${{ steps.ver.outputs.git_sha }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,9 +46,11 @@ jobs:
             RAW_TAG="v$(tr -d '[:space:]' < VERSION)"
           fi
           CLEAN_VER="${RAW_TAG#v}"
+          GIT_SHA="$(git rev-parse --short=7 HEAD)"
           echo "tag=v${CLEAN_VER}" >> "$GITHUB_OUTPUT"
           echo "version=${CLEAN_VER}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release version: v${CLEAN_VER}"
+          echo "git_sha=${GIT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release version: v${CLEAN_VER} (${GIT_SHA})"
 
   build:
     needs: prepare
@@ -95,6 +98,7 @@ jobs:
           build-args: |
             GDAL_BASE_IMAGE=${{ env.GDAL_BASE_IMAGE }}
             APP_VERSION=${{ needs.prepare.outputs.version }}
+            GIT_COMMIT_SHA=${{ needs.prepare.outputs.git_sha }}
           cache-from: type=gha,scope=build-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=build-${{ matrix.arch }}
 

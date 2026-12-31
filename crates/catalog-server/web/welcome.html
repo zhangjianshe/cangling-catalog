@@ -1014,7 +1014,10 @@
         fetch("/health", { credentials: "same-origin" })
           .then(function (r) { return r.json(); })
           .then(function (h) {
-            if (h && h.version) $("footer-ver").textContent = "v" + h.version + " · WebGL · 矢量数据库";
+            if (h && h.version) {
+              var verText = "v" + h.version + (h.git_sha ? "-" + h.git_sha : "");
+              $("footer-ver").textContent = verText + " · WebGL · 矢量数据库";
+            }
           })
           .catch(function () {});
       }
