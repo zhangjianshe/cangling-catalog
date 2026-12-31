@@ -15,6 +15,7 @@ import {
 } from "./js/modules/date_picker.js";
 import { initInferenceModule } from "./js/modules/inference.js";
 import { initComputeModule } from "./js/modules/compute.js";
+import { initSampleSetImportModule } from "./js/modules/sample_set_import.js";
 
 const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
 let trainingModule = null;
@@ -82,7 +83,11 @@ const state = {
   infEditTool: "pick",
   infEditDrawPts: [],
   dsLinkedInfProjects: [],
+  dsLinkedInfAssets: [],
   dsLinkedInfProjectsCode: null,
+  dsLinkedInfQuery: "",
+  dsLinkedInfPage: 1,
+  dsLinkedInfPageSize: 6,
   constellationNames: new Map(),
   activePullJobs: new Map(),
   pullTargetItem: null,
@@ -2682,11 +2687,19 @@ const HUD_CUSTOM_SELECT_SPECS = [
   },
 ];
 
+function closeHudSpMenuPopover() {
+  const pop = $("hud-sp-menu-popover");
+  const btn = $("btn-hud-sp-menu-toggle");
+  if (pop) pop.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
 function closeHudLayersPopover() {
   const pop = $("hud-layers-popover");
   const btn = $("btn-hud-layers-toggle");
   if (pop) pop.classList.add("hidden");
   if (btn) btn.setAttribute("aria-expanded", "false");
+  closeHudSpMenuPopover();
 }
 
 function closeHudCustomSelectPopovers(exceptSelectId = null) {
@@ -2701,6 +2714,7 @@ function closeHudCustomSelectPopovers(exceptSelectId = null) {
 
 function hasOpenHudDropdownPopover() {
   if (!$("hud-layers-popover")?.classList.contains("hidden")) return true;
+  if (!$("hud-sp-menu-popover")?.classList.contains("hidden")) return true;
   return HUD_CUSTOM_SELECT_SPECS.some((spec) => !$(spec.popoverId)?.classList.contains("hidden"));
 }
 
@@ -3870,7 +3884,8 @@ function applyAuthState(auth) {
     [
       "modal-tr-arch-topology",
       "modal-tr-preview-zoom",
-      "modal-tr-sample-set-picker",
+      "modal-sample-set-import",
+    "modal-tr-sample-set-picker",
       "modal-tr-arch-picker",
       "modal-sample-set-grants",
       "modal-tr-publish-model",
@@ -16063,7 +16078,7 @@ function renderSampleProjectsListAndPagination() {
   });
 
   if (!all.length) {
-    wrap.innerHTML = `<div class="empty-hint">暂无样本工程。点击右上角「+ 新建工程」或地图顶栏「创建」，即可创建地物分割、目标检测、变化检测或场景分类工程。</div>`;
+    wrap.innerHTML = `<div class="empty-hint">暂无样本工程。点击顶栏「样本操作 → 创建样本工程」，即可创建地物分割、目标检测、变化检测或场景分类工程。</div>`;
     pagWrap?.classList.add("hidden");
     return;
   }
@@ -16142,23 +16157,6 @@ function renderSampleProjectsListAndPagination() {
         ? `<span class="ds-lock-indicator locked" title="工程已锁定固化版本">${LOCKED_VERSION_ICON}</span>`
         : `<span class="ds-lock-indicator unlocked" title="标注进行中">${UNLOCKED_VERSION_ICON}</span>`;
 
-      const canQuickExport = doneCells > 0;
-      const exportBtnHtml = canQuickExport
-        ? `<button type="button" class="ds-edit-btn btn-sp-row-export" data-project-id="${escapeHtml(
-            p.project_id
-          )}" title="一键下载 ${escapeHtml(taskShort)} 原生标准训练集 ZIP (${patchSize}×${patchSize})" aria-label="下载训练集 ZIP">${INSP_DOWNLOAD_ICON}</button>`
-        : "";
-      const editBtnHtml = canManage
-        ? `<button type="button" class="ds-edit-btn btn-sp-row-edit" data-project-id="${escapeHtml(
-            p.project_id
-          )}" title="配置工程参数与多源底图采区" aria-label="配置样本工程">${DS_EDIT_ICON}</button>`
-        : "";
-      const delBtnHtml = canManage
-        ? `<button type="button" class="ds-delete-btn btn-sp-row-del" data-project-id="${escapeHtml(
-            p.project_id
-          )}" title="删除样本工程（不影响底层影像数据集）" aria-label="删除样本工程">${DS_TRASH_ICON}</button>`
-        : "";
-
       const progressText =
         taskType === "classification"
           ? `网格 ${doneCells}/${totalCells} 格`
@@ -16174,9 +16172,6 @@ function renderSampleProjectsListAndPagination() {
             <span class="ds-list-title" title="${escapeHtml(p.name)} (${escapeHtml(p.code)})">${escapeHtml(
               p.name || p.code
             )}</span>
-            ${exportBtnHtml}
-            ${editBtnHtml}
-            ${delBtnHtml}
           </div>
           <div class="sp-list-sources-line" title="${escapeHtml(sourcesLine)}">${escapeHtml(
             sourcesLine
@@ -16206,14 +16201,7 @@ function renderSampleProjectsListAndPagination() {
   const byId = new Map(pageSlice.map((p) => [p.project_id, p]));
 
   wrap.querySelectorAll(".sp-list-item").forEach((row) => {
-    row.addEventListener("click", (e) => {
-      if (
-        e.target.closest(".btn-sp-row-export") ||
-        e.target.closest(".btn-sp-row-edit") ||
-        e.target.closest(".btn-sp-row-del")
-      ) {
-        return;
-      }
+    row.addEventListener("click", () => {
       const proj = byId.get(row.dataset.projectId);
       if (proj) activateSampleProjectFromPicker(proj);
     });
@@ -16222,80 +16210,6 @@ function renderSampleProjectsListAndPagination() {
         e.preventDefault();
         const proj = byId.get(row.dataset.projectId);
         if (proj) activateSampleProjectFromPicker(proj);
-      }
-    });
-  });
-
-  wrap.querySelectorAll(".btn-sp-row-export").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const proj = byId.get(btn.dataset.projectId);
-      if (!proj) return;
-      const ps = Number(proj.default_patch_size) || 512;
-      const ov = Number(proj.default_overlap ?? 64);
-      const decloudOn = $("chk-layer-decloud") ? $("chk-layer-decloud").checked : true;
-      const qs = new URLSearchParams({
-        patch_size: String(ps),
-        overlap: String(ov),
-        skip_empty: "false",
-        decloud: decloudOn ? "true" : "false",
-        include_boundary: "true",
-      });
-      const a = document.createElement("a");
-      a.href = `/api/v1/model/sample-projects/${encodeURIComponent(proj.code)}/export.zip?${qs.toString()}`;
-      a.download = `${proj.code}_${proj.task_type}_${ps}x${ps}_ov${ov}.zip`;
-      a.click();
-    });
-  });
-
-  wrap.querySelectorAll(".btn-sp-row-edit").forEach((btn) => {
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const proj = byId.get(btn.dataset.projectId);
-      if (proj) {
-        closeModal("modal-sample-project-picker");
-        openSampleProjectModal("edit", proj);
-      }
-    });
-  });
-
-  wrap.querySelectorAll(".btn-sp-row-del").forEach((btn) => {
-    btn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      const proj = byId.get(btn.dataset.projectId);
-      if (!proj) return;
-      const ok = await showConfirmDialog({
-        title: "删除样本工程",
-        targetHtml: `<strong>${escapeHtml(proj.name)}</strong> <code translate="no">${escapeHtml(
-          proj.code
-        )}</code>`,
-        message:
-          "仅删除该样本工程及其归属的样本图斑与网格状态，不会影响任何底层卫星影像数据集或其他独立样本工程。",
-        confirmLabel: "确认删除",
-        danger: true,
-      });
-      if (!ok) return;
-      try {
-        const resp = await fetch(
-          `/api/v1/model/sample-projects/${encodeURIComponent(proj.project_id)}`,
-          { method: "DELETE" }
-        );
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          showToast(data.error || "删除样本工程失败");
-          return;
-        }
-        if (state.activeSampleProject?.project_id === proj.project_id) {
-          state.activeSampleProject = null;
-          state.activeSampleSourceId = null;
-          if (state.activeMosaicDatasetCode) {
-            await loadActiveDatasetSamplesAndAssets(state.activeMosaicDatasetCode);
-          }
-        }
-        showToast(`已删除样本工程「${proj.name}」`);
-        await loadAllSampleProjects({ preservePage: true });
-      } catch (err) {
-        showToast(`删除样本工程异常: ${err}`);
       }
     });
   });
@@ -17317,6 +17231,23 @@ function bindEvents() {
     }
   });
 
+  $("btn-hud-sp-menu-toggle")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("hud-sp-menu-popover");
+    const btn = $("btn-hud-sp-menu-toggle");
+    if (!pop || !btn) return;
+    const willShow = pop.classList.contains("hidden");
+    closeHudLayersPopover();
+    closeHudCustomSelectPopovers();
+    $("basemap-popover")?.classList.add("hidden");
+    pop.classList.toggle("hidden", !willShow);
+    btn.setAttribute("aria-expanded", String(willShow));
+  });
+  $("hud-sp-menu-popover")?.addEventListener("click", (e) => {
+    if (e.target.closest("button, a")) {
+      closeHudSpMenuPopover();
+    }
+  });
   $("btn-hud-layers-toggle")?.addEventListener("click", (e) => {
     e.stopPropagation();
     const pop = $("hud-layers-popover");
@@ -18464,8 +18395,11 @@ function updateDatasetSampleAndInferenceTabCounts() {
     $("sp-insp-tab-members-count").textContent = memCnt > 0 ? String(memCnt) : "";
   }
   if ($("ds-insp-tab-inferences-count")) {
-    $("ds-insp-tab-inferences-count").textContent =
-      state.dsAssets.length > 0 ? String(state.dsAssets.length) : "";
+    const infCnt =
+      state.activeMosaicDatasetCode && state.dsLinkedInfProjectsCode === state.activeMosaicDatasetCode
+        ? (state.dsLinkedInfProjects || []).length
+        : state.dsAssets.length;
+    $("ds-insp-tab-inferences-count").textContent = infCnt > 0 ? String(infCnt) : "";
   }
 }
 
@@ -18612,7 +18546,8 @@ function renderSampleProjectInspector() {
       }
       ${
         canManageProj
-          ? `<button type="button" class="insp-icon-btn" id="btn-sp-insp-edit" aria-label="配置样本工程" title="配置工程参数、重采样 GSD 与多源底图采区">${DS_EDIT_ICON}</button>`
+          ? `<button type="button" class="insp-icon-btn" id="btn-sp-insp-edit" aria-label="配置样本工程" title="配置工程参数、重采样 GSD 与多源底图采区">${DS_EDIT_ICON}</button>
+             <button type="button" class="insp-icon-btn is-danger" id="btn-sp-insp-delete" aria-label="删除样本工程" title="删除样本工程（不影响底层影像数据集）">${DS_TRASH_ICON}</button>`
           : ""
       }
     `;
@@ -18627,6 +18562,35 @@ function renderSampleProjectInspector() {
     });
     $("btn-sp-insp-edit")?.addEventListener("click", () => {
       openSampleProjectModal("edit", proj);
+    });
+    $("btn-sp-insp-delete")?.addEventListener("click", async () => {
+      const ok = await showConfirmDialog({
+        title: "删除样本工程",
+        targetHtml: `<strong>${escapeHtml(proj.name)}</strong> <code translate="no">${escapeHtml(
+          proj.code
+        )}</code>`,
+        message:
+          "仅删除该样本工程及其归属的样本图斑与网格状态，不会影响任何底层卫星影像数据集或其他独立样本工程。",
+        confirmLabel: "确认删除",
+        danger: true,
+      });
+      if (!ok) return;
+      try {
+        const resp = await fetch(
+          `/api/v1/model/sample-projects/${encodeURIComponent(proj.project_id)}`,
+          { method: "DELETE" }
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          showToast(data.error || "删除样本工程失败");
+          return;
+        }
+        exitSampleProjectWorkspace();
+        showToast(`已删除样本工程「${proj.name}」`);
+        await loadAllSampleProjects({ preservePage: true });
+      } catch (err) {
+        showToast(`删除样本工程异常: ${err}`);
+      }
     });
   }
 
@@ -20595,294 +20559,157 @@ function flyEarthToSampleOrAssetBbox(bbox) {
 function renderDatasetInspectorInferencesPane() {
   const sumEl = $("ds-insp-inferences-summary");
   const listEl = $("ds-insp-inferences-list");
+  const pagWrap = $("ds-insp-inferences-pagination");
+  const pageInfoEl = $("ds-insp-inferences-page-info");
+  const pageCtrlEl = $("ds-insp-inferences-page-controls");
+  const queryInput = $("inp-ds-inf-query");
+  const clearBtn = $("btn-ds-inf-query-clear");
   if (!listEl) return;
 
-  const canWrite =
-    state.workspaceCardMode === "sample-project"
-      ? canEditActiveDatasetSamples()
-      : canEditActiveDatasetImagery();
-  const canExport =
-    state.workspaceCardMode === "sample-project"
-      ? canExportActiveDatasetSamples()
-      : true;
-  const canPromote = Boolean(
-    state.workspaceCardMode === "sample-project" &&
-      state.activeSampleProject &&
-      canWrite &&
-      !isActiveDatasetFrozen()
-  );
-  if ($("btn-ds-asset-upload-toggle")) {
-    $("btn-ds-asset-upload-toggle").classList.toggle("hidden", !canWrite);
+  if (queryInput && !queryInput.dataset.bound) {
+    queryInput.dataset.bound = "1";
+    queryInput.addEventListener("input", () => {
+      state.dsLinkedInfQuery = queryInput.value || "";
+      state.dsLinkedInfPage = 1;
+      clearBtn?.classList.toggle("hidden", !state.dsLinkedInfQuery.trim());
+      renderDatasetInspectorInferencesPane();
+    });
   }
-  if ($("btn-ds-ai-infer-open")) {
-    $("btn-ds-ai-infer-open").classList.toggle(
-      "hidden",
-      !canWrite || state.workspaceCardMode === "sample-project"
-    );
+  if (clearBtn && !clearBtn.dataset.bound) {
+    clearBtn.dataset.bound = "1";
+    clearBtn.addEventListener("click", () => {
+      state.dsLinkedInfQuery = "";
+      state.dsLinkedInfPage = 1;
+      if (queryInput) queryInput.value = "";
+      clearBtn.classList.add("hidden");
+      renderDatasetInspectorInferencesPane();
+      queryInput?.focus();
+    });
   }
 
-  const assets = (state.dsAssets || []).filter((a) => a.asset_category === "INFERENCE");
   const curCode = state.activeMosaicDatasetCode;
   if (curCode && state.workspaceCardMode !== "sample-project" && state.dsLinkedInfProjectsCode !== curCode) {
     state.dsLinkedInfProjectsCode = curCode;
+    state.dsLinkedInfQuery = "";
+    state.dsLinkedInfPage = 1;
+    if (queryInput) queryInput.value = "";
+    clearBtn?.classList.add("hidden");
     loadLinkedInferenceProjectsForDataset(curCode);
   }
-  const linkedProjects =
+
+  const linkedJobs =
     curCode && state.dsLinkedInfProjectsCode === curCode
       ? state.dsLinkedInfProjects || []
       : [];
 
-  if (sumEl) {
-    const pText = linkedProjects.length > 0 ? `${linkedProjects.length} 个解译项目 · ` : "";
-    sumEl.textContent =
-      assets.length > 0
-        ? `${pText}共 ${assets.length} 项模型解译成果`
-        : linkedProjects.length > 0
-          ? `共 ${linkedProjects.length} 个参与的解译项目`
-          : "暂无模型解译成果";
+  const assetById = new Map();
+  for (const a of state.dsAssets || []) {
+    if (a?.asset_id) assetById.set(a.asset_id, a);
+  }
+  for (const a of state.dsLinkedInfAssets || []) {
+    if (a?.asset_id) assetById.set(a.asset_id, a);
   }
 
-  const linkedSectionHtml =
-    state.workspaceCardMode !== "sample-project"
-      ? `<div class="ds-linked-inf-section">
-          <div class="ds-linked-inf-head">
-            <span>关联 AI 解译任务（${linkedProjects.length}）</span>
-            <button type="button" class="ds-sort-pill" id="btn-ds-create-linked-inf-proj">+ 去 AI 解译</button>
-          </div>
-          ${
-            linkedProjects.length > 0
-              ? linkedProjects
-                  .slice(0, 6)
-                  .map((j) => {
-                    const stTxt =
-                      j.status === "COMPLETED"
-                        ? "完成 100%"
-                        : j.status === "RUNNING" || j.status === "QUEUED"
-                          ? `进行中 ${Math.round(Number(j.progress_pct || 0))}%`
-                          : "失败";
-                    return `<div class="ds-linked-inf-row" data-jump-inf-job="${escapeHtml(
-                      j.job_id
-                    )}" title="点击直接跳转到「AI 解译」打开此任务流水线与预览">
-                      <div class="ds-linked-inf-main">
-                        <span class="ds-linked-inf-title">${escapeHtml(j.model_name || "AI 解译")}</span>
-                        <span class="ds-linked-inf-meta">${stTxt} · ${Number(j.detected_count || 0)} 目标 · ${formatSceneAcqDateTitle(
-                          j.finished_at || j.created_at
-                        )}</span>
-                      </div>
-                      <span class="ds-linked-inf-go">查看流水线 →</span>
-                    </div>`;
-                  })
-                  .join("")
-              : `<div class="ds-empty-note" style="padding:4px 0">暂无关联解译任务，可点击「+ 去 AI 解译」打开可视化流水线配置并启动提取。</div>`
-          }
-        </div>`
-      : "";
+  const q = (state.dsLinkedInfQuery || "").trim().toLowerCase();
+  const dsFallbackName = state.activeMosaicInfo?.name || curCode || "";
+  const filtered = linkedJobs.filter((j) => {
+    if (!q) return true;
+    const asset = j.result_asset_id ? assetById.get(j.result_asset_id) : null;
+    const title = String(
+      formatInfJobDisplayTitle(j, { dsNameFallback: dsFallbackName })
+    ).toLowerCase();
+    const model = String(asset?.model_name || j.model_name || "").toLowerCase();
+    return title.includes(q) || model.includes(q);
+  });
 
-  if (assets.length === 0) {
-    listEl.innerHTML =
-      linkedSectionHtml +
-      `<div class="ds-empty-note">可点击右上角「+ 上传成果」挂载 GeoJSON 解译图斑或无损 PNG / ZSTD COG 分类掩膜，亦可通过 AI 解译项目自动回写至本列表。</div>`;
-    bindDatasetLinkedInfProjClicks(listEl, curCode);
+  if (sumEl) {
+    sumEl.textContent =
+      linkedJobs.length > 0
+        ? q
+          ? `匹配 ${filtered.length} / ${linkedJobs.length} 个解译任务`
+          : `共 ${linkedJobs.length} 个参与的解译任务`
+        : "暂无参与的解译任务";
+  }
+
+  if (linkedJobs.length === 0) {
+    listEl.innerHTML = `<div class="ds-empty-note">当前数据集尚未参与任何 AI 解译任务。</div>`;
+    pagWrap?.classList.add("hidden");
     return;
   }
 
-  listEl.innerHTML =
-    linkedSectionHtml +
-    assets
-    .map((a) => {
-      const isOn = state.dsVisibleAssetIds.has(a.asset_id);
-      const isVec = a.data_format === "VECTOR";
-      const isMask = a.data_format === "RASTER_MASK";
-      const canOverlay = isVec || isMask;
-      const fmtBadge = isVec ? "矢量图斑" : isMask ? "栅格掩膜" : "归档包";
-      const modelBadge = a.model_name
-        ? `<span class="ds-badge-mini is-model" title="${escapeHtml(a.model_name)}">${escapeHtml(
-            a.model_name
-          )}</span>`
-        : "";
-      const detailParts = [];
-      if (a.feature_count != null) {
-        detailParts.push(`${a.feature_count} 图斑`);
-      } else if (a.raster_meta?.width && a.raster_meta?.height) {
-        detailParts.push(`${a.raster_meta.width}×${a.raster_meta.height}`);
-      }
-      if (a.area_km2 != null && Number(a.area_km2) > 0) {
-        detailParts.push(formatCompactAreaKm2(a.area_km2));
-      }
-      if (a.file_size_bytes != null) {
-        detailParts.push(formatBytes(a.file_size_bytes));
-      }
-      detailParts.push(formatSceneAcqDateTitle(a.created_at));
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="ds-empty-note">未找到匹配的解译任务。</div>`;
+    pagWrap?.classList.add("hidden");
+    return;
+  }
 
-      return `<div class="ds-infer-row${isOn ? " is-visible-layer" : ""}" data-asset-row="${escapeHtml(
-        a.asset_id
-      )}">
+  const pageSize = state.dsLinkedInfPageSize || 6;
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+  if (state.dsLinkedInfPage > totalPages) state.dsLinkedInfPage = totalPages;
+  if (state.dsLinkedInfPage < 1) state.dsLinkedInfPage = 1;
+  const startIdx = (state.dsLinkedInfPage - 1) * pageSize;
+  const pageSlice = filtered.slice(startIdx, startIdx + pageSize);
+
+  listEl.innerHTML = pageSlice
+    .map((j) => {
+      const asset = j.result_asset_id ? assetById.get(j.result_asset_id) : null;
+      const title = formatInfJobDisplayTitle(j, { dsNameFallback: dsFallbackName });
+      const modelName = asset?.model_name || j.model_name || "";
+      const countVal = asset?.feature_count ?? j.detected_count;
+      const metaParts = [];
+      if (countVal != null) {
+        metaParts.push(`${Number(countVal)} 图斑`);
+      }
+      if (asset?.area_km2 != null && Number(asset.area_km2) > 0) {
+        metaParts.push(formatCompactAreaKm2(asset.area_km2));
+      }
+      if (asset?.file_size_bytes != null && Number(asset.file_size_bytes) > 0) {
+        metaParts.push(formatBytes(asset.file_size_bytes));
+      }
+      const dateTxt = formatSceneAcqDateTitle(asset?.created_at || j.finished_at || j.created_at);
+      if (dateTxt) {
+        metaParts.push(dateTxt);
+      }
+      return `<div class="ds-inf-simple-row" data-jump-inf-job="${escapeHtml(
+        j.job_id
+      )}" role="button" tabindex="0" title="点击前往「AI 解译」查看此任务">
+        <div class="ds-inf-simple-title" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
         ${
-          canOverlay
-            ? `<button type="button" class="ds-eye-btn${isOn ? " is-on" : ""}" data-asset-toggle="${escapeHtml(
-                a.asset_id
-              )}" title="${isOn ? "隐藏地图叠加图层" : "叠加至地图（支持左右/上下卷帘对比）"}">${
-                isOn ? DS_EYE_ON_ICON : DS_EYE_OFF_ICON
-              }</button>`
+          modelName
+            ? `<div class="ds-inf-simple-model"><span class="ds-badge-mini is-model" title="${escapeHtml(
+                modelName
+              )}">${escapeHtml(modelName)}</span></div>`
             : ""
         }
-        <div class="ds-infer-main">
-          <div class="ds-infer-head">
-            <span class="ds-infer-title" title="${escapeHtml(a.title)}">${escapeHtml(a.title)}</span>
-            <div class="ds-row-actions">
-              ${
-                Array.isArray(a.bbox) && a.bbox.length === 4
-                  ? `<button type="button" class="insp-icon-btn" data-asset-fly="${escapeHtml(
-                      a.asset_id
-                    )}" title="定位至解译结果空间范围">${INSP_CROSSHAIR_ICON}</button>`
-                  : ""
-              }
-              ${
-                isVec && canPromote
-                  ? `<button type="button" class="ds-sort-pill" data-asset-promote="${escapeHtml(
-                      a.asset_id
-                    )}" title="将该矢量解译结果图斑批量复制转入交互样本库">转样本</button>`
-                  : ""
-              }
-              ${
-                canExport && isVec
-                  ? `<a class="ds-sort-pill" href="${escapeHtml(
-                      `/api/v1/model/datasets/${encodeURIComponent(
-                        state.activeMosaicDatasetCode
-                      )}/assets/${encodeURIComponent(a.asset_id)}/export?format=gpkg`
-                    )}" download title="导出 GeoPackage (.gpkg) 供 QGIS / ArcGIS 直接编辑">GPKG</a>`
-                  : ""
-              }
-              ${
-                canExport
-                  ? `<a class="insp-icon-btn" href="${escapeHtml(
-                      isVec
-                        ? `/api/v1/model/datasets/${encodeURIComponent(
-                            state.activeMosaicDatasetCode
-                          )}/assets/${encodeURIComponent(a.asset_id)}/export?format=geojson`
-                        : `/api/v1/model/datasets/${encodeURIComponent(
-                            state.activeMosaicDatasetCode
-                          )}/assets/${encodeURIComponent(a.asset_id)}/download`
-                    )}" download title="${isVec ? "导出最新修编版 GeoJSON" : "下载解译成果原文件"}">${INSP_DOWNLOAD_ICON}</a>`
-                  : ""
-              }
-              ${
-                canWrite
-                  ? `<button type="button" class="insp-icon-btn is-danger" data-asset-del="${escapeHtml(
-                      a.asset_id
-                    )}" title="删除解译成果">${DS_TRASH_ICON}</button>`
-                  : ""
-              }
-            </div>
-          </div>
-          <div class="ds-infer-tags">
-            <span class="ds-badge-mini">${fmtBadge}</span>
-            ${modelBadge}
-          </div>
-          <div class="ds-infer-sub-line">${escapeHtml(detailParts.join(" · "))}</div>
-        </div>
+        <div class="ds-inf-simple-meta">${escapeHtml(metaParts.join(" · "))}</div>
       </div>`;
     })
     .join("");
 
   bindDatasetLinkedInfProjClicks(listEl, curCode);
 
-  listEl.querySelectorAll("[data-asset-toggle]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      await toggleDatasetAssetOverlay(btn.dataset.assetToggle);
-    });
-  });
-
-  listEl.querySelectorAll("[data-asset-fly]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const target = assets.find((x) => x.asset_id === btn.dataset.assetFly);
-      if (!target) return;
-      if (!state.dsVisibleAssetIds.has(target.asset_id)) {
-        await toggleDatasetAssetOverlay(target.asset_id, { forceOn: true });
-      }
-      if (Array.isArray(target.bbox) && target.bbox.length === 4) {
-        flyEarthToSampleOrAssetBbox(target.bbox);
-      }
-    });
-  });
-
-  listEl.querySelectorAll("[data-asset-promote]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const target = assets.find((x) => x.asset_id === btn.dataset.assetPromote);
-      if (!target || !state.activeMosaicDatasetCode) return;
-      btn.disabled = true;
-      try {
-        const resp = await fetch(
-          withSampleProjectQuery(
-            `/api/v1/model/datasets/${encodeURIComponent(
-              state.activeMosaicDatasetCode
-            )}/assets/${encodeURIComponent(target.asset_id)}/promote-to-samples`
-          ),
-          {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              ...activeSampleProjectBodyFields(),
-              sample_split: state.dsActiveSplit || "train",
-            }),
+  if (pagWrap && pageInfoEl && pageCtrlEl) {
+    if (totalPages > 1 || filtered.length > pageSize) {
+      pagWrap.classList.remove("hidden");
+      pageInfoEl.textContent = `共 ${filtered.length} 个 · 第 ${state.dsLinkedInfPage}/${totalPages} 页`;
+      pageCtrlEl.innerHTML = buildCompactPaginationHtml(
+        state.dsLinkedInfPage,
+        totalPages,
+        "data-ds-inf-page"
+      );
+      pageCtrlEl.querySelectorAll(".ds-page-btn").forEach((b) => {
+        b.addEventListener("click", () => {
+          const p = Number(b.dataset.dsInfPage);
+          if (Number.isFinite(p) && p >= 1 && p <= totalPages) {
+            state.dsLinkedInfPage = p;
+            renderDatasetInspectorInferencesPane();
           }
-        );
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          showToast(data.error || "转入样本失败");
-          btn.disabled = false;
-          return;
-        }
-        showToast(`已将 ${data.promotedCount || 0} 条解译图斑转入样本库`);
-        await loadActiveDatasetSamplesAndAssets(state.activeMosaicDatasetCode);
-        refreshActiveDatasetLogsQuiet();
-        if (state.workspaceCardMode === "sample-project") {
-          switchSampleProjectInspectorTab("work");
-        }
-      } catch (err) {
-        showToast(`转入样本异常: ${err}`);
-      } finally {
-        btn.disabled = false;
-      }
-    });
-  });
-
-  listEl.querySelectorAll("[data-asset-del]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const aid = btn.dataset.assetDel;
-      if (!aid || !state.activeMosaicDatasetCode) return;
-      btn.disabled = true;
-      try {
-        const resp = await fetch(
-          `/api/v1/model/datasets/${encodeURIComponent(
-            state.activeMosaicDatasetCode
-          )}/assets/${encodeURIComponent(aid)}`,
-          { method: "DELETE" }
-        );
-        const data = await resp.json().catch(() => ({}));
-        if (!resp.ok) {
-          showToast(data.error || "删除解译资产失败");
-          btn.disabled = false;
-          return;
-        }
-        state.dsVisibleAssetIds.delete(aid);
-        state.dsLoadedVectorAssets.delete(aid);
-        if (state.dsPickedInferFeature?.assetId === aid) {
-          hideInferPickBanner();
-        }
-        state.dsAssets = state.dsAssets.filter((a) => a.asset_id !== aid);
-        updateDatasetSampleAndInferenceTabCounts();
-        renderDatasetInspectorInferencesPane();
-        applyActiveRasterLayers();
-        syncEarthVectorScene();
-        refreshActiveDatasetLogsQuiet();
-        showToast("已删除解译成果");
-      } catch (err) {
-        showToast(`删除解译成果异常: ${err}`);
-        btn.disabled = false;
-      }
-    });
-  });
+        });
+      });
+    } else {
+      pagWrap.classList.add("hidden");
+    }
+  }
 }
 
 let inferViewportFetchTimer = null;
@@ -32121,6 +31948,7 @@ const {
   renderInfPipelineWindow,
   createInfDraftFromBase,
   resolveInfDatasetMeta,
+  formatInfJobDisplayTitle,
   formatInfGsdShort,
   ensureInfDatasetsLoaded,
   getInferenceClassCandidates,
@@ -33516,6 +33344,21 @@ computeModule = initComputeModule({
   showToast,
   switchTab,
 });
+initSampleSetImportModule({
+  state,
+  openModal,
+  closeModal,
+  showToast,
+  async onImported(ss) {
+    if (!$("modal-sample-set-browser")?.classList.contains("hidden")) {
+      await openSampleSetBrowserModal(ss?.sample_set_id || null);
+    }
+    if (!$("modal-tr-sample-set-picker")?.classList.contains("hidden")) {
+      trainingModule?.onTabSwitched?.("training");
+      $("btn-tr-bind-sample-set")?.click();
+    }
+  },
+});
 
 // =============================================================================
 // 全平台统一实时 WebSocket 消息推送客户端 (/api/v1/ws/events)
@@ -33698,6 +33541,7 @@ document.addEventListener("keydown", (ev) => {
     "modal-inf-project-picker",
     "modal-tr-arch-topology",
     "modal-tr-preview-zoom",
+    "modal-sample-set-import",
     "modal-tr-sample-set-picker",
     "modal-tr-arch-picker",
     "modal-sample-set-grants",

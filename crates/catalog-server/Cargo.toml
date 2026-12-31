@@ -27,6 +27,7 @@ catalog-tile.workspace = true
 chrono.workspace = true
 clap.workspace = true
 hmac.workspace = true
+image.workspace = true
 mime_guess.workspace = true
 reqwest.workspace = true
 rust-embed.workspace = true

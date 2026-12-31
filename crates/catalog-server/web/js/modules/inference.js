@@ -87,18 +87,93 @@ function getInferenceClassCandidates(assetId, currentClassName = "") {
   return Array.from(set);
 }
 
+async function ensureInfModelsLoaded() {
+  if (Array.isArray(state.infModelsCache) && state.infModelsCache.length > 0) {
+    return state.infModelsCache;
+  }
+  try {
+    const data = await apiJson("/api/v1/ai-models");
+    const active = (Array.isArray(data.models) ? data.models : []).filter(
+      (m) => !m.status || m.status === "ACTIVE"
+    );
+    active.sort(
+      (a, b) => (a.source_kind === "TRAINED" ? -1 : 1) - (b.source_kind === "TRAINED" ? -1 : 1)
+    );
+    state.infModelsCache = active;
+  } catch {}
+  return state.infModelsCache || [];
+}
+
+function resolveInfModelCategoryLabel(taskTypeRaw, modelId, modelCode, modelName) {
+  let tt = String(taskTypeRaw || "").trim().toLowerCase();
+  if (!tt && Array.isArray(state.infModelsCache)) {
+    const m = state.infModelsCache.find(
+      (x) =>
+        (modelId && x.model_id === modelId) ||
+        (modelCode && x.code === modelCode) ||
+        (modelName && x.name === modelName)
+    );
+    if (m?.task_type) tt = String(m.task_type).trim().toLowerCase();
+  }
+  if (!tt) {
+    const hay = `${modelCode || ""} ${modelName || ""}`.toLowerCase();
+    if (/变化|change|bi-?temporal|cd\b/.test(hay)) tt = "change_detection";
+    else if (/检测|yolo|obb|detect/.test(hay)) tt = "detection";
+    else if (/分类|classif|eurosat|scene/.test(hay)) tt = "classification";
+    else if (/分割|seg|ftw|sam|unet|deeplab|upernet/.test(hay)) tt = "segmentation";
+  }
+  const map = {
+    segmentation: "地物分割",
+    detection: "目标检测",
+    change_detection: "变化检测",
+    classification: "场景分类",
+  };
+  return map[tt] || (tt ? tt : "AI 解译");
+}
+
+function formatInfMmDd(isoOrDate) {
+  const dt = isoOrDate ? new Date(isoOrDate) : new Date();
+  if (Number.isNaN(dt.getTime())) return "";
+  const mm = String(dt.getMonth() + 1).padStart(2, "0");
+  const dd = String(dt.getDate()).padStart(2, "0");
+  return `${mm}-${dd}`;
+}
+
+function formatInfJobDisplayTitle(job, { draft = null, dsNameFallback = "" } = {}) {
+  const isDraft = !job && Boolean(draft);
+  const mmdd = formatInfMmDd(isDraft ? new Date() : job?.created_at || job?.finished_at);
+  const d1Code = isDraft ? draft.d1Code || "" : job?.dataset_code || "";
+  const dsMeta = d1Code ? resolveInfDatasetMeta(d1Code) : null;
+  const dsName = isDraft
+    ? draft.d1Name || dsMeta?.name || dsNameFallback || d1Code || ""
+    : dsMeta?.name || dsNameFallback || d1Code || "";
+  const catLabel = resolveInfModelCategoryLabel(
+    isDraft ? draft.taskType : job?.task_type || job?.params?.task_type,
+    isDraft ? draft.modelId : job?.model_id,
+    isDraft ? "" : job?.model_code,
+    isDraft ? draft.modelName : job?.model_name
+  );
+  const parts = [mmdd, dsName, catLabel].filter(Boolean);
+  return parts.length > 0 ? parts.join(" ") : "AI 解译流水线";
+}
+
 async function loadLinkedInferenceProjectsForDataset(datasetCode) {
   if (!datasetCode || !state.authenticated) {
     state.dsLinkedInfProjects = [];
+    state.dsLinkedInfAssets = [];
     return;
   }
   try {
-    const data = await apiJson(
-      `/api/v1/ai-inference/jobs?dataset_code=${encodeURIComponent(datasetCode)}&limit=20`
-    );
+    const [data] = await Promise.all([
+      apiJson(`/api/v1/ai-inference/jobs?dataset_code=${encodeURIComponent(datasetCode)}&limit=200`),
+      ensureInfModelsLoaded(),
+    ]);
     if (state.activeMosaicDatasetCode !== datasetCode) return;
     state.dsLinkedInfProjects = Array.isArray(data.jobs) ? data.jobs : [];
+    state.dsLinkedInfAssets = Array.isArray(data.assets) ? data.assets : [];
     state.dsLinkedInfProjectsCode = datasetCode;
+    state.dsLinkedInfPage = 1;
+    updateDatasetSampleAndInferenceTabCounts();
     renderDatasetInspectorInferencesPane();
   } catch (err) {
     console.warn("[loadLinkedInferenceProjectsForDataset]", err);
@@ -138,7 +213,7 @@ function bindDatasetLinkedInfProjClicks(listEl, datasetCode) {
 async function loadInferenceWorkbenchJobs({ autoShowAssetId = null } = {}) {
   if (!state.authenticated) return;
   try {
-    await ensureInfDatasetsLoaded();
+    await Promise.all([ensureInfDatasetsLoaded(), ensureInfModelsLoaded()]);
     const data = await apiJson("/api/v1/ai-inference/jobs?limit=100");
     state.activeInferenceProjectJobs = Array.isArray(data.jobs) ? data.jobs : [];
     state.activeInferenceProjectAssets = Array.isArray(data.assets) ? data.assets : [];
@@ -334,10 +409,15 @@ function renderInferenceProjectPipelineList() {
     if (!q) return true;
     const asset = j.result_asset_id ? assetById.get(j.result_asset_id) : null;
     const dsMeta = resolveInfDatasetMeta(j.dataset_code);
-    return `${j.model_name || ""} ${j.dataset_code || ""} ${dsMeta?.name || ""} ${asset?.title || ""}`
+    const dispTitle = formatInfJobDisplayTitle(j);
+    return `${dispTitle} ${j.model_name || ""} ${j.dataset_code || ""} ${dsMeta?.name || ""} ${asset?.title || ""}`
       .toLowerCase()
       .includes(q);
   });
+
+  const pagWrap = $("inf-jobs-pagination");
+  const pageInfoEl = $("inf-jobs-page-info");
+  const pageCtrlEl = $("inf-jobs-page-controls");
 
   if (jobs.length === 0) {
     listEl.innerHTML = `<div class="ds-empty-note">${
@@ -345,10 +425,18 @@ function renderInferenceProjectPipelineList() {
         ? "暂无解译任务，点击标题右侧「+ 新建解译任务」打开可拖动 AI 解译流水线窗口即可开始提取。"
         : "没有匹配当前过滤条件的解译任务。"
     }</div>`;
+    pagWrap?.classList.add("hidden");
     return;
   }
 
-  listEl.innerHTML = jobs
+  const pageSize = state.infJobsPageSize || 6;
+  const totalPages = Math.max(1, Math.ceil(jobs.length / pageSize));
+  if (!Number.isFinite(state.infJobsPage) || state.infJobsPage < 1) state.infJobsPage = 1;
+  if (state.infJobsPage > totalPages) state.infJobsPage = totalPages;
+  const startIdx = (state.infJobsPage - 1) * pageSize;
+  const pageSlice = jobs.slice(startIdx, startIdx + pageSize);
+
+  listEl.innerHTML = pageSlice
     .map((j) => {
       const asset = j.result_asset_id ? assetById.get(j.result_asset_id) || null : null;
       const isDone = j.status === "COMPLETED";
@@ -379,8 +467,12 @@ function renderInferenceProjectPipelineList() {
         formatSceneAcqDateTitle(j.finished_at || j.created_at),
       ].filter(Boolean);
       const exportCode = j.dataset_code || state.activeMosaicDatasetCode || "";
+      const jobDisplayTitle = formatInfJobDisplayTitle(j);
+      const isSelected = Boolean(state.infSelectedJobId && state.infSelectedJobId === j.job_id);
 
-      return `<div class="ds-infer-row${isOn ? " is-visible-layer" : ""}" data-inf-job-focus="${escapeHtml(
+      return `<div class="ds-infer-row${isOn ? " is-visible-layer" : ""}${
+        isSelected ? " is-selected" : ""
+      }" data-inf-job-focus="${escapeHtml(
         j.job_id
       )}" style="cursor:pointer" title="点击切换到该任务的影像数据集并定位至对应行政区划位置">
         ${
@@ -394,9 +486,9 @@ function renderInferenceProjectPipelineList() {
         }
         <div class="ds-infer-main">
           <div class="ds-infer-head">
-            <span class="ds-infer-title">${escapeHtml(
-        asset?.title || j.model_name || "AI 解译"
-      )}</span>
+            <span class="ds-infer-title" title="${escapeHtml(jobDisplayTitle)}">${escapeHtml(
+              jobDisplayTitle
+            )}</span>
             <div class="ds-row-actions">
               <button type="button" class="ds-sort-pill${
                 isPipeActive ? " is-accent-pill" : ""
@@ -468,6 +560,13 @@ function renderInferenceProjectPipelineList() {
       const jid = row.dataset.infJobFocus;
       const job = allJobs.find((x) => x.job_id === jid);
       if (!job) return;
+      state.infSelectedJobId = jid;
+      const pipeOpen = !$("modal-inf-pipeline")?.classList.contains("hidden");
+      if (pipeOpen) {
+        state.infPipelineModalJobId = jid;
+        renderInfPipelineWindow();
+      }
+      renderInferenceProjectPipelineList();
       const dsCode = job.dataset_code || "";
       const dsMeta = resolveInfDatasetMeta(dsCode);
       const savedAssets = Array.isArray(state.activeInferenceProjectAssets)
@@ -493,6 +592,9 @@ function renderInferenceProjectPipelineList() {
         flyEarthToBbox(targetBbox, { padFactor: 1.45 });
       }
       renderInferenceProjectPipelineList();
+      if (!$("modal-inf-pipeline")?.classList.contains("hidden")) {
+        renderInfPipelineWindow();
+      }
     });
   });
   listEl.querySelectorAll("[data-inf-switch-ds]").forEach((btn) => {
@@ -501,6 +603,12 @@ function renderInferenceProjectPipelineList() {
       const targetCode = btn.dataset.infSwitchDs;
       const jid = btn.dataset.infJobId;
       if (!targetCode) return;
+      if (jid) {
+        state.infSelectedJobId = jid;
+        if (!$("modal-inf-pipeline")?.classList.contains("hidden")) {
+          state.infPipelineModalJobId = jid;
+        }
+      }
       const job = allJobs.find((x) => x.job_id === jid);
       const jobD1 = job?.dataset_code || "";
       const jobD2 = job?.compare_dataset_code || job?.params?.compare_dataset_code || "";
@@ -532,6 +640,7 @@ function renderInferenceProjectPipelineList() {
     el.addEventListener("click", (e) => {
       e.stopPropagation();
       const jid = el.dataset.toggleInfPipeJob;
+      state.infSelectedJobId = jid;
       const win = $("modal-inf-pipeline");
       const isOpenSame = Boolean(
         win && !win.classList.contains("hidden") && state.infPipelineModalJobId === jid
@@ -544,6 +653,30 @@ function renderInferenceProjectPipelineList() {
       }
     });
   });
+
+  if (pagWrap && pageInfoEl && pageCtrlEl) {
+    pagWrap.classList.remove("hidden");
+    pageInfoEl.textContent =
+      q || sf !== "all"
+        ? `匹配 ${jobs.length} 个 · 第 ${state.infJobsPage}/${totalPages} 页`
+        : `共 ${jobs.length} 个 · 第 ${state.infJobsPage}/${totalPages} 页`;
+    pageCtrlEl.innerHTML = buildCompactPaginationHtml(
+      state.infJobsPage,
+      totalPages,
+      "data-inf-jobs-page"
+    );
+    pageCtrlEl.querySelectorAll(".ds-page-btn").forEach((b) => {
+      b.addEventListener("click", () => {
+        const p = Number(b.dataset.infJobsPage);
+        if (Number.isFinite(p) && p >= 1 && p <= totalPages) {
+          state.infJobsPage = p;
+          renderInferenceProjectPipelineList();
+          const scroller = listEl.closest(".inspector-scroll");
+          if (scroller) scroller.scrollTop = 0;
+        }
+      });
+    });
+  }
   listEl.querySelectorAll("[data-inf-asset-toggle]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const dsCode = btn.dataset.infJobDs;
@@ -754,7 +887,17 @@ function renderInfPipelineWindow() {
       : Number(job.detected_count || 0);
   const isOverlayOn = Boolean(asset && state.dsVisibleAssetIds.has(asset.asset_id));
 
-  // 更新窗口顶栏按钮与状态
+  // 更新窗口顶栏标题、按钮与状态
+  const pipeTitleEl = $("modal-inf-pipeline-title");
+  if (pipeTitleEl) {
+    const winTitle = isDraft
+      ? d1Code || d.modelId
+        ? formatInfJobDisplayTitle(null, { draft: d })
+        : "AI 解译流水线"
+      : formatInfJobDisplayTitle(job);
+    pipeTitleEl.textContent = winTitle;
+    pipeTitleEl.title = winTitle;
+  }
   if ($("inf-pipe-win-run-tag")) {
     $("inf-pipe-win-run-tag").textContent = isDraft
       ? "新建任务"
@@ -1770,6 +1913,7 @@ function renderInfPickModelList() {
       if (!state.infDraftRun) state.infDraftRun = createInfDraftFromBase();
       state.infDraftRun.modelId = m.model_id;
       state.infDraftRun.modelName = m.name;
+      state.infDraftRun.taskType = m.task_type || "";
       const mp = Number(m.input_spec?.patch_size);
       if (Number.isFinite(mp) && mp > 0) {
         state.infDraftRun.patchSize = [256, 512, 1024, 2048].reduce((best, v) =>
@@ -2066,12 +2210,16 @@ function bindInferenceProjectEvents() {
     await ensureInfDatasetsLoaded();
     openInfPipelineWindow({ draft: createInfDraftFromBase() });
   });
-  $("inf-jobs-query")?.addEventListener("input", () => renderInferenceProjectPipelineList());
+  $("inf-jobs-query")?.addEventListener("input", () => {
+    state.infJobsPage = 1;
+    renderInferenceProjectPipelineList();
+  });
   document.querySelectorAll(".inf-job-filter-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.infJobFilter || "all";
       if (state.infJobStatusFilter === next) return;
       state.infJobStatusFilter = next;
+      state.infJobsPage = 1;
       document.querySelectorAll(".inf-job-filter-btn").forEach((b) => {
         b.classList.toggle("active", (b.dataset.infJobFilter || "all") === next);
       });
@@ -2279,6 +2427,7 @@ function bindInferenceProjectEvents() {
     renderInfPipelineWindow,
     createInfDraftFromBase,
     resolveInfDatasetMeta,
+    formatInfJobDisplayTitle,
     formatInfGsdShort,
     ensureInfDatasetsLoaded,
     getInferenceClassCandidates,

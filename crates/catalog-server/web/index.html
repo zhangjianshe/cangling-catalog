@@ -33,7 +33,7 @@
           </svg>
           <div class="brand-copy">
             <h1>影像工厂</h1>
-            <span id="app-ver" class="app-ver">v0.2.20</span>
+            <span id="app-ver" class="app-ver">v0.2.21</span>
           </div>
         </a>
 
@@ -132,13 +132,6 @@
                 <path d="M12 16v-4M12 8h.01" />
               </svg>
               <span>系统信息</span>
-            </button>
-            <button type="button" class="btn" id="btn-menu-label-catalog" hidden title="查看与管理全局 1~254 遥感样本预定义分类库与 Nerd Fonts 图标">
-              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
-                <circle cx="7" cy="7" r="1.5" />
-              </svg>
-              <span>全局样本分类库</span>
             </button>
             <button type="button" class="btn" id="btn-system-params" hidden>
               <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -726,30 +719,78 @@
             </button>
           </div>
           <div id="hud-sample-projects-actions" class="hud-datasets-actions hidden" role="group" aria-label="样本工程操作">
-            <button id="btn-open-sample-project-picker" type="button" class="btn btn-xs hud-ds-action-btn" title="打开多任务样本工程检索与选择列表">
-              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="1.9" y="2" width="5" height="5" rx="0.9" />
-                <rect x="9.1" y="2" width="5" height="5" rx="0.9" />
-                <rect x="1.9" y="9" width="5" height="5" rx="0.9" />
-                <path d="m9.2 11.6 1.6 1.6 3.3-3.4" />
-              </svg>
-              <span>打开</span>
-            </button>
-            <button id="btn-sp-create-new" type="button" class="btn btn-xs primary hud-ds-action-btn" title="创建新的多任务样本工程（地物分割 / 目标检测 / 变化检测 / 场景分类）">
-              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-                <path d="M8 3v10M3 8h10" />
-              </svg>
-              <span>创建</span>
-            </button>
-            <button id="btn-open-sample-set-browser" type="button" class="btn btn-xs hud-ds-action-btn" title="浏览自己可访问的样本集：查看切片原图、语义掩膜、旋转检测框、双时相卷帘与场景标签">
-              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <rect x="1.8" y="2.4" width="10.2" height="9.4" />
-                <path d="M4.2 14h9.8V4.6" />
-                <circle cx="5.1" cy="5.5" r="1" />
-                <path d="m2.3 10.2 2.8-2.5 2.2 1.9 1.9-1.6 2.5 2.2" />
-              </svg>
-              <span>浏览样本集</span>
-            </button>
+            <div id="hud-sp-menu-dropdown" class="hud-layers-dropdown">
+              <button
+                id="btn-hud-sp-menu-toggle"
+                type="button"
+                class="hud-layers-trigger"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                title="打开/创建样本工程，或浏览/导入外部样本集"
+              >
+                <svg class="hud-layers-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="1.9" y="2" width="5" height="5" rx="0.9" />
+                  <rect x="9.1" y="2" width="5" height="5" rx="0.9" />
+                  <rect x="1.9" y="9" width="5" height="5" rx="0.9" />
+                  <path d="m9.2 11.6 1.6 1.6 3.3-3.4" />
+                </svg>
+                <span class="hud-layers-label">样本操作</span>
+                <svg class="hud-layers-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.5 4.5 6 8l3.5-3.5" />
+                </svg>
+              </button>
+              <div id="hud-sp-menu-popover" class="hud-layers-popover hidden" role="menu" aria-label="样本工程与样本集操作">
+                <button id="btn-open-sample-project-picker" type="button" class="hud-action-menu-item" role="menuitem" title="打开多任务样本工程检索与选择列表">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="1.9" y="2" width="5" height="5" rx="0.9" />
+                    <rect x="9.1" y="2" width="5" height="5" rx="0.9" />
+                    <rect x="1.9" y="9" width="5" height="5" rx="0.9" />
+                    <path d="m9.2 11.6 1.6 1.6 3.3-3.4" />
+                  </svg>
+                  <span>打开样本工程</span>
+                </button>
+                <button id="btn-sp-create-new" type="button" class="hud-action-menu-item" role="menuitem" title="创建新的多任务样本工程（地物分割 / 目标检测 / 变化检测 / 场景分类）">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                    <path d="M8 3v10M3 8h10" />
+                  </svg>
+                  <span>创建样本工程</span>
+                </button>
+                <div class="hud-layer-menu-sep" role="separator"></div>
+                <button id="btn-open-sample-set-browser" type="button" class="hud-action-menu-item" role="menuitem" title="浏览自己可访问的样本集：查看切片原图、语义掩膜、旋转检测框、双时相卷帘与场景标签">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="1.8" y="2.4" width="10.2" height="9.4" />
+                    <path d="M4.2 14h9.8V4.6" />
+                    <circle cx="5.1" cy="5.5" r="1" />
+                    <path d="m2.3 10.2 2.8-2.5 2.2 1.9 1.9-1.6 2.5 2.2" />
+                  </svg>
+                  <span>浏览样本集</span>
+                </button>
+                <button id="btn-hud-import-sample-set" type="button" class="hud-action-menu-item" role="menuitem" title="导入外部样本集 ZIP 压缩包（支持分割、目标检测、变化检测与场景分类）">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 10.5V2.5" />
+                    <path d="m4.8 5.7 3.2-3.2 3.2 3.2" />
+                    <path d="M2.5 11.2v1.6a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.6" />
+                  </svg>
+                  <span>导入样本集</span>
+                </button>
+                <div class="hud-layer-menu-sep" role="separator"></div>
+                <button id="btn-menu-label-catalog" type="button" class="hud-action-menu-item" role="menuitem" hidden title="查看与管理全局 1~254 遥感样本预定义分类库与 Nerd Fonts 图标">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
+                    <circle cx="7" cy="7" r="1.5" />
+                  </svg>
+                  <span>全局样本分类库</span>
+                </button>
+                <a href="/ui/sample_set_spec.html" target="_blank" rel="noopener" class="hud-action-menu-item" role="menuitem" title="在新标签页查看 ImageBot 样本集规格、四大任务格式规范与外部导入要求" style="text-decoration:none">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M3 2.5h7.2L13 5.3v8.2H3V2.5Z" />
+                    <path d="M10 2.5v3h3" />
+                    <path d="M5.2 8.2h5.6M5.2 10.7h4" />
+                  </svg>
+                  <span>样本集格式说明</span>
+                </a>
+              </div>
+            </div>
           </div>
           <div id="hud-inference-actions" class="hud-datasets-actions hidden" role="group" aria-label="AI 解译操作">
             <button id="btn-inf-browse-jobs" type="button" class="btn btn-xs hud-ds-action-btn" title="显示或收起左侧 AI 解译任务列表">
@@ -1468,41 +1509,28 @@
                 </div>
               </div>
 
-              <!-- 多版本模型解译成果资产标签页 -->
+              <!-- 参与的 AI 解译任务标签页 -->
               <div id="ds-insp-pane-inferences" class="ds-insp-pane" role="tabpanel" hidden>
                 <div class="ds-insp-pane-head">
-                  <span id="ds-insp-inferences-summary" class="insp-section-meta">暂无解译成果</span>
-                  <div class="ds-local-add-actions">
-                    <button type="button" id="btn-ds-ai-infer-open" class="ds-sort-pill is-accent-pill" title="调用已发布的训练模型或预置基座模型对当前数据集执行全图滑窗 AI 解译">AI 全图解译</button>
-                    <button type="button" id="btn-ds-asset-upload-toggle" class="ds-sort-pill" title="上传模型推理解译 GeoJSON 矢量或无损分类掩膜 PNG/COG">+ 上传成果</button>
+                  <span id="ds-insp-inferences-summary" class="insp-section-meta">暂无参与的解译任务</span>
+                </div>
+                <div class="ds-insp-inf-search-bar">
+                  <div class="ds-search-wrap">
+                    <svg class="ds-search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="7" cy="7" r="4.8" />
+                      <path d="m10.6 10.6 3.2 3.2" />
+                    </svg>
+                    <input id="inp-ds-inf-query" type="text" placeholder="检索任务名称或模型…" autocomplete="off" spellcheck="false" aria-label="检索参与的解译任务" />
+                    <button type="button" id="btn-ds-inf-query-clear" class="ds-query-clear hidden" title="清空检索" aria-label="清空检索">
+                      <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+                    </button>
                   </div>
                 </div>
-                <div id="ds-asset-upload-panel" class="ds-asset-upload-panel hidden">
-                  <div class="ds-asset-form-row">
-                    <input id="inp-ds-asset-title" type="text" maxlength="100" placeholder="成果名称（如：耕地图斑解译 v1）" />
-                  </div>
-                  <div class="ds-asset-form-row ds-asset-form-split">
-                    <input id="inp-ds-asset-model" type="text" maxlength="64" placeholder="模型标识（如 FTW / SAM2.1）" />
-                    <select id="sel-ds-asset-format" aria-label="成果数据格式">
-                      <option value="">自动识别格式</option>
-                      <option value="VECTOR">矢量图斑 (GeoJSON/FGB)</option>
-                      <option value="RASTER_MASK">无损分类掩膜 (PNG/COG)</option>
-                      <option value="ARCHIVE">归档压缩包 (ZIP)</option>
-                    </select>
-                  </div>
-                  <div class="ds-asset-form-row">
-                    <input id="inp-ds-asset-file" type="file" accept=".geojson,.json,.fgb,.png,.tif,.tiff,.zip" />
-                  </div>
-                  <div class="ds-asset-form-foot">
-                    <span class="ds-asset-hint">栅格掩膜仅限无损 PNG / COG，叠加图层支持卷帘对比</span>
-                    <div class="ds-asset-btns">
-                      <button type="button" id="btn-ds-asset-upload-cancel" class="btn btn-xs">取消</button>
-                      <button type="button" id="btn-ds-asset-upload-submit" class="btn btn-xs primary">上传挂载</button>
-                    </div>
-                  </div>
-                </div>
-                <div id="ds-ai-infer-jobs-box" class="ds-ai-infer-jobs-box hidden"></div>
                 <div id="ds-insp-inferences-list" class="ds-inferences-list"></div>
+                <div id="ds-insp-inferences-pagination" class="ds-pagination insp-scenes-pagination hidden" aria-label="解译任务分页导航">
+                  <span id="ds-insp-inferences-page-info" class="ds-page-info"></span>
+                  <div id="ds-insp-inferences-page-controls" class="ds-page-controls"></div>
+                </div>
               </div>
 
               <div id="ds-insp-pane-history" class="ds-insp-pane" role="tabpanel" hidden>
@@ -1551,6 +1579,10 @@
             </div>
             <div class="inspector-scroll ds-inspector-scroll">
               <div id="inf-proj-pipeline-list" class="ds-infer-list"></div>
+            </div>
+            <div id="inf-jobs-pagination" class="ds-pagination hidden" aria-label="AI 解译任务分页导航">
+              <span id="inf-jobs-page-info" class="ds-page-info"></span>
+              <div id="inf-jobs-page-controls" class="ds-page-controls"></div>
             </div>
           </aside>
 
@@ -2203,13 +2235,9 @@
     <div class="modal modal-md ds-picker-modal sp-picker-modal">
       <div class="modal-head">
         <h3 id="modal-sample-project-picker-title">打开样本工程</h3>
-        <div class="sp-picker-head-actions">
-          <button type="button" id="btn-sp-global-label-catalog" class="btn btn-xs" title="查看与维护全局 1~254 遥感预定义类别编码与 Nerd Fonts 图标">全局分类库</button>
-          <button type="button" id="btn-sp-picker-new" class="btn btn-xs primary">+ 新建工程</button>
-          <button type="button" class="close-btn" data-close-modal="modal-sample-project-picker" aria-label="关闭" title="关闭">
-            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
-          </button>
-        </div>
+        <button type="button" class="close-btn" data-close-modal="modal-sample-project-picker" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
       </div>
       <div class="ds-index-bar">
         <div class="ds-search-wrap">
@@ -4061,20 +4089,98 @@
             <span>标注任务范式（决定专属标绘工具与导出训练集结构）</span>
             <div id="sp-task-cards" class="sp-task-cards" role="radiogroup" aria-label="选择标注任务类型">
               <button type="button" class="sp-task-card active" data-sp-task="segmentation" role="radio" aria-checked="true">
-                <strong>地物分割</strong>
-                <span>多边形/斜框/路宽/一刀切 · 输出掩膜 + 防粘连边界</span>
+                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
+                  <rect width="76" height="56" class="sp-thumb-canvas" />
+                  <path d="M0 18h76M0 38h76M26 0v56M52 0v56" class="sp-thumb-grid" stroke-width="0.7" />
+                  <!-- 耕地多边形 + 防粘连边界 -->
+                  <polygon points="6,8 35,6 32,29 8,32" fill="rgba(26,127,55,0.20)" stroke="#1a7f37" stroke-width="1.25" />
+                  <polygon points="38,7 69,10 66,31 35,28" fill="rgba(45,164,78,0.14)" stroke="#2da44e" stroke-width="1.2" />
+                  <!-- 河道水体 -->
+                  <path d="M4,44 Q24,35 44,43 T74,39 L74,51 Q48,54 28,48 T4,53 Z" fill="rgba(9,105,218,0.18)" stroke="#0969da" stroke-width="1.15" />
+                  <!-- 一刀切/顶点控制点 -->
+                  <line x1="36.5" y1="5" x2="33.5" y2="31" class="sp-thumb-ink" stroke-width="1" stroke-dasharray="2 1.5" />
+                  <circle cx="6" cy="8" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
+                  <circle cx="35" cy="6" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
+                  <circle cx="32" cy="29" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
+                  <circle cx="8" cy="32" r="1.7" fill="var(--bg)" stroke="#1a7f37" stroke-width="1" />
+                </svg>
+                <div class="sp-task-card-body">
+                  <strong>地物分割</strong>
+                  <span>多边形/斜框/路宽/一刀切 · 输出掩膜 + 防粘连边界</span>
+                </div>
               </button>
               <button type="button" class="sp-task-card" data-sp-task="detection" role="radio" aria-checked="false">
-                <strong>目标检测</strong>
-                <span>有向旋转框 OBB / 正框 HBB · 输出 YOLO-OBB + DOTA</span>
+                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
+                  <rect width="76" height="56" class="sp-thumb-canvas" />
+                  <line x1="0" y1="44" x2="76" y2="12" class="sp-thumb-runway" stroke-width="5" />
+                  <line x1="0" y1="44" x2="76" y2="12" class="sp-thumb-grid" stroke-width="0.9" stroke-dasharray="4 3" />
+                  <!-- 有向旋转框 OBB #1（飞机） -->
+                  <g transform="translate(23 23) rotate(-26)">
+                    <rect x="-12" y="-8" width="24" height="16" fill="rgba(191,135,0,0.14)" stroke="#bf8700" stroke-width="1.25" />
+                    <path d="M-7,0 L7,0 M0,-5.5 L2,0 L0,5.5 M-5,-2.5 L-3.5,0 L-5,2.5" class="sp-thumb-ink" stroke-width="1.25" stroke-linecap="round" />
+                    <circle cx="12" cy="0" r="1.7" fill="#bf8700" />
+                  </g>
+                  <!-- 有向旋转框 OBB #2（舰船/车辆） -->
+                  <g transform="translate(54 36) rotate(22)">
+                    <rect x="-11" y="-5.5" width="22" height="11" fill="rgba(9,105,218,0.13)" stroke="#0969da" stroke-width="1.25" />
+                    <polygon points="-7,-2 4,-2 8,0 4,2 -7,2" class="sp-thumb-ink-fill" />
+                    <circle cx="11" cy="0" r="1.6" fill="#0969da" />
+                  </g>
+                  <!-- 正框 HBB -->
+                  <rect x="49" y="6" width="20" height="14" fill="rgba(130,80,223,0.12)" stroke="#8250df" stroke-width="1.15" stroke-dasharray="2.5 1.5" />
+                  <rect x="53" y="10" width="12" height="6" fill="rgba(130,80,223,0.28)" />
+                </svg>
+                <div class="sp-task-card-body">
+                  <strong>目标检测</strong>
+                  <span>有向旋转框 OBB / 正框 HBB · 输出 YOLO-OBB + DOTA</span>
+                </div>
               </button>
               <button type="button" class="sp-task-card" data-sp-task="change_detection" role="radio" aria-checked="false">
-                <strong>变化检测</strong>
-                <span>绑定 T1↔T2 双时相卷帘/闪现 · 输出 A/ + B/ + label/</span>
+                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
+                  <rect width="76" height="56" class="sp-thumb-canvas" />
+                  <!-- 左半 T1 前时相 -->
+                  <rect x="0" y="0" width="38" height="56" fill="rgba(26,127,55,0.06)" />
+                  <path d="M5 17 L34 13 L34 44 L7 46 Z" fill="rgba(26,127,55,0.16)" stroke="#2da44e" stroke-width="1" />
+                  <!-- 右半 T2 后时相（新增变化目标） -->
+                  <rect x="38" y="0" width="38" height="56" fill="rgba(9,105,218,0.04)" />
+                  <polygon points="43,15 69,13 67,38 44,41" fill="rgba(207,34,46,0.18)" stroke="#cf222e" stroke-width="1.25" />
+                  <path d="M46 21 L65 19 M46 27 L64 25 M47 33 L63 31" stroke="rgba(207,34,46,0.45)" stroke-width="0.95" />
+                  <!-- 卷帘中缝与 T1/T2 徽标 -->
+                  <line x1="38" y1="0" x2="38" y2="56" class="sp-thumb-divider" stroke-width="1.3" />
+                  <circle cx="38" cy="28" r="5.5" fill="var(--bg)" class="sp-thumb-divider" stroke-width="1.15" />
+                  <path d="M35.5 28h5M36.8 26.5 35.2 28l1.6 1.5M39.2 26.5 40.8 28l-1.6 1.5" fill="none" class="sp-thumb-ink" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" />
+                  <rect x="3" y="3" width="15" height="10" class="sp-thumb-pill" />
+                  <text x="10.5" y="10.2" text-anchor="middle" fill="#1a7f37" font-size="7" font-family="monospace" font-weight="700">T1</text>
+                  <rect x="58" y="3" width="15" height="10" class="sp-thumb-pill" />
+                  <text x="65.5" y="10.2" text-anchor="middle" fill="#cf222e" font-size="7" font-family="monospace" font-weight="700">T2</text>
+                </svg>
+                <div class="sp-task-card-body">
+                  <strong>变化检测</strong>
+                  <span>绑定 T1↔T2 双时相卷帘/闪现 · 输出 A/ + B/ + label/</span>
+                </div>
               </button>
               <button type="button" class="sp-task-card" data-sp-task="classification" role="radio" aria-checked="false">
-                <strong>场景分类</strong>
-                <span>网格点选/框选刷类（支持多标签） · 输出 ImageFolder</span>
+                <svg class="sp-task-thumb" viewBox="0 0 76 56" width="76" height="56" aria-hidden="true">
+                  <rect width="76" height="56" class="sp-thumb-canvas" />
+                  <!-- 3x3 网格场景分类块 -->
+                  <rect x="5" y="5" width="20" height="14" fill="rgba(26,127,55,0.22)" stroke="#2da44e" stroke-width="1" />
+                  <rect x="28" y="5" width="20" height="14" fill="rgba(26,127,55,0.22)" stroke="#2da44e" stroke-width="1" />
+                  <rect x="51" y="5" width="20" height="14" fill="rgba(191,135,0,0.20)" stroke="#bf8700" stroke-width="1" />
+                  <rect x="5" y="21" width="20" height="14" fill="rgba(9,105,218,0.18)" stroke="#0969da" stroke-width="1" />
+                  <rect x="28" y="21" width="20" height="14" fill="rgba(26,127,55,0.22)" stroke="#2da44e" stroke-width="1" />
+                  <rect x="51" y="21" width="20" height="14" fill="rgba(191,135,0,0.20)" stroke="#bf8700" stroke-width="1" />
+                  <rect x="5" y="37" width="20" height="14" fill="rgba(9,105,218,0.18)" stroke="#0969da" stroke-width="1" />
+                  <rect x="28" y="37" width="20" height="14" fill="rgba(130,80,223,0.18)" stroke="#8250df" stroke-width="1" />
+                  <rect x="51" y="37" width="20" height="14" fill="rgba(130,80,223,0.18)" stroke="#8250df" stroke-width="1" />
+                  <!-- 框选刷类高亮框 -->
+                  <rect x="3.5" y="3.5" width="46" height="33" fill="none" stroke="#0969da" stroke-width="1.2" stroke-dasharray="3 2" />
+                  <circle cx="44" cy="10" r="3.6" fill="#0969da" stroke="var(--bg)" stroke-width="0.9" />
+                  <path d="M42.3 10l1.2 1.2 2.3-2.4" fill="none" stroke="#ffffff" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <div class="sp-task-card-body">
+                  <strong>场景分类</strong>
+                  <span>网格点选/框选刷类（支持多标签） · 输出 ImageFolder</span>
+                </div>
               </button>
             </div>
           </div>
@@ -4657,9 +4763,12 @@
     <div class="modal modal-md ds-picker-modal" style="width: min(640px, 100%)">
       <div class="modal-head">
         <h3 id="modal-tr-ss-picker-title">选择已授权的训练样本集</h3>
-        <button type="button" class="close-btn" data-close-modal="modal-tr-sample-set-picker" aria-label="关闭" title="关闭">
-          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
-        </button>
+        <div class="sp-picker-head-actions">
+          <button type="button" id="btn-tr-ss-import-external" class="btn btn-xs primary" title="上传外部 ZIP 样本包并自动解析入库">+ 导入外部样本集</button>
+          <button type="button" class="close-btn" data-close-modal="modal-tr-sample-set-picker" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
       </div>
       <div class="ds-index-bar">
         <div class="ds-search-wrap">
@@ -4888,81 +4997,111 @@
           <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
         </button>
       </div>
+      <div class="tr-launch-stepper" role="tablist" aria-label="训练配置步骤">
+        <button type="button" class="tr-launch-step-btn active" data-tr-launch-step="1" role="tab" aria-selected="true">
+          <span class="tr-launch-step-num">1</span>
+          <span class="tr-launch-step-label">选择模型架构</span>
+        </button>
+        <button type="button" class="tr-launch-step-btn" data-tr-launch-step="2" role="tab" aria-selected="false">
+          <span class="tr-launch-step-num">2</span>
+          <span class="tr-launch-step-label">训练超参数与启动</span>
+        </button>
+      </div>
       <div class="tr-launch-modal-body">
-        <div id="tr-launch-context-box" class="pull-summary-box"></div>
+        <div id="tr-launch-step-1" class="tr-launch-step-pane">
+          <div id="tr-launch-context-box" class="pull-summary-box"></div>
 
-        <div class="tr-launch-section">
-          <div class="tr-launch-sec-head">
-            <strong>1. 选择遥感模型架构</strong>
-            <span id="tr-arch-match-hint" class="muted-text"></span>
+          <div class="tr-launch-section">
+            <div class="tr-launch-sec-head">
+              <strong>选择遥感模型架构</strong>
+              <span id="tr-arch-match-hint" class="muted-text"></span>
+            </div>
+            <div id="tr-arch-cards-grid" class="tr-arch-cards-grid"></div>
           </div>
-          <div id="tr-arch-cards-grid" class="tr-arch-cards-grid"></div>
         </div>
 
-        <div class="tr-launch-section">
-          <div class="tr-launch-sec-head">
-            <strong>2. 训练超参数与遥感增强策略</strong>
-            <span class="muted-text">切换架构自动填入推荐值，也可基于前次实验微调对比</span>
+        <div id="tr-launch-step-2" class="tr-launch-step-pane hidden">
+          <div id="tr-launch-selected-arch-bar" class="tr-launch-selected-arch-bar">
+            <div class="tr-launch-selected-arch-meta">
+              <div class="tr-launch-selected-arch-title">
+                <strong id="tr-launch-selected-arch-name">-</strong>
+                <code id="tr-launch-selected-arch-id" class="tr-arch-id mono-text" translate="no">-</code>
+              </div>
+              <div id="tr-launch-selected-arch-sub" class="tr-launch-selected-arch-sub mono-text"></div>
+            </div>
+            <div class="tr-launch-selected-arch-actions">
+              <button type="button" id="btn-tr-launch-step2-topo" class="btn btn-xs">结构图</button>
+              <button type="button" id="btn-tr-launch-change-arch" class="btn btn-xs">更换架构</button>
+            </div>
           </div>
-          <div class="tr-hparams-grid">
-            <label class="field">
-              <span>训练总轮数 (Epochs)</span>
-              <input id="inp-tr-hp-epochs" type="number" min="1" max="500" value="30" />
-            </label>
-            <label class="field">
-              <span>批次大小 (Batch Size)</span>
-              <input id="inp-tr-hp-batch" type="number" min="1" max="64" value="8" />
-            </label>
-            <label class="field">
-              <span>初始学习率 (Learning Rate)</span>
-              <input id="inp-tr-hp-lr" type="number" step="0.00005" min="0.000001" max="0.1" value="0.0005" />
-            </label>
-            <label class="field">
-              <span>训练输入尺寸 (px)</span>
-              <select id="sel-tr-hp-imgsize">
-                <option value="256">256 × 256 px</option>
-                <option value="512" selected>512 × 512 px</option>
-                <option value="640">640 × 640 px</option>
-                <option value="800">800 × 800 px</option>
-                <option value="1024">1024 × 1024 px</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>优化器</span>
-              <select id="sel-tr-hp-opt">
-                <option value="adamw" selected>AdamW (余弦退火 Cosine)</option>
-                <option value="sgd">SGD + Momentum (0.9)</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>早停耐心轮数 (Patience)</span>
-              <input id="inp-tr-hp-patience" type="number" min="3" max="100" value="10" />
-            </label>
-            <label class="field">
-              <span>遥感空间与辐射增强</span>
-              <select id="sel-tr-hp-aug">
-                <option value="rs_standard" selected>标准遥感增强 (8向旋转翻转+辐射抖动)</option>
-                <option value="none">关闭数据增强</option>
-              </select>
-            </label>
-            <label class="field">
-              <span>混合精度加速 (AMP)</span>
-              <select id="sel-tr-hp-amp">
-                <option value="true" selected>FP16 混合精度 (推荐)</option>
-                <option value="false">FP32 全精度</option>
-              </select>
+
+          <div class="tr-launch-section">
+            <div class="tr-launch-sec-head">
+              <strong>训练超参数与遥感增强策略</strong>
+              <span class="muted-text">已自动填入该架构推荐值，可按需微调</span>
+            </div>
+            <div class="tr-hparams-grid">
+              <label class="field">
+                <span>训练总轮数 (Epochs)</span>
+                <input id="inp-tr-hp-epochs" type="number" min="1" max="500" value="30" />
+              </label>
+              <label class="field">
+                <span>批次大小 (Batch Size)</span>
+                <input id="inp-tr-hp-batch" type="number" min="1" max="64" value="8" />
+              </label>
+              <label class="field">
+                <span>初始学习率 (Learning Rate)</span>
+                <input id="inp-tr-hp-lr" type="number" step="0.00005" min="0.000001" max="0.1" value="0.0005" />
+              </label>
+              <label class="field">
+                <span>训练输入尺寸 (px)</span>
+                <select id="sel-tr-hp-imgsize">
+                  <option value="256">256 × 256 px</option>
+                  <option value="512" selected>512 × 512 px</option>
+                  <option value="640">640 × 640 px</option>
+                  <option value="800">800 × 800 px</option>
+                  <option value="1024">1024 × 1024 px</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>优化器</span>
+                <select id="sel-tr-hp-opt">
+                  <option value="adamw" selected>AdamW (余弦退火 Cosine)</option>
+                  <option value="sgd">SGD + Momentum (0.9)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>早停耐心轮数 (Patience)</span>
+                <input id="inp-tr-hp-patience" type="number" min="3" max="100" value="10" />
+              </label>
+              <label class="field">
+                <span>遥感空间与辐射增强</span>
+                <select id="sel-tr-hp-aug">
+                  <option value="rs_standard" selected>标准遥感增强 (8向旋转翻转+辐射抖动)</option>
+                  <option value="none">关闭数据增强</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>混合精度加速 (AMP)</span>
+                <select id="sel-tr-hp-amp">
+                  <option value="true" selected>FP16 混合精度 (推荐)</option>
+                  <option value="false">FP32 全精度</option>
+                </select>
+              </label>
+            </div>
+            <label class="field" style="margin-top: 8px">
+              <span>本次实验备注（可选，方便在实验列表中区分调参意图）</span>
+              <input id="inp-tr-run-note" type="text" maxlength="80" placeholder="如：基线实验 / 调小 lr=3e-4 + 开启边界防粘连…" />
             </label>
           </div>
-          <label class="field" style="margin-top: 8px">
-            <span>本次实验备注（可选，方便在实验列表中区分调参意图）</span>
-            <input id="inp-tr-run-note" type="text" maxlength="80" placeholder="如：基线实验 / 调小 lr=3e-4 + 开启边界防粘连…" />
-          </label>
         </div>
       </div>
       <div class="modal-foot">
         <span id="tr-launch-worker-hint" class="muted-text" style="margin-right:auto;font-size:12px"></span>
         <button type="button" class="btn" data-close-modal="modal-tr-launch-run">取消</button>
-        <button type="button" id="btn-tr-submit-run" class="btn primary">启动本次训练</button>
+        <button type="button" id="btn-tr-launch-prev" class="btn hidden">上一项</button>
+        <button type="button" id="btn-tr-launch-next" class="btn primary">下一项</button>
+        <button type="button" id="btn-tr-submit-run" class="btn primary hidden">启动本次训练</button>
       </div>
     </div>
   </div>
@@ -5481,8 +5620,91 @@
     </div>
   </div>
 
+  <!-- 模态框：导入外部样本集 (ZIP) -->
+  <div id="modal-sample-set-import" class="overlay hidden" style="z-index: 72" role="dialog" aria-modal="true" aria-labelledby="modal-ss-import-title">
+    <div class="modal modal-md" style="width: min(560px, calc(100vw - 24px))">
+      <div class="modal-head">
+        <h3 id="modal-ss-import-title">导入外部样本集 (ZIP)</h3>
+        <button type="button" class="close-btn" data-close-modal="modal-sample-set-import" aria-label="关闭" title="关闭">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+      <form id="form-ss-import" style="display:flex;flex-direction:column">
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px">
+        <div id="ss-import-dropzone" style="border:1px dashed var(--line-hover, var(--line));background:var(--bg-soft);padding:16px;text-align:center;cursor:pointer">
+          <input id="inp-ss-import-file" type="file" accept=".zip,application/zip" class="hidden" />
+          <div style="font-size:13px;font-weight:600;color:var(--text)">点击选择或拖拽外部样本集 .zip 压缩包至此</div>
+          <div id="ss-import-file-hint" class="muted-text" style="font-size:11.5px;margin-top:4px">最大支持 2 GB · 自动兼容 ImageBot 标准包与常见开源遥感样本目录</div>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field-label">
+            <span>样本集名称</span>
+            <input id="inp-ss-import-name" type="text" placeholder="留空默认使用压缩包文件名" autocomplete="off" />
+          </label>
+          <label class="field-label">
+            <span>样本集编码（可选）</span>
+            <input id="inp-ss-import-code" type="text" placeholder="留空自动生成英文代号" autocomplete="off" spellcheck="false" />
+          </label>
+        </div>
+
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+          <label class="field-label">
+            <span>任务类型</span>
+            <select id="sel-ss-import-task">
+              <option value="auto">自动识别目录结构（推荐）</option>
+              <option value="segmentation">地物分割 (images/ + masks/)</option>
+              <option value="detection">目标检测 (images/ + labels/)</option>
+              <option value="change_detection">变化检测 (A/ + B/ + label/)</option>
+              <option value="classification">场景分类 (train/&lt;类别&gt;/)</option>
+            </select>
+          </label>
+          <label class="field-label">
+            <span>目标分辨率 GSD（米 · 可选）</span>
+            <input id="inp-ss-import-gsd" type="number" step="0.01" min="0.01" placeholder="例如 0.5 或 10" />
+          </label>
+        </div>
+
+        <label class="field-label">
+          <span>备注说明（可选）</span>
+          <input id="inp-ss-import-desc" type="text" placeholder="记录样本来源、适用区域或传感器类型…" autocomplete="off" />
+        </label>
+
+        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);cursor:pointer">
+          <input id="chk-ss-import-public" type="checkbox" />
+          <span>设为平台公开样本集（允许其他用户引用训练）</span>
+        </label>
+
+        <div style="background:var(--bg-soft);border:1px solid var(--line);padding:9px 11px;font-size:11.5px;color:var(--text-2);line-height:1.6">
+          <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:3px">
+            <strong style="color:var(--text)">支持自动解析的 ZIP 目录规范：</strong>
+            <a href="/ui/sample_set_spec.html" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none;font-size:11.5px">查看完整格式说明 ↗</a>
+          </div>
+          • 已含 <code>sample_set_manifest.json</code>：原样导入并保留全部类别/元信息<br />
+          • <strong>分割</strong>：<code>images/{train,val}/</code> + <code>masks/{train,val}/</code>（单通道 8-bit 索引 PNG）<br />
+          • <strong>检测</strong>：<code>images/{train,val}/</code> + <code>labels/{train,val}/</code>（YOLO/OBB）+ 可选 <code>dataset.yaml</code><br />
+          • <strong>变化检测</strong>：<code>A/{train,val}/</code> + <code>B/{train,val}/</code> + <code>label/{train,val}/</code>；<strong>分类</strong>：<code>{train,val}/&lt;类别名&gt;/</code>
+        </div>
+
+        <div id="ss-import-progress-wrap" class="hidden" style="display:flex;flex-direction:column;gap:5px">
+          <div style="display:flex;justify-content:space-between;font-size:12px">
+            <span id="ss-import-progress-label">正在上传样本集…</span>
+            <span id="ss-import-progress-pct" class="mono-text">0%</span>
+          </div>
+          <div class="tr-vram-bar" style="height:6px"><div id="ss-import-progress-fill" class="tr-vram-fill" style="width:0%"></div></div>
+        </div>
+        <div id="ss-import-error" class="hidden" style="font-size:12px;color:var(--danger,#cf222e);background:var(--danger-bg,rgba(207,34,46,0.08));border:1px solid var(--danger-line,rgba(207,34,46,0.3));padding:8px 10px"></div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" data-close-modal="modal-sample-set-import">取消</button>
+          <button type="submit" id="btn-ss-import-submit" class="btn primary">开始导入</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <div id="toast-container" class="toast-container"></div>
 
-  <script type="module" src="/ui/app.js?v=303"></script>
+  <script type="module" src="/ui/app.js?v=304"></script>
 </body>
 </html>

@@ -74,7 +74,8 @@ const rawJsSize =
   fs.statSync(path.join(webDir, "js/core/utils.js")).size +
   fs.statSync(path.join(webDir, "js/modules/date_picker.js")).size +
   fs.statSync(path.join(webDir, "js/modules/inference.js")).size +
-  fs.statSync(path.join(webDir, "js/modules/compute.js")).size;
+  fs.statSync(path.join(webDir, "js/modules/compute.js")).size +
+  fs.statSync(path.join(webDir, "js/modules/sample_set_import.js")).size;
 const rawCssSize = fs.statSync(path.join(webDir, "styles.css")).size;
 
 const kb = (n) => `${(n / 1024).toFixed(1)} KB`;

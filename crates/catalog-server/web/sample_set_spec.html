@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ImageBot 样本集规格、格式规范与外部导入说明</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/image-bot.svg" />
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-soft: #f6f8fa;
+      --bg-code: #f3f5f8;
+      --text: #1f2328;
+      --text-2: #59636e;
+      --line: #d0d7de;
+      --accent: #0969da;
+      --ok: #1a7f37;
+      --ok-bg: rgba(26, 127, 55, 0.08);
+      --warn: #9a6700;
+      --warn-bg: rgba(154, 103, 0, 0.08);
+      --danger: #cf222e;
+      --danger-bg: rgba(207, 34, 46, 0.08);
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    }
+    [data-theme="dark"] {
+      --bg: #0d1117;
+      --bg-soft: #161b22;
+      --bg-code: #161b22;
+      --text: #e6edf3;
+      --text-2: #8b949e;
+      --line: #30363d;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --ok-bg: rgba(63, 185, 80, 0.12);
+      --warn: #d29922;
+      --warn-bg: rgba(210, 153, 34, 0.12);
+      --danger: #f85149;
+      --danger-bg: rgba(248, 81, 73, 0.12);
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.65;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      height: 52px;
+      padding: 0 24px;
+      background: var(--bg);
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 700;
+      font-size: 15px;
+    }
+    .brand img { width: 24px; height: 24px; }
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border: 1px solid var(--line);
+      background: var(--bg-soft);
+      color: var(--text-2);
+    }
+    .head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .btn {
+      appearance: none;
+      height: 28px;
+      padding: 0 11px;
+      border: 1px solid var(--line);
+      background: var(--bg-soft);
+      color: var(--text);
+      font-size: 12px;
+      font-family: inherit;
+      cursor: pointer;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .layout {
+      max-width: 1180px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 220px minmax(0, 1fr);
+      min-height: calc(100vh - 52px);
+    }
+    aside.toc {
+      position: sticky;
+      top: 52px;
+      height: calc(100vh - 52px);
+      overflow-y: auto;
+      padding: 20px 16px;
+      border-right: 1px solid var(--line);
+      background: var(--bg-soft);
+    }
+    .toc-title {
+      font-size: 11.5px;
+      font-weight: 700;
+      color: var(--text-2);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin: 0 0 10px 8px;
+    }
+    .toc a {
+      display: block;
+      padding: 6px 8px;
+      color: var(--text-2);
+      text-decoration: none;
+      font-size: 12.5px;
+      border-left: 2px solid transparent;
+    }
+    .toc a:hover {
+      color: var(--text);
+      background: var(--bg);
+      border-left-color: var(--accent);
+    }
+    main {
+      padding: 28px 36px 64px;
+      min-width: 0;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .lead {
+      margin: 0 0 24px;
+      color: var(--text-2);
+      font-size: 14px;
+    }
+    h2 {
+      margin: 34px 0 12px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--line);
+      font-size: 18px;
+      font-weight: 700;
+      scroll-margin-top: 68px;
+    }
+    h3 {
+      margin: 22px 0 8px;
+      font-size: 14.5px;
+      font-weight: 700;
+      scroll-margin-top: 68px;
+    }
+    p { margin: 8px 0; }
+    ul, ol { margin: 8px 0; padding-left: 22px; }
+    li { margin: 4px 0; }
+    code {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 1px 5px;
+      background: var(--bg-code);
+      border: 1px solid var(--line);
+    }
+    pre {
+      margin: 10px 0 14px;
+      padding: 12px 14px;
+      background: var(--bg-code);
+      border: 1px solid var(--line);
+      overflow-x: auto;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    pre code {
+      padding: 0;
+      border: none;
+      background: transparent;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 12px 0 16px;
+      font-size: 12.5px;
+    }
+    th, td {
+      border: 1px solid var(--line);
+      padding: 8px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--bg-soft);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    .callout {
+      padding: 11px 14px;
+      margin: 14px 0;
+      border: 1px solid var(--line);
+      border-left: 3px solid var(--accent);
+      background: var(--bg-soft);
+      font-size: 13px;
+    }
+    .callout.is-ok { border-left-color: var(--ok); background: var(--ok-bg); }
+    .callout.is-warn { border-left-color: var(--warn); background: var(--warn-bg); }
+    .callout.is-danger { border-left-color: var(--danger); background: var(--danger-bg); }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 14px;
+      margin: 12px 0;
+    }
+    .spec-card {
+      border: 1px solid var(--line);
+      background: var(--bg-soft);
+      padding: 12px 14px;
+    }
+    .spec-card h4 {
+      margin: 0 0 6px;
+      font-size: 13.5px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .badge {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 1px 6px;
+      border: 1px solid var(--line);
+      background: var(--bg);
+      color: var(--accent);
+    }
+    @media (max-width: 860px) {
+      .layout { grid-template-columns: 1fr; }
+      aside.toc { display: none; }
+      main { padding: 20px 18px 48px; }
+      .grid-2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <img src="/ui/image-bot.svg" alt="ImageBot" />
+      <span>ImageBot 样本集规格与导入规范</span>
+      <span class="brand-tag">imagebot.sample_set.v1</span>
+    </div>
+    <div class="head-actions">
+      <button type="button" id="btn-toggle-theme" class="btn">切换深/浅主题</button>
+      <a href="/" class="btn">返回工作台</a>
+    </div>
+  </header>
+
+  <div class="layout">
+    <aside class="toc" aria-label="目录导航">
+      <div class="toc-title">文档目录</div>
+      <a href="#overview">1. 格式总览与核心约定</a>
+      <a href="#task-layouts">2. 四大任务目录结构</a>
+      <a href="#seg-spec">2.1 地物分割 (segmentation)</a>
+      <a href="#det-spec">2.2 目标检测 (detection)</a>
+      <a href="#cd-spec">2.3 变化检测 (change_detection)</a>
+      <a href="#cls-spec">2.4 场景分类 (classification)</a>
+      <a href="#manifest">3. sample_set_manifest.json 规范</a>
+      <a href="#import-rules">4. 导入外部样本集 (ZIP) 要求</a>
+      <a href="#checklist">5. 常见问题与排查清单</a>
+      <a href="#api-import">6. HTTP API 批量导入示例</a>
+    </aside>
+
+    <main>
+      <h1>ImageBot 遥感 AI 样本集规格与外部导入说明</h1>
+      <p class="lead">
+        本文档定义 ImageBot 平台输出的标准样本集目录规范（<code>imagebot.sample_set.v1</code>），以及将外部开源/自有遥感样本集（如 LoveDA、FTW、SpaceNet、DOTA 等）打包为 ZIP 导入平台训练与浏览时的格式要求。
+      </p>
+
+      <h2 id="overview">1. 格式总览与核心约定</h2>
+      <div class="callout is-ok">
+        <strong>统一存储与版本隔离：</strong>平台导出的每份样本集均存放在共享目录 <code>&lt;CATALOG_SHARED_AI_DIR&gt;/sample-sets/&lt;code&gt;_v&lt;版本号&gt;/</code>，可通过 Web 端打包下载为 <code>.zip</code>，也可直接供 <code>ib-modules</code> GPU 容器零拷贝读取训练。
+      </div>
+      <table>
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th>标准要求</th>
+            <th>说明</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>空间参考 (CRS)</td>
+            <td><code>EPSG:4326</code> (WGS84 经纬度)</td>
+            <td>清单中的 <code>bbox_epsg4326</code> 严格遵循 <code>[minLon, minLat, maxLon, maxLat]</code> 顺序；纯切片无地理坐标时可省略。</td>
+          </tr>
+          <tr>
+            <td>影像格式与位深</td>
+            <td><code>rgb_8bit</code> (PNG/JPG) 或 <code>multiband_16bit</code> (GeoTIFF)</td>
+            <td>同一样本集内所有切片的通道模式、波段数（如 3/4 波段）与推荐尺寸（<code>256</code> / <code>512</code> / <code>1024</code>）应保持一致。</td>
+          </tr>
+          <tr>
+            <td>数据划分 (Split)</td>
+            <td><code>train</code> / <code>val</code> / <code>test</code></td>
+            <td>强烈建议同时包含 <code>train</code> 与 <code>val</code> 子目录，确保训练时可正常计算验证集 IoU / mAP / F1 指标。</td>
+          </tr>
+          <tr>
+            <td>忽略像素值</td>
+            <td><code>ignore_index = 255</code></td>
+            <td>分割/变化检测掩膜中，无数据区或未标注区填 <code>255</code>，训练损失函数会自动忽略。</td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h2 id="task-layouts">2. 四大任务目录结构与标注格式</h2>
+
+      <h3 id="seg-spec">2.1 地物分割（<code>segmentation</code>）</h3>
+      <p>适用于耕地地块、建筑物、水体、道路、林地等像素级语义分割与实例边界分割（如 FTW、LoveDA、SpaceNet）。</p>
+      <pre><code>my_seg_samples_v1/
+├── sample_set_manifest.json          # 标准清单（导入外部包时可选，缺失则自动生成）
+├── images/
+│   ├── train/  p0001.tif  (或 .png)   # 原始切片影像（RGB 8-bit 或多波段 16-bit GeoTIFF）
+│   └── val/    p0101.tif
+├── masks/
+│   ├── train/  p0001.png             # 必填：单通道 8-bit 类别索引 PNG（与 images 同名）
+│   └── val/    p0101.png
+└── boundaries/                       # 可选：单通道 8-bit 地块边界防粘连掩膜（0=非边界, 1/255=边界）
+    ├── train/  p0001.png
+    └── val/    p0101.png</code></pre>
+      <div class="callout is-danger">
+        <strong>掩膜红线：</strong><code>masks/</code> 必须是<strong>单通道 8-bit 灰度/索引 PNG</strong>（像素值 <code>0</code>=背景，<code>1..K</code>=连续前景类别索引，<code>255</code>=忽略），<strong>严禁</strong>直接放入 3 通道彩色渲染图（RGB 伪彩图会导致类别索引错乱）。
+      </div>
+
+      <h3 id="det-spec">2.2 目标检测（<code>detection</code>）</h3>
+      <p>适用于飞机、舰船、油罐、风电、车辆等旋转框（OBB）与水平框（HBB）目标检测，原生兼容 Ultralytics YOLO 与 DOTA。</p>
+      <pre><code>my_det_samples_v1/
+├── sample_set_manifest.json          # 标准清单（外部导入可选）
+├── dataset.yaml                      # 推荐提供：Ultralytics 标准配置（含 names 类别映射）
+├── annotations_coco.json             # 可选：COCO 标注格式
+├── images/
+│   ├── train/  s0001.png
+│   └── val/    s0101.png
+├── labels/                           # YOLO-OBB 或 YOLO-HBB 归一化标签（与 images 同名 .txt）
+│   ├── train/  s0001.txt
+│   └── val/    s0101.txt
+└── labelTxt/                         # 可选：DOTA 像素坐标 8 点旋转框标签
+    ├── train/  s0001.txt
+    └── val/    s0101.txt</code></pre>
+      <p><code>labels/*.txt</code> 单行格式（坐标均归一化到 <code>[0, 1]</code>，类别索引 <code>cls_idx</code> 从 <code>0</code> 开始）：</p>
+      <pre><code># YOLO-OBB 旋转框（8 顶点坐标）
+&lt;cls_idx&gt; x1 y1 x2 y2 x3 y3 x4 y4
+# YOLO-HBB 水平框
+&lt;cls_idx&gt; cx cy w h</code></pre>
+
+      <h3 id="cd-spec">2.3 变化检测（<code>change_detection</code>）</h3>
+      <p>适用于双时相（前时相 T1 vs 后时相 T2）违建监测、耕地非农化、灾损评估。</p>
+      <pre><code>my_cd_samples_v1/
+├── sample_set_manifest.json          # 标准清单（外部导入可选）
+├── A/                                # T1 前时相切片
+│   ├── train/  c0001.png
+│   └── val/    c0101.png
+├── B/                                # T2 后时相切片（必须与 A 同名且像素尺寸完全一致）
+│   ├── train/  c0001.png
+│   └── val/    c0101.png
+├── label/                            # 单通道 8-bit 变化掩膜（0=未变化, 1/255=变化区域）
+│   ├── train/  c0001.png
+│   └── val/    c0101.png
+└── list/                             # 可选：切片列表
+    ├── train.txt
+    └── val.txt</code></pre>
+
+      <h3 id="cls-spec">2.4 场景分类（<code>classification</code>）</h3>
+      <p>适用于标准 ImageFolder 遥感地物场景分类（如 EuroSAT、NWPU-RESISC45）。</p>
+      <pre><code>my_cls_samples_v1/
+├── sample_set_manifest.json          # 标准清单（外部导入可选）
+├── labels.csv                        # 可选：多标签/单标签汇总表
+├── train/
+│   ├── dry_farmland/  img_001.png
+│   ├── arbor_forest/  img_002.png
+│   └── residential/   img_003.png
+└── val/
+    ├── dry_farmland/  img_101.png
+    └── arbor_forest/  img_102.png</code></pre>
+
+      <h2 id="manifest">3. <code>sample_set_manifest.json</code> 完整规范</h2>
+      <p>当导入的外部 ZIP 不含此文件时，平台会自动扫描目录结构、探测图像分辨率并按以下格式自动生成：</p>
+      <pre><code>{
+  "schema": "imagebot.sample_set.v1",
+  "code": "openrs-ftw-parcels",
+  "version": 1,
+  "task_type": "segmentation",
+  "channel_mode": "rgb_8bit",
+  "band_count": 3,
+  "band_names": ["R", "G", "B"],
+  "patch_size": 512,
+  "overlap": 64,
+  "target_gsd_m": 3.0,
+  "ignore_index": 255,
+  "image_ext": "png",
+  "remap_contiguous": true,
+  "label_classes": [
+    { "id": 12, "key": "dry_farmland", "name": "旱地耕地", "color": "#22c55e" }
+  ],
+  "train_index_to_class_id": [0, 12],
+  "split_counts": { "train": 145, "val": 37, "test": 0, "total": 182 },
+  "patches": [
+    {
+      "patch_id": "ftw_00013_5",
+      "split": "train",
+      "image": "images/train/ftw_00013_5.png",
+      "mask": "masks/train/ftw_00013_5.png",
+      "boundary_mask": "boundaries/train/ftw_00013_5.png",
+      "bbox_epsg4326": [13.4917, 48.5271, 13.5056, 48.5408],
+      "gsd_m": 3.0
+    }
+  ]
+}</code></pre>
+
+      <h2 id="import-rules">4. 导入外部样本集（ZIP）要求与自动解析能力</h2>
+      <div class="grid-2">
+        <div class="spec-card">
+          <h4>模式 A：平台标准导出包 <span class="badge">零配置原样导入</span></h4>
+          <p>压缩包内已包含 <code>sample_set_manifest.json</code> 时，系统直接校验清单与切片路径，完整保留全部类别字典、波段信息、分辨率与空间坐标。</p>
+        </div>
+        <div class="spec-card">
+          <h4>模式 B：外部开源/自有样本包 <span class="badge">自动识别生成清单</span></h4>
+          <p>无需手写 JSON，只需按第 2 节任一目录规范打包为 <code>.zip</code> 上传，系统自动识别任务类型、探测切片尺寸、解析 <code>dataset.yaml</code> 或分类目录名并合成标准清单。</p>
+        </div>
+      </div>
+      <ul>
+        <li><strong>打包容量限制</strong>：单个 ZIP 压缩包最大支持 <strong>2 GB</strong>（流式落盘解压，不占内存）。</li>
+        <li><strong>外层文件夹容错</strong>：支持直接压缩根目录内容，也支持外层套一层文件夹（如 <code>my_dataset/images/...</code>），系统会自动剥离单层包装目录并自动忽略 macOS 的 <code>__MACOSX/</code> 与 <code>.DS_Store</code>。</li>
+        <li><strong>文件配对规则</strong>：影像与标签通过<strong>主文件名（stem）</strong>精确配对，例如 <code>images/train/tile_01.tif</code> 与 <code>masks/train/tile_01.png</code>（允许扩展名不同，但主文件名必须一致）。</li>
+        <li><strong>安全校验</strong>：严禁压缩包内包含绝对路径或 <code>../</code> 路径穿越条目，否则会被安全拒绝。</li>
+      </ul>
+
+      <h2 id="checklist">5. 常见问题与排查清单</h2>
+      <div class="callout is-warn">
+        <strong>导入失败最常见的 4 个原因：</strong>
+        <ol>
+          <li><strong>目录层级过深</strong>：例如套了两层目录 <code>outer/inner/images/train/</code>，请确保最多只包一层外目录。</li>
+          <li><strong>缺少 <code>train/</code> 或 <code>val/</code> 划分子目录</strong>：图片直接放在 <code>images/</code> 下而未分 <code>train/</code> / <code>val/</code> 时无法匹配，请至少建立 <code>train/</code> 子目录。</li>
+          <li><strong>文件名未对齐</strong>：例如影像叫 <code>img_001.png</code> 但掩膜叫 <code>img_001_mask.png</code>，请统一为同名 <code>img_001.png</code>。</li>
+          <li><strong>分割掩膜为 RGB 彩色图</strong>：训练时需单通道 8-bit 索引 PNG，建议导入前转换为灰度索引图（<code>0</code>=背景，<code>1..K</code>=前景类别）。</li>
+        </ol>
+      </div>
+
+      <h2 id="api-import">6. HTTP API 批量导入示例（<code>curl</code>）</h2>
+      <p>除通过 Web 界面「样本工程 → 样本操作 → 导入样本集」上传外，也支持脚本调用 REST API 自动化批量导入：</p>
+      <pre><code>curl -X POST "http://&lt;HOST&gt;:7605/api/v1/model/sample-sets/import" \
+  -H "Authorization: Bearer &lt;YOUR_TOKEN&gt;" \
+  -F "file=@./my_farmland_samples.zip" \
+  -F "name=华北高标准耕地样本集" \
+  -F "code=huabei-farmland" \
+  -F "task_type=auto" \
+  -F "target_gsd_m=2.0" \
+  -F "is_public=false"</code></pre>
+    </main>
+  </div>
+
+  <script>
+    (function () {
+      const KEY = "cangling-catalog-theme";
+      function applyTheme(t) {
+        document.documentElement.setAttribute("data-theme", t === "dark" ? "dark" : "light");
+      }
+      applyTheme(localStorage.getItem(KEY) || "light");
+      document.getElementById("btn-toggle-theme")?.addEventListener("click", () => {
+        const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+        localStorage.setItem(KEY, next);
+        applyTheme(next);
+      });
+    })();
+  </script>
+</body>
+</html>

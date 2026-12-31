@@ -7,7 +7,7 @@ use std::{
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, Path as AxumPath, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
@@ -48,6 +48,13 @@ pub(crate) fn build_training_routes() -> Router<AppState> {
             post(api_upload_training_run_weights),
         )
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024));
+
+    let sample_set_import_route = Router::new()
+        .route(
+            "/api/v1/model/sample-sets/import",
+            post(api_import_sample_set_zip),
+        )
+        .layer(DefaultBodyLimit::max(2 * 1024 * 1024 * 1024));
 
     Router::new()
         .route(
@@ -209,6 +216,7 @@ pub(crate) fn build_training_routes() -> Router<AppState> {
             get(api_tile_inference_asset_mvt),
         )
         .merge(weights_upload_route)
+        .merge(sample_set_import_route)
 }
 
 pub(crate) fn resolve_safe_shared_subpath(
@@ -4574,4 +4582,896 @@ async fn api_delete_inference_project(
     }
     let deleted = repo.delete_inference_project(cur.project_id).await?;
     Ok(Json(json!({ "ok": true, "deleted": deleted, "project_id": cur.project_id })))
+}
+
+struct ImportedSampleSetSummary {
+    task_type: String,
+    channel_mode: String,
+    band_count: i32,
+    band_names: Vec<String>,
+    patch_size: i32,
+    overlap: i32,
+    target_gsd_m: Option<f64>,
+    label_classes: Vec<DatasetLabelClass>,
+    patch_count: i32,
+    total_size_bytes: i64,
+    split_counts: Value,
+    class_stats: Value,
+    manifest_json: Value,
+    manifest_sha256: String,
+    generated_manifest: bool,
+}
+
+fn is_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "webp"
+    )
+}
+
+fn sanitize_zip_rel_components(raw: &str) -> Option<Vec<String>> {
+    let norm = raw.replace('\\', "/");
+    let mut parts = Vec::new();
+    for seg in norm.split('/') {
+        let s = seg.trim();
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        if s == ".." || s.contains('\0') {
+            return None;
+        }
+        parts.push(s.to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if parts[0] == "__MACOSX"
+        || parts
+            .last()
+            .is_some_and(|f| f == ".DS_Store" || f.starts_with("._"))
+    {
+        return None;
+    }
+    Some(parts)
+}
+
+fn list_split_files_map(root: &Path, sub: &str, split: &str) -> Vec<(String, String, String)> {
+    // Returns Vec<(stem, ext_lower, rel_path_posix)>
+    let dir = root.join(sub).join(split);
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let ext = p
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let rel = format!("{sub}/{split}/{fname}");
+        out.push((stem, ext, rel));
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+fn parse_yolo_dataset_yaml_names(yaml_path: &Path) -> Vec<DatasetLabelClass> {
+    let Ok(text) = std::fs::read_to_string(yaml_path) else {
+        return Vec::new();
+    };
+    let palette = [
+        "#22c55e", "#3b82f6", "#f59e0b", "#ef4444", "#a855f7", "#06b6d4", "#ec4899", "#84cc16",
+    ];
+    let mut classes = Vec::new();
+    let mut in_names = false;
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("names:") {
+            let rest = rest.trim();
+            if rest.starts_with('[') && rest.ends_with(']') {
+                for (idx, item) in rest[1..rest.len() - 1].split(',').enumerate() {
+                    let cname = item.trim().trim_matches(|c| c == '\'' || c == '"');
+                    if !cname.is_empty() {
+                        classes.push(DatasetLabelClass {
+                            id: (idx as i32) + 1,
+                            key: cname.to_string(),
+                            name: cname.to_string(),
+                            color: palette[idx % palette.len()].to_string(),
+                            icon: None,
+                            category_group: None,
+                        });
+                    }
+                }
+                break;
+            }
+            in_names = true;
+            continue;
+        }
+        if in_names {
+            if !raw_line.starts_with(' ') && !raw_line.starts_with('\t') {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if let Ok(idx) = k.trim().parse::<usize>() {
+                    let cname = v.trim().trim_matches(|c| c == '\'' || c == '"');
+                    if !cname.is_empty() {
+                        classes.push(DatasetLabelClass {
+                            id: (idx as i32) + 1,
+                            key: cname.to_string(),
+                            name: cname.to_string(),
+                            color: palette[idx % palette.len()].to_string(),
+                            icon: None,
+                            category_group: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    classes
+}
+
+fn unpack_and_analyze_imported_sample_set(
+    zip_path: &Path,
+    dest_dir: &Path,
+    code: &str,
+    version: i32,
+    requested_task_type: &str,
+    requested_gsd_m: Option<f64>,
+) -> Result<ImportedSampleSetSummary, CatalogError> {
+    let file = std::fs::File::open(zip_path)
+        .map_err(|e| CatalogError::InvalidInput(format!("无法读取上传的 ZIP 文件: {e}")))?;
+    let mut archive = zip::ZipArchive::new(file)
+        .map_err(|e| CatalogError::InvalidInput(format!("上传文件不是有效的 ZIP 压缩包: {e}")))?;
+
+    // 第一遍扫描：检测是否存在统一单层顶层包装目录（例如 my_samples/images/...）
+    let mut first_segments: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut has_root_file = false;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| CatalogError::InvalidInput(format!("读取 ZIP 条目失败: {e}")))?;
+        let Some(parts) = sanitize_zip_rel_components(entry.name()) else {
+            continue;
+        };
+        if parts.len() == 1 && !entry.is_dir() {
+            has_root_file = true;
+            break;
+        }
+        if parts.len() >= 2 {
+            first_segments.insert(parts[0].clone());
+        }
+    }
+    let strip_prefix: Option<String> = if !has_root_file && first_segments.len() == 1 {
+        let only = first_segments.into_iter().next().unwrap();
+        // 避免误剥离 images/masks/A/B/train/val 等标准一级目录
+        if matches!(
+            only.as_str(),
+            "images" | "masks" | "boundaries" | "labels" | "labelTxt" | "A" | "B" | "label" | "train" | "val" | "test"
+        ) {
+            None
+        } else {
+            Some(only)
+        }
+    } else {
+        None
+    };
+
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| CatalogError::Internal(format!("创建样本集存储目录失败: {e}")))?;
+
+    let mut total_size_bytes: i64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CatalogError::InvalidInput(format!("读取 ZIP 条目失败: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(mut parts) = sanitize_zip_rel_components(entry.name()) else {
+            continue;
+        };
+        if let Some(ref prefix) = strip_prefix
+            && parts.first().map(String::as_str) == Some(prefix.as_str())
+        {
+            parts.remove(0);
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        let mut out_path = dest_dir.to_path_buf();
+        for seg in &parts {
+            out_path.push(seg);
+        }
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| CatalogError::Internal(format!("创建子目录失败: {e}")))?;
+        }
+        let mut out_file = std::fs::File::create(&out_path)
+            .map_err(|e| CatalogError::Internal(format!("写入解压文件失败: {e}")))?;
+        let copied = std::io::copy(&mut entry, &mut out_file)
+            .map_err(|e| CatalogError::Internal(format!("解压样本文件失败: {e}")))?;
+        total_size_bytes += copied as i64;
+    }
+
+    // 情况 A：压缩包内已包含标准 sample_set_manifest.json
+    let manifest_path = dest_dir.join("sample_set_manifest.json");
+    if manifest_path.is_file() {
+        let raw_bytes = std::fs::read(&manifest_path)
+            .map_err(|e| CatalogError::InvalidInput(format!("读取 sample_set_manifest.json 失败: {e}")))?;
+        let mut manifest: Value = serde_json::from_slice(&raw_bytes).map_err(|e| {
+            CatalogError::InvalidInput(format!("sample_set_manifest.json 格式无效: {e}"))
+        })?;
+        let task_type = if requested_task_type != "auto" && !requested_task_type.is_empty() {
+            requested_task_type.to_string()
+        } else {
+            manifest
+                .get("task_type")
+                .and_then(Value::as_str)
+                .unwrap_or("segmentation")
+                .to_string()
+        };
+        let channel_mode = manifest
+            .get("channel_mode")
+            .and_then(Value::as_str)
+            .unwrap_or("rgb_8bit")
+            .to_string();
+        let band_count = manifest
+            .get("band_count")
+            .and_then(Value::as_i64)
+            .unwrap_or(3)
+            .clamp(1, 32) as i32;
+        let band_names: Vec<String> = manifest
+            .get("band_names")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .filter(|v: &Vec<String>| !v.is_empty())
+            .unwrap_or_else(|| vec!["R".into(), "G".into(), "B".into()]);
+        let patch_size = manifest
+            .get("patch_size")
+            .and_then(Value::as_i64)
+            .unwrap_or(512)
+            .clamp(32, 8192) as i32;
+        let overlap = manifest
+            .get("overlap")
+            .and_then(Value::as_i64)
+            .unwrap_or(0)
+            .clamp(0, 2048) as i32;
+        let target_gsd_m = requested_gsd_m
+            .or_else(|| manifest.get("target_gsd_m").and_then(Value::as_f64));
+        let label_classes: Vec<DatasetLabelClass> = manifest
+            .get("label_classes")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let patches_len = manifest
+            .get("patches")
+            .and_then(Value::as_array)
+            .map(|a| a.len() as i32)
+            .unwrap_or(0);
+        let split_counts = manifest
+            .get("split_counts")
+            .cloned()
+            .unwrap_or_else(|| json!({ "train": patches_len, "val": 0, "test": 0, "total": patches_len }));
+        let class_stats = manifest
+            .get("class_stats")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        if let Some(obj) = manifest.as_object_mut() {
+            obj.insert("code".into(), json!(code));
+            obj.insert("version".into(), json!(version));
+            obj.insert("task_type".into(), json!(task_type));
+            if let Some(g) = target_gsd_m {
+                obj.insert("target_gsd_m".into(), json!(g));
+            }
+        }
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| CatalogError::Internal(format!("序列化 manifest 失败: {e}")))?;
+        let manifest_sha256 = hex_encode(&Sha256::digest(&manifest_bytes));
+        std::fs::write(&manifest_path, &manifest_bytes)
+            .map_err(|e| CatalogError::Internal(format!("写入 manifest 失败: {e}")))?;
+
+        if patches_len == 0 {
+            return Err(CatalogError::InvalidInput(
+                "sample_set_manifest.json 中 patches 为空，未检测到有效切片样本".into(),
+            ));
+        }
+
+        return Ok(ImportedSampleSetSummary {
+            task_type,
+            channel_mode,
+            band_count,
+            band_names,
+            patch_size,
+            overlap,
+            target_gsd_m,
+            label_classes,
+            patch_count: patches_len,
+            total_size_bytes,
+            split_counts,
+            class_stats,
+            manifest_json: manifest,
+            manifest_sha256,
+            generated_manifest: false,
+        });
+    }
+
+    // 情况 B：外部普通样本包（不含 sample_set_manifest.json），自动识别结构并生成标准清单
+    let has_cd = dest_dir.join("A").is_dir() && dest_dir.join("B").is_dir();
+    let has_det = dest_dir.join("images").is_dir()
+        && (dest_dir.join("labels").is_dir()
+            || dest_dir.join("labelTxt").is_dir()
+            || dest_dir.join("dataset.yaml").is_file());
+    let has_seg = dest_dir.join("images").is_dir() && dest_dir.join("masks").is_dir();
+    let has_cls = dest_dir.join("train").is_dir()
+        && std::fs::read_dir(dest_dir.join("train"))
+            .ok()
+            .is_some_and(|rd| rd.flatten().any(|e| e.path().is_dir()));
+
+    let task_type = if requested_task_type != "auto" && !requested_task_type.is_empty() {
+        requested_task_type.to_string()
+    } else if has_cd {
+        "change_detection".to_string()
+    } else if has_det {
+        "detection".to_string()
+    } else if has_seg {
+        "segmentation".to_string()
+    } else if has_cls {
+        "classification".to_string()
+    } else {
+        return Err(CatalogError::InvalidInput(
+            "无法自动识别外部样本集结构：请包含 sample_set_manifest.json，或按标准目录组织（分割：images/+masks/；检测：images/+labels/；变化检测：A/+B/+label/；分类：train/<类别>/）".into(),
+        ));
+    };
+
+    let splits = ["train", "val", "test"];
+    let mut patches: Vec<Value> = Vec::new();
+    let mut train_cnt = 0i32;
+    let mut val_cnt = 0i32;
+    let mut test_cnt = 0i32;
+    let mut first_image_path: Option<PathBuf> = None;
+    let mut image_ext = "png".to_string();
+    let mut label_classes: Vec<DatasetLabelClass> = Vec::new();
+    let mut train_index_to_class_id: Vec<i32> = vec![0, 1];
+
+    match task_type.as_str() {
+        "segmentation" => {
+            for split in splits {
+                let imgs = list_split_files_map(dest_dir, "images", split);
+                let masks: HashMap<String, String> = list_split_files_map(dest_dir, "masks", split)
+                    .into_iter()
+                    .map(|(st, _, rel)| (st, rel))
+                    .collect();
+                let bounds: HashMap<String, String> =
+                    list_split_files_map(dest_dir, "boundaries", split)
+                        .into_iter()
+                        .map(|(st, _, rel)| (st, rel))
+                        .collect();
+                for (stem, ext, img_rel) in imgs {
+                    if !is_image_ext(&ext) {
+                        continue;
+                    }
+                    let Some(mask_rel) = masks.get(&stem) else {
+                        continue;
+                    };
+                    if first_image_path.is_none() {
+                        first_image_path = Some(dest_dir.join(&img_rel));
+                        image_ext = ext.clone();
+                    }
+                    let mut obj = json!({
+                        "patch_id": stem,
+                        "split": split,
+                        "image": img_rel,
+                        "mask": mask_rel,
+                    });
+                    if let Some(b_rel) = bounds.get(&stem) {
+                        obj["boundary_mask"] = json!(b_rel);
+                    }
+                    if let Some(g) = requested_gsd_m {
+                        obj["gsd_m"] = json!(g);
+                    }
+                    patches.push(obj);
+                    match split {
+                        "train" => train_cnt += 1,
+                        "val" => val_cnt += 1,
+                        _ => test_cnt += 1,
+                    }
+                }
+            }
+            label_classes.push(DatasetLabelClass {
+                id: 1,
+                key: "foreground".into(),
+                name: "目标前景".into(),
+                color: "#22c55e".into(),
+                icon: None,
+                category_group: None,
+            });
+        }
+        "detection" => {
+            label_classes = parse_yolo_dataset_yaml_names(&dest_dir.join("dataset.yaml"));
+            if label_classes.is_empty() {
+                label_classes.push(DatasetLabelClass {
+                    id: 1,
+                    key: "target".into(),
+                    name: "检测目标".into(),
+                    color: "#f59e0b".into(),
+                    icon: None,
+                    category_group: None,
+                });
+            }
+            train_index_to_class_id = std::iter::once(0)
+                .chain(label_classes.iter().map(|c| c.id))
+                .collect();
+            for split in splits {
+                let imgs = list_split_files_map(dest_dir, "images", split);
+                let yolo_lbls: HashMap<String, String> =
+                    list_split_files_map(dest_dir, "labels", split)
+                        .into_iter()
+                        .map(|(st, _, rel)| (st, rel))
+                        .collect();
+                let dota_lbls: HashMap<String, String> =
+                    list_split_files_map(dest_dir, "labelTxt", split)
+                        .into_iter()
+                        .map(|(st, _, rel)| (st, rel))
+                        .collect();
+                for (stem, ext, img_rel) in imgs {
+                    if !is_image_ext(&ext) {
+                        continue;
+                    }
+                    if first_image_path.is_none() {
+                        first_image_path = Some(dest_dir.join(&img_rel));
+                        image_ext = ext.clone();
+                    }
+                    let mut obj = json!({
+                        "patch_id": stem,
+                        "split": split,
+                        "image": img_rel,
+                    });
+                    if let Some(y_rel) = yolo_lbls.get(&stem) {
+                        obj["yolo_obb_label"] = json!(y_rel);
+                    }
+                    if let Some(d_rel) = dota_lbls.get(&stem) {
+                        obj["dota_label"] = json!(d_rel);
+                    }
+                    patches.push(obj);
+                    match split {
+                        "train" => train_cnt += 1,
+                        "val" => val_cnt += 1,
+                        _ => test_cnt += 1,
+                    }
+                }
+            }
+        }
+        "change_detection" => {
+            for split in splits {
+                let a_imgs = list_split_files_map(dest_dir, "A", split);
+                let b_imgs: HashMap<String, String> = list_split_files_map(dest_dir, "B", split)
+                    .into_iter()
+                    .map(|(st, _, rel)| (st, rel))
+                    .collect();
+                let lbls: HashMap<String, String> = list_split_files_map(dest_dir, "label", split)
+                    .into_iter()
+                    .map(|(st, _, rel)| (st, rel))
+                    .collect();
+                for (stem, ext, a_rel) in a_imgs {
+                    if !is_image_ext(&ext) {
+                        continue;
+                    }
+                    let (Some(b_rel), Some(l_rel)) = (b_imgs.get(&stem), lbls.get(&stem)) else {
+                        continue;
+                    };
+                    if first_image_path.is_none() {
+                        first_image_path = Some(dest_dir.join(&a_rel));
+                        image_ext = ext.clone();
+                    }
+                    patches.push(json!({
+                        "patch_id": stem,
+                        "split": split,
+                        "image_t1": a_rel,
+                        "image_t2": b_rel,
+                        "change_mask": l_rel,
+                    }));
+                    match split {
+                        "train" => train_cnt += 1,
+                        "val" => val_cnt += 1,
+                        _ => test_cnt += 1,
+                    }
+                }
+            }
+            label_classes.push(DatasetLabelClass {
+                id: 1,
+                key: "changed".into(),
+                name: "变化区域".into(),
+                color: "#ef4444".into(),
+                icon: None,
+                category_group: None,
+            });
+        }
+        "classification" => {
+            let palette = [
+                "#22c55e", "#3b82f6", "#f59e0b", "#ef4444", "#a855f7", "#06b6d4", "#ec4899", "#84cc16",
+            ];
+            let mut class_key_to_id: HashMap<String, i32> = HashMap::new();
+            for split in splits {
+                let split_dir = dest_dir.join(split);
+                let Ok(rd) = std::fs::read_dir(&split_dir) else {
+                    continue;
+                };
+                let mut class_dirs: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                class_dirs.sort();
+                for cdir in class_dirs {
+                    let Some(ckey) = cdir.file_name().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    if ckey.starts_with('.') {
+                        continue;
+                    }
+                    let next_id = (class_key_to_id.len() as i32) + 1;
+                    let cid = *class_key_to_id.entry(ckey.to_string()).or_insert_with(|| {
+                        let idx = (next_id - 1) as usize;
+                        label_classes.push(DatasetLabelClass {
+                            id: next_id,
+                            key: ckey.to_string(),
+                            name: ckey.to_string(),
+                            color: palette[idx % palette.len()].to_string(),
+                            icon: None,
+                            category_group: None,
+                        });
+                        next_id
+                    });
+                    let Ok(files_rd) = std::fs::read_dir(&cdir) else {
+                        continue;
+                    };
+                    for fe in files_rd.flatten() {
+                        let fp = fe.path();
+                        if !fp.is_file() {
+                            continue;
+                        }
+                        let ext = fp
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if !is_image_ext(&ext) {
+                            continue;
+                        }
+                        let Some(fname) = fp.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        let stem = fp
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(fname)
+                            .to_string();
+                        let rel = format!("{split}/{ckey}/{fname}");
+                        if first_image_path.is_none() {
+                            first_image_path = Some(fp.clone());
+                            image_ext = ext.clone();
+                        }
+                        patches.push(json!({
+                            "patch_id": format!("{ckey}_{stem}"),
+                            "split": split,
+                            "image": rel,
+                            "class_ids": [cid],
+                        }));
+                        match split {
+                            "train" => train_cnt += 1,
+                            "val" => val_cnt += 1,
+                            _ => test_cnt += 1,
+                        }
+                    }
+                }
+            }
+            train_index_to_class_id = std::iter::once(0)
+                .chain(label_classes.iter().map(|c| c.id))
+                .collect();
+        }
+        _ => {}
+    }
+
+    if patches.is_empty() {
+        return Err(CatalogError::InvalidInput(format!(
+            "未在压缩包中找到有效的「{task_type}」切片样本，请检查目录是否包含 train/ 或 val/ 子目录且影像与标签同名配对"
+        )));
+    }
+
+    let channel_mode = if matches!(image_ext.as_str(), "tif" | "tiff") {
+        "multiband_16bit".to_string()
+    } else {
+        "rgb_8bit".to_string()
+    };
+    let patch_size = first_image_path
+        .as_deref()
+        .and_then(|p| image::image_dimensions(p).ok())
+        .map(|(w, _)| (w as i32).clamp(32, 8192))
+        .unwrap_or(512);
+    let band_count = 3i32;
+    let band_names = vec!["R".to_string(), "G".to_string(), "B".to_string()];
+    let patch_count = patches.len() as i32;
+    let split_counts = json!({
+        "train": train_cnt,
+        "val": val_cnt,
+        "test": test_cnt,
+        "total": patch_count,
+    });
+    let class_stats = json!({});
+
+    let manifest = json!({
+        "schema": "imagebot.sample_set.v1",
+        "code": code,
+        "version": version,
+        "task_type": task_type,
+        "channel_mode": channel_mode,
+        "band_count": band_count,
+        "band_names": band_names,
+        "patch_size": patch_size,
+        "overlap": 0,
+        "target_gsd_m": requested_gsd_m,
+        "ignore_index": 255,
+        "image_ext": image_ext,
+        "remap_contiguous": true,
+        "label_classes": label_classes,
+        "train_index_to_class_id": train_index_to_class_id,
+        "split_counts": split_counts,
+        "class_stats": class_stats,
+        "generated_at": Utc::now().to_rfc3339(),
+        "patches": patches,
+    });
+
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|e| CatalogError::Internal(format!("序列化 manifest 失败: {e}")))?;
+    let manifest_sha256 = hex_encode(&Sha256::digest(&manifest_bytes));
+    std::fs::write(&manifest_path, &manifest_bytes)
+        .map_err(|e| CatalogError::Internal(format!("写入 sample_set_manifest.json 失败: {e}")))?;
+
+    Ok(ImportedSampleSetSummary {
+        task_type,
+        channel_mode,
+        band_count,
+        band_names,
+        patch_size,
+        overlap: 0,
+        target_gsd_m: requested_gsd_m,
+        label_classes,
+        patch_count,
+        total_size_bytes,
+        split_counts,
+        class_stats,
+        manifest_json: manifest,
+        manifest_sha256,
+        generated_manifest: true,
+    })
+}
+
+async fn api_import_sample_set_zip(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let repo = require_repo(&state)?;
+
+    let mut name_raw = String::new();
+    let mut code_raw = String::new();
+    let mut desc_raw = String::new();
+    let mut task_type_raw = "auto".to_string();
+    let mut gsd_raw = String::new();
+    let mut is_public = false;
+    let mut uploaded_filename = String::new();
+
+    let tmp_dir = state.ai_shared_dir.join("sample-sets");
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("创建样本集根目录失败: {e}")))?;
+    let tmp_zip_path = tmp_dir.join(format!(".tmp_import_{}.zip", Uuid::new_v4()));
+    let mut has_file = false;
+
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|e| CatalogError::InvalidInput(format!("解析上传表单失败: {e}")))?
+    {
+        let field_name = field.name().unwrap_or("").to_string();
+        match field_name.as_str() {
+            "name" => name_raw = field.text().await.unwrap_or_default().trim().to_string(),
+            "code" => code_raw = field.text().await.unwrap_or_default().trim().to_string(),
+            "description" => desc_raw = field.text().await.unwrap_or_default().trim().to_string(),
+            "task_type" => {
+                let t = field.text().await.unwrap_or_default().trim().to_lowercase();
+                if !t.is_empty() {
+                    task_type_raw = t;
+                }
+            }
+            "target_gsd_m" => gsd_raw = field.text().await.unwrap_or_default().trim().to_string(),
+            "is_public" => {
+                let v = field.text().await.unwrap_or_default().trim().to_lowercase();
+                is_public = matches!(v.as_str(), "1" | "true" | "yes" | "on");
+            }
+            "file" => {
+                uploaded_filename = field
+                    .file_name()
+                    .unwrap_or("external-samples.zip")
+                    .to_string();
+                let mut f = tokio::fs::File::create(&tmp_zip_path)
+                    .await
+                    .map_err(|e| CatalogError::Internal(format!("创建临时上传文件失败: {e}")))?;
+                use tokio::io::AsyncWriteExt as _;
+                while let Some(chunk) = field
+                    .chunk()
+                    .await
+                    .map_err(|e| CatalogError::InvalidInput(format!("读取上传文件分块失败: {e}")))?
+                {
+                    f.write_all(&chunk)
+                        .await
+                        .map_err(|e| CatalogError::Internal(format!("写入临时文件失败: {e}")))?;
+                }
+                f.flush()
+                    .await
+                    .map_err(|e| CatalogError::Internal(format!("落盘临时文件失败: {e}")))?;
+                has_file = true;
+            }
+            _ => {}
+        }
+    }
+
+    if !has_file {
+        let _ = tokio::fs::remove_file(&tmp_zip_path).await;
+        return Err(CatalogError::InvalidInput("请先选择要导入的样本集 ZIP 压缩包".into()).into());
+    }
+
+    let file_stem = Path::new(&uploaded_filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("external-samples")
+        .trim()
+        .to_string();
+    let final_name = if name_raw.is_empty() {
+        file_stem.clone()
+    } else {
+        name_raw
+    };
+    let code_seed = if !code_raw.is_empty() {
+        code_raw
+    } else if !file_stem.is_empty() {
+        file_stem
+    } else {
+        "ext-sampleset".to_string()
+    };
+    let ss_code = normalize_resource_code(&code_seed, "ext-ss")?;
+    let next_ver = repo.next_sample_set_version(&ss_code).await?;
+    let rel_storage = format!("sample-sets/{ss_code}_v{next_ver}");
+    let dest_dir = state.ai_shared_dir.join(&rel_storage);
+    let requested_gsd_m = gsd_raw.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+
+    let zip_clone = tmp_zip_path.clone();
+    let dest_clone = dest_dir.clone();
+    let code_clone = ss_code.clone();
+    let task_clone = task_type_raw.clone();
+
+    let summary_res = tokio::task::spawn_blocking(move || {
+        unpack_and_analyze_imported_sample_set(
+            &zip_clone,
+            &dest_clone,
+            &code_clone,
+            next_ver,
+            &task_clone,
+            requested_gsd_m,
+        )
+    })
+    .await
+    .map_err(|e| CatalogError::Internal(format!("解压样本集任务异常: {e}")))?;
+
+    let _ = tokio::fs::remove_file(&tmp_zip_path).await;
+
+    let summary = match summary_res {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = tokio::fs::remove_dir_all(&dest_dir).await;
+            return Err(err.into());
+        }
+    };
+
+    let created = repo
+        .create_sample_set_record(&CreateSampleSetRecordInput {
+            code: ss_code.clone(),
+            version: Some(next_ver),
+            name: final_name,
+            description: if desc_raw.is_empty() {
+                Some(format!("外部 ZIP 导入（{}）", uploaded_filename))
+            } else {
+                Some(desc_raw)
+            },
+            source_project_id: None,
+            source_project_code: None,
+            source_project_name: Some("外部样本导入".to_string()),
+            task_type: summary.task_type.clone(),
+            channel_mode: summary.channel_mode.clone(),
+            band_count: summary.band_count,
+            band_names: summary.band_names.clone(),
+            patch_size: summary.patch_size,
+            overlap: summary.overlap,
+            target_gsd_m: summary.target_gsd_m,
+            label_classes: summary.label_classes.clone(),
+            storage_path: rel_storage.clone(),
+            is_public,
+            created_by: principal.username.clone(),
+        })
+        .await?;
+
+    // 将生成的 sample_set_id 回写进 manifest
+    let mut final_manifest = summary.manifest_json;
+    if let Some(obj) = final_manifest.as_object_mut() {
+        obj.insert("sample_set_id".into(), json!(created.sample_set_id));
+    }
+    let manifest_bytes = serde_json::to_vec_pretty(&final_manifest).unwrap_or_default();
+    let final_sha = if manifest_bytes.is_empty() {
+        summary.manifest_sha256
+    } else {
+        let _ = tokio::fs::write(dest_dir.join("sample_set_manifest.json"), &manifest_bytes).await;
+        hex_encode(&Sha256::digest(&manifest_bytes))
+    };
+
+    repo.complete_sample_set_record(
+        created.sample_set_id,
+        summary.patch_count,
+        summary.total_size_bytes,
+        None,
+        &final_sha,
+        &summary.split_counts,
+        &summary.class_stats,
+        summary.band_count,
+        &summary.band_names,
+    )
+    .await?;
+
+    let ready_ss = repo
+        .get_sample_set(
+            &created.sample_set_id.to_string(),
+            Some(&principal.username),
+            principal.is_admin(),
+        )
+        .await?
+        .unwrap_or(created);
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "sample_set": ready_ss,
+            "import_summary": {
+                "detected_task_type": summary.task_type,
+                "patch_count": summary.patch_count,
+                "split_counts": summary.split_counts,
+                "patch_size": summary.patch_size,
+                "channel_mode": summary.channel_mode,
+                "generated_manifest": summary.generated_manifest,
+            }
+        })),
+    ))
 }

@@ -66,6 +66,7 @@ export function initModelTrainingModule(ctx) {
     hoverEpochMetric: null,
     selectedModelId: null,
     selectedArchId: null,
+    launchStep: 1,
     archPickerSelectedId: null,
     cloningFromRun: null,
     editingProject: null,
@@ -2225,7 +2226,57 @@ export function initModelTrainingModule(ctx) {
     }
 
     renderLaunchArchCards();
+    setLaunchRunStep(1);
     openModal("modal-tr-launch-run");
+  }
+
+  function renderLaunchSelectedArchBar() {
+    const spec = trState.architectures.find((a) => a.arch_id === trState.selectedArchId);
+    if ($("tr-launch-selected-arch-name")) {
+      $("tr-launch-selected-arch-name").textContent = spec ? spec.name : trState.selectedArchId || "-";
+    }
+    if ($("tr-launch-selected-arch-id")) {
+      $("tr-launch-selected-arch-id").textContent = spec ? spec.arch_id : trState.selectedArchId || "-";
+    }
+    if ($("tr-launch-selected-arch-sub")) {
+      $("tr-launch-selected-arch-sub").textContent = spec
+        ? `显存 ≥ ${spec.min_vram_gb} GB · 主指标 ${spec.primary_metric} · 推荐 ${
+            spec.recommended_patch_size || 512
+          }px / ${spec.recommended_epochs || 30} 轮 / lr=${spec.recommended_lr || 0.0005}`
+        : "";
+    }
+  }
+
+  function setLaunchRunStep(step) {
+    const nextStep = step === 2 ? 2 : 1;
+    if (nextStep === 2 && !trState.selectedArchId) {
+      showToast("请先选择一个遥感模型架构");
+      return;
+    }
+    trState.launchStep = nextStep;
+    const pane1 = $("tr-launch-step-1");
+    const pane2 = $("tr-launch-step-2");
+    if (pane1) pane1.classList.toggle("hidden", nextStep !== 1);
+    if (pane2) pane2.classList.toggle("hidden", nextStep !== 2);
+
+    document.querySelectorAll("#modal-tr-launch-run [data-tr-launch-step]").forEach((btn) => {
+      const s = Number(btn.dataset.trLaunchStep);
+      const isActive = s === nextStep;
+      const isDone = s < nextStep;
+      btn.classList.toggle("active", isActive);
+      btn.classList.toggle("is-done", isDone);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    });
+
+    if ($("btn-tr-launch-prev")) $("btn-tr-launch-prev").classList.toggle("hidden", nextStep !== 2);
+    if ($("btn-tr-launch-next")) $("btn-tr-launch-next").classList.toggle("hidden", nextStep !== 1);
+    if ($("btn-tr-submit-run")) $("btn-tr-submit-run").classList.toggle("hidden", nextStep !== 2);
+
+    if (nextStep === 2) {
+      renderLaunchSelectedArchBar();
+    }
+    const body = document.querySelector("#modal-tr-launch-run .tr-launch-modal-body");
+    if (body) body.scrollTop = 0;
   }
 
   function renderLaunchArchCards() {
@@ -2288,6 +2339,14 @@ export function initModelTrainingModule(ctx) {
         trState.selectedArchId = spec.arch_id;
         applyArchRecommendedHyperparams(spec);
         renderLaunchArchCards();
+      });
+      card.addEventListener("dblclick", () => {
+        const spec = byId.get(card.dataset.archId);
+        if (!spec) return;
+        trState.selectedArchId = spec.arch_id;
+        applyArchRecommendedHyperparams(spec);
+        renderLaunchArchCards();
+        setLaunchRunStep(2);
       });
     });
   }
@@ -4348,6 +4407,30 @@ export function initModelTrainingModule(ctx) {
       } catch (err) {
         showToast(err.message);
       }
+    });
+
+    $("btn-tr-launch-next")?.addEventListener("click", () => {
+      setLaunchRunStep(2);
+    });
+
+    $("btn-tr-launch-prev")?.addEventListener("click", () => {
+      setLaunchRunStep(1);
+    });
+
+    $("btn-tr-launch-change-arch")?.addEventListener("click", () => {
+      setLaunchRunStep(1);
+    });
+
+    $("btn-tr-launch-step2-topo")?.addEventListener("click", () => {
+      if (trState.selectedArchId) {
+        openArchitectureTopologyForActiveProject(trState.selectedArchId, "launch-run");
+      }
+    });
+
+    document.querySelectorAll("#modal-tr-launch-run [data-tr-launch-step]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setLaunchRunStep(Number(btn.dataset.trLaunchStep));
+      });
     });
 
     $("btn-tr-submit-run")?.addEventListener("click", async () => {
