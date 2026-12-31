@@ -24,6 +24,7 @@ use std::{
 
 use catalog_core::CatalogError;
 use catalog_geo::NormalizedFootprint;
+use pinyin::ToPinyin;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -195,6 +196,10 @@ struct PreparedRegionRow {
     norm_geojson_str: Option<String>,
     search_grams: Vec<String>,
     search_text: String,
+    pinyin_initials: String,
+    pinyin_short_initials: String,
+    pinyin_full: String,
+    display_pinyin: String,
     revision: String,
 }
 
@@ -218,6 +223,15 @@ impl AdminRegionService {
                             postgis_regions = cnt,
                             "已启用同库 PostGIS 原生行政区划引擎 (cc_admin_regions + ST_Subdivide)"
                         );
+                        let pg_backfill = pg.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = pg_backfill.backfill_missing_pinyin().await {
+                                tracing::warn!(
+                                    error = %err,
+                                    "后台回填 cc_admin_regions 拼音索引列失败"
+                                );
+                            }
+                        });
                     }
                     Ok(_) => {
                         tracing::info!(
@@ -659,42 +673,93 @@ impl PostgisAdmin {
         });
 
         let mut regions = Vec::with_capacity(limit as usize);
-        if let Some(lv) = level {
-            let tier = self
-                .query_tier(
-                    primary_term,
-                    parent_filters,
-                    &query_grams,
-                    TierLevelFilter::Exact(lv as i16),
-                    limit as i64,
-                )
-                .await?;
-            regions.extend(tier);
-        } else {
-            // 第一阶：优先检索 国(2)/省(4)/市(5)/县(6)/乡镇(8)，利用 GIN + 层级裁剪避免单字高频词扫描 49 万村社记录
-            let tier1 = self
-                .query_tier(
-                    primary_term,
-                    parent_filters,
-                    &query_grams,
-                    TierLevelFilter::UpToTownship,
-                    limit as i64,
-                )
-                .await?;
-            regions.extend(tier1);
+        let has_ascii_alpha_token = tokens
+            .iter()
+            .any(|t| t.is_ascii() && t.chars().any(|c| c.is_ascii_alphabetic()) && t.len() >= 2);
+        if has_ascii_alpha_token {
+            if let Some(lv) = level {
+                let tier = self
+                    .query_pinyin_tier(
+                        primary_term,
+                        parent_filters,
+                        TierLevelFilter::Exact(lv as i16),
+                        limit as i64,
+                    )
+                    .await?;
+                regions.extend(tier);
+            } else {
+                let tier1 = self
+                    .query_pinyin_tier(
+                        primary_term,
+                        parent_filters,
+                        TierLevelFilter::UpToTownship,
+                        limit as i64,
+                    )
+                    .await?;
+                regions.extend(tier1);
+                if regions.len() < limit as usize {
+                    let rem = (limit as usize - regions.len()) as i64;
+                    let tier2 = self
+                        .query_pinyin_tier(
+                            primary_term,
+                            parent_filters,
+                            TierLevelFilter::VillageAndBelow,
+                            rem,
+                        )
+                        .await?;
+                    regions.extend(tier2);
+                }
+            }
+        }
 
-            if regions.len() < limit as usize {
-                let remaining = (limit as usize - regions.len()) as i64;
-                let tier2 = self
+        if regions.len() < limit as usize {
+            let remaining = (limit as usize - regions.len()) as i64;
+            let mut sql_hits = Vec::new();
+            if let Some(lv) = level {
+                let tier = self
                     .query_tier(
                         primary_term,
                         parent_filters,
                         &query_grams,
-                        TierLevelFilter::VillageAndBelow,
+                        TierLevelFilter::Exact(lv as i16),
                         remaining,
                     )
                     .await?;
-                regions.extend(tier2);
+                sql_hits.extend(tier);
+            } else {
+                // 第一阶：优先检索 国(2)/省(4)/市(5)/县(6)/乡镇(8)，利用 GIN + 层级裁剪避免单字高频词扫描 49 万村社记录
+                let tier1 = self
+                    .query_tier(
+                        primary_term,
+                        parent_filters,
+                        &query_grams,
+                        TierLevelFilter::UpToTownship,
+                        remaining,
+                    )
+                    .await?;
+                sql_hits.extend(tier1);
+
+                if regions.len() + sql_hits.len() < limit as usize {
+                    let rem2 = (limit as usize - regions.len() - sql_hits.len()) as i64;
+                    let tier2 = self
+                        .query_tier(
+                            primary_term,
+                            parent_filters,
+                            &query_grams,
+                            TierLevelFilter::VillageAndBelow,
+                            rem2,
+                        )
+                        .await?;
+                    sql_hits.extend(tier2);
+                }
+            }
+            for item in sql_hits {
+                if !regions.iter().any(|r| r.id == item.id) {
+                    regions.push(item);
+                    if regions.len() >= limit as usize {
+                        break;
+                    }
+                }
             }
         }
 
@@ -704,6 +769,247 @@ impl PostgisAdmin {
             revision: self.current_revision(),
             regions,
         })
+    }
+
+    /// 一次性分批回填存量 `cc_admin_regions` 缺失的拼音首字母与全拼列（优先省/市/县/乡镇，再村社）。
+    async fn backfill_missing_pinyin(&self) -> Result<(), CatalogError> {
+        let missing: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM cc_admin_regions WHERE pinyin_initials = '' AND name <> ''",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| CatalogError::Internal(format!("检查 cc_admin_regions 拼音缺口失败: {e}")))?;
+
+        if missing <= 0 {
+            return Ok(());
+        }
+        tracing::info!(
+            missing_rows = missing,
+            "开始后台回填 cc_admin_regions 中文拼音首字母与全拼固化列..."
+        );
+
+        let mut updated_total: usize = 0;
+        loop {
+            let rows = sqlx::query(
+                "SELECT id, COALESCE(NULLIF(name_zh, ''), name) AS disp_name, display_name
+                 FROM cc_admin_regions
+                 WHERE pinyin_initials = '' AND name <> ''
+                 ORDER BY admin_level ASC, id ASC
+                 LIMIT 3000",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("拉取待回填拼音区划记录失败: {e}")))?;
+
+            if rows.is_empty() {
+                break;
+            }
+
+            let mut batch: Vec<(i64, String, String, String, String)> = Vec::with_capacity(rows.len());
+            for r in rows {
+                let id: i64 = r.get(0);
+                let disp_name: String = r.get(1);
+                let display_name: String = r.get(2);
+                let (pi, psi, pf, dp) = compute_region_pinyin_fields(&disp_name, &display_name);
+                // 避免纯标点/非字母名称死循环重复命中 WHERE pinyin_initials = ''
+                let safe_pi = if pi.is_empty() { "-".to_string() } else { pi };
+                batch.push((id, safe_pi, psi, pf, dp));
+            }
+
+            let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+                "UPDATE cc_admin_regions AS r SET
+                    pinyin_initials = v.pi,
+                    pinyin_short_initials = v.psi,
+                    pinyin_full = v.pf,
+                    display_pinyin = v.dp
+                 FROM (",
+            );
+            qb.push_values(&batch, |mut b, (id, pi, psi, pf, dp)| {
+                b.push_bind(*id)
+                    .push_bind(pi)
+                    .push_bind(psi)
+                    .push_bind(pf)
+                    .push_bind(dp);
+            });
+            qb.push(") AS v(id, pi, psi, pf, dp) WHERE r.id = v.id");
+
+            qb.build()
+                .execute(&self.pool)
+                .await
+                .map_err(|e| CatalogError::Internal(format!("批量回填拼音固化列失败: {e}")))?;
+
+            updated_total += batch.len();
+            if updated_total % 30_000 == 0 {
+                tracing::info!(
+                    updated_total,
+                    missing,
+                    "cc_admin_regions 拼音列回填进度..."
+                );
+            }
+        }
+
+        tracing::info!(
+            updated_total,
+            "cc_admin_regions 拼音首字母与全拼固化列回填完成"
+        );
+        Ok(())
+    }
+
+    async fn query_pinyin_tier(
+        &self,
+        primary_term: &str,
+        parent_filters: &[&str],
+        tier_filter: TierLevelFilter,
+        limit: i64,
+    ) -> Result<Vec<AdminRegionSummary>, CatalogError> {
+        let term = primary_term.trim().to_ascii_lowercase();
+        if term.is_empty() {
+            return Ok(Vec::new());
+        }
+        let escaped = escape_like(&term);
+        let prefix_pat = format!("{escaped}%");
+        let like_pat = format!("%{escaped}%");
+        let term_is_ascii = term.is_ascii();
+
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+            "SELECT
+                id,
+                source_id,
+                COALESCE(NULLIF(name_zh, ''), name) AS disp_name,
+                admin_level::bigint,
+                adcode,
+                parent_label,
+                display_name,
+                center_lon,
+                center_lat,
+                min_lon,
+                min_lat,
+                max_lon,
+                max_lat,
+                has_boundary,
+                revision
+             FROM cc_admin_regions
+             WHERE ",
+        );
+
+        match tier_filter {
+            TierLevelFilter::Exact(lv) => {
+                qb.push("admin_level = ");
+                qb.push_bind(lv);
+            }
+            TierLevelFilter::UpToTownship => {
+                qb.push("admin_level <= 8");
+            }
+            TierLevelFilter::VillageAndBelow => {
+                qb.push("admin_level > 8");
+            }
+        }
+
+        if term_is_ascii {
+            qb.push(" AND (pinyin_initials LIKE ");
+            qb.push_bind(prefix_pat.clone());
+            qb.push(" ESCAPE '\\' OR pinyin_short_initials LIKE ");
+            qb.push_bind(prefix_pat.clone());
+            qb.push(" ESCAPE '\\' OR pinyin_full LIKE ");
+            qb.push_bind(prefix_pat.clone());
+            qb.push(" ESCAPE '\\')");
+        } else {
+            qb.push(" AND (name ILIKE ");
+            qb.push_bind(like_pat.clone());
+            qb.push(" ESCAPE '\\' OR COALESCE(name_zh, '') ILIKE ");
+            qb.push_bind(like_pat);
+            qb.push(" ESCAPE '\\')");
+        }
+
+        for pf in parent_filters {
+            let pf_lo = pf.trim().to_lowercase();
+            if pf_lo.is_empty() {
+                continue;
+            }
+            let pf_like = format!("%{}%", escape_like(&pf_lo));
+            if pf_lo.is_ascii() {
+                qb.push(" AND (display_pinyin LIKE ");
+                qb.push_bind(pf_like.clone());
+                qb.push(" ESCAPE '\\' OR COALESCE(adcode, '') ILIKE ");
+                qb.push_bind(pf_like);
+                qb.push(" ESCAPE '\\')");
+            } else {
+                qb.push(" AND (display_name ILIKE ");
+                qb.push_bind(pf_like.clone());
+                qb.push(" ESCAPE '\\' OR COALESCE(adcode, '') ILIKE ");
+                qb.push_bind(pf_like);
+                qb.push(" ESCAPE '\\')");
+            }
+        }
+
+        qb.push(" ORDER BY CASE WHEN ");
+        if term_is_ascii {
+            qb.push("pinyin_initials = ");
+            qb.push_bind(term.clone());
+            qb.push(" OR pinyin_short_initials = ");
+            qb.push_bind(term.clone());
+            qb.push(" OR pinyin_full = ");
+            qb.push_bind(term);
+            qb.push(" THEN 0 WHEN pinyin_initials LIKE ");
+            qb.push_bind(prefix_pat.clone());
+            qb.push(" ESCAPE '\\' OR pinyin_short_initials LIKE ");
+            qb.push_bind(prefix_pat);
+            qb.push(" ESCAPE '\\' THEN 1 ELSE 2 END ASC, ");
+        } else {
+            qb.push("COALESCE(NULLIF(name_zh, ''), name) = ");
+            qb.push_bind(primary_term.to_string());
+            qb.push(" THEN 0 ELSE 1 END ASC, ");
+        }
+        qb.push(
+            "admin_level ASC,
+             has_boundary DESC,
+             CHAR_LENGTH(COALESCE(NULLIF(name_zh, ''), name)) ASC,
+             adcode ASC NULLS LAST,
+             id ASC
+             LIMIT ",
+        );
+        qb.push_bind(limit);
+
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("拼音检索 cc_admin_regions 失败: {e}")))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let id: i64 = r.get(0);
+            let region_id: String = r.get(1);
+            let name: String = r.get(2);
+            let admin_level: i64 = r.get(3);
+            let adcode: Option<String> = r.get(4);
+            let parent_label: Option<String> = r.get(5);
+            let display_name: String = r.get(6);
+            let center_lon: f64 = r.get(7);
+            let center_lat: f64 = r.get(8);
+            let min_lon: f64 = r.get(9);
+            let min_lat: f64 = r.get(10);
+            let max_lon: f64 = r.get(11);
+            let max_lat: f64 = r.get(12);
+            let has_boundary: bool = r.get(13);
+            let revision: String = r.get(14);
+
+            out.push(AdminRegionSummary {
+                id,
+                region_id,
+                name,
+                admin_level,
+                level_label: admin_level_label(admin_level).into(),
+                adcode,
+                parent_label,
+                display_name,
+                bbox: normalize_bbox([min_lon, min_lat, max_lon, max_lat], [center_lon, center_lat]),
+                center: [center_lon, center_lat],
+                has_boundary,
+                revision,
+            });
+        }
+        Ok(out)
     }
 
     async fn query_tier(
@@ -952,14 +1258,18 @@ impl PostgisAdmin {
                 id, source_id, admin_level, adcode, name, name_zh, name_en,
                 parent_label, display_name, center_lon, center_lat,
                 min_lon, min_lat, max_lon, max_lat,
-                has_boundary, area_km2, geom, search_grams, search_text, revision, updated_at
+                has_boundary, area_km2, geom, search_grams, search_text,
+                pinyin_initials, pinyin_short_initials, pinyin_full, display_pinyin,
+                revision, updated_at
              ) "
         } else {
             "INSERT INTO cc_admin_regions (
                 source_id, admin_level, adcode, name, name_zh, name_en,
                 parent_label, display_name, center_lon, center_lat,
                 min_lon, min_lat, max_lon, max_lat,
-                has_boundary, area_km2, geom, search_grams, search_text, revision, updated_at
+                has_boundary, area_km2, geom, search_grams, search_text,
+                pinyin_initials, pinyin_short_initials, pinyin_full, display_pinyin,
+                revision, updated_at
              ) "
         });
 
@@ -986,6 +1296,10 @@ impl PostgisAdmin {
                 .push("NULL::geometry(MultiPolygon, 4326)")
                 .push_bind(&r.search_grams)
                 .push_bind(&r.search_text)
+                .push_bind(&r.pinyin_initials)
+                .push_bind(&r.pinyin_short_initials)
+                .push_bind(&r.pinyin_full)
+                .push_bind(&r.display_pinyin)
                 .push_bind(&r.revision)
                 .push("NOW()");
         });
@@ -1007,6 +1321,10 @@ impl PostgisAdmin {
                 max_lat = EXCLUDED.max_lat,
                 search_grams = EXCLUDED.search_grams,
                 search_text = EXCLUDED.search_text,
+                pinyin_initials = EXCLUDED.pinyin_initials,
+                pinyin_short_initials = EXCLUDED.pinyin_short_initials,
+                pinyin_full = EXCLUDED.pinyin_full,
+                display_pinyin = EXCLUDED.display_pinyin,
                 revision = EXCLUDED.revision,
                 updated_at = NOW()",
         );
@@ -1028,14 +1346,18 @@ impl PostgisAdmin {
                 id, source_id, admin_level, adcode, name, name_zh, name_en,
                 parent_label, display_name, center_lon, center_lat,
                 min_lon, min_lat, max_lon, max_lat,
-                has_boundary, area_km2, geom, search_grams, search_text, revision, updated_at
+                has_boundary, area_km2, geom, search_grams, search_text,
+                pinyin_initials, pinyin_short_initials, pinyin_full, display_pinyin,
+                revision, updated_at
              ) "
         } else {
             "INSERT INTO cc_admin_regions (
                 source_id, admin_level, adcode, name, name_zh, name_en,
                 parent_label, display_name, center_lon, center_lat,
                 min_lon, min_lat, max_lon, max_lat,
-                has_boundary, area_km2, geom, search_grams, search_text, revision, updated_at
+                has_boundary, area_km2, geom, search_grams, search_text,
+                pinyin_initials, pinyin_short_initials, pinyin_full, display_pinyin,
+                revision, updated_at
              ) "
         });
 
@@ -1064,6 +1386,10 @@ impl PostgisAdmin {
             b.push_unseparated("), 4326)), 3))");
             b.push_bind(&r.search_grams)
                 .push_bind(&r.search_text)
+                .push_bind(&r.pinyin_initials)
+                .push_bind(&r.pinyin_short_initials)
+                .push_bind(&r.pinyin_full)
+                .push_bind(&r.display_pinyin)
                 .push_bind(&r.revision)
                 .push("NOW()");
         });
@@ -1088,6 +1414,10 @@ impl PostgisAdmin {
                 geom = EXCLUDED.geom,
                 search_grams = EXCLUDED.search_grams,
                 search_text = EXCLUDED.search_text,
+                pinyin_initials = EXCLUDED.pinyin_initials,
+                pinyin_short_initials = EXCLUDED.pinyin_short_initials,
+                pinyin_full = EXCLUDED.pinyin_full,
+                display_pinyin = EXCLUDED.display_pinyin,
                 revision = EXCLUDED.revision,
                 updated_at = NOW()",
         );
@@ -1627,6 +1957,9 @@ fn prepare_import_row(
     )
     .to_lowercase();
 
+    let (pinyin_initials, pinyin_short_initials, pinyin_full, display_pinyin) =
+        compute_region_pinyin_fields(disp_primary, &display_name);
+
     Ok(Some(PreparedRegionRow {
         id: item.id,
         source_id: item.source_id.trim().to_string(),
@@ -1657,6 +1990,10 @@ fn prepare_import_row(
         norm_geojson_str,
         search_grams,
         search_text,
+        pinyin_initials,
+        pinyin_short_initials,
+        pinyin_full,
+        display_pinyin,
         revision: revision.to_string(),
     }))
 }
@@ -2714,4 +3051,83 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn pinyin_keys_support_initials_and_full_pinyin() {
+        let (init, full) = build_pinyin_keys("孟州市");
+        assert_eq!(init, "mzs");
+        assert_eq!(full, "mengzhoushi");
+        let (short_init, _) = build_pinyin_keys(strip_admin_suffix("孟州市"));
+        assert_eq!(short_init, "mz");
+
+        let (bj_init, bj_full) = build_pinyin_keys(strip_admin_suffix("北京市"));
+        assert_eq!(bj_init, "bj");
+        assert_eq!(bj_full, "beijing");
+    }
+}
+
+fn compute_region_pinyin_fields(
+    disp_name: &str,
+    display_name: &str,
+) -> (String, String, String, String) {
+    let (initials, full) = build_pinyin_keys(disp_name);
+    let (short_initials, _) = build_pinyin_keys(strip_admin_suffix(disp_name));
+    let (disp_init, disp_full) = build_pinyin_keys(display_name);
+    let display_pinyin = format!("{disp_init} {disp_full}");
+    (
+        truncate_chars(&initials, 160),
+        truncate_chars(&short_initials, 160),
+        truncate_chars(&full, 320),
+        display_pinyin,
+    )
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn build_pinyin_keys(text: &str) -> (String, String) {
+    let mut initials = String::with_capacity(text.len());
+    let mut full = String::with_capacity(text.len() * 2);
+    for ch in text.chars() {
+        if let Some(py) = ch.to_pinyin() {
+            initials.push_str(py.first_letter());
+            full.push_str(py.plain());
+        } else if ch.is_ascii_alphanumeric() {
+            let lo = ch.to_ascii_lowercase();
+            initials.push(lo);
+            full.push(lo);
+        }
+    }
+    (initials, full)
+}
+
+fn strip_admin_suffix(name: &str) -> &str {
+    const SUFFIXES: &[&str] = &[
+        "特别行政区",
+        "自治区",
+        "自治州",
+        "自治县",
+        "街道办事处",
+        "街道",
+        "省",
+        "市",
+        "县",
+        "区",
+        "镇",
+        "乡",
+    ];
+    let char_cnt = name.chars().count();
+    for suf in SUFFIXES {
+        if let Some(stripped) = name.strip_suffix(suf)
+            && char_cnt > suf.chars().count() + 1
+        {
+            return stripped;
+        }
+    }
+    name
 }

@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-core"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-geo"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "catalog-core",
  "serde",
@@ -562,7 +562,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-ingest"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "cangling-gdal-core",
  "catalog-core",
@@ -584,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-mcp"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "base64 0.22.1",
  "catalog-core",
@@ -598,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-model"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "catalog-core",
  "catalog-storage",
@@ -609,7 +609,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-server"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "anyhow",
  "argon2",
@@ -647,7 +647,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-storage"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "bytes",
  "catalog-core",
@@ -656,6 +656,7 @@ dependencies = [
  "futures-util",
  "hmac",
  "mime_guess",
+ "pinyin",
  "reqwest",
  "serde",
  "serde_json",
@@ -669,7 +670,7 @@ dependencies = [
 
 [[package]]
 name = "catalog-tile"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "base64 0.22.1",
  "cangling-gdal-core",
@@ -2364,6 +2365,12 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "pinyin"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "16f2611cd06a1ac239a0cea4521de9eb068a6ca110324ee00631aa68daa74fc0"
 
 [[package]]
 name = "pkcs1"

@@ -13,6 +13,7 @@ chrono.workspace = true
 futures-util.workspace = true
 hmac.workspace = true
 mime_guess.workspace = true
+pinyin.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true

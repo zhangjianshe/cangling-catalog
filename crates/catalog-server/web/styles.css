@@ -6004,7 +6004,7 @@ th {
 }
 
 .map-goto-box > input {
-  width: 176px;
+  width: 224px;
   height: 26px;
   min-height: 26px;
   max-height: 26px;
@@ -6044,11 +6044,61 @@ th {
   top: auto;
   left: 0;
   right: 0;
+  min-width: 296px;
+  max-height: 280px;
+  overflow-y: auto;
   z-index: 66;
   padding: 4px;
   background: var(--bg-2);
   border: 1px solid var(--line);
   box-shadow: var(--shadow-float);
+}
+
+.goto-suggest-row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+  text-align: left;
+}
+
+.goto-suggest-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  font-family: var(--font-sans, inherit);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text);
+}
+
+.goto-suggest-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.goto-suggest-badge {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  font-size: 10.5px;
+  line-height: 16px;
+  border: 1px solid var(--line);
+  background: var(--bg-3);
+  color: var(--muted);
+}
+
+.goto-suggest-sub {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-sans, inherit);
+  font-size: 11px;
+  color: var(--muted);
 }
 
 .goto-history-item {

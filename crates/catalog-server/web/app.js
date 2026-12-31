@@ -3485,9 +3485,20 @@ function parseLonLatJumpInput(raw) {
   return [lon, lat];
 }
 
+function tryParseLonLatJumpInput(raw) {
+  try {
+    return parseLonLatJumpInput(raw);
+  } catch {
+    return null;
+  }
+}
+
 const gotoHistoryState = {
   items: [],
   activeIndex: -1,
+  mode: "history", // "history" | "suggest"
+  timer: null,
+  seq: 0,
 };
 
 function loadMapGotoHistory() {
@@ -3516,10 +3527,19 @@ function saveMapGotoHistory(list) {
   }
 }
 
-function recordMapGotoHistory(lon, lat) {
-  const key = `${lon.toFixed(4)},${lat.toFixed(4)}`;
-  const list = loadMapGotoHistory().filter((item) => item.key !== key);
-  list.unshift({ key, lon, lat, label: key, ts: Date.now() });
+function recordMapGotoHistory(lon, lat, { key = null, label = null, bbox = null } = {}) {
+  const coordStr = `${lon.toFixed(4)},${lat.toFixed(4)}`;
+  const itemKey = key || coordStr;
+  const itemLabel = label || coordStr;
+  const list = loadMapGotoHistory().filter((item) => item.key !== itemKey);
+  list.unshift({
+    key: itemKey,
+    lon,
+    lat,
+    label: itemLabel,
+    bbox: Array.isArray(bbox) && bbox.length === 4 ? bbox : null,
+    ts: Date.now(),
+  });
   saveMapGotoHistory(list);
 }
 
@@ -3536,23 +3556,57 @@ function clearAllMapGotoHistory() {
 }
 
 function closeMapGotoHistoryPopover() {
+  if (gotoHistoryState.timer) {
+    clearTimeout(gotoHistoryState.timer);
+    gotoHistoryState.timer = null;
+  }
   gotoHistoryState.items = [];
   gotoHistoryState.activeIndex = -1;
   const pop = $("map-goto-history-popover");
   if (pop) pop.hidden = true;
 }
 
+function applyPickedMapGotoItem(picked) {
+  if (!picked) return;
+  const inp = $("inp-map-goto");
+  closeMapGotoHistoryPopover();
+  if (picked._kind === "region" && picked.region) {
+    if (inp) inp.value = picked.region.display_name || picked.region.name || "";
+    flyMapToGotoRegion(picked.region);
+    return;
+  }
+  if (picked._kind === "coord" && Number.isFinite(picked.lon) && Number.isFinite(picked.lat)) {
+    if (inp) inp.value = picked.label || `${picked.lon.toFixed(4)},${picked.lat.toFixed(4)}`;
+    flyMapToLonLatCoords(picked.lon, picked.lat);
+    return;
+  }
+  // 历史记录项（可能是区划或经纬度）
+  if (inp) inp.value = picked.label;
+  if (Array.isArray(picked.bbox) && picked.bbox.length === 4) {
+    flyMapToGotoRegion({
+      id: picked.key,
+      name: picked.label,
+      display_name: picked.label,
+      center: [picked.lon, picked.lat],
+      bbox: picked.bbox,
+    });
+  } else {
+    flyMapToLonLatCoords(picked.lon, picked.lat);
+  }
+}
+
 function renderMapGotoHistoryPopover() {
   const pop = $("map-goto-history-popover");
   if (!pop) return;
   const list = loadMapGotoHistory();
+  gotoHistoryState.mode = "history";
   gotoHistoryState.items = list;
   gotoHistoryState.activeIndex = list.length > 0 ? 0 : -1;
 
   if (!list.length) {
     pop.innerHTML =
       `<div class="region-suggest-head"><span>历史定位位置</span></div>` +
-      `<div class="region-suggest-empty">暂无历史定位记录</div>`;
+      `<div class="region-suggest-empty">支持行政区划、拼音首字母（如 mzs / bj）或经纬度</div>`;
     pop.hidden = false;
     return;
   }
@@ -3561,7 +3615,7 @@ function renderMapGotoHistoryPopover() {
     .map(
       (item, idx) => `
       <button type="button" class="goto-history-item${idx === 0 ? " active" : ""}" data-idx="${idx}">
-        <span>${escapeHtml(item.label)}</span>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(item.label)}</span>
         <span class="region-history-del" data-goto-del="${escapeHtml(item.key)}" title="移除此条记录">×</span>
       </button>
     `
@@ -3596,16 +3650,109 @@ function renderMapGotoHistoryPopover() {
       if (e.target.closest("[data-goto-del]")) return;
       e.preventDefault();
       e.stopPropagation();
-      const picked = gotoHistoryState.items[Number(btn.dataset.idx)];
-      if (picked) {
-        $("inp-map-goto").value = picked.label;
-        closeMapGotoHistoryPopover();
-        jumpMapToLonLat(picked.label);
-      }
+      applyPickedMapGotoItem(gotoHistoryState.items[Number(btn.dataset.idx)]);
     });
   });
 
   pop.hidden = false;
+}
+
+function renderMapGotoSuggestPopover(items, headerLabel) {
+  const pop = $("map-goto-history-popover");
+  if (!pop) return;
+  gotoHistoryState.mode = "suggest";
+  gotoHistoryState.items = items;
+  gotoHistoryState.activeIndex = items.length > 0 ? 0 : -1;
+
+  if (!items.length) {
+    pop.innerHTML =
+      `<div class="region-suggest-head"><span>${escapeHtml(headerLabel || "定位候选")}</span></div>` +
+      `<div class="region-suggest-empty">未找到匹配的行政区划，可输入经纬度如 130.0,40.3</div>`;
+    pop.hidden = false;
+    return;
+  }
+
+  const rowsHtml = items
+    .map((item, idx) => {
+      if (item._kind === "coord") {
+        return `<button type="button" class="goto-history-item${idx === 0 ? " active" : ""}" data-idx="${idx}">
+          <div class="goto-suggest-row">
+            <div class="goto-suggest-title">
+              <span class="goto-suggest-badge">坐标</span>
+              <span>${escapeHtml(item.label)}</span>
+            </div>
+          </div>
+        </button>`;
+      }
+      const r = item.region;
+      const lvl = r.level_label || "";
+      const sub = r.parent_label || (r.adcode ? `编码 ${r.adcode}` : "");
+      return `<button type="button" class="goto-history-item${idx === 0 ? " active" : ""}" data-idx="${idx}">
+        <div class="goto-suggest-row">
+          <div class="goto-suggest-title">
+            ${lvl ? `<span class="goto-suggest-badge">${escapeHtml(lvl)}</span>` : ""}
+            <span>${escapeHtml(r.name || r.display_name)}</span>
+          </div>
+          ${sub ? `<div class="goto-suggest-sub">${escapeHtml(sub)}</div>` : ""}
+        </div>
+      </button>`;
+    })
+    .join("");
+
+  pop.innerHTML =
+    `<div class="region-suggest-head"><span>${escapeHtml(headerLabel || "匹配行政区划")}</span></div>` +
+    rowsHtml;
+
+  pop.querySelectorAll(".goto-history-item").forEach((btn) => {
+    btn.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      applyPickedMapGotoItem(gotoHistoryState.items[Number(btn.dataset.idx)]);
+    });
+  });
+
+  pop.hidden = false;
+}
+
+function scheduleMapGotoSuggest(rawVal) {
+  if (gotoHistoryState.timer) {
+    clearTimeout(gotoHistoryState.timer);
+    gotoHistoryState.timer = null;
+  }
+  const kw = String(rawVal || "").trim();
+  if (!kw) {
+    renderMapGotoHistoryPopover();
+    return;
+  }
+  const coords = tryParseLonLatJumpInput(kw);
+  if (coords) {
+    const [lon, lat] = coords;
+    renderMapGotoSuggestPopover(
+      [{ _kind: "coord", lon, lat, label: `${lon.toFixed(4)}, ${lat.toFixed(4)}` }],
+      "经纬度定位"
+    );
+    return;
+  }
+  const seq = ++gotoHistoryState.seq;
+  gotoHistoryState.timer = setTimeout(async () => {
+    gotoHistoryState.timer = null;
+    try {
+      const resp = await fetch(
+        `/api/v1/admin/regions/search?q=${encodeURIComponent(kw)}&limit=10`
+      );
+      const data = await resp.json().catch(() => ({}));
+      if (seq !== gotoHistoryState.seq) return;
+      const curKw = String($("inp-map-goto")?.value || "").trim();
+      if (!curKw) return;
+      const regions = Array.isArray(data.regions) ? data.regions : [];
+      renderMapGotoSuggestPopover(
+        regions.map((r) => ({ _kind: "region", region: r, label: r.display_name || r.name })),
+        regions.length > 0 ? `行政区划（${regions.length}）` : "行政区划搜索"
+      );
+    } catch {
+      // ignore network error while typing
+    }
+  }, 150);
 }
 
 function updateMapGotoHistoryActiveRow() {
@@ -3614,18 +3761,11 @@ function updateMapGotoHistoryActiveRow() {
   pop.querySelectorAll(".goto-history-item").forEach((btn, idx) => {
     const active = idx === gotoHistoryState.activeIndex;
     btn.classList.toggle("active", active);
+    if (active) btn.scrollIntoView({ block: "nearest" });
   });
 }
 
-function jumpMapToLonLat(rawInput) {
-  let coords;
-  try {
-    coords = parseLonLatJumpInput(rawInput);
-  } catch (err) {
-    showToast(err.message);
-    return;
-  }
-  const [lon, lat] = coords;
+function flyMapToLonLatCoords(lon, lat) {
   recordMapGotoHistory(lon, lat);
   closeMapGotoHistoryPopover();
 
@@ -3642,6 +3782,89 @@ function jumpMapToLonLat(rawInput) {
     });
   }
   syncEarthVectorScene();
+}
+
+function flyMapToGotoRegion(region) {
+  if (!region) return;
+  const bbox = Array.isArray(region.bbox) && region.bbox.length === 4 ? region.bbox : null;
+  const center =
+    Array.isArray(region.center) && region.center.length === 2
+      ? region.center
+      : bbox
+        ? [(bbox[0] + bbox[2]) * 0.5, (bbox[1] + bbox[3]) * 0.5]
+        : null;
+  if (!center || !Number.isFinite(center[0]) || !Number.isFinite(center[1])) {
+    showToast("该行政区划缺少有效坐标范围");
+    return;
+  }
+  const [lon, lat] = center;
+  const label = region.display_name || region.name || `${lon.toFixed(4)},${lat.toFixed(4)}`;
+  recordMapGotoHistory(lon, lat, {
+    key: region.id != null ? `region:${region.id}` : `region:${label}`,
+    label,
+    bbox,
+  });
+  closeMapGotoHistoryPopover();
+
+  state.gotoPinCoords = [lon, lat];
+  $("btn-map-goto-clear")?.classList.remove("hidden");
+
+  if (bbox) {
+    flyEarthToBbox(bbox, { padFactor: 1.4 });
+  } else {
+    const earth = getEarth();
+    if (earth) {
+      earth.setView({ longitude: lon, latitude: lat, height: 38_000 });
+    }
+  }
+  syncEarthVectorScene();
+  showToast(`已定位至：${label}`);
+}
+
+async function jumpMapToLonLat(rawInput) {
+  const text = String(rawInput || "").trim();
+  if (!text) {
+    showToast("请输入行政区划、拼音首字母或经纬度（如 孟州、mzs、130.0,40.3）");
+    return;
+  }
+  const coords = tryParseLonLatJumpInput(text);
+  if (coords) {
+    flyMapToLonLatCoords(coords[0], coords[1]);
+    return;
+  }
+
+  // 若联想浮层已展开且有选中项，直接跳转该候选项
+  const pop = $("map-goto-history-popover");
+  if (
+    pop &&
+    !pop.hidden &&
+    gotoHistoryState.mode === "suggest" &&
+    gotoHistoryState.items.length > 0
+  ) {
+    const picked = gotoHistoryState.items[Math.max(0, gotoHistoryState.activeIndex)];
+    if (picked) {
+      applyPickedMapGotoItem(picked);
+      return;
+    }
+  }
+
+  // 直接按行政区划名称 / 拼音 / 拼音首字母缩写查询
+  try {
+    const resp = await fetch(
+      `/api/v1/admin/regions/search?q=${encodeURIComponent(text)}&limit=5`
+    );
+    const data = await resp.json().catch(() => ({}));
+    const regions = Array.isArray(data.regions) ? data.regions : [];
+    if (regions.length > 0) {
+      const top = regions[0];
+      if ($("inp-map-goto")) $("inp-map-goto").value = top.display_name || top.name || text;
+      flyMapToGotoRegion(top);
+      return;
+    }
+    showToast("未找到匹配的行政区划，或请输入有效经纬度（如 130.0,40.3）");
+  } catch (err) {
+    showToast(`定位查询失败: ${err}`);
+  }
 }
 
 function clearMapGotoPin() {
@@ -16731,20 +16954,22 @@ function bindEvents() {
   const gotoInp = $("inp-map-goto");
   if (gotoInp) {
     gotoInp.addEventListener("focus", () => {
-      renderMapGotoHistoryPopover();
+      if (gotoInp.value.trim()) scheduleMapGotoSuggest(gotoInp.value);
+      else renderMapGotoHistoryPopover();
     });
     gotoInp.addEventListener("click", (e) => {
       e.stopPropagation();
       const pop = $("map-goto-history-popover");
       if (pop && pop.hidden) {
-        renderMapGotoHistoryPopover();
+        if (gotoInp.value.trim()) scheduleMapGotoSuggest(gotoInp.value);
+        else renderMapGotoHistoryPopover();
       }
     });
     gotoInp.addEventListener("input", () => {
       const hasText = Boolean(gotoInp.value.trim());
       const hasPin = Boolean(state.gotoPinCoords);
       $("btn-map-goto-clear")?.classList.toggle("hidden", !hasText && !hasPin);
-      if (hasText) closeMapGotoHistoryPopover();
+      if (hasText) scheduleMapGotoSuggest(gotoInp.value);
       else renderMapGotoHistoryPopover();
     });
     gotoInp.addEventListener("keydown", (e) => {
@@ -16761,13 +16986,11 @@ function bindEvents() {
           (gotoHistoryState.activeIndex - 1 + gotoHistoryState.items.length) %
           gotoHistoryState.items.length;
         updateMapGotoHistoryActiveRow();
-      } else if (e.key === "Enter" && open && !gotoInp.value.trim()) {
+      } else if (e.key === "Enter" && open) {
         e.preventDefault();
         const picked = gotoHistoryState.items[Math.max(0, gotoHistoryState.activeIndex)];
         if (picked) {
-          gotoInp.value = picked.label;
-          closeMapGotoHistoryPopover();
-          jumpMapToLonLat(picked.label);
+          applyPickedMapGotoItem(picked);
         }
       } else if (e.key === "Escape" && pop && !pop.hidden) {
         e.stopPropagation();
