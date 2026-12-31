@@ -1,0 +1,2258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="theme-color" content="#F4F8F6" />
+  <title>影像工厂 ImageBot — 卫星遥感驱动的智慧农业数字孪生平台</title>
+  <meta name="description" content="影像工厂 ImageBot：融合多源卫星遥感、三维数字孪生地球与 AI 全图解译的智慧农业平台。" />
+
+  <!-- Tailwind CSS：优先加载本地内置副本，离线/文件直开时自动回退至官方 CDN -->
+  <script src="/ui/vendor/tailwindcss-play.js"></script>
+  <script>
+    window.tailwind || document.write('<script src="https://cdn.tailwindcss.com"><\/script>');
+  </script>
+  <script>
+    if (window.tailwind) {
+      tailwind.config = {
+        theme: {
+          extend: {
+            colors: {
+              base: "#F4F8F6",
+              leaf: "#00A86B",
+              aqua: "#0891B2",
+              grain: "#D99400",
+              ink: "#0B2A20",
+              mist: "#4F6B62",
+            },
+            fontFamily: {
+              sans: ["PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei", "system-ui", "sans-serif"],
+              mono: ["ImageBotIosevka", "ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"],
+            },
+          },
+        },
+      };
+    }
+  </script>
+
+  <style>
+    @font-face {
+      font-family: "ImageBotIosevka";
+      src: url("/ui/fonts/Iosevka-Regular.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "ImageBotIosevka";
+      src: url("/ui/fonts/Iosevka-Bold.woff2") format("woff2");
+      font-weight: 700;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root {
+      --base: #f4f8f6;
+      --leaf: #00a86b;
+      --leaf-bright: #00d68f;
+      --aqua: #0891b2;
+      --grain: #d99400;
+      --ink: #0b2a20;
+      --mist: #4f6b62;
+      --glass: rgba(255, 255, 255, 0.62);
+      --glass-strong: rgba(255, 255, 255, 0.9);
+      --edge: rgba(0, 168, 107, 0.22);
+      --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+    }
+
+    html,
+    body {
+      background: var(--base);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    body {
+      font-family: "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+      overflow-x: hidden;
+    }
+
+
+    ::selection {
+      background: rgba(0, 168, 107, 0.2);
+      color: var(--ink);
+    }
+
+    .num {
+      font-family: "ImageBotIosevka", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* ---------- 三维画布与可读性遮罩 ---------- */
+    #agri-scene {
+      position: fixed;
+      inset: 0;
+      width: 100vw;
+      height: 100vh;
+      display: block;
+      z-index: 0;
+    }
+
+    .scene-veil {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+      pointer-events: none;
+      background:
+        linear-gradient(90deg, rgba(244, 248, 246, 0.94) 0%, rgba(244, 248, 246, 0.74) 34%, rgba(244, 248, 246, 0.08) 62%, rgba(244, 248, 246, 0.2) 100%),
+        linear-gradient(180deg, rgba(244, 248, 246, 0.7) 0%, rgba(244, 248, 246, 0) 20%, rgba(244, 248, 246, 0) 78%, rgba(244, 248, 246, 0.85) 100%);
+    }
+
+    @media (max-width: 1023px) {
+      .scene-veil {
+        background: linear-gradient(180deg, rgba(244, 248, 246, 0.92) 0%, rgba(244, 248, 246, 0.78) 55%, rgba(244, 248, 246, 0.45) 100%);
+      }
+    }
+
+    body.no-webgl #agri-scene {
+      display: none;
+    }
+    body.no-webgl {
+      background:
+        radial-gradient(1100px 600px at 78% 68%, rgba(0, 168, 107, 0.1), transparent 60%),
+        radial-gradient(900px 500px at 88% 25%, rgba(8, 145, 178, 0.08), transparent 60%),
+        repeating-linear-gradient(0deg, rgba(0, 168, 107, 0.06) 0 1px, transparent 1px 48px),
+        repeating-linear-gradient(90deg, rgba(0, 168, 107, 0.06) 0 1px, transparent 1px 48px),
+        var(--base);
+      background-attachment: fixed;
+    }
+
+    /* ---------- 毛玻璃面板 ---------- */
+    .glass {
+      position: relative;
+      background: var(--glass);
+      border: 1px solid var(--edge);
+      -webkit-backdrop-filter: blur(16px) saturate(150%);
+      backdrop-filter: blur(16px) saturate(150%);
+      box-shadow:
+        inset 0 1px 0 rgba(255, 255, 255, 0.85),
+        0 0 0 1px rgba(0, 214, 143, 0.05),
+        0 20px 50px -28px rgba(11, 42, 32, 0.35);
+    }
+
+    .hud-corners::before,
+    .hud-corners::after {
+      content: "";
+      position: absolute;
+      width: 12px;
+      height: 12px;
+      pointer-events: none;
+      border-color: var(--leaf);
+    }
+    .hud-corners::before {
+      top: -1px;
+      left: -1px;
+      border-top: 1.5px solid;
+      border-left: 1.5px solid;
+    }
+    .hud-corners::after {
+      right: -1px;
+      bottom: -1px;
+      border-right: 1.5px solid;
+      border-bottom: 1.5px solid;
+    }
+
+    /* ---------- 按钮 ---------- */
+    .btn-primary {
+      color: #ffffff;
+      background: var(--leaf);
+      border: 1px solid var(--leaf);
+      box-shadow:
+        0 0 0 1px rgba(0, 214, 143, 0.25),
+        0 0 24px -4px rgba(0, 214, 143, 0.55),
+        0 12px 28px -14px rgba(0, 120, 78, 0.6);
+      transition: transform 0.25s var(--ease-out), box-shadow 0.25s var(--ease-out), background-color 0.25s ease;
+    }
+    .btn-primary:hover {
+      transform: translateY(-1px);
+      background: #00b977;
+      box-shadow:
+        0 0 0 1px rgba(0, 214, 143, 0.35),
+        0 0 34px -2px rgba(0, 214, 143, 0.7),
+        0 16px 32px -14px rgba(0, 120, 78, 0.65);
+    }
+    .btn-primary:active {
+      transform: translateY(0);
+    }
+    .btn-primary:disabled {
+      opacity: 0.6;
+      cursor: not-allowed;
+      transform: none;
+    }
+
+    .btn-secondary {
+      color: var(--ink);
+      background: rgba(255, 255, 255, 0.7);
+      border: 1px solid rgba(8, 145, 178, 0.35);
+      transition: border-color 0.25s ease, background-color 0.25s ease, box-shadow 0.25s ease;
+    }
+    .btn-secondary:hover {
+      border-color: var(--aqua);
+      background: #ffffff;
+      box-shadow: 0 0 20px -8px rgba(8, 145, 178, 0.6);
+    }
+
+    .btn-primary:focus-visible,
+    .btn-secondary:focus-visible,
+    .field-input:focus-visible,
+    .icon-close:focus-visible {
+      outline: 2px solid var(--aqua);
+      outline-offset: 2px;
+    }
+
+    /* ---------- 首屏入场 ---------- */
+    @keyframes riseIn {
+      from {
+        opacity: 0;
+        transform: translateY(20px);
+        filter: blur(6px);
+      }
+      to {
+        opacity: 1;
+        transform: translateY(0);
+        filter: blur(0);
+      }
+    }
+    .rise {
+      opacity: 0;
+      animation: riseIn 1.1s var(--ease-out) forwards;
+    }
+    .rise-1 { animation-delay: 0.1s; }
+    .rise-2 { animation-delay: 0.24s; }
+    .rise-3 { animation-delay: 0.38s; }
+    .rise-4 { animation-delay: 0.52s; }
+    .rise-5 { animation-delay: 0.7s; }
+    .rise-6 { animation-delay: 0.86s; }
+    .rise-7 { animation-delay: 1.02s; }
+    .rise-8 { animation-delay: 1.18s; }
+
+    .hero-title {
+      font-size: clamp(36px, 4.3vw, 64px);
+      line-height: 1.1;
+      letter-spacing: -0.025em;
+      font-weight: 700;
+      text-wrap: balance;
+    }
+    .hero-title .hl {
+      color: var(--leaf);
+    }
+
+    /* ---------- 实时指标卡片 ---------- */
+    @keyframes floatY {
+      0%, 100% { transform: translateY(0); }
+      50% { transform: translateY(-8px); }
+    }
+    .metric-card {
+      animation: floatY 7s ease-in-out infinite;
+    }
+    .metric-value {
+      font-size: clamp(26px, 2.3vw, 34px);
+      line-height: 1;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .metric-value.tick {
+      animation: valueTick 0.9s var(--ease-out);
+    }
+    @keyframes valueTick {
+      0% { color: var(--leaf); }
+      100% { color: var(--ink); }
+    }
+
+    @keyframes livePulse {
+      0% { box-shadow: 0 0 0 0 rgba(0, 168, 107, 0.55); }
+      70% { box-shadow: 0 0 0 7px rgba(0, 168, 107, 0); }
+      100% { box-shadow: 0 0 0 0 rgba(0, 168, 107, 0); }
+    }
+    .live-dot {
+      width: 6px;
+      height: 6px;
+      background: var(--leaf);
+      animation: livePulse 1.8s ease-out infinite;
+    }
+    .live-dot.is-offline {
+      background: var(--grain);
+      animation: none;
+    }
+
+    .meter-bars {
+      display: flex;
+      align-items: flex-end;
+      gap: 3px;
+      height: 26px;
+    }
+    .meter-bars span {
+      flex: 1 1 0;
+      min-height: 2px;
+      background: linear-gradient(180deg, var(--leaf), rgba(8, 145, 178, 0.45));
+      transition: height 0.9s var(--ease-out);
+    }
+    .meter-bars span.is-today {
+      background: linear-gradient(180deg, var(--grain), rgba(217, 148, 0, 0.4));
+    }
+
+    .meter-track {
+      height: 3px;
+      background: rgba(79, 107, 98, 0.14);
+      overflow: hidden;
+    }
+    .meter-fill {
+      height: 100%;
+      width: 0;
+      background: linear-gradient(90deg, var(--aqua), var(--leaf));
+      transition: width 1.4s var(--ease-out);
+    }
+
+    /* ---------- 右侧卡片轮播 ---------- */
+    .card-stage {
+      position: relative;
+      width: 100%;
+      height: var(--stage-h, 250px);
+    }
+    .card-slot {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      align-items: center;
+      opacity: 0;
+      transform: translateX(118%);
+      filter: blur(2px);
+      pointer-events: none;
+      transition:
+        transform 1s var(--ease-out),
+        opacity 0.8s ease,
+        filter 0.8s ease;
+      will-change: transform, opacity;
+    }
+    .card-slot {
+      align-items: stretch;
+    }
+    .card-slot > article {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+    }
+    .card-stage.is-measuring .card-slot > article {
+      height: auto;
+    }
+    .card-slot .metric-main {
+      margin-top: auto;
+    }
+    .card-slot .metric-main .metric-value {
+      font-size: clamp(34px, 3vw, 46px);
+    }
+    .card-slot .meter-track {
+      margin-top: 18px;
+    }
+    .card-slot .meter-bars {
+      height: 44px;
+    }
+    .card-slot .metric-foot {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid rgba(79, 107, 98, 0.12);
+    }
+    .card-slot.is-active {
+      opacity: 1;
+      transform: translateX(0);
+      filter: blur(0);
+      pointer-events: auto;
+    }
+    .card-slot.is-leaving {
+      opacity: 0;
+      transform: translateX(-62%);
+      filter: blur(5px);
+      transition:
+        transform 0.9s cubic-bezier(0.55, 0, 0.75, 0.2),
+        opacity 0.7s ease,
+        filter 0.7s ease;
+    }
+    .card-dots {
+      margin-top: 14px;
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+    .card-dot {
+      width: 28px;
+      height: 14px;
+      padding: 0;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+    }
+    .card-dot i {
+      position: relative;
+      display: block;
+      width: 100%;
+      height: 3px;
+      background: rgba(79, 107, 98, 0.2);
+      overflow: hidden;
+    }
+    .card-dot i::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      background: var(--leaf);
+      transform: scaleX(0);
+      transform-origin: left;
+    }
+    .card-dot.is-active i::after {
+      animation: dotFill var(--dwell, 4800ms) linear forwards;
+    }
+    .card-dot.is-done i::after {
+      transform: scaleX(1);
+      opacity: 0.35;
+    }
+    .card-stage.is-paused + .card-dots .card-dot.is-active i::after {
+      animation-play-state: paused;
+    }
+    .card-dot:focus-visible {
+      outline: 2px solid var(--aqua);
+      outline-offset: 2px;
+    }
+    @keyframes dotFill {
+      from { transform: scaleX(0); }
+      to { transform: scaleX(1); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .card-slot,
+      .card-slot.is-leaving {
+        transform: none !important;
+        filter: none !important;
+      }
+    }
+
+    /* ---------- 高分卫星标签 ---------- */
+    .sat-chip {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 8px 10px;
+      background: rgba(255, 255, 255, 0.62);
+      border: 1px solid rgba(0, 168, 107, 0.2);
+      -webkit-backdrop-filter: blur(10px);
+      backdrop-filter: blur(10px);
+      transition: border-color 0.25s ease, background-color 0.25s ease, transform 0.35s var(--ease-out);
+    }
+    .sat-chip:hover {
+      border-color: rgba(0, 168, 107, 0.5);
+      background: rgba(255, 255, 255, 0.88);
+      transform: translateY(-2px);
+    }
+    .sat-code {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--leaf);
+      letter-spacing: 0.02em;
+    }
+    .sat-spec {
+      font-size: 11.5px;
+      color: var(--mist);
+      white-space: nowrap;
+    }
+
+    /* ---------- 统计算法演示 ---------- */
+    .algo-steps {
+      display: inline-flex;
+      gap: 4px;
+    }
+    .algo-steps i {
+      width: 18px;
+      height: 3px;
+      background: rgba(79, 107, 98, 0.2);
+      transition: background-color 0.4s ease;
+    }
+    .algo-steps i.is-on {
+      background: var(--leaf);
+    }
+
+    /* ---------- 登录弹窗 ---------- */
+    .modal-root {
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .modal-root.hidden {
+      display: none;
+    }
+    .modal-backdrop {
+      position: absolute;
+      inset: 0;
+      background: rgba(11, 42, 32, 0.28);
+      -webkit-backdrop-filter: blur(6px);
+      backdrop-filter: blur(6px);
+    }
+    @keyframes modalIn {
+      from { opacity: 0; transform: translateY(14px) scale(0.985); }
+      to { opacity: 1; transform: translateY(0) scale(1); }
+    }
+    .modal-card {
+      position: relative;
+      width: min(420px, 100%);
+      background: var(--glass-strong);
+      animation: modalIn 0.45s var(--ease-out);
+    }
+
+    .field-input {
+      width: 100%;
+      height: 40px;
+      padding: 0 12px;
+      color: var(--ink);
+      background: #ffffff;
+      border: 1px solid rgba(79, 107, 98, 0.28);
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
+      caret-color: var(--leaf);
+    }
+    .field-input::placeholder {
+      color: rgba(79, 107, 98, 0.6);
+    }
+    .field-input:focus {
+      border-color: var(--leaf);
+      box-shadow: 0 0 0 3px rgba(0, 168, 107, 0.14);
+      outline: none;
+    }
+
+    .notice {
+      font-size: 13px;
+      line-height: 1.55;
+      padding: 10px 12px;
+      border: 1px solid rgba(79, 107, 98, 0.22);
+      background: #ffffff;
+    }
+    .notice.is-error {
+      color: #b42318;
+      border-color: rgba(180, 35, 24, 0.35);
+      background: #fef3f2;
+    }
+    .notice.is-ok {
+      color: #067647;
+      border-color: rgba(6, 118, 71, 0.35);
+      background: #ecfdf3;
+    }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      top: 84px;
+      z-index: 60;
+      transform: translate(-50%, -12px);
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.35s var(--ease-out), transform 0.35s var(--ease-out);
+    }
+    .toast.is-show {
+      opacity: 1;
+      transform: translate(-50%, 0);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *,
+      *::before,
+      *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+      .rise {
+        opacity: 1 !important;
+        transform: none !important;
+        filter: none !important;
+      }
+    }
+  </style>
+</head>
+
+<body class="min-h-screen antialiased">
+  <!-- 底层：程序化三维数字农田场景 -->
+  <canvas id="agri-scene" aria-hidden="true"></canvas>
+  <div class="scene-veil" aria-hidden="true"></div>
+
+  <div class="relative z-10 flex min-h-screen flex-col">
+    <!-- 顶栏 -->
+    <header class="flex h-16 shrink-0 items-center">
+      <div class="mx-auto flex w-full max-w-7xl items-center justify-between px-5 lg:px-8">
+        <span class="flex items-center gap-3" aria-label="影像工厂 ImageBot">
+          <svg viewBox="0 0 64 64" width="32" height="32" aria-hidden="true">
+            <path d="M 54.55 40.21 A 24 24 0 1 1 48.06 14.16" fill="none" stroke="#0B2A20" stroke-width="4" stroke-linecap="round" />
+            <path d="M 30.8 15.9 L 38.1 23.2 L 30.8 30.5 L 23.5 23.2 Z" fill="#0B2A20" />
+            <path d="M 22 24.7 L 29.3 32 L 22 39.3 L 14.7 32 Z" fill="#0B2A20" />
+            <path d="M 30.8 33.5 L 38.1 40.8 L 30.8 48.1 L 23.5 40.8 Z" fill="#0B2A20" />
+            <path d="M 40.4 24.7 L 47.7 32 L 40.4 39.3 L 33.1 32 Z" fill="#00A86B" />
+            <path d="M 55.29 22.09 L 59.39 26.19 L 55.29 30.29 L 51.19 26.19 Z" fill="#00A86B" />
+          </svg>
+          <span class="flex items-baseline gap-2">
+            <span class="text-[17px] font-semibold tracking-tight text-ink">影像工厂</span>
+            <span class="num text-[12px] font-bold tracking-wide text-leaf">ImageBot</span>
+          </span>
+        </span>
+        <button type="button" data-open-login class="btn-secondary h-9 px-4 text-[14px] font-medium">登录</button>
+      </div>
+    </header>
+
+    <!-- 首屏主视觉 -->
+    <main class="flex flex-1 items-center">
+      <div class="mx-auto grid w-full max-w-7xl grid-cols-1 items-center gap-10 px-5 py-6 lg:grid-cols-12 lg:gap-8 lg:px-8">
+        <div class="lg:col-span-7">
+          <h1 class="hero-title rise rise-1 text-ink">
+            用算法重塑<br /><span class="hl">每一寸土地</span>的生机
+          </h1>
+
+          <p class="rise rise-2 mt-5 max-w-[34em] text-[17px] leading-[1.8] text-mist">
+            融合国产高分系列与 Sentinel-2 卫星遥感、三维数字孪生地球和 AI 全图解译，从高分原始数据自动预处理入库、耕地地块提取到作物长势统计与物候监测，让每一块农田都可被看见、被度量、被预判。
+          </p>
+
+          <div class="rise rise-3 mt-7">
+            <button type="button" data-open-login class="btn-primary inline-flex h-12 items-center gap-2 px-8 text-[15.5px] font-semibold">
+              登录进入工作台
+              <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8h10M9 4l4 4-4 4" /></svg>
+            </button>
+          </div>
+
+          <div class="rise rise-4 mt-8">
+            <h2 class="text-[12.5px] font-medium text-mist">国产高分系列卫星原生接入</h2>
+            <ul class="mt-3 grid max-w-[560px] grid-cols-2 gap-2 sm:grid-cols-4">
+              <li class="sat-chip"><span class="num sat-code">GF-1</span><span class="sat-spec">2 m 全色 · 16 m 宽幅</span></li>
+              <li class="sat-chip"><span class="num sat-code">GF-2</span><span class="sat-spec">0.8 m 亚米级全色</span></li>
+              <li class="sat-chip"><span class="num sat-code">GF-6</span><span class="sat-spec">红边波段 · 农业监测</span></li>
+              <li class="sat-chip"><span class="num sat-code">GF-7</span><span class="sat-spec">亚米级立体测绘</span></li>
+            </ul>
+            <p class="mt-3 text-[12.5px] leading-[1.7] text-mist">原始数据包自动解包、RPC 正射校正、Gram-Schmidt 全色融合与 COG 封装，同步兼容 Sentinel-2 L2A 10 m 多光谱。</p>
+          </div>
+
+          <div class="rise rise-4 mt-5 flex flex-wrap items-center gap-x-5 gap-y-2 text-[12.5px] text-mist">
+            <span class="num">WGS84 · EPSG:4326</span>
+            <span class="h-3 w-px bg-mist/30" aria-hidden="true"></span>
+            <span class="num">STAC 1.0 · COG · MCP</span>
+            <span class="h-3 w-px bg-mist/30" aria-hidden="true"></span>
+            <span>矢量数据库时空索引</span>
+          </div>
+        </div>
+
+        <!-- 右侧中部：数据卡片轮播（依次从右向左滑过） -->
+        <div class="flex lg:col-span-5 lg:justify-end">
+          <div class="rise rise-5 w-full max-w-[400px]">
+            <div class="card-stage" id="card-stage" aria-roledescription="carousel" aria-label="平台实时数据与统计算法">
+            <div class="card-slot is-active" data-slot data-dwell="4800" role="group" aria-roledescription="slide" aria-label="编目卫星影像">
+              <article class="glass hud-corners px-5 py-4">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-[13px] font-medium text-mist">编目卫星影像</h3>
+                  <span class="flex items-center gap-2 text-[11.5px] text-mist"><i class="live-dot" data-live-dot></i><span data-live-label>实时</span></span>
+                </div>
+                <div class="metric-main mt-2 flex items-baseline gap-2">
+                  <span class="metric-value num" id="m-items">0</span>
+                  <span class="text-[13px] text-mist">景</span>
+                </div>
+                <div class="meter-track mt-3"><div class="meter-fill" id="m-items-fill"></div></div>
+                <p class="metric-foot mt-2 text-[12px] text-mist">本地归档 <span class="num text-ink" id="m-items-local">—</span> 景，其余为在线目录编目</p>
+              </article>
+            </div>
+            <div class="card-slot" data-slot data-dwell="4800" role="group" aria-roledescription="slide" aria-label="影像数据仓库">
+              <article class="glass hud-corners px-5 py-4">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-[13px] font-medium text-mist">影像数据仓库</h3>
+                  <span class="flex items-center gap-2 text-[11.5px] text-mist"><i class="live-dot" data-live-dot></i><span data-live-label>实时</span></span>
+                </div>
+                <div class="metric-main mt-2 flex items-baseline gap-2">
+                  <span class="metric-value num" id="m-storage">0</span>
+                  <span class="text-[13px] text-mist" id="m-storage-unit">GB</span>
+                </div>
+                <div class="meter-track mt-3"><div class="meter-fill" id="m-storage-fill"></div></div>
+                <p class="metric-foot mt-2 text-[12px] text-mist">今日新增 <span class="num text-ink" id="m-today">—</span> 景 · COG / ZSTD 压缩存储</p>
+              </article>
+            </div>
+            <div class="card-slot" data-slot data-dwell="4800" role="group" aria-roledescription="slide" aria-label="近 14 日入库任务">
+              <article class="glass hud-corners px-5 py-4">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-[13px] font-medium text-mist">近 14 日入库任务</h3>
+                  <span class="flex items-center gap-2 text-[11.5px] text-mist"><i class="live-dot" data-live-dot></i><span data-live-label>实时</span></span>
+                </div>
+                <div class="metric-main mt-2 flex items-end justify-between gap-5">
+                  <div class="flex items-baseline gap-2">
+                    <span class="metric-value num" id="m-jobs">0</span>
+                    <span class="text-[13px] text-mist">项</span>
+                  </div>
+                  <div class="meter-bars w-[46%]" id="m-jobs-bars" aria-hidden="true"></div>
+                </div>
+                <p class="metric-foot mt-2 text-[12px] text-mist">流水线累计完成 <span class="num text-ink" id="m-done">—</span> 项</p>
+              </article>
+            </div>
+            <div class="card-slot" data-slot data-dwell="9200" role="group" aria-roledescription="slide" aria-label="统计分析算法">
+              <article class="glass hud-corners px-5 py-4" aria-label="统计分析算法动态演示">
+                <div class="flex items-center justify-between">
+                  <h3 class="text-[13px] font-medium text-mist">统计分析算法</h3>
+                  <span class="num border border-mist/25 px-1.5 py-px text-[11px] text-mist">动态演示</span>
+                </div>
+                <div class="mt-1.5 flex items-center justify-between gap-3">
+                  <span id="algo-name" class="text-[14px] font-semibold text-ink">NDVI 直方图 · 核密度估计</span>
+                  <span class="algo-steps" id="algo-steps" aria-hidden="true"><i class="is-on"></i><i></i><i></i></span>
+                </div>
+                <canvas id="algo-canvas" class="mt-2 block h-[118px] w-full" aria-hidden="true"></canvas>
+                <div class="num mt-1.5 flex items-center justify-between gap-3 text-[11.5px] text-mist">
+                  <span id="algo-l">μ = —</span><span id="algo-r">n = —</span>
+                </div>
+              </article>
+            </div>
+            </div>
+            <div class="card-dots" id="card-dots"><button type="button" class="card-dot is-active" data-dot="0" aria-label="显示编目卫星影像"><i></i></button><button type="button" class="card-dot" data-dot="1" aria-label="显示影像数据仓库"><i></i></button><button type="button" class="card-dot" data-dot="2" aria-label="显示近 14 日入库任务"><i></i></button><button type="button" class="card-dot" data-dot="3" aria-label="显示统计分析算法"><i></i></button></div>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <footer class="shrink-0">
+      <div class="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-5 py-4 text-[12px] text-mist lg:px-8">
+        <span>© <span id="year">2026</span> ImageBot 影像工厂</span>
+        <span class="num" id="footer-ver">WebGL · 矢量数据库</span>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 登录弹窗 -->
+  <div id="modal-login" class="modal-root hidden" role="dialog" aria-modal="true" aria-labelledby="login-title">
+    <div class="modal-backdrop" data-close-modal></div>
+    <div class="modal-card glass hud-corners p-7">
+      <div class="flex items-start justify-between gap-4">
+        <div>
+          <h2 id="login-title" class="text-[22px] font-bold tracking-tight text-ink">登录影像工厂</h2>
+          <p class="mt-1.5 text-[13.5px] text-mist">登录后进入空间编目、样本工程与 AI 解译工作台</p>
+        </div>
+        <button type="button" class="icon-close -mr-2 -mt-1 p-2 text-mist transition-colors hover:text-ink" data-close-modal aria-label="关闭登录窗口">
+          <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z" /></svg>
+        </button>
+      </div>
+
+      <div id="login-notice" class="notice mt-5 hidden" role="status" aria-live="polite"></div>
+
+      <a id="btn-oidc" href="/api/v1/auth/oidc/login" class="btn-primary mt-6 hidden h-11 w-full items-center justify-center gap-2 text-[14.5px] font-semibold">
+        <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13 4v3.8c0 3.2-2.1 5.6-5 6.5-2.9-.9-5-3.3-5-6.5V4l5-2.2Z" /><path d="m5.8 8.1 1.5 1.5 3-3.2" /></svg>
+        <span>使用统一身份认证登录</span>
+      </a>
+      <div id="login-divider" class="mt-6 hidden items-center gap-3 text-[12px] text-mist">
+        <span class="h-px flex-1 bg-mist/20"></span>或使用本地账号<span class="h-px flex-1 bg-mist/20"></span>
+      </div>
+
+      <form id="login-form" class="mt-6 flex flex-col gap-4" autocomplete="on" novalidate>
+        <label class="flex flex-col gap-2">
+          <span class="text-[13px] text-mist">账号</span>
+          <input id="login-user" name="username" class="field-input text-[14.5px]" type="text" autocomplete="username" placeholder="请输入用户名" required />
+        </label>
+        <label class="flex flex-col gap-2">
+          <span class="text-[13px] text-mist">密码</span>
+          <input id="login-pass" name="password" class="field-input text-[14.5px]" type="password" autocomplete="current-password" placeholder="请输入密码" required />
+        </label>
+        <button id="login-submit" type="submit" class="btn-primary mt-2 h-11 text-[14.5px] font-semibold">登录进入工作台</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast glass px-4 py-2.5 text-[13.5px] text-ink" role="status" aria-live="polite"></div>
+
+  <!-- 页面交互逻辑 -->
+  <script>
+    (function () {
+      "use strict";
+
+      var $ = function (id) { return document.getElementById(id); };
+      var IS_FILE = location.protocol === "file:";
+      var lastFocus = null;
+
+      $("year").textContent = String(new Date().getFullYear());
+
+      // ---------- Toast ----------
+      var toastTimer = null;
+      function toast(msg) {
+        var el = $("toast");
+        el.textContent = msg;
+        el.classList.add("is-show");
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(function () { el.classList.remove("is-show"); }, 3600);
+      }
+
+      // ---------- 登录弹窗 ----------
+      function openLogin() {
+        var m = $("modal-login");
+        lastFocus = document.activeElement;
+        m.classList.remove("hidden");
+        var oidc = $("btn-oidc");
+        var first = oidc && !oidc.classList.contains("hidden") ? oidc : $("login-user");
+        setTimeout(function () { first && first.focus(); }, 60);
+      }
+      function closeLogin() {
+        var m = $("modal-login");
+        if (m.classList.contains("hidden")) return;
+        m.classList.add("hidden");
+        lastFocus && lastFocus.focus && lastFocus.focus();
+      }
+      document.querySelectorAll("[data-open-login]").forEach(function (b) {
+        b.addEventListener("click", openLogin);
+      });
+      document.querySelectorAll("#modal-login [data-close-modal]").forEach(function (b) {
+        b.addEventListener("click", closeLogin);
+      });
+      document.addEventListener("keydown", function (e) {
+        if (e.key === "Escape") closeLogin();
+      });
+
+      function setNotice(msg, kind) {
+        var el = $("login-notice");
+        if (!msg) {
+          el.className = "notice mt-5 hidden";
+          el.textContent = "";
+          return;
+        }
+        el.textContent = msg;
+        el.className = "notice mt-5" + (kind ? " is-" + kind : "");
+      }
+
+      // ---------- 回调参数提示 ----------
+      var url = new URL(location.href);
+      var oidcErr = url.searchParams.get("oidc_error");
+      var logoutOk = url.searchParams.get("oidc_logout") === "ok" || url.searchParams.get("state") === "oidc_logout_ok";
+      var wantLogin = url.searchParams.get("login") === "1";
+      if (oidcErr || logoutOk || wantLogin) {
+        ["oidc_error", "oidc_logout", "login"].forEach(function (k) { url.searchParams.delete(k); });
+        if (url.searchParams.get("state") === "oidc_logout_ok") url.searchParams.delete("state");
+        var qs = url.searchParams.toString();
+        history.replaceState({}, "", url.pathname + (qs ? "?" + qs : "") + url.hash);
+      }
+      if (oidcErr) {
+        setNotice("统一身份认证失败：" + oidcErr, "error");
+        openLogin();
+      } else if (wantLogin) {
+        openLogin();
+      }
+      if (logoutOk) toast("已安全退出当前会话");
+
+      // ---------- 认证状态 ----------
+      (async function loadAuth() {
+        if (IS_FILE) return;
+        try {
+          var resp = await fetch("/api/v1/auth/status", { credentials: "same-origin" });
+          var auth = await resp.json();
+          if (auth && auth.authenticated) {
+            location.replace("/");
+            return;
+          }
+          if (auth && auth.oidc_enabled) {
+            $("btn-oidc").classList.remove("hidden");
+            $("btn-oidc").classList.add("inline-flex");
+            $("login-divider").classList.remove("hidden");
+            $("login-divider").classList.add("flex");
+            $("login-submit").classList.remove("btn-primary");
+            $("login-submit").classList.add("btn-secondary");
+          }
+        } catch (_) {}
+      })();
+
+      $("login-form").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        var btn = $("login-submit");
+        var username = $("login-user").value.trim();
+        var password = $("login-pass").value;
+        if (!username || !password) {
+          setNotice("请输入账号和密码。", "error");
+          return;
+        }
+        if (IS_FILE) {
+          setNotice("当前为本地离线预览，请通过平台服务地址访问后登录。", "error");
+          return;
+        }
+        setNotice("");
+        btn.disabled = true;
+        btn.textContent = "正在验证身份…";
+        try {
+          var resp = await fetch("/api/v1/auth/login", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: username, password: password }),
+          });
+          var data = await resp.json().catch(function () { return {}; });
+          if (!resp.ok) {
+            setNotice(data.error || "账号或密码不正确，请检查后重试。", "error");
+            btn.disabled = false;
+            btn.textContent = "登录进入工作台";
+            return;
+          }
+          setNotice("登录成功，正在进入工作台…", "ok");
+          location.assign("/");
+        } catch (err) {
+          setNotice("网络异常，无法完成登录，请稍后重试。", "error");
+          btn.disabled = false;
+          btn.textContent = "登录进入工作台";
+        }
+      });
+
+      // ---------- 数字滚动 ----------
+      var numState = {};
+      function easeOutExpo(t) { return t >= 1 ? 1 : 1 - Math.pow(2, -10 * t); }
+      function animateNumber(el, to, decimals) {
+        if (!el) return;
+        decimals = decimals || 0;
+        var from = numState[el.id] != null ? numState[el.id] : 0;
+        var fmt = function (v) {
+          return v.toLocaleString("zh-CN", { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+        };
+        if (from === to) {
+          el.textContent = fmt(to);
+          el.classList.remove("tick");
+          void el.offsetWidth;
+          el.classList.add("tick");
+          return;
+        }
+        numState[el.id] = to;
+        var t0 = performance.now();
+        (function step(now) {
+          var p = Math.min(1, (now - t0) / 1600);
+          el.textContent = fmt(from + (to - from) * easeOutExpo(p));
+          if (p < 1) requestAnimationFrame(step);
+        })(t0);
+      }
+
+      function formatStorage(bytes) {
+        var gb = bytes / Math.pow(1024, 3);
+        if (gb >= 1024) return { value: gb / 1024, unit: "TB", decimals: 2 };
+        return { value: gb, unit: "GB", decimals: gb >= 100 ? 1 : 2 };
+      }
+
+      function renderBars(daily) {
+        var host = $("m-jobs-bars");
+        var list = daily.slice(-14);
+        var max = Math.max(1, Math.max.apply(null, list.map(function (d) { return d.total || 0; })));
+        if (host.children.length !== list.length) {
+          host.innerHTML = list.map(function () { return "<span></span>"; }).join("");
+        }
+        Array.prototype.forEach.call(host.children, function (bar, i) {
+          var d = list[i];
+          bar.style.height = Math.max(6, Math.round(((d.total || 0) / max) * 100)) + "%";
+          bar.title = (d.date || "") + " · " + (d.total || 0) + " 项";
+          bar.classList.toggle("is-today", i === list.length - 1);
+        });
+      }
+
+      function setLive(online) {
+        document.querySelectorAll("[data-live-dot]").forEach(function (d) { d.classList.toggle("is-offline", !online); });
+        document.querySelectorAll("[data-live-label]").forEach(function (l) { l.textContent = online ? "实时" : "预览"; });
+      }
+
+      function applyMetrics(m) {
+        animateNumber($("m-items"), m.items);
+        $("m-items-local").textContent = m.local.toLocaleString("zh-CN");
+        $("m-items-fill").style.width = Math.max(4, Math.min(100, (m.local / Math.max(1, m.items)) * 100)) + "%";
+
+        var st = formatStorage(m.bytes);
+        $("m-storage-unit").textContent = st.unit;
+        animateNumber($("m-storage"), Number(st.value.toFixed(st.decimals)), st.decimals);
+        $("m-storage-fill").style.width = Math.max(6, Math.min(100, (Math.log10(1 + m.bytes / 1e9) / 4) * 100)) + "%";
+        $("m-today").textContent = m.today.toLocaleString("zh-CN");
+
+        animateNumber($("m-jobs"), m.jobs14);
+        $("m-done").textContent = m.done.toLocaleString("zh-CN");
+        renderBars(m.daily);
+      }
+
+      function demoMetrics() {
+        var daily = [];
+        for (var i = 13; i >= 0; i--) daily.push({ date: "", total: Math.round(2 + Math.abs(Math.sin(i * 1.7)) * 9) });
+        return {
+          items: 822, local: 96, bytes: 65200747230, today: 0,
+          jobs14: daily.reduce(function (a, d) { return a + d.total; }, 0), done: 116, daily: daily,
+        };
+      }
+
+      async function loadMetrics() {
+        if (IS_FILE) {
+          setLive(false);
+          applyMetrics(demoMetrics());
+          return;
+        }
+        try {
+          var resp = await fetch("/api/v1/ingest/stats?days=14", { credentials: "same-origin" });
+          if (!resp.ok) throw new Error("HTTP " + resp.status);
+          var d = await resp.json();
+          var pl = d.pipeline_live || {};
+          var sm = d.summary || {};
+          var daily = Array.isArray(d.daily) ? d.daily : [];
+          setLive(true);
+          applyMetrics({
+            items: Number(pl.catalog_total_items_count) || 0,
+            local: Number(pl.catalog_local_items_count) || 0,
+            bytes: Number(pl.catalog_storage_bytes) || 0,
+            today: Number(pl.catalog_today_local_items_count) || 0,
+            jobs14: daily.reduce(function (a, x) { return a + (Number(x.total) || 0); }, 0),
+            done: Number(sm.completed_count) || 0,
+            daily: daily,
+          });
+        } catch (_) {
+          setLive(false);
+          if (numState["m-items"] == null) applyMetrics(demoMetrics());
+        }
+      }
+      loadMetrics();
+      setInterval(function () { if (!document.hidden) loadMetrics(); }, 15000);
+
+      // ---------- 版本号 ----------
+      if (!IS_FILE) {
+        fetch("/health", { credentials: "same-origin" })
+          .then(function (r) { return r.json(); })
+          .then(function (h) {
+            if (h && h.version) $("footer-ver").textContent = "v" + h.version + " · WebGL · 矢量数据库";
+          })
+          .catch(function () {});
+      }
+
+      // ---------- 右侧卡片轮播：依次从右向左滑过 ----------
+      (function startCardCarousel() {
+        var stage = $("card-stage");
+        if (!stage) return;
+        var slots = Array.prototype.slice.call(stage.querySelectorAll("[data-slot]"));
+        var dots = Array.prototype.slice.call(document.querySelectorAll("#card-dots [data-dot]"));
+        if (slots.length < 2) return;
+        var index = 0;
+        var timer = null;
+        var startedAt = 0;
+        var remaining = 0;
+        var paused = false;
+
+        function measure() {
+          var maxH = 0;
+          stage.classList.add("is-measuring");
+          slots.forEach(function (sl) {
+            var art = sl.firstElementChild;
+            if (art) maxH = Math.max(maxH, art.offsetHeight);
+          });
+          stage.classList.remove("is-measuring");
+          if (maxH > 0) stage.style.setProperty("--stage-h", maxH + "px");
+        }
+        measure();
+        window.addEventListener("resize", measure);
+        if (document.fonts && document.fonts.ready) document.fonts.ready.then(measure);
+
+        function dwellOf(i) {
+          return Number(slots[i].dataset.dwell) || 4800;
+        }
+
+        function paintDots() {
+          dots.forEach(function (d, i) {
+            d.classList.remove("is-active");
+            d.classList.toggle("is-done", i < index);
+          });
+          var cur = dots[index];
+          if (cur) {
+            cur.style.setProperty("--dwell", dwellOf(index) + "ms");
+            void cur.offsetWidth;
+            cur.classList.add("is-active");
+          }
+        }
+
+        function schedule(ms) {
+          clearTimeout(timer);
+          remaining = ms;
+          startedAt = performance.now();
+          if (!paused) timer = setTimeout(next, ms);
+        }
+
+        function go(to) {
+          if (to === index) return;
+          var prev = slots[index];
+          prev.classList.remove("is-active");
+          prev.classList.add("is-leaving");
+          setTimeout(function () {
+            prev.style.transition = "none";
+            prev.classList.remove("is-leaving");
+            void prev.offsetWidth;
+            prev.style.transition = "";
+          }, 950);
+          index = to;
+          var cur = slots[index];
+          cur.style.transition = "none";
+          cur.classList.remove("is-leaving");
+          void cur.offsetWidth;
+          cur.style.transition = "";
+          cur.classList.add("is-active");
+          paintDots();
+          schedule(dwellOf(index));
+        }
+
+        function next() {
+          go((index + 1) % slots.length);
+        }
+
+        stage.addEventListener("mouseenter", function () {
+          if (paused) return;
+          paused = true;
+          stage.classList.add("is-paused");
+          clearTimeout(timer);
+          remaining = Math.max(400, remaining - (performance.now() - startedAt));
+        });
+        stage.addEventListener("mouseleave", function () {
+          if (!paused) return;
+          paused = false;
+          stage.classList.remove("is-paused");
+          schedule(remaining);
+        });
+        dots.forEach(function (d) {
+          d.addEventListener("click", function () {
+            go(Number(d.dataset.dot) || 0);
+          });
+        });
+        document.addEventListener("visibilitychange", function () {
+          if (document.hidden) {
+            clearTimeout(timer);
+            remaining = Math.max(400, remaining - (performance.now() - startedAt));
+          } else if (!paused) {
+            schedule(remaining);
+          }
+        });
+
+        paintDots();
+        schedule(dwellOf(0));
+      })();
+
+      // ---------- 统计分析算法动态演示（Canvas 2D 实时计算） ----------
+      (function startAlgoViz() {
+        var cv = $("algo-canvas");
+        if (!cv || !cv.getContext) return;
+        var ctx = cv.getContext("2d");
+        var reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        var DPR = Math.min(window.devicePixelRatio || 1, 2);
+        var W = 0, H = 0;
+        function resize() {
+          var r = cv.getBoundingClientRect();
+          W = Math.max(1, r.width);
+          H = Math.max(1, r.height);
+          cv.width = Math.round(W * DPR);
+          cv.height = Math.round(H * DPR);
+          ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+        }
+        resize();
+        if ("ResizeObserver" in window) new ResizeObserver(resize).observe(cv);
+        else window.addEventListener("resize", resize);
+
+        var C = {
+          leaf: "#00A86B",
+          aqua: "#0891B2",
+          grain: "#D99400",
+          ink: "#0B2A20",
+          axis: "rgba(79,107,98,0.45)",
+          grid: "rgba(79,107,98,0.12)",
+          bar: "rgba(8,145,178,0.28)",
+          barEdge: "rgba(8,145,178,0.55)",
+        };
+        var PAD = { l: 26, r: 6, t: 6, b: 16 };
+        var seed = 11;
+        function rnd() {
+          seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+          return seed / 4294967296;
+        }
+        function gauss() {
+          var u = 0;
+          while (!u) u = rnd();
+          return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * rnd());
+        }
+        function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+        function ease(t) { t = clamp01(t); return 1 - Math.pow(1 - t, 3); }
+        function px(x) { return PAD.l + x * (W - PAD.l - PAD.r); }
+        function py(y) { return H - PAD.b - y * (H - PAD.t - PAD.b); }
+
+        function drawAxes(xLabel, yLabel) {
+          ctx.strokeStyle = C.grid;
+          ctx.lineWidth = 1;
+          for (var g = 1; g <= 3; g++) {
+            var gy = Math.round(py(g / 4)) + 0.5;
+            ctx.beginPath();
+            ctx.moveTo(PAD.l, gy);
+            ctx.lineTo(W - PAD.r, gy);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = C.axis;
+          ctx.beginPath();
+          ctx.moveTo(PAD.l + 0.5, PAD.t);
+          ctx.lineTo(PAD.l + 0.5, H - PAD.b + 0.5);
+          ctx.lineTo(W - PAD.r, H - PAD.b + 0.5);
+          ctx.stroke();
+          ctx.fillStyle = "rgba(79,107,98,0.8)";
+          ctx.font = '10px "ImageBotIosevka", ui-monospace, monospace';
+          ctx.textBaseline = "alphabetic";
+          ctx.textAlign = "right";
+          ctx.fillText(xLabel, W - PAD.r, H - 3);
+          ctx.save();
+          ctx.translate(10, PAD.t + 2);
+          ctx.rotate(-Math.PI / 2);
+          ctx.textAlign = "right";
+          ctx.fillText(yLabel, 0, 0);
+          ctx.restore();
+        }
+
+        // ---- 模式 A：NDVI 直方图 + 高斯核密度估计 ----
+        var KDE_N = 520;
+        var kdeZ = [], kdeComp = [];
+        for (var i = 0; i < KDE_N; i++) {
+          kdeZ.push(gauss());
+          kdeComp.push(rnd() < 0.3 ? 0 : 1);
+        }
+        var BINS = 26;
+        var barH = new Array(BINS).fill(0);
+        function drawKde(p, now) {
+          var season = 0.5 + 0.5 * Math.sin(now / 3200);
+          var vals = new Array(KDE_N);
+          var sum = 0;
+          for (var i = 0; i < KDE_N; i++) {
+            var v = kdeComp[i] === 0 ? 0.2 + 0.055 * kdeZ[i] : 0.46 + 0.28 * season + 0.085 * kdeZ[i];
+            v = clamp01(v);
+            vals[i] = v;
+            sum += v;
+          }
+          var mean = sum / KDE_N;
+          var sq = 0;
+          for (i = 0; i < KDE_N; i++) sq += (vals[i] - mean) * (vals[i] - mean);
+          var sd = Math.sqrt(sq / (KDE_N - 1));
+          var bw = 1.06 * sd * Math.pow(KDE_N, -0.2);
+
+          var counts = new Array(BINS).fill(0);
+          for (i = 0; i < KDE_N; i++) counts[Math.min(BINS - 1, Math.floor(vals[i] * BINS))]++;
+          var maxC = Math.max.apply(null, counts) || 1;
+          var grow = reduce ? 1 : ease(p * 3.2);
+
+          drawAxes("NDVI", "频数");
+          var bw0 = (W - PAD.l - PAD.r) / BINS;
+          for (i = 0; i < BINS; i++) {
+            barH[i] += (counts[i] / maxC - barH[i]) * 0.12;
+            var h = barH[i] * 0.86 * grow;
+            var x0 = px(i / BINS) + 1;
+            ctx.fillStyle = C.bar;
+            ctx.fillRect(x0, py(h), bw0 - 2, py(0) - py(h));
+            ctx.fillStyle = C.barEdge;
+            ctx.fillRect(x0, py(h), bw0 - 2, 1.5);
+          }
+
+          // KDE 曲线
+          var STEPS = 70, dens = [], maxD = 0;
+          var norm = 1 / (KDE_N * bw * Math.sqrt(2 * Math.PI));
+          for (var s = 0; s <= STEPS; s++) {
+            var x = s / STEPS, d = 0;
+            for (i = 0; i < KDE_N; i++) {
+              var u = (x - vals[i]) / bw;
+              d += Math.exp(-0.5 * u * u);
+            }
+            d *= norm;
+            dens.push(d);
+            if (d > maxD) maxD = d;
+          }
+          var reveal = reduce ? 1 : ease((p - 0.08) * 2.4);
+          ctx.strokeStyle = C.leaf;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          var lastS = Math.round(STEPS * reveal);
+          for (s = 0; s <= lastS; s++) {
+            var X = px(s / STEPS), Y = py((dens[s] / (maxD || 1)) * 0.9 * grow);
+            if (s === 0) ctx.moveTo(X, Y);
+            else ctx.lineTo(X, Y);
+          }
+          ctx.stroke();
+
+          // 均值线
+          ctx.setLineDash([3, 3]);
+          ctx.strokeStyle = C.grain;
+          ctx.lineWidth = 1.2;
+          ctx.beginPath();
+          ctx.moveTo(px(mean), py(0));
+          ctx.lineTo(px(mean), PAD.t);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          return { l: "μ = " + mean.toFixed(3) + "   σ = " + sd.toFixed(3), r: "n = " + KDE_N + " · h = " + bw.toFixed(3) };
+        }
+
+        // ---- 模式 B：长势–产量最小二乘回归 ----
+        var REG_N = 42, regX = [], regY = [];
+        for (i = 0; i < REG_N; i++) {
+          var xx = 0.12 + rnd() * 0.8;
+          regX.push(xx);
+          regY.push(clamp01(0.08 + 0.82 * xx + gauss() * 0.065));
+        }
+        var line = { a: 0, b: 0.5 };
+        function drawReg(p) {
+          drawAxes("NDVI", "产量");
+          var shown = reduce ? REG_N : Math.max(2, Math.round(REG_N * ease(p * 1.8)));
+          var sx = 0, sy = 0, sxx = 0, sxy = 0;
+          for (var i = 0; i < shown; i++) {
+            sx += regX[i];
+            sy += regY[i];
+            sxx += regX[i] * regX[i];
+            sxy += regX[i] * regY[i];
+          }
+          var den = shown * sxx - sx * sx || 1;
+          var a = (shown * sxy - sx * sy) / den;
+          var b = (sy - a * sx) / shown;
+          line.a += (a - line.a) * (reduce ? 1 : 0.08);
+          line.b += (b - line.b) * (reduce ? 1 : 0.08);
+          var my = sy / shown, ssTot = 0, ssRes = 0;
+          for (i = 0; i < shown; i++) {
+            var f = line.a * regX[i] + line.b;
+            ssRes += (regY[i] - f) * (regY[i] - f);
+            ssTot += (regY[i] - my) * (regY[i] - my);
+          }
+          var r2 = ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : 0;
+
+          // 残差线
+          ctx.strokeStyle = "rgba(217,148,0,0.35)";
+          ctx.lineWidth = 1;
+          for (i = 0; i < shown; i++) {
+            ctx.beginPath();
+            ctx.moveTo(px(regX[i]), py(regY[i]));
+            ctx.lineTo(px(regX[i]), py(line.a * regX[i] + line.b));
+            ctx.stroke();
+          }
+          // 散点
+          for (i = 0; i < shown; i++) {
+            ctx.fillStyle = C.aqua;
+            ctx.fillRect(px(regX[i]) - 2, py(regY[i]) - 2, 4, 4);
+          }
+          // 回归线
+          ctx.strokeStyle = C.leaf;
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          ctx.moveTo(px(0.05), py(clamp01(line.a * 0.05 + line.b)));
+          ctx.lineTo(px(0.98), py(clamp01(line.a * 0.98 + line.b)));
+          ctx.stroke();
+          var sign = line.b >= 0 ? "+ " : "− ";
+          return { l: "ŷ = " + line.a.toFixed(2) + "x " + sign + Math.abs(line.b).toFixed(2), r: "R² = " + r2.toFixed(3) + " · n = " + shown };
+        }
+
+        // ---- 模式 C：地块长势 K-Means 聚类（NDVI × 红边指数） ----
+        var KM_K = 3, KM_N = 96, kmPts = [], kmLabel = [], kmCent = [], kmDraw = [], kmIter = 0, kmDone = false, kmNext = 0, kmSse = 0;
+        var KM_CENTERS = [[0.22, 0.28], [0.55, 0.62], [0.8, 0.4]];
+        for (i = 0; i < KM_N; i++) {
+          var c0 = KM_CENTERS[i % KM_K];
+          kmPts.push([clamp01(c0[0] + gauss() * 0.075), clamp01(c0[1] + gauss() * 0.08)]);
+          kmLabel.push(0);
+        }
+        function kmInit() {
+          kmCent = [[0.12, 0.85], [0.5, 0.12], [0.9, 0.9]].map(function (c) { return c.slice(); });
+          kmDraw = kmCent.map(function (c) { return c.slice(); });
+          kmIter = 0;
+          kmDone = false;
+          kmNext = 0;
+          kmAssign();
+        }
+        function kmAssign() {
+          kmSse = 0;
+          for (var i = 0; i < KM_N; i++) {
+            var best = 0, bd = Infinity;
+            for (var k = 0; k < KM_K; k++) {
+              var dx = kmPts[i][0] - kmCent[k][0], dy = kmPts[i][1] - kmCent[k][1];
+              var d = dx * dx + dy * dy;
+              if (d < bd) { bd = d; best = k; }
+            }
+            kmLabel[i] = best;
+            kmSse += bd;
+          }
+        }
+        function kmStep() {
+          var acc = [];
+          for (var k = 0; k < KM_K; k++) acc.push([0, 0, 0]);
+          for (var i = 0; i < KM_N; i++) {
+            var a = acc[kmLabel[i]];
+            a[0] += kmPts[i][0];
+            a[1] += kmPts[i][1];
+            a[2]++;
+          }
+          var moved = 0;
+          for (k = 0; k < KM_K; k++) {
+            if (!acc[k][2]) continue;
+            var nx = acc[k][0] / acc[k][2], ny = acc[k][1] / acc[k][2];
+            moved += Math.abs(nx - kmCent[k][0]) + Math.abs(ny - kmCent[k][1]);
+            kmCent[k] = [nx, ny];
+          }
+          kmIter++;
+          kmAssign();
+          if (moved < 1e-4 || kmIter >= 12) kmDone = true;
+        }
+        var KM_COLORS = [C.grain, C.leaf, C.aqua];
+        function drawKm(p, now) {
+          if (!kmCent.length) kmInit();
+          if (reduce) {
+            while (!kmDone) kmStep();
+          } else if (!kmDone && now >= kmNext && p > 0.08) {
+            kmStep();
+            kmNext = now + 520;
+          }
+          for (var k = 0; k < KM_K; k++) {
+            kmDraw[k][0] += (kmCent[k][0] - kmDraw[k][0]) * (reduce ? 1 : 0.14);
+            kmDraw[k][1] += (kmCent[k][1] - kmDraw[k][1]) * (reduce ? 1 : 0.14);
+          }
+          drawAxes("NDVI", "红边");
+          ctx.lineWidth = 1;
+          for (var i = 0; i < KM_N; i++) {
+            var c = kmDraw[kmLabel[i]];
+            ctx.strokeStyle = "rgba(79,107,98,0.12)";
+            ctx.beginPath();
+            ctx.moveTo(px(kmPts[i][0]), py(kmPts[i][1]));
+            ctx.lineTo(px(c[0]), py(c[1]));
+            ctx.stroke();
+          }
+          for (i = 0; i < KM_N; i++) {
+            ctx.fillStyle = KM_COLORS[kmLabel[i]];
+            ctx.globalAlpha *= 0.85;
+            ctx.beginPath();
+            ctx.arc(px(kmPts[i][0]), py(kmPts[i][1]), 2.2, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha /= 0.85;
+          }
+          for (k = 0; k < KM_K; k++) {
+            var cx = px(kmDraw[k][0]), cy = py(kmDraw[k][1]);
+            ctx.fillStyle = "#ffffff";
+            ctx.strokeStyle = KM_COLORS[k];
+            ctx.lineWidth = 2;
+            ctx.fillRect(cx - 5, cy - 5, 10, 10);
+            ctx.strokeRect(cx - 5, cy - 5, 10, 10);
+            ctx.beginPath();
+            ctx.moveTo(cx - 9, cy);
+            ctx.lineTo(cx + 9, cy);
+            ctx.moveTo(cx, cy - 9);
+            ctx.lineTo(cx, cy + 9);
+            ctx.lineWidth = 1;
+            ctx.stroke();
+          }
+          return { l: "迭代 " + kmIter + (kmDone ? " · 已收敛" : " · 更新质心"), r: "SSE = " + kmSse.toFixed(3) + " · k = " + KM_K };
+        }
+
+        var MODES = [
+          { name: "NDVI 直方图 · 核密度估计", draw: drawKde, reset: function () { barH.fill(0); } },
+          { name: "长势–产量 · 最小二乘回归", draw: drawReg, reset: function () { line = { a: 0, b: 0.5 }; } },
+          { name: "地块长势 · K-Means 聚类", draw: drawKm, reset: kmInit },
+        ];
+        var DUR = 7600;
+        var mode = 0;
+        var t0 = performance.now();
+        var nameEl = $("algo-name"), lEl = $("algo-l"), rEl = $("algo-r");
+        var steps = $("algo-steps") ? $("algo-steps").children : [];
+        var lastText = 0;
+
+        function switchMode(next, now) {
+          mode = next;
+          t0 = now;
+          MODES[mode].reset();
+          if (nameEl) nameEl.textContent = MODES[mode].name;
+          for (var i = 0; i < steps.length; i++) steps[i].classList.toggle("is-on", i === mode);
+        }
+
+        function tick(now) {
+          if (!document.hidden) {
+            var p = (now - t0) / DUR;
+            if (p >= 1) {
+              switchMode((mode + 1) % MODES.length, now);
+              p = 0;
+            }
+            ctx.clearRect(0, 0, W, H);
+            ctx.globalAlpha = reduce ? 1 : Math.min(1, p / 0.05, (1 - p) / 0.05);
+            var out = MODES[mode].draw(p, now);
+            ctx.globalAlpha = 1;
+            if (out && now - lastText > 120) {
+              lastText = now;
+              if (lEl) lEl.textContent = out.l;
+              if (rEl) rEl.textContent = out.r;
+            }
+          }
+          requestAnimationFrame(tick);
+        }
+        switchMode(0, performance.now());
+        requestAnimationFrame(tick);
+      })();
+    })();
+  </script>
+
+  <!-- 统一身份认证：弹窗登录授权（与 Google 账号登录一致），被拦截或触屏设备时回退整页跳转 -->
+  <script type="module">
+    if (location.protocol !== "file:") {
+      import("/ui/js/core/oidc_popup.js")
+        .then(({ openOidcPopup, shouldUseOidcPopup, OIDC_LOGIN_URL }) => {
+          const btn = document.getElementById("btn-oidc");
+          const label = btn && btn.querySelector("span");
+          const notice = document.getElementById("login-notice");
+          if (!btn || !label) return;
+          const idleText = label.textContent;
+          let handle = null;
+          let waiting = false;
+
+          const setNotice = (msg, kind) => {
+            if (!notice) return;
+            notice.textContent = msg;
+            notice.className = "notice mt-5" + (kind ? " is-" + kind : "");
+          };
+          const reset = () => {
+            waiting = false;
+            label.textContent = idleText;
+            btn.removeAttribute("aria-busy");
+          };
+
+          btn.addEventListener("click", (e) => {
+            if (!shouldUseOidcPopup()) return;
+            e.preventDefault();
+            if (waiting && handle) {
+              handle.focus();
+              return;
+            }
+            handle = openOidcPopup({
+              onSuccess: () => {
+                setNotice("登录成功，正在进入工作台…", "ok");
+                label.textContent = "登录成功";
+                location.assign("/");
+              },
+              onError: (msg) => {
+                handle = null;
+                reset();
+                setNotice(msg, "error");
+              },
+              onClosed: () => {
+                reset();
+                setNotice("统一身份认证窗口已关闭，如未完成登录可重新点击上方按钮。", "");
+              },
+              onBlocked: () => {
+                location.href = OIDC_LOGIN_URL;
+              },
+            });
+            if (handle) {
+              waiting = true;
+              label.textContent = "正在等待授权…";
+              btn.setAttribute("aria-busy", "true");
+              setNotice("已打开统一身份认证窗口，请在弹出的窗口中完成登录与授权。", "");
+            }
+          });
+        })
+        .catch(() => {});
+    }
+  </script>
+
+  <!-- Three.js 程序化三维数字农田场景（浅色主题） -->
+  <script type="module">
+    const THREE_SOURCES = [
+      "/ui/vendor/three.module.min.js",
+      "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.min.js",
+      "https://unpkg.com/three@0.160.0/build/three.module.min.js",
+      "https://registry.npmmirror.com/three/0.160.0/files/build/three.module.min.js",
+    ];
+
+    async function loadThree() {
+      for (const src of THREE_SOURCES) {
+        if (location.protocol === "file:" && src.startsWith("/")) continue;
+        try {
+          return await import(src);
+        } catch (_) {
+          // 尝试下一个镜像源
+        }
+      }
+      throw new Error("Three.js 加载失败");
+    }
+
+    const fallback = () => document.body.classList.add("no-webgl");
+
+    try {
+      initScene(await loadThree());
+    } catch (err) {
+      console.warn("[AgriScene]", err);
+      fallback();
+    }
+
+    function initScene(THREE) {
+      const canvas = document.getElementById("agri-scene");
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const isSmall = window.innerWidth < 768;
+      const dpr = Math.min(window.devicePixelRatio || 1, isSmall ? 1.5 : 1.75);
+
+      let renderer;
+      try {
+        renderer = new THREE.WebGLRenderer({ canvas, antialias: dpr < 2, alpha: false, powerPreference: "high-performance" });
+      } catch (e) {
+        fallback();
+        return;
+      }
+      renderer.setPixelRatio(dpr);
+      renderer.setSize(window.innerWidth, window.innerHeight, false);
+      renderer.setClearColor(0xf4f8f6, 1);
+
+      const scene = new THREE.Scene();
+      scene.fog = new THREE.FogExp2(0xf4f8f6, 0.0078);
+
+      const camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.5, 600);
+      const camBase = new THREE.Vector3(0, 44, 116);
+      const lookTarget = new THREE.Vector3(8, 2, 0);
+      camera.position.copy(camBase);
+      camera.lookAt(lookTarget);
+
+      // ShaderMaterial 不做色彩空间转换，直接传入 sRGB 分量
+      const rgb = (hex) => {
+        const c = parseInt(hex.slice(1), 16);
+        return new THREE.Vector3(((c >> 16) & 255) / 255, ((c >> 8) & 255) / 255, (c & 255) / 255);
+      };
+      const uniforms = {
+        uTime: { value: 0 },
+        uLeaf: { value: rgb("#00A86B") },
+        uLeafBright: { value: rgb("#00D68F") },
+        uAqua: { value: rgb("#0891B2") },
+        uGrain: { value: rgb("#D99400") },
+        uBg: { value: rgb("#F4F8F6") },
+        uPR: { value: dpr },
+      };
+
+      // ---------- 程序化地形高度 ----------
+      function hash(x, y) {
+        const s = Math.sin(x * 127.1 + y * 311.7) * 43758.5453;
+        return s - Math.floor(s);
+      }
+      function vnoise(x, y) {
+        const xi = Math.floor(x), yi = Math.floor(y);
+        const xf = x - xi, yf = y - yi;
+        const u = xf * xf * (3 - 2 * xf), v = yf * yf * (3 - 2 * yf);
+        const a = hash(xi, yi), b = hash(xi + 1, yi), c = hash(xi, yi + 1), d = hash(xi + 1, yi + 1);
+        return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+      }
+      function fbm(x, y) {
+        let v = 0, amp = 0.5, f = 1;
+        for (let i = 0; i < 5; i++) {
+          v += amp * vnoise(x * f, y * f);
+          f *= 2.03;
+          amp *= 0.5;
+        }
+        return v;
+      }
+      const smooth = (a, b, x) => {
+        const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+        return t * t * (3 - 2 * t);
+      };
+      function heightAt(x, z) {
+        const r = Math.hypot(x - 10, z);
+        const base = (fbm(x * 0.016 + 3.1, z * 0.016 - 1.7) - 0.45) * 30;
+        const ridge = Math.sin(x * 0.035) * Math.cos(z * 0.028) * 3.2;
+        return (base + ridge) * (0.22 + 0.78 * smooth(16, 96, r));
+      }
+
+      let seed = 20261231;
+      const rand = () => {
+        seed = (seed + 0x6d2b79f5) | 0;
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+
+      const world = new THREE.Group();
+      scene.add(world);
+
+      // ---------- 1. 数字农田地形 ----------
+      const SIZE = 240;
+      const SEG = isSmall ? 90 : 140;
+      const terrainGeo = new THREE.PlaneGeometry(SIZE, SIZE, SEG, SEG);
+      terrainGeo.rotateX(-Math.PI / 2);
+      const tPos = terrainGeo.attributes.position;
+      for (let i = 0; i < tPos.count; i++) tPos.setY(i, heightAt(tPos.getX(i), tPos.getZ(i)));
+      terrainGeo.computeVertexNormals();
+
+      const solidMat = new THREE.ShaderMaterial({
+        uniforms,
+        vertexShader: /* glsl */ `
+          varying float vH;
+          varying float vDist;
+          varying vec2 vXZ;
+          varying vec3 vN;
+          void main() {
+            vH = position.y;
+            vXZ = position.xz;
+            vN = normal;
+            vec4 mv = modelViewMatrix * vec4(position, 1.0);
+            vDist = -mv.z;
+            gl_Position = projectionMatrix * mv;
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform float uTime;
+          uniform vec3 uLeaf;
+          uniform vec3 uAqua;
+          uniform vec3 uBg;
+          varying float vH;
+          varying float vDist;
+          varying vec2 vXZ;
+          varying vec3 vN;
+          void main() {
+            float hN = smoothstep(-10.0, 16.0, vH);
+            float light = clamp(dot(normalize(vN), normalize(vec3(0.4, 1.0, 0.3))), 0.0, 1.0);
+            vec3 col = mix(vec3(0.84, 0.93, 0.89), vec3(0.73, 0.87, 0.83), hN) * (0.9 + 0.12 * light);
+
+            float cv = vH / 2.2;
+            float cl = abs(fract(cv - 0.5) - 0.5) / max(fwidth(cv), 1e-4);
+            float contour = 1.0 - min(cl, 1.0);
+            col = mix(col, mix(uLeaf, uAqua, hN), contour * 0.22);
+
+            float r = length(vXZ - vec2(10.0, 0.0));
+            float wave = mod(uTime * 15.0, 150.0);
+            float ring = smoothstep(4.0, 0.0, abs(r - wave)) * (1.0 - wave / 150.0);
+            col = mix(col, uLeaf, ring * 0.22);
+
+            gl_FragColor = vec4(mix(col, uBg, smoothstep(60.0, 210.0, vDist)), 1.0);
+          }
+        `,
+        polygonOffset: true,
+        polygonOffsetFactor: 1,
+        polygonOffsetUnits: 1,
+      });
+      world.add(new THREE.Mesh(terrainGeo, solidMat));
+
+      // 线框网格（经纬向）
+      const cols = SEG + 1;
+      const vAt = (ix, iz) => {
+        const i = iz * cols + ix;
+        return [tPos.getX(i), tPos.getY(i) + 0.06, tPos.getZ(i)];
+      };
+      const linePositions = [];
+      for (let iz = 0; iz <= SEG; iz += 2) {
+        for (let ix = 0; ix < SEG; ix++) linePositions.push(...vAt(ix, iz), ...vAt(ix + 1, iz));
+      }
+      for (let ix = 0; ix <= SEG; ix += 2) {
+        for (let iz = 0; iz < SEG; iz++) linePositions.push(...vAt(ix, iz), ...vAt(ix, iz + 1));
+      }
+      const lineGeo = new THREE.BufferGeometry();
+      lineGeo.setAttribute("position", new THREE.Float32BufferAttribute(linePositions, 3));
+      world.add(
+        new THREE.LineSegments(
+          lineGeo,
+          new THREE.ShaderMaterial({
+            uniforms,
+            transparent: true,
+            depthWrite: false,
+            vertexShader: /* glsl */ `
+              varying float vH;
+              varying float vDist;
+              varying vec2 vXZ;
+              void main() {
+                vH = position.y;
+                vXZ = position.xz;
+                vec4 mv = modelViewMatrix * vec4(position, 1.0);
+                vDist = -mv.z;
+                gl_Position = projectionMatrix * mv;
+              }
+            `,
+            fragmentShader: /* glsl */ `
+              uniform float uTime;
+              uniform vec3 uLeaf;
+              uniform vec3 uAqua;
+              varying float vH;
+              varying float vDist;
+              varying vec2 vXZ;
+              void main() {
+                float hN = smoothstep(-10.0, 16.0, vH);
+                vec3 col = mix(uLeaf, uAqua, hN);
+                float r = length(vXZ - vec2(10.0, 0.0));
+                float wave = mod(uTime * 15.0, 150.0);
+                float ring = smoothstep(5.0, 0.0, abs(r - wave)) * (1.0 - wave / 150.0);
+                float sweepX = mod(uTime * 9.0, 260.0) - 130.0;
+                float sweep = smoothstep(3.5, 0.0, abs(vXZ.x - sweepX));
+                float alpha = (0.2 + ring * 0.6 + sweep * 0.22) * (1.0 - smoothstep(70.0, 200.0, vDist));
+                gl_FragColor = vec4(col, alpha);
+              }
+            `,
+          })
+        )
+      );
+
+      // 地形顶点粒子
+      const dotPositions = [];
+      for (let iz = 0; iz <= SEG; iz += 2) {
+        for (let ix = 0; ix <= SEG; ix += 2) {
+          const p = vAt(ix, iz);
+          dotPositions.push(p[0], p[1] + 0.08, p[2]);
+        }
+      }
+      const dotGeo = new THREE.BufferGeometry();
+      dotGeo.setAttribute("position", new THREE.Float32BufferAttribute(dotPositions, 3));
+      world.add(
+        new THREE.Points(
+          dotGeo,
+          new THREE.ShaderMaterial({
+            uniforms,
+            transparent: true,
+            depthWrite: false,
+            vertexShader: /* glsl */ `
+              uniform float uTime;
+              uniform float uPR;
+              varying float vGlow;
+              varying float vFade;
+              void main() {
+                float r = length(position.xz - vec2(10.0, 0.0));
+                float wave = mod(uTime * 15.0, 150.0);
+                vGlow = smoothstep(6.0, 0.0, abs(r - wave)) * (1.0 - wave / 150.0);
+                vec4 mv = modelViewMatrix * vec4(position, 1.0);
+                vFade = 1.0 - smoothstep(70.0, 190.0, -mv.z);
+                gl_PointSize = (1.5 + vGlow * 3.0) * uPR * (110.0 / -mv.z);
+                gl_Position = projectionMatrix * mv;
+              }
+            `,
+            fragmentShader: /* glsl */ `
+              uniform vec3 uAqua;
+              uniform vec3 uLeaf;
+              varying float vGlow;
+              varying float vFade;
+              void main() {
+                float d = length(gl_PointCoord - 0.5);
+                if (d > 0.5) discard;
+                float a = smoothstep(0.5, 0.1, d) * (0.4 + vGlow * 0.6) * vFade;
+                gl_FragColor = vec4(mix(uAqua, uLeaf, vGlow), a);
+              }
+            `,
+          })
+        )
+      );
+
+      // AI 提取地块轮廓（贴地矢量）
+      const parcels = [];
+      const drape = (x, z) => new THREE.Vector3(x, heightAt(x, z) + 0.35, z);
+      for (let i = 0; i < 14; i++) {
+        const ang = rand() * Math.PI * 2;
+        const rr = 10 + rand() * 42;
+        const cx = 10 + Math.cos(ang) * rr;
+        const cz = Math.sin(ang) * rr;
+        const w = 5 + rand() * 8;
+        const d = 4 + rand() * 7;
+        const rot = rand() * Math.PI;
+        const corners = [[-w, -d], [w, -d], [w, d], [-w, d]].map(([a, b]) => [
+          cx + a * Math.cos(rot) - b * Math.sin(rot),
+          cz + a * Math.sin(rot) + b * Math.cos(rot),
+        ]);
+        const pts = [];
+        for (let k = 0; k < 4; k++) {
+          const [x0, z0] = corners[k];
+          const [x1, z1] = corners[(k + 1) % 4];
+          for (let s = 0; s < 8; s++) pts.push(drape(x0 + ((x1 - x0) * s) / 8, z0 + ((z1 - z0) * s) / 8));
+        }
+        const loop = new THREE.LineLoop(
+          new THREE.BufferGeometry().setFromPoints(pts),
+          new THREE.LineBasicMaterial({ color: i % 4 === 0 ? 0xd99400 : 0x00a86b, transparent: true, opacity: 0.6, depthWrite: false })
+        );
+        loop.userData.phase = rand() * Math.PI * 2;
+        loop.userData.center = [cx, cz];
+        world.add(loop);
+        parcels.push(loop);
+      }
+
+      // 地块统计柱（模拟按地块聚合的长势指数统计，高度随时间动态变化）
+      const statBars = [];
+      const barGeo = new THREE.BoxGeometry(1.8, 1, 1.8);
+      barGeo.translate(0, 0.5, 0);
+      const barEdgeGeo = new THREE.EdgesGeometry(barGeo);
+      parcels.slice(0, 10).forEach((pl, i) => {
+        const [bx, bz] = pl.userData.center;
+        const gy = heightAt(bx, bz);
+        const isGold = i % 4 === 0;
+        const col = isGold ? 0xd99400 : i % 3 === 1 ? 0x0891b2 : 0x00a86b;
+        const bar = new THREE.Mesh(barGeo, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: 0.32, depthWrite: false }));
+        const edge = new THREE.LineSegments(barEdgeGeo, new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: 0.85 }));
+        const holder = new THREE.Group();
+        holder.add(bar, edge);
+        holder.position.set(bx, gy + 0.3, bz);
+        world.add(holder);
+        statBars.push({ holder, base: 3 + rand() * 5, amp: 1.5 + rand() * 3.5, phase: rand() * Math.PI * 2, speed: 0.5 + rand() * 0.6 });
+      });
+
+      // ---------- 2. 物联网传感器节点与数据流 ----------
+      function makeGlowTexture() {
+        const c = document.createElement("canvas");
+        c.width = c.height = 128;
+        const g = c.getContext("2d");
+        const grd = g.createRadialGradient(64, 64, 0, 64, 64, 64);
+        grd.addColorStop(0, "rgba(255,255,255,1)");
+        grd.addColorStop(0.2, "rgba(255,255,255,0.8)");
+        grd.addColorStop(0.5, "rgba(255,255,255,0.2)");
+        grd.addColorStop(1, "rgba(255,255,255,0)");
+        g.fillStyle = grd;
+        g.fillRect(0, 0, 128, 128);
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        return tex;
+      }
+      const glowTex = makeGlowTexture();
+
+      const NODE_COUNT = isSmall ? 11 : 16;
+      const nodes = [];
+      const coreGeo = new THREE.OctahedronGeometry(0.8, 0);
+      const ringGeo = new THREE.RingGeometry(0.9, 1.2, 40);
+      ringGeo.rotateX(-Math.PI / 2);
+
+      for (let i = 0; i < NODE_COUNT; i++) {
+        let x, z, tries = 0;
+        do {
+          const ang = rand() * Math.PI * 2;
+          const rr = 14 + rand() * 62;
+          x = 10 + Math.cos(ang) * rr;
+          z = Math.sin(ang) * rr * 0.8;
+          tries++;
+        } while (tries < 30 && nodes.some((n) => Math.hypot(n.ground.x - x, n.ground.z - z) < 14));
+
+        const gy = heightAt(x, z);
+        const isGold = i % 5 === 0;
+        const color = isGold ? 0xd99400 : i % 2 ? 0x0891b2 : 0x00a86b;
+        const glowColor = isGold ? 0xffc233 : i % 2 ? 0x22d3ee : 0x00d68f;
+        const pos = new THREE.Vector3(x, gy + 9 + rand() * 11, z);
+
+        const core = new THREE.Mesh(coreGeo, new THREE.MeshBasicMaterial({ color }));
+        core.position.copy(pos);
+        world.add(core);
+
+        const glow = new THREE.Sprite(
+          new THREE.SpriteMaterial({ map: glowTex, color: glowColor, transparent: true, opacity: 0.5, depthWrite: false })
+        );
+        glow.position.copy(pos);
+        glow.scale.setScalar(isGold ? 7 : 6);
+        world.add(glow);
+
+        world.add(
+          new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x, gy + 0.2, z), pos]),
+            new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.35, depthWrite: false })
+          )
+        );
+
+        const ring = new THREE.Mesh(
+          ringGeo,
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false })
+        );
+        ring.position.set(x, gy + 0.25, z);
+        world.add(ring);
+
+        nodes.push({ pos, ground: new THREE.Vector3(x, gy, z), core, glow, ring, isGold, phase: rand() * Math.PI * 2 });
+      }
+
+      const edgeKeys = new Set();
+      const edges = [];
+      nodes.forEach((n, i) => {
+        nodes
+          .map((m, j) => ({ j, d: n.pos.distanceTo(m.pos) }))
+          .filter((o) => o.j !== i)
+          .sort((a, b) => a.d - b.d)
+          .slice(0, 2)
+          .forEach(({ j, d }) => {
+            const key = i < j ? `${i}-${j}` : `${j}-${i}`;
+            if (edgeKeys.has(key)) return;
+            edgeKeys.add(key);
+            const a = nodes[i].pos, b = nodes[j].pos;
+            const mid = a.clone().add(b).multiplyScalar(0.5);
+            mid.y += d * 0.28;
+            const curve = new THREE.QuadraticBezierCurve3(a.clone(), mid, b.clone());
+            world.add(
+              new THREE.Line(
+                new THREE.BufferGeometry().setFromPoints(curve.getPoints(48)),
+                new THREE.LineBasicMaterial({ color: 0x0891b2, transparent: true, opacity: 0.32, depthWrite: false })
+              )
+            );
+            edges.push({ curve, a: i, b: j });
+          });
+      });
+
+      // 脉冲光束（头部 + 拖尾）
+      const pulses = [];
+      const TRAIL = 5;
+      edges.forEach((e) => {
+        const count = 1 + (rand() > 0.55 ? 1 : 0);
+        for (let k = 0; k < count; k++) {
+          const gold = nodes[e.a].isGold || nodes[e.b].isGold;
+          const color = gold ? 0xf0a800 : 0x00b8a0;
+          const sprites = [];
+          for (let s = 0; s < TRAIL; s++) {
+            const sp = new THREE.Sprite(
+              new THREE.SpriteMaterial({ map: glowTex, color, transparent: true, opacity: (1 - s / TRAIL) * 0.85, depthWrite: false })
+            );
+            sp.scale.setScalar((1 - s / TRAIL) * 2.4 + 0.5);
+            world.add(sp);
+            sprites.push(sp);
+          }
+          pulses.push({ edge: e, t: rand(), speed: 0.12 + rand() * 0.18, dir: rand() > 0.5 ? 1 : -1, sprites });
+        }
+      });
+
+      // ---------- 3. 光合作用上升光点 ----------
+      const RISE_COUNT = reduceMotion ? 260 : isSmall ? 420 : 900;
+      const base = new Float32Array(RISE_COUNT * 3);
+      const speed = new Float32Array(RISE_COUNT);
+      const offset = new Float32Array(RISE_COUNT);
+      const size = new Float32Array(RISE_COUNT);
+      for (let i = 0; i < RISE_COUNT; i++) {
+        const ang = rand() * Math.PI * 2;
+        const rr = Math.sqrt(rand()) * 92;
+        const x = 10 + Math.cos(ang) * rr;
+        const z = Math.sin(ang) * rr;
+        base[i * 3] = x;
+        base[i * 3 + 1] = heightAt(x, z) + 0.5;
+        base[i * 3 + 2] = z;
+        speed[i] = 0.025 + rand() * 0.05;
+        offset[i] = rand();
+        size[i] = 1.4 + rand() * 2.4;
+      }
+      const riseGeo = new THREE.BufferGeometry();
+      riseGeo.setAttribute("position", new THREE.BufferAttribute(base, 3));
+      riseGeo.setAttribute("aSpeed", new THREE.BufferAttribute(speed, 1));
+      riseGeo.setAttribute("aOffset", new THREE.BufferAttribute(offset, 1));
+      riseGeo.setAttribute("aSize", new THREE.BufferAttribute(size, 1));
+      const rise = new THREE.Points(
+        riseGeo,
+        new THREE.ShaderMaterial({
+          uniforms,
+          transparent: true,
+          depthWrite: false,
+          vertexShader: /* glsl */ `
+            uniform float uTime;
+            uniform float uPR;
+            attribute float aSpeed;
+            attribute float aOffset;
+            attribute float aSize;
+            varying float vLife;
+            varying float vTint;
+            void main() {
+              float life = fract(aOffset + uTime * aSpeed);
+              vLife = life;
+              vTint = aOffset;
+              vec3 p = position;
+              p.y += life * 46.0;
+              p.x += sin(uTime * 0.6 + aOffset * 40.0) * 1.4 * life;
+              p.z += cos(uTime * 0.5 + aOffset * 23.0) * 1.1 * life;
+              vec4 mv = modelViewMatrix * vec4(p, 1.0);
+              gl_PointSize = aSize * uPR * (150.0 / -mv.z);
+              gl_Position = projectionMatrix * mv;
+            }
+          `,
+          fragmentShader: /* glsl */ `
+            uniform vec3 uLeafBright;
+            uniform vec3 uAqua;
+            uniform vec3 uGrain;
+            varying float vLife;
+            varying float vTint;
+            void main() {
+              float d = length(gl_PointCoord - 0.5);
+              if (d > 0.5) discard;
+              float a = smoothstep(0.5, 0.05, d) * smoothstep(0.0, 0.12, vLife) * (1.0 - smoothstep(0.62, 1.0, vLife)) * 0.75;
+              vec3 col = vTint > 0.93 ? uGrain : mix(uLeafBright, uAqua, step(0.72, vTint));
+              gl_FragColor = vec4(col, a);
+            }
+          `,
+        })
+      );
+      rise.frustumCulled = false;
+      world.add(rise);
+
+      // ---------- 4. 国产高分系列卫星过境扫描 ----------
+      function makeLabelTexture(text, color) {
+        const c = document.createElement("canvas");
+        c.width = 256;
+        c.height = 64;
+        const g = c.getContext("2d");
+        g.fillStyle = "rgba(255,255,255,0.88)";
+        g.fillRect(4, 10, 248, 44);
+        g.strokeStyle = color;
+        g.lineWidth = 2;
+        g.strokeRect(5, 11, 246, 42);
+        g.fillStyle = "#0B2A20";
+        g.font = '600 24px "ImageBotIosevka", "PingFang SC", "Microsoft YaHei", monospace';
+        g.textAlign = "center";
+        g.textBaseline = "middle";
+        g.fillText(text, 128, 33);
+        const tex = new THREE.CanvasTexture(c);
+        tex.colorSpace = THREE.SRGBColorSpace;
+        return tex;
+      }
+
+      const SAT_DEFS = [
+        { label: "GF-2 · 0.8 m", color: 0x00a86b, css: "#00A86B", r: 50, h: 30, speed: 0.11, wobble: 0.12, phase: 0.4, swath: 6 },
+        { label: "GF-6 · 红边", color: 0x0891b2, css: "#0891B2", r: 62, h: 36, speed: 0.08, wobble: -0.1, phase: 2.5, swath: 10 },
+        { label: "GF-1 · 16 m 宽幅", color: 0xd99400, css: "#D99400", r: 38, h: 25, speed: 0.135, wobble: 0.08, phase: 4.4, swath: 12 },
+      ];
+      const satBodyGeo = new THREE.BoxGeometry(2.2, 1.4, 1.4);
+      const satPanelGeo = new THREE.PlaneGeometry(3.6, 1.2);
+      const satConeGeo = new THREE.ConeGeometry(1, 1, 40, 1, true);
+      const footRingGeo = new THREE.RingGeometry(0.86, 1, 56);
+      footRingGeo.rotateX(-Math.PI / 2);
+      const sats = SAT_DEFS.map((d) => {
+        const orbitPts = [];
+        for (let k = 0; k <= 128; k++) {
+          const a = (k / 128) * Math.PI * 2;
+          orbitPts.push(new THREE.Vector3(10 + Math.cos(a) * d.r, d.h + Math.sin(a) * d.r * d.wobble, Math.sin(a) * d.r));
+        }
+        world.add(
+          new THREE.Line(
+            new THREE.BufferGeometry().setFromPoints(orbitPts),
+            new THREE.LineBasicMaterial({ color: d.color, transparent: true, opacity: 0.22, depthWrite: false })
+          )
+        );
+
+        const sat = new THREE.Group();
+        const body = new THREE.Mesh(satBodyGeo, new THREE.MeshBasicMaterial({ color: 0xffffff }));
+        const bodyEdge = new THREE.LineSegments(new THREE.EdgesGeometry(satBodyGeo), new THREE.LineBasicMaterial({ color: d.color }));
+        const panelMat = new THREE.MeshBasicMaterial({ color: 0x1b5e7a, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
+        const pl = new THREE.Mesh(satPanelGeo, panelMat);
+        const pr = new THREE.Mesh(satPanelGeo, panelMat);
+        pl.position.set(-3.1, 0, 0);
+        pr.position.set(3.1, 0, 0);
+        pl.rotation.x = pr.rotation.x = -Math.PI / 2;
+        sat.add(body, bodyEdge, pl, pr);
+        sat.scale.setScalar(1.7);
+        world.add(sat);
+
+        const cone = new THREE.Mesh(
+          satConeGeo,
+          new THREE.MeshBasicMaterial({ color: d.color, transparent: true, opacity: 0.1, side: THREE.DoubleSide, depthWrite: false })
+        );
+        world.add(cone);
+
+        const foot = new THREE.Mesh(
+          footRingGeo,
+          new THREE.MeshBasicMaterial({ color: d.color, transparent: true, opacity: 0.75, side: THREE.DoubleSide, depthWrite: false })
+        );
+        foot.scale.setScalar(d.swath);
+        world.add(foot);
+
+        const label = new THREE.Sprite(
+          new THREE.SpriteMaterial({ map: makeLabelTexture(d.label, d.css), transparent: true, depthTest: false, depthWrite: false })
+        );
+        label.scale.set(15, 3.75, 1);
+        label.renderOrder = 10;
+        world.add(label);
+
+        return { d, sat, cone, foot, label, a: d.phase };
+      });
+      const satNext = new THREE.Vector3();
+      function orbitPoint(d, a, out) {
+        return out.set(10 + Math.cos(a) * d.r, d.h + Math.sin(a) * d.r * d.wobble, Math.sin(a) * d.r);
+      }
+
+      // ---------- 鼠标视差 ----------
+      const mouse = { x: 0, y: 0, tx: 0, ty: 0 };
+      window.addEventListener(
+        "pointermove",
+        (e) => {
+          mouse.tx = (e.clientX / window.innerWidth) * 2 - 1;
+          mouse.ty = (e.clientY / window.innerHeight) * 2 - 1;
+        },
+        { passive: true }
+      );
+      document.addEventListener("pointerleave", () => {
+        mouse.tx = 0;
+        mouse.ty = 0;
+      });
+
+      function onResize() {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        camera.aspect = w / h;
+        camera.fov = w / h < 0.9 ? 62 : 48;
+        camera.updateProjectionMatrix();
+        renderer.setSize(w, h, false);
+      }
+      window.addEventListener("resize", onResize);
+      onResize();
+
+      // ---------- 渲染循环 ----------
+      const clock = new THREE.Clock();
+      const camPos = new THREE.Vector3();
+      const tmp = new THREE.Vector3();
+      const timeScale = reduceMotion ? 0.25 : 1;
+      let elapsed = 0;
+      let running = true;
+
+      function frame() {
+        if (!running) return;
+        const dt = Math.min(clock.getDelta(), 0.05) * timeScale;
+        elapsed += dt;
+        uniforms.uTime.value = elapsed;
+
+        world.rotation.y += dt * 0.045;
+
+        mouse.x += (mouse.tx - mouse.x) * 0.045;
+        mouse.y += (mouse.ty - mouse.y) * 0.045;
+        camPos.set(camBase.x + mouse.x * 12, camBase.y - mouse.y * 6, camBase.z);
+        camera.position.lerp(camPos, 0.08);
+        tmp.set(lookTarget.x + mouse.x * 3, lookTarget.y, lookTarget.z);
+        camera.lookAt(tmp);
+
+        for (const n of nodes) {
+          const s = Math.sin(elapsed * 1.6 + n.phase);
+          n.core.rotation.y += dt * 1.2;
+          n.core.position.y = n.pos.y + s * 0.35;
+          n.glow.position.y = n.core.position.y;
+          n.glow.material.opacity = 0.4 + s * 0.15;
+          const cyc = (elapsed * 0.45 + n.phase / (Math.PI * 2)) % 1;
+          n.ring.scale.setScalar(1 + cyc * 5);
+          n.ring.material.opacity = (1 - cyc) * 0.55;
+        }
+
+        for (const p of pulses) {
+          p.t += dt * p.speed;
+          if (p.t > 1) p.t -= 1;
+          for (let s = 0; s < p.sprites.length; s++) {
+            let tt = p.t - s * 0.022;
+            if (tt < 0) tt += 1;
+            p.edge.curve.getPointAt(p.dir > 0 ? tt : 1 - tt, p.sprites[s].position);
+          }
+        }
+
+        for (const pl of parcels) {
+          pl.material.opacity = 0.35 + 0.4 * (0.5 + 0.5 * Math.sin(elapsed * 1.3 + pl.userData.phase));
+        }
+
+        for (const b of statBars) {
+          b.holder.scale.y = Math.max(0.6, b.base + Math.sin(elapsed * b.speed + b.phase) * b.amp);
+        }
+
+        for (const s of sats) {
+          s.a += dt * s.d.speed;
+          orbitPoint(s.d, s.a, s.sat.position);
+          orbitPoint(s.d, s.a + 0.02, satNext);
+          s.sat.lookAt(satNext);
+          const p = s.sat.position;
+          const gy = heightAt(p.x, p.z);
+          const hgt = Math.max(1, p.y - gy);
+          s.cone.position.set(p.x, gy + hgt / 2, p.z);
+          s.cone.scale.set(s.d.swath, hgt, s.d.swath);
+          s.foot.position.set(p.x, gy + 0.4, p.z);
+          s.foot.material.opacity = 0.55 + 0.25 * Math.sin(elapsed * 3 + s.d.phase);
+          s.label.position.set(p.x, p.y + 5.2, p.z);
+        }
+
+        renderer.render(scene, camera);
+        requestAnimationFrame(frame);
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          running = false;
+        } else if (!running) {
+          running = true;
+          clock.getDelta();
+          requestAnimationFrame(frame);
+        }
+      });
+
+      canvas.addEventListener("webglcontextlost", (e) => {
+        e.preventDefault();
+        running = false;
+        fallback();
+      });
+
+      requestAnimationFrame(frame);
+    }
+  </script>
+</body>
+</html>

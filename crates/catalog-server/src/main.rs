@@ -1627,6 +1627,7 @@ pub fn build_router(state: AppState) -> Router {
 
     Router::new()
         .route("/", get(ui_index))
+        .route("/welcome", get(ui_welcome))
         .route("/ui/{*path}", get(ui_asset))
         .route("/health", get(health_handler))
         // Web 管理控制台多用户会话鉴权、个人资料、自管 Token 与账号管理 API
@@ -2081,8 +2082,36 @@ async fn track_client_presence_middleware(
     next.run(req).await
 }
 
-async fn ui_index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+async fn ui_index(
+    State(state): State<AppState>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    headers: HeaderMap,
+) -> Response {
+    let is_authed = try_resolve_request_principal(&headers, &state)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if !is_authed {
+        let target = match raw_query {
+            Some(q) if !q.is_empty() => format!("/welcome?{q}"),
+            _ => "/welcome".to_string(),
+        };
+        return Redirect::temporary(&target).into_response();
+    }
     serve_web_file(&state, "index.html", &headers).await
+}
+
+async fn ui_welcome(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let is_authed = try_resolve_request_principal(&headers, &state)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+    if is_authed {
+        return Redirect::temporary("/").into_response();
+    }
+    serve_web_file(&state, "welcome.html", &headers).await
 }
 
 async fn ui_asset(
@@ -2610,10 +2639,130 @@ fn build_oidc_error_redirect(state: &AppState, msg: &str) -> Response {
     resp
 }
 
+/// 弹窗模式回调结果页：通过 postMessage / BroadcastChannel / localStorage 通知发起页后自动关闭。
+fn build_oidc_popup_result_page(ok: bool, error: Option<&str>) -> String {
+    let payload = serde_json::to_string(&json!({
+        "type": "imagebot-oidc",
+        "ok": ok,
+        "error": error,
+    }))
+    .unwrap_or_else(|_| "{\"type\":\"imagebot-oidc\",\"ok\":false}".to_string())
+    .replace("</", "<\\/");
+    let escape = |raw: &str| {
+        raw.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+    let (title, message) = if ok {
+        ("登录成功".to_string(), "已完成统一身份认证，正在返回影像工厂…".to_string())
+    } else {
+        (
+            "登录未完成".to_string(),
+            escape(error.unwrap_or("统一身份认证失败，请重试")),
+        )
+    };
+    let accent = if ok { "#00A86B" } else { "#B42318" };
+    format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>{title} · 影像工厂 ImageBot</title>
+<style>
+  html, body {{ margin: 0; height: 100%; background: #F4F8F6; color: #0B2A20;
+    font-family: "PingFang SC", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif; }}
+  main {{ height: 100%; display: flex; align-items: center; justify-content: center; padding: 24px; box-sizing: border-box; }}
+  .card {{ width: 100%; max-width: 340px; padding: 28px 24px; background: #fff; border: 1px solid rgba(0,168,107,0.22);
+    box-shadow: 0 18px 40px -26px rgba(11,42,32,0.35); text-align: center; }}
+  .mark {{ width: 40px; height: 40px; margin: 0 auto 14px; display: flex; align-items: center; justify-content: center;
+    border: 1.5px solid {accent}; color: {accent}; }}
+  h1 {{ margin: 0 0 8px; font-size: 18px; }}
+  p {{ margin: 0; font-size: 13.5px; line-height: 1.6; color: #4F6B62; word-break: break-word; }}
+  .actions {{ margin-top: 18px; display: none; gap: 10px; justify-content: center; }}
+  .actions.show {{ display: flex; }}
+  button, a.btn {{ height: 34px; padding: 0 14px; font-size: 13.5px; border: 1px solid {accent}; background: {accent};
+    color: #fff; cursor: pointer; text-decoration: none; display: inline-flex; align-items: center; }}
+  a.btn.secondary {{ background: #fff; color: #0B2A20; border-color: rgba(79,107,98,0.35); }}
+</style>
+</head>
+<body>
+<main>
+  <div class="card">
+    <div class="mark" aria-hidden="true">{icon}</div>
+    <h1>{title}</h1>
+    <p id="msg">{message}</p>
+    <div class="actions" id="actions">
+      <button type="button" onclick="window.close()">关闭窗口</button>
+      <a class="btn secondary" href="{fallback}">在此窗口继续</a>
+    </div>
+  </div>
+</main>
+<script>
+(function () {{
+  var payload = {payload};
+  try {{ if (window.opener && !window.opener.closed) window.opener.postMessage(payload, window.location.origin); }} catch (e) {{}}
+  try {{ if ("BroadcastChannel" in window) {{ var bc = new BroadcastChannel("imagebot-oidc"); bc.postMessage(payload); bc.close(); }} }} catch (e) {{}}
+  try {{
+    payload.ts = Date.now();
+    localStorage.setItem("imagebot-oidc-result", JSON.stringify(payload));
+    setTimeout(function () {{ try {{ localStorage.removeItem("imagebot-oidc-result"); }} catch (e) {{}} }}, 1500);
+  }} catch (e) {{}}
+  setTimeout(function () {{ try {{ window.close(); }} catch (e) {{}} }}, {close_delay});
+  setTimeout(function () {{
+    document.getElementById("actions").className = "actions show";
+    {extra_hint}
+  }}, {close_delay} + 600);
+}})();
+</script>
+</body>
+</html>"#,
+        title = title,
+        message = message,
+        accent = accent,
+        icon = if ok { "&#10003;" } else { "!" },
+        payload = payload,
+        fallback = if ok { "/" } else { "/welcome?login=1" },
+        close_delay = if ok { 250 } else { 2600 },
+        extra_hint = if ok {
+            r#"document.getElementById("msg").textContent = "登录已完成，可以关闭此窗口返回影像工厂。";"#
+        } else {
+            ""
+        },
+    )
+}
+
+fn build_oidc_fail(state: &AppState, popup: bool, msg: &str) -> Response {
+    if !popup {
+        return build_oidc_error_redirect(state, msg);
+    }
+    let mut resp = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        build_oidc_popup_result_page(false, Some(msg)),
+    )
+        .into_response();
+    if let Ok(clear_val) = HeaderValue::from_str(&state.oidc_runtime.build_tx_clear_cookie()) {
+        resp.headers_mut().append(header::SET_COOKIE, clear_val);
+    }
+    resp
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OidcLoginQuery {
+    popup: Option<String>,
+}
+
 async fn api_auth_oidc_login(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(lq): Query<OidcLoginQuery>,
 ) -> Result<Response, ApiError> {
+    let popup = matches!(lq.popup.as_deref().map(str::trim), Some("1" | "true" | "yes"));
     let (cfg, client) = state.oidc_runtime.get_or_discover().await?;
     let origin = resolve_browser_origin(&headers, &state.public_base_url);
     let redirect_uri = format!("{origin}/api/v1/auth/oidc/callback");
@@ -2633,6 +2782,7 @@ async fn api_auth_oidc_login(
         code_verifier: init.code_verifier,
         redirect_uri,
         exp: Utc::now().timestamp() + OIDC_TX_TTL_SECS,
+        popup,
     };
     let tx_cookie = state.oidc_runtime.build_tx_set_cookie(&tx)?;
     let tx_cookie_val = HeaderValue::from_str(&tx_cookie)
@@ -2655,28 +2805,30 @@ async fn api_auth_oidc_callback(
     headers: HeaderMap,
     Query(q): Query<OidcCallbackQuery>,
 ) -> Response {
+    let tx_res = state.oidc_runtime.verify_tx_cookie(&headers);
+    let popup = tx_res.as_ref().map(|t| t.popup).unwrap_or(false);
     if let Some(err) = q.error.as_deref() {
         let desc = q.error_description.as_deref().unwrap_or(err);
-        return build_oidc_error_redirect(&state, &format!("统一身份授权未通过: {desc}"));
+        return build_oidc_fail(&state, popup, &format!("统一身份授权未通过: {desc}"));
     }
     let Some(code) = q.code.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return build_oidc_error_redirect(&state, "OIDC 回调缺少授权码 (code)");
+        return build_oidc_fail(&state, popup, "OIDC 回调缺少授权码 (code)");
     };
     let Some(returned_state) = q.state.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-        return build_oidc_error_redirect(&state, "OIDC 回调缺少防伪状态参数 (state)");
+        return build_oidc_fail(&state, popup, "OIDC 回调缺少防伪状态参数 (state)");
     };
 
-    let tx = match state.oidc_runtime.verify_tx_cookie(&headers) {
+    let tx = match tx_res {
         Ok(t) => t,
-        Err(e) => return build_oidc_error_redirect(&state, &e.to_string()),
+        Err(e) => return build_oidc_fail(&state, popup, &e.to_string()),
     };
     if !auth_core::constant_time_eq_str(&tx.state, returned_state) {
-        return build_oidc_error_redirect(&state, "OIDC state 校验不匹配，疑似重放或跨站请求");
+        return build_oidc_fail(&state, popup, "OIDC state 校验不匹配，疑似重放或跨站请求");
     }
 
     let (cfg, client) = match state.oidc_runtime.get_or_discover().await {
         Ok(pair) => pair,
-        Err(e) => return build_oidc_error_redirect(&state, &e.to_string()),
+        Err(e) => return build_oidc_fail(&state, popup, &e.to_string()),
     };
 
     let secret = cfg
@@ -2698,7 +2850,7 @@ async fn api_auth_oidc_callback(
         Ok(res) => res,
         Err(e) => {
             tracing::warn!(error = %e, "OIDC 授权码换取令牌失败");
-            return build_oidc_error_redirect(&state, &format!("换取统一身份令牌失败: {e}"));
+            return build_oidc_fail(&state, popup, &format!("换取统一身份令牌失败: {e}"));
         }
     };
 
@@ -2720,8 +2872,9 @@ async fn api_auth_oidc_callback(
                 ui.roles.unwrap_or_default(),
             ),
             Err(e) => {
-                return build_oidc_error_redirect(
+                return build_oidc_fail(
                     &state,
+                    popup,
                     &format!("读取 OIDC UserInfo 用户资料失败: {e}"),
                 );
             }
@@ -2756,11 +2909,11 @@ async fn api_auth_oidc_callback(
         {
             Ok((uname, _role, _disp, is_disabled)) => {
                 if is_disabled {
-                    return build_oidc_error_redirect(&state, "该账号已在编目中心被停用");
+                    return build_oidc_fail(&state, popup, "该账号已在编目中心被停用");
                 }
                 uname
             }
-            Err(e) => return build_oidc_error_redirect(&state, &e.to_string()),
+            Err(e) => return build_oidc_fail(&state, popup, &e.to_string()),
         }
     } else {
         candidate_username
@@ -2772,7 +2925,7 @@ async fn api_auth_oidc_callback(
         .await
     {
         Ok(tok) => tok,
-        Err(e) => return build_oidc_error_redirect(&state, &format!("签发本地会话失败: {e}")),
+        Err(e) => return build_oidc_fail(&state, popup, &format!("签发本地会话失败: {e}")),
     };
 
     let session_cookie = state.admin_auth.build_session_set_cookie(&session_token);
@@ -2780,7 +2933,19 @@ async fn api_auth_oidc_callback(
     let sso_marker = state
         .oidc_runtime
         .build_session_marker_cookie(token_resp.id_token.as_deref().unwrap_or("oidc"));
-    let mut resp = Redirect::to("/?oidc_login=ok").into_response();
+    let mut resp = if popup {
+        (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            build_oidc_popup_result_page(true, None),
+        )
+            .into_response()
+    } else {
+        Redirect::to("/?oidc_login=ok").into_response()
+    };
     if let Ok(v) = HeaderValue::from_str(&session_cookie) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
@@ -16865,6 +17030,7 @@ mod tests {
             code_verifier: "v_pkce_verifier_43chars_minimum_length_test_ok".into(),
             redirect_uri: "https://catalog.cangling.cn/api/v1/auth/oidc/callback".into(),
             exp: Utc::now().timestamp() + 180,
+            popup: false,
         };
         let set_cookie = rt.build_tx_set_cookie(&tx).expect("sign tx cookie");
         assert!(set_cookie.contains("SameSite=Lax"));

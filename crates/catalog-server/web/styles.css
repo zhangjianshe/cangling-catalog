@@ -11173,6 +11173,11 @@ th {
   text-decoration: none;
 }
 
+.login-oidc-foot-btn.is-waiting {
+  opacity: 0.85;
+  cursor: progress;
+}
+
 @media (max-width: 680px) {
   .sysparams-split {
     grid-template-columns: 1fr;

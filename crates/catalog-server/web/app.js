@@ -16,6 +16,7 @@ import {
 import { initInferenceModule } from "./js/modules/inference.js";
 import { initComputeModule } from "./js/modules/compute.js";
 import { initSampleSetImportModule } from "./js/modules/sample_set_import.js";
+import { openOidcPopup, shouldUseOidcPopup, OIDC_LOGIN_URL } from "./js/core/oidc_popup.js";
 
 const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
 let trainingModule = null;
@@ -3954,8 +3955,45 @@ function syncLoginModalButtons() {
   }
 }
 
+const PENDING_TAB_STORAGE_KEY = "cangling_pending_tab_after_login_v1";
+
+function rememberPendingTabAfterLogin(tabName) {
+  const clean = String(tabName || "").trim();
+  if (!clean) return;
+  state.pendingTabAfterLogin = clean;
+  try {
+    sessionStorage.setItem(PENDING_TAB_STORAGE_KEY, clean);
+  } catch {
+    // ignore storage quota/privacy mode errors
+  }
+}
+
+function ensurePendingTabSavedForRedirect() {
+  const target =
+    state.pendingTabAfterLogin ||
+    document.querySelector(".tab.active")?.dataset.tab ||
+    "";
+  if (target) {
+    rememberPendingTabAfterLogin(target);
+  }
+}
+
+function consumePendingTabAfterLogin() {
+  let saved = state.pendingTabAfterLogin || null;
+  state.pendingTabAfterLogin = null;
+  try {
+    const stored = sessionStorage.getItem(PENDING_TAB_STORAGE_KEY);
+    if (!saved && stored) saved = stored;
+    sessionStorage.removeItem(PENDING_TAB_STORAGE_KEY);
+  } catch {
+    // ignore
+  }
+  return saved;
+}
+
 function triggerLoginPrompt({ allowAutoRedirect = true } = {}) {
   if (allowAutoRedirect && state.oidcEnabled && state.oidcAutoRedirect) {
+    ensurePendingTabSavedForRedirect();
     window.location.href = "/api/v1/auth/oidc/login";
     return;
   }
@@ -4144,28 +4182,84 @@ async function handleLoginSubmit(evt) {
       return;
     }
     $("login-password").value = "";
-    closeModal("modal-login");
-    if (state.activeMosaicDatasetCode) {
-      exitDatasetMosaic();
-    }
-    await refreshHealthAndAuth();
-    refreshIngestDashboard({ silent: true });
-    loadModelDatasets({ preservePage: false });
-    const pendingTab = state.pendingTabAfterLogin;
-    state.pendingTabAfterLogin = null;
-    if (pendingTab && state.authenticated) {
-      switchTab(pendingTab);
-    }
-    if (isAdminUser()) {
-      showToast("管理员登录成功，已启用数据入库、用户管理与全量数据集权限");
-    } else {
-      showToast(
-        `账号 ${state.displayName || state.username} 登录成功，可创建与管理您的专属数据集`
-      );
-    }
+    await completeLoginSuccess();
   } catch (err) {
     errEl.textContent = String(err);
     errEl.classList.remove("hidden");
+  }
+}
+
+async function completeLoginSuccess() {
+  closeModal("modal-login");
+  if (state.activeMosaicDatasetCode) {
+    exitDatasetMosaic();
+  }
+  await refreshHealthAndAuth();
+  refreshIngestDashboard({ silent: true });
+  loadModelDatasets({ preservePage: false });
+  const pendingTab = consumePendingTabAfterLogin();
+  if (pendingTab && state.authenticated) {
+    switchTab(pendingTab);
+  }
+  if (isAdminUser()) {
+    showToast("管理员登录成功，已启用数据入库、用户管理与全量数据集权限");
+  } else {
+    showToast(
+      `账号 ${state.displayName || state.username} 登录成功，可创建与管理您的专属数据集`
+    );
+  }
+}
+
+let oidcPopupHandle = null;
+
+function resetOidcSsoButton() {
+  const btn = $("btn-oidc-sso-login");
+  if (!btn) return;
+  btn.classList.remove("is-waiting");
+  const label = btn.querySelector("span");
+  if (label && btn.dataset.idleLabel) label.textContent = btn.dataset.idleLabel;
+}
+
+function startOidcPopupLogin() {
+  const btn = $("btn-oidc-sso-login");
+  const errEl = $("login-error");
+  if (oidcPopupHandle && btn?.classList.contains("is-waiting")) {
+    oidcPopupHandle.focus();
+    return;
+  }
+  errEl?.classList.add("hidden");
+  oidcPopupHandle = openOidcPopup({
+    onSuccess: async () => {
+      oidcPopupHandle = null;
+      resetOidcSsoButton();
+      await completeLoginSuccess();
+    },
+    onError: (msg) => {
+      oidcPopupHandle = null;
+      resetOidcSsoButton();
+      if (errEl) {
+        errEl.textContent = msg;
+        errEl.classList.remove("hidden");
+      }
+    },
+    onClosed: () => {
+      resetOidcSsoButton();
+      if (errEl) {
+        errEl.textContent = "统一身份认证窗口已关闭，如未完成登录可重新点击统一登录。";
+        errEl.classList.remove("hidden");
+      }
+    },
+    onBlocked: () => {
+      window.location.href = OIDC_LOGIN_URL;
+    },
+  });
+  if (oidcPopupHandle && btn) {
+    const label = btn.querySelector("span");
+    if (label) {
+      btn.dataset.idleLabel = btn.dataset.idleLabel || label.textContent;
+      label.textContent = "正在等待授权…";
+    }
+    btn.classList.add("is-waiting");
   }
 }
 
@@ -4228,10 +4322,7 @@ async function handleLogout() {
     window.location.assign(ssoLogoutUrl);
     return;
   }
-  await refreshHealthAndAuth();
-  refreshIngestDashboard({ silent: true });
-  loadModelDatasets({ preservePage: false });
-  showToast("已安全退出当前账号会话");
+  window.location.assign("/welcome?oidc_logout=ok");
 }
 
 // ---------------- 用户信息中心（个人资料 / 修改密码 / 我的 Token） ----------------
@@ -16491,7 +16582,7 @@ function syncDatasetsSidebarVisibility({ skipResize = false } = {}) {
 
 function switchTab(tabName) {
   if ((tabName === "training" || tabName === "inference") && !state.authenticated) {
-    state.pendingTabAfterLogin = tabName;
+    rememberPendingTabAfterLogin(tabName);
     showToast(
       tabName === "inference"
         ? "请先登录账号以进入 AI 解译项目工作台"
@@ -16570,6 +16661,13 @@ function bindEvents() {
 
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  $("btn-oidc-sso-login")?.addEventListener("click", (e) => {
+    ensurePendingTabSavedForRedirect();
+    if (!shouldUseOidcPopup()) return;
+    e.preventDefault();
+    startOidcPopupLogin();
   });
 
   document.querySelectorAll("[data-close-modal]").forEach((btn) => {
@@ -33798,6 +33896,13 @@ document.addEventListener("keydown", (ev) => {
 ensureGlobalLabelCatalogLoaded();
 consumeOidcCallbackQueryNotice();
 renderLiveIngestPipelineTopology(null);
-refreshHealthAndAuth();
+refreshHealthAndAuth().then(() => {
+  if (state.authenticated) {
+    const pendingTab = consumePendingTabAfterLogin();
+    if (pendingTab) {
+      switchTab(pendingTab);
+    }
+  }
+});
 loadDictionary();
 syncIngestPollingMode();

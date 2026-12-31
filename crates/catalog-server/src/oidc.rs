@@ -171,6 +171,9 @@ pub struct OidcBrowserTx {
     pub code_verifier: String,
     pub redirect_uri: String,
     pub exp: i64,
+    /// 由弹窗（window.open）发起的登录：回调返回结果页并通知发起页，而非整页跳转。
+    #[serde(default)]
+    pub popup: bool,
 }
 
 struct OidcRuntimeInner {
