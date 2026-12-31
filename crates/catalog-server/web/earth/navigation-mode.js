@@ -1,4 +1,4 @@
-import {keeper_command} from './pkg/cangling_desktop.js';
+import {keeper_command} from './pkg/cangling_desktop.js?v=14';
 const call=(method,args={})=>JSON.parse(keeper_command(method,JSON.stringify(args)));
 const indicator=document.createElement('div');indicator.className='earth-navigation-mode';indicator.setAttribute('role','img');document.body.append(indicator);
 const icons={orbit:'<circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/>',first:'<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>',third:'<circle cx="12" cy="5" r="3"/><path d="M7 21v-5a5 5 0 0 1 10 0v5M3 10v8m18-8v8"/>'};

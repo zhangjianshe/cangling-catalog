@@ -7,7 +7,7 @@ import {
   is_nav_visible,
   set_atmosphere_visible,
   is_atmosphere_visible,
-} from "./pkg/cangling_desktop.js?v=13";
+} from "./pkg/cangling_desktop.js?v=14";
 
 let ready = false;
 let activeBackend = "webgl2";

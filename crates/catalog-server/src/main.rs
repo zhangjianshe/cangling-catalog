@@ -2108,15 +2108,80 @@ fn sanitize_web_rel_path(path: &str) -> Option<PathBuf> {
     Some(rel)
 }
 
+fn client_accepts_encoding(req_headers: &HeaderMap, encoding: &str) -> bool {
+    req_headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',')
+                .any(|part| part.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(encoding))
+        })
+        .unwrap_or(false)
+}
+
 async fn serve_web_file(state: &AppState, path: &str, req_headers: &HeaderMap) -> Response {
     if let Some(web_dir) = &state.web_dir
         && let Some(rel) = sanitize_web_rel_path(path)
     {
+        // 对三维地球 WASM 优先返回预压缩 dist/cangling_desktop_bg.wasm.{br,gz}，零 CPU 压缩开销
+        if path == "earth/pkg/cangling_desktop_bg.wasm" {
+            let precomp = if client_accepts_encoding(req_headers, "br") {
+                Some(("dist/cangling_desktop_bg.wasm.br", "br"))
+            } else if client_accepts_encoding(req_headers, "gzip") {
+                Some(("dist/cangling_desktop_bg.wasm.gz", "gzip"))
+            } else {
+                None
+            };
+            if let Some((pre_rel, enc)) = precomp {
+                let pre_path = web_dir.join(pre_rel);
+                if let Ok(bytes) = tokio::fs::read(&pre_path).await {
+                    let hash = Sha256::digest(&bytes);
+                    let etag = format!("\"{}-{}\"", hex_encode(&hash[..16]), enc);
+                    let cache_control = "public, max-age=31536000, immutable";
+                    if let Some(inm) = req_headers
+                        .get(header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        && inm.split(',').any(|tag| tag.trim() == etag)
+                    {
+                        return (
+                            StatusCode::NOT_MODIFIED,
+                            [
+                                (header::ETAG, etag),
+                                (header::CACHE_CONTROL, cache_control.to_string()),
+                                (header::VARY, "Accept-Encoding".to_string()),
+                            ],
+                        )
+                            .into_response();
+                    }
+                    return (
+                        StatusCode::OK,
+                        [
+                            (header::CONTENT_TYPE, "application/wasm".to_string()),
+                            (header::CONTENT_ENCODING, enc.to_string()),
+                            (header::VARY, "Accept-Encoding".to_string()),
+                            (header::ETAG, etag),
+                            (header::CACHE_CONTROL, cache_control.to_string()),
+                            (
+                                axum::http::HeaderName::from_static("x-web-source"),
+                                "disk-precompressed".to_string(),
+                            ),
+                        ],
+                        bytes,
+                    )
+                        .into_response();
+                }
+            }
+        }
         let disk_path = web_dir.join(rel);
         if let Ok(bytes) = tokio::fs::read(&disk_path).await {
             let hash = Sha256::digest(&bytes);
             let etag = format!("\"{}\"", hex_encode(&hash[..16]));
-            let cache_control = "no-cache";
+            let is_versioned_pkg = path.starts_with("earth/pkg/");
+            let cache_control = if is_versioned_pkg {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
             if let Some(inm) = req_headers
                 .get(header::IF_NONE_MATCH)
                 .and_then(|v| v.to_str().ok())
@@ -2165,6 +2230,54 @@ async fn serve_web_file(state: &AppState, path: &str, req_headers: &HeaderMap) -
 }
 
 fn serve_embedded_file(path: &str, req_headers: &HeaderMap) -> Response {
+    // 生产单二进制模式下，对三维地球 WASM 优先零拷贝返回预压缩 dist/cangling_desktop_bg.wasm.{br,gz}
+    if path == "earth/pkg/cangling_desktop_bg.wasm" {
+        let precomp = if client_accepts_encoding(req_headers, "br")
+            && EmbeddedWebAssets::get("dist/cangling_desktop_bg.wasm.br").is_some()
+        {
+            Some(("dist/cangling_desktop_bg.wasm.br", "br"))
+        } else if client_accepts_encoding(req_headers, "gzip")
+            && EmbeddedWebAssets::get("dist/cangling_desktop_bg.wasm.gz").is_some()
+        {
+            Some(("dist/cangling_desktop_bg.wasm.gz", "gzip"))
+        } else {
+            None
+        };
+        if let Some((pre_path, enc)) = precomp
+            && let Some(file) = EmbeddedWebAssets::get(pre_path)
+        {
+            let etag = format!("\"{}-{}\"", hex_encode(&file.metadata.sha256_hash()[..16]), enc);
+            let cache_control = "public, max-age=31536000, immutable";
+            if let Some(inm) = req_headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                && inm.split(',').any(|tag| tag.trim() == etag)
+            {
+                return (
+                    StatusCode::NOT_MODIFIED,
+                    [
+                        (header::ETAG, etag),
+                        (header::CACHE_CONTROL, cache_control.to_string()),
+                        (header::VARY, "Accept-Encoding".to_string()),
+                    ],
+                )
+                    .into_response();
+            }
+            return (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, "application/wasm".to_string()),
+                    (header::CONTENT_ENCODING, enc.to_string()),
+                    (header::VARY, "Accept-Encoding".to_string()),
+                    (header::ETAG, etag),
+                    (header::CACHE_CONTROL, cache_control.to_string()),
+                ],
+                file.data.into_owned(),
+            )
+                .into_response();
+        }
+    }
+
     // 生产单二进制模式下，若存在 esbuild 构建的压缩产物 dist/*.min.*，则透明优先提供压缩包
     let resolved_path = match path {
         "app.js" if EmbeddedWebAssets::get("dist/app.min.js").is_some() => "dist/app.min.js",
@@ -2176,9 +2289,14 @@ fn serve_embedded_file(path: &str, req_headers: &HeaderMap) -> Response {
     match EmbeddedWebAssets::get(resolved_path) {
         Some(file) => {
             let is_wasm = path.ends_with(".wasm");
+            let is_versioned_pkg = path.starts_with("earth/pkg/");
             let etag = format!("\"{}\"", hex_encode(&file.metadata.sha256_hash()[..16]));
-            // 使用 ETag + must-revalidate：未变更时 0 字节 304 秒复用 V8 WASM 编译缓存，版本升级时立即拉取新包绝不错配
-            let cache_control = "public, max-age=0, must-revalidate";
+            // 带显式版本号（?v=N）的 earth/pkg/* 资源启用长效 immutable 缓存以充分复用 V8 WASM 编译缓存；其余走 ETag 强校验
+            let cache_control = if is_versioned_pkg {
+                "public, max-age=31536000, immutable"
+            } else {
+                "public, max-age=0, must-revalidate"
+            };
             if let Some(inm) = req_headers
                 .get(header::IF_NONE_MATCH)
                 .and_then(|v| v.to_str().ok())

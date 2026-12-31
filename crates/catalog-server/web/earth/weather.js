@@ -1,4 +1,4 @@
-import { keeper_command } from './pkg/cangling_desktop.js';
+import { keeper_command } from './pkg/cangling_desktop.js?v=14';
 import { WEATHER_TTL, weatherGrid, weatherURL, weatherPatch } from './weather-source.js';
 
 // The controls change native GPU state; no DOM rain/snow overlays are created.

@@ -33,7 +33,7 @@
           </svg>
           <div class="brand-copy">
             <h1>影像工厂</h1>
-            <span id="app-ver" class="app-ver">v0.2.22</span>
+            <span id="app-ver" class="app-ver">v0.2.23</span>
           </div>
         </a>
 
@@ -249,7 +249,7 @@
         <div class="ingest-top-card anatomy-pipeline-plate anatomy-plate-panel">
           <div class="anat-plate-bar anat-plate-top">
             <div class="anat-corner anat-corner-fig">
-              <h3 class="anat-fig-name">自动流水线</h3>
+              <h3 class="anat-fig-name">数据处理流水线</h3>
               <button
                 id="btn-watch-toggle"
                 type="button"
@@ -272,8 +272,8 @@
 
             <div class="anat-corner anat-corner-ctrl">
               <code id="watch-dir-label" class="anat-watch-code" title="后台自动盯盘目录">incoming_watch</code>
-              <div class="anat-btn-group" role="group" aria-label="自动流水线操作">
-                <button id="btn-watch-config" type="button" class="anat-btn" title="配置自动流水线监听目录、监听处理间隔及查看数据处理 Worker URL">配置</button>
+              <div class="anat-btn-group" role="group" aria-label="数据处理流水线操作">
+                <button id="btn-watch-config" type="button" class="anat-btn" title="配置数据处理流水线监听目录、监听处理间隔及查看数据处理 Worker URL">配置</button>
                 <button id="btn-watch-run-now" type="button" class="anat-btn" title="立即扫描一次自动盯盘目录">立即巡检</button>
               </div>
             </div>
@@ -3176,10 +3176,10 @@
   <div id="modal-pipeline-config" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pipeline-cfg-modal-title">
     <div class="modal modal-md">
       <div class="modal-head">
-        <h3 id="pipeline-cfg-modal-title">自动流水线配置</h3>
+        <h3 id="pipeline-cfg-modal-title">数据处理流水线配置</h3>
         <button type="button" class="close-btn" data-close-modal="modal-pipeline-config" aria-label="关闭">×</button>
       </div>
-      <div class="modal-subtabs" role="tablist" aria-label="自动流水线配置标签页">
+      <div class="modal-subtabs" role="tablist" aria-label="数据处理流水线配置标签页">
         <button type="button" class="modal-subtab active" role="tab" aria-selected="true" data-pipeline-cfg-tab="watch">目录监听</button>
         <button type="button" class="modal-subtab" role="tab" aria-selected="false" data-pipeline-cfg-tab="gf">GF系列</button>
       </div>

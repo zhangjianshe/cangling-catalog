@@ -17,6 +17,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..");
@@ -79,8 +80,45 @@ const rawJsSize =
 const rawCssSize = fs.statSync(path.join(webDir, "styles.css")).size;
 
 const kb = (n) => `${(n / 1024).toFixed(1)} KB`;
+const mb = (n) => `${(n / (1024 * 1024)).toFixed(2)} MB`;
+
+// 预压缩三维地球 WASM (Brotli-11 + Gzip-9)，服务端零 CPU 直接返回，减少 ~65% 首屏传输体积
+let wasmReport = "";
+const wasmSrc = path.join(webDir, "earth", "pkg", "cangling_desktop_bg.wasm");
+if (fs.existsSync(wasmSrc)) {
+  const wasmStat = fs.statSync(wasmSrc);
+  const wasmBr = path.join(distDir, "cangling_desktop_bg.wasm.br");
+  const wasmGz = path.join(distDir, "cangling_desktop_bg.wasm.gz");
+  const needBr = !fs.existsSync(wasmBr) || fs.statSync(wasmBr).mtimeMs < wasmStat.mtimeMs;
+  const needGz = !fs.existsSync(wasmGz) || fs.statSync(wasmGz).mtimeMs < wasmStat.mtimeMs;
+  if (needBr || needGz) {
+    const rawWasm = fs.readFileSync(wasmSrc);
+    if (needBr) {
+      const brBuf = zlib.brotliCompressSync(rawWasm, {
+        params: {
+          [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_GENERIC,
+          [zlib.constants.BROTLI_PARAM_QUALITY]: 11,
+          [zlib.constants.BROTLI_PARAM_SIZE_HINT]: rawWasm.length,
+        },
+      });
+      fs.writeFileSync(wasmBr, brBuf);
+    }
+    if (needGz) {
+      const gzBuf = zlib.gzipSync(rawWasm, { level: 9 });
+      fs.writeFileSync(wasmGz, gzBuf);
+    }
+  }
+  const brSize = fs.statSync(wasmBr).size;
+  const gzSize = fs.statSync(wasmGz).size;
+  wasmReport = `\n  WASM: ${mb(wasmStat.size)} -> br ${mb(brSize)} (-${(
+    (1 - brSize / wasmStat.size) *
+    100
+  ).toFixed(1)}%) / gz ${mb(gzSize)} (-${((1 - gzSize / wasmStat.size) * 100).toFixed(1)}%)`;
+}
+
 console.log(
   `[build_web] 完成 (${Date.now() - t0} ms)\n` +
     `  JS : ${kb(rawJsSize)} -> ${kb(jsSize)} (-${((1 - jsSize / rawJsSize) * 100).toFixed(1)}%)\n` +
-    `  CSS: ${kb(rawCssSize)} -> ${kb(cssSize)} (-${((1 - cssSize / rawCssSize) * 100).toFixed(1)}%)`
+    `  CSS: ${kb(rawCssSize)} -> ${kb(cssSize)} (-${((1 - cssSize / rawCssSize) * 100).toFixed(1)}%)` +
+    wasmReport
 );

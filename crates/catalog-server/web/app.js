@@ -12344,7 +12344,7 @@ async function handleSavePipelineConfig(e) {
 
   if (!isAdminUser()) {
     if (errEl) {
-      errEl.textContent = "仅管理员可修改自动流水线配置";
+      errEl.textContent = "仅管理员可修改数据处理流水线配置";
       errEl.classList.remove("hidden");
     }
     return;
@@ -12409,13 +12409,13 @@ async function handleSavePipelineConfig(e) {
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       if (errEl) {
-        errEl.textContent = data.error || "保存自动流水线配置失败";
+        errEl.textContent = data.error || "保存数据处理流水线配置失败";
         errEl.classList.remove("hidden");
       }
       return;
     }
     closeModal("modal-pipeline-config");
-    showToast("已保存自动流水线监听配置");
+    showToast("已保存数据处理流水线监听配置");
     await refreshIngestDashboard({ silent: true });
   } catch (err) {
     if (errEl) {

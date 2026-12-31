@@ -4,6 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>ImageBot 三维地球 · ImageBot Earth</title>
+    <link rel="preload" href="./pkg/cangling_desktop_bg.wasm?v=14" as="fetch" crossorigin />
+    <link rel="modulepreload" href="./pkg/cangling_desktop.js?v=14" />
     <script>
       (function () {
         try {
@@ -202,7 +204,7 @@
         </div>
       </div>
     </div>
-    <script type="module" src="./catalog-bridge.js?v=16"></script>
+    <script type="module" src="./catalog-bridge.js?v=17"></script>
     <script type="module">
       const swallowedEarthKeyCodes = new Set();
       window.addEventListener(
@@ -305,86 +307,40 @@
         }
       }
 
-      async function fetchWasmWithProgress(url) {
-        const t0 = performance.now();
-        const resp = await fetch(url, { credentials: "same-origin" });
-        if (!resp.ok) {
-          throw new Error(`加载 WASM 失败: HTTP ${resp.status}`);
-        }
-        const totalBytes =
-          Number(resp.headers.get("x-uncompressed-length")) ||
-          Number(resp.headers.get("content-length")) ||
-          EXPECTED_WASM_BYTES;
-
-        if (!resp.body || typeof ReadableStream !== "function") {
-          setLoaderUi(88, "正在编译三维地球引擎 (WASM)…", formatMb(totalBytes));
-          return resp;
-        }
-
-        const reader = resp.body.getReader();
-        let loadedBytes = 0;
-        let lastUiPaintTs = 0;
-
-        const stream = new ReadableStream({
-          async pull(controller) {
-            const { done, value } = await reader.read();
-            if (done) {
-              const elapsedSec = Math.max(0.001, (performance.now() - t0) / 1000);
-              const finalTotal = Math.max(totalBytes, loadedBytes);
-              const stageMsg =
-                elapsedSec < 0.18
-                  ? "已命中本地缓存 · 正在编译引擎…"
-                  : "下载完成 · 正在编译 WebAssembly…";
-              setLoaderUi(92, stageMsg, `${formatMb(finalTotal)} / ${formatMb(finalTotal)}`);
-              controller.close();
-              return;
-            }
-            loadedBytes += value.byteLength;
-            const now = performance.now();
-            if (now - lastUiPaintTs >= 32) {
-              lastUiPaintTs = now;
-              const effTotal = Math.max(totalBytes, loadedBytes);
-              const ratio = Math.min(1, loadedBytes / Math.max(1, effTotal));
-              const pct = 6 + ratio * 84;
-              const elapsedSec = (now - t0) / 1000;
-              const speedMb =
-                elapsedSec >= 0.25 ? loadedBytes / (1024 * 1024) / elapsedSec : 0;
-              const speedSuffix = speedMb >= 0.1 ? ` (${speedMb.toFixed(1)} MB/s)` : "";
-              setLoaderUi(
-                pct,
-                `正在加载三维地球核心引擎${speedSuffix}…`,
-                `${formatMb(loadedBytes)} / ${formatMb(effTotal)}`
-              );
-            }
-            controller.enqueue(value);
-          },
-          cancel(reason) {
-            return reader.cancel(reason);
-          },
-        });
-
-        return new Response(stream, {
-          status: resp.status,
-          statusText: resp.statusText,
-          headers: { "Content-Type": "application/wasm" },
-        });
-      }
-
       try {
-        setLoaderUi(5, "正在初始化数据线程与绑定脚本…", `0.00 / ${formatMb(EXPECTED_WASM_BYTES)}`);
-        const [{ startDataWorker }, { default: init, start }] = await Promise.all([
+        const WASM_URL = "./pkg/cangling_desktop_bg.wasm?v=14";
+        const tBoot = performance.now();
+        setLoaderUi(12, "正在并行加载三维地球核心引擎…", "流式下载与编译");
+
+        // 1) 与 JS 绑定脚本完全并行拉取原始 WASM Response（严禁二次包装 new Response(stream)，
+        //    否则 Chrome/V8 会丢弃 WASM 原生编译磁盘缓存，导致每次刷新重复全量编译）
+        const wasmFetchPromise = fetch(WASM_URL, { credentials: "same-origin" });
+
+        let progressPct = 15;
+        const progressTimer = setInterval(() => {
+          progressPct = Math.min(90, progressPct + (progressPct < 60 ? 6 : 2));
+          setLoaderUi(progressPct, "正在流式加载并编译三维地球引擎 (WASM)…", "原生流式编译中");
+        }, 120);
+
+        const [{ startDataWorker }, { default: init, start }, wasmResponse] = await Promise.all([
           import("./data-worker-client.js?v=3"),
-          import("./pkg/cangling_desktop.js?v=13"),
+          import("./pkg/cangling_desktop.js?v=14"),
+          wasmFetchPromise,
         ]);
         startDataWorker();
 
-        const wasmResponse = await fetchWasmWithProgress("./pkg/cangling_desktop_bg.wasm?v=13");
+        if (!wasmResponse.ok) {
+          clearInterval(progressTimer);
+          throw new Error(`加载 WASM 失败: HTTP ${wasmResponse.status}`);
+        }
         await init({ module_or_path: wasmResponse });
+        clearInterval(progressTimer);
 
+        const bootMs = Math.round(performance.now() - tBoot);
         setLoaderUi(
           96,
           "正在初始化 WebGL2 图形管线与全球地形…",
-          `${formatMb(EXPECTED_WASM_BYTES)} / ${formatMb(EXPECTED_WASM_BYTES)}`
+          `WASM 就绪 (${bootMs} ms)`
         );
         const requested = new URL(document.baseURI).searchParams.get("backend");
         if (requested === "webgpu" && navigator.gpu) {
@@ -398,12 +354,8 @@
         }
         const gpuName = backend === "webgl2" ? detectWebGl2RendererName() : "WebGPU";
         window.catalogEarth?.setBackendName?.(backend, gpuName);
-        console.info(`[ImageBotEarth] backend=${backend}, renderer=${gpuName}`);
-        setLoaderUi(
-          100,
-          "三维地球就绪",
-          `${formatMb(EXPECTED_WASM_BYTES)} / ${formatMb(EXPECTED_WASM_BYTES)}`
-        );
+        console.info(`[ImageBotEarth] backend=${backend}, renderer=${gpuName}, wasm_init=${bootMs}ms`);
+        setLoaderUi(100, "三维地球就绪", `启动耗时 ${bootMs} ms`);
         start(backend);
       } catch (error) {
         showError(`三维地球启动失败：${error}`);
