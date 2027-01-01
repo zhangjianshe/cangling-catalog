@@ -155,14 +155,6 @@
               </svg>
               <span>系统日志</span>
             </button>
-            <button type="button" class="btn" id="btn-gb-geo-standards" title="查阅国家测绘局 GB/T 21010 / GB/T 13923 / GB/T 20257 地物分类编码、标准配色与图式符号规范">
-              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
-                <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />
-                <path d="M8 7h8M8 11h6" />
-              </svg>
-              <span>地物编码与图式规范</span>
-            </button>
             <button type="button" class="btn" id="theme-toggle" aria-label="切换深色或浅色主题">
               <svg id="theme-icon-sun" class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="4" />
@@ -713,18 +705,42 @@
         <!-- 地图上方独立操作顶栏 (Topbar) -->
         <div class="map-hud-top" role="toolbar" aria-label="三维地球图层与色彩控制栏">
           <div id="hud-datasets-actions" class="hud-datasets-actions hidden" role="group" aria-label="数据集操作">
-            <button id="btn-open-dataset-picker" type="button" class="btn btn-xs hud-ds-action-btn" title="打开数据集搜索与选择列表">
-              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h3.2l1.4 1.5H13a1.2 1.2 0 0 1 1.2 1.2v6.6A1.2 1.2 0 0 1 13 13.5H3a1.2 1.2 0 0 1-1.2-1.2V4.2Z" />
-              </svg>
-              <span>打开数据集</span>
-            </button>
-            <button id="btn-ds-create-new" type="button" class="btn btn-xs primary hud-ds-action-btn" title="创建一个新的数据集">
-              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-                <path d="M8 3v10M3 8h10" />
-              </svg>
-              <span>创建数据集</span>
-            </button>
+            <div id="hud-ds-menu-dropdown" class="hud-layers-dropdown">
+              <div class="hud-split-btn is-primary">
+                <button
+                  id="btn-open-dataset-picker"
+                  type="button"
+                  class="hud-split-main"
+                  title="打开数据集搜索与选择列表"
+                >
+                  <svg class="hud-layers-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M1.8 4.2A1.2 1.2 0 0 1 3 3h3.2l1.4 1.5H13a1.2 1.2 0 0 1 1.2 1.2v6.6A1.2 1.2 0 0 1 13 13.5H3a1.2 1.2 0 0 1-1.2-1.2V4.2Z" />
+                  </svg>
+                  <span class="hud-layers-label">打开数据集</span>
+                </button>
+                <button
+                  id="btn-hud-ds-menu-toggle"
+                  type="button"
+                  class="hud-split-caret"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  aria-label="更多数据集操作"
+                  title="更多数据集操作"
+                >
+                  <svg class="hud-layers-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 4.5 6 8l3.5-3.5" />
+                  </svg>
+                </button>
+              </div>
+              <div id="hud-ds-menu-popover" class="hud-layers-popover hidden" role="menu" aria-label="数据集操作">
+                <button id="btn-ds-create-new" type="button" class="hud-action-menu-item" role="menuitem" title="创建一个新的数据集">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                    <path d="M8 3v10M3 8h10" />
+                  </svg>
+                  <span>创建数据集</span>
+                </button>
+              </div>
+            </div>
           </div>
           <div id="hud-sample-projects-actions" class="hud-datasets-actions hidden" role="group" aria-label="样本工程操作">
             <div id="hud-sp-menu-dropdown" class="hud-layers-dropdown">
@@ -782,14 +798,14 @@
                   </svg>
                   <span>导入样本集</span>
                 </button>
-                <div class="hud-layer-menu-sep" role="separator"></div>
                 <button id="btn-menu-label-catalog" type="button" class="hud-action-menu-item" role="menuitem" hidden title="查看与管理全局 1~254 遥感样本预定义分类库与 Nerd Fonts 图标">
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82Z" />
                     <circle cx="7" cy="7" r="1.5" />
                   </svg>
-                  <span>全局样本分类库</span>
+                  <span>样本分类库</span>
                 </button>
+                <div class="hud-layer-menu-sep" role="separator"></div>
                 <a href="/ui/sample_set_spec.html" target="_blank" rel="noopener" class="hud-action-menu-item" role="menuitem" title="在新标签页查看 ImageBot 样本集规格、四大任务格式规范与外部导入要求" style="text-decoration:none">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M3 2.5h7.2L13 5.3v8.2H3V2.5Z" />
@@ -798,22 +814,54 @@
                   </svg>
                   <span>样本集格式说明</span>
                 </a>
+                <button id="btn-gb-geo-standards" type="button" class="hud-action-menu-item" role="menuitem" title="查阅国家测绘局 GB/T 21010 / GB/T 13923 / GB/T 20257 地物分类编码、标准配色与图式符号规范">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" />
+                    <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2Z" />
+                    <path d="M8 7h8M8 11h6" />
+                  </svg>
+                  <span>图式规范参考</span>
+                </button>
               </div>
             </div>
           </div>
           <div id="hud-inference-actions" class="hud-datasets-actions hidden" role="group" aria-label="AI 解译操作">
-            <button id="btn-inf-browse-jobs" type="button" class="btn btn-xs hud-ds-action-btn" title="显示或收起左侧 AI 解译任务列表">
-              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2.5 4h11M2.5 8h11M2.5 12h7.5" />
-              </svg>
-              <span>浏览任务</span>
-            </button>
-            <button id="btn-inf-create-job" type="button" class="btn btn-xs primary hud-ds-action-btn" title="打开可拖动 AI 解译流水线窗口配置并运行新任务">
-              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-                <path d="M8 3v10M3 8h10" />
-              </svg>
-              <span>新建解译任务</span>
-            </button>
+            <div id="hud-inf-menu-dropdown" class="hud-layers-dropdown">
+              <div class="hud-split-btn is-primary">
+                <button
+                  id="btn-inf-browse-jobs"
+                  type="button"
+                  class="hud-split-main"
+                  title="打开 AI 解译任务检索与选择列表"
+                >
+                  <svg class="hud-layers-icon" viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 4h11M2.5 8h11M2.5 12h7.5" />
+                  </svg>
+                  <span class="hud-layers-label">打开解译任务</span>
+                </button>
+                <button
+                  id="btn-hud-inf-menu-toggle"
+                  type="button"
+                  class="hud-split-caret"
+                  aria-haspopup="menu"
+                  aria-expanded="false"
+                  aria-label="更多 AI 解译操作"
+                  title="更多 AI 解译操作"
+                >
+                  <svg class="hud-layers-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 4.5 6 8l3.5-3.5" />
+                  </svg>
+                </button>
+              </div>
+              <div id="hud-inf-menu-popover" class="hud-layers-popover hidden" role="menu" aria-label="AI 解译操作">
+                <button id="btn-inf-create-job" type="button" class="hud-action-menu-item" role="menuitem" title="打开可拖动 AI 解译流水线窗口配置并运行新任务">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true">
+                    <path d="M8 3v10M3 8h10" />
+                  </svg>
+                  <span>新建解译任务</span>
+                </button>
+              </div>
+            </div>
           </div>
           <span id="hud-datasets-div" class="hud-divider hidden" aria-hidden="true"></span>
           <div id="hud-layers-dropdown" class="hud-layers-dropdown">
@@ -1577,43 +1625,26 @@
             </div>
           </aside>
 
-          <!-- 独立 AI 解译工作台卡片（仅在“AI 解译”模式下浮动于地图左侧，打开即展示当前用户的解译任务列表） -->
-          <aside id="inference-project-card" class="inspector-card dataset-float-card inference-project-float-card hidden" aria-label="AI 解译任务工作台">
+          <!-- 独立 AI 解译任务卡片（选中并打开单个解译任务后浮动于地图左上角，与数据集/样本工程卡片保持统一规范） -->
+          <aside id="inference-project-card" class="inspector-card dataset-float-card inference-project-float-card hidden" aria-label="AI 解译任务卡片">
             <div class="inspector-header ds-inspector-header inf-inspector-header">
               <div class="inspector-heading">
                 <div class="insp-title-row">
+                  <span id="inf-job-card-type-badge" class="ds-proj-task-badge is-segmentation">地物分割</span>
                   <h3 id="inf-proj-card-title">AI 解译任务</h3>
                 </div>
               </div>
               <div class="inf-card-head-actions">
-                <button id="btn-inf-wb-refresh" type="button" class="insp-icon-btn" title="刷新解译任务列表" aria-label="刷新解译任务列表">
+                <button id="btn-inf-card-refresh" type="button" class="insp-icon-btn" title="刷新当前解译任务状态" aria-label="刷新当前解译任务状态">
                   <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
                 </button>
-                <button id="btn-inf-wb-close" type="button" class="close-btn" title="收起任务列表（可点击上方「浏览任务」重新打开）" aria-label="收起任务列表">
+                <button id="btn-inf-wb-close" type="button" class="close-btn" title="关闭当前解译任务卡片" aria-label="关闭当前解译任务卡片">
                   <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
                 </button>
               </div>
             </div>
-            <div class="inf-wb-filter-bar">
-              <div class="ds-search-wrap">
-                <svg class="ds-search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="7" cy="7" r="4.8" />
-                  <path d="m10.6 10.6 3.2 3.2" />
-                </svg>
-                <input id="inf-jobs-query" type="text" placeholder="按模型、数据集或成果名称过滤…" autocomplete="off" spellcheck="false" />
-              </div>
-              <div class="days-range-tabs" role="tablist" aria-label="按任务状态筛选">
-                <button type="button" class="day-range-btn inf-job-filter-btn active" data-inf-job-filter="all">全部</button>
-                <button type="button" class="day-range-btn inf-job-filter-btn" data-inf-job-filter="running">进行中</button>
-                <button type="button" class="day-range-btn inf-job-filter-btn" data-inf-job-filter="done">完成</button>
-              </div>
-            </div>
-            <div class="inspector-scroll ds-inspector-scroll">
-              <div id="inf-proj-pipeline-list" class="ds-infer-list"></div>
-            </div>
-            <div id="inf-jobs-pagination" class="ds-pagination hidden" aria-label="AI 解译任务分页导航">
-              <span id="inf-jobs-page-info" class="ds-page-info"></span>
-              <div id="inf-jobs-page-controls" class="ds-page-controls"></div>
+            <div id="inf-job-card-body" class="inf-job-card-body">
+              <div class="empty-hint">请点击顶部「打开解译任务」选择任务</div>
             </div>
           </aside>
 
@@ -2296,6 +2327,44 @@
       <div id="sample-projects-pagination" class="ds-pagination hidden" aria-label="样本工程分页导航">
         <span id="sp-page-info" class="ds-page-info"></span>
         <div id="sp-page-controls" class="ds-page-controls"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框 0c：选择并打开 AI 解译任务 -->
+  <div id="modal-inf-job-picker" class="overlay hidden" style="z-index: 48" role="dialog" aria-modal="true" aria-labelledby="modal-inf-job-picker-title">
+    <div class="modal modal-md ds-picker-modal inf-picker-modal">
+      <div class="modal-head">
+        <h3 id="modal-inf-job-picker-title">打开解译任务</h3>
+        <div class="inf-card-head-actions">
+          <button id="btn-inf-wb-refresh" type="button" class="insp-icon-btn" title="刷新解译任务列表" aria-label="刷新解译任务列表">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+          </button>
+          <button type="button" class="close-btn" data-close-modal="modal-inf-job-picker" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="ds-index-bar">
+        <div class="ds-search-wrap">
+          <svg class="ds-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.8" />
+            <path d="m10.6 10.6 3.2 3.2" />
+          </svg>
+          <input id="inf-jobs-query" type="text" placeholder="按模型、数据集或成果名称过滤…" autocomplete="off" spellcheck="false" aria-label="检索解译任务" />
+        </div>
+        <div class="days-range-tabs" role="tablist" aria-label="按任务状态筛选">
+          <button type="button" class="day-range-btn inf-job-filter-btn active" data-inf-job-filter="all">全部</button>
+          <button type="button" class="day-range-btn inf-job-filter-btn" data-inf-job-filter="running">进行中</button>
+          <button type="button" class="day-range-btn inf-job-filter-btn" data-inf-job-filter="done">完成</button>
+        </div>
+      </div>
+      <div id="inf-proj-pipeline-list" class="datasets-list ds-picker-list inf-picker-list">
+        <div class="empty-hint">加载中...</div>
+      </div>
+      <div id="inf-jobs-pagination" class="ds-pagination hidden" aria-label="AI 解译任务分页导航">
+        <span id="inf-jobs-page-info" class="ds-page-info"></span>
+        <div id="inf-jobs-page-controls" class="ds-page-controls"></div>
       </div>
     </div>
   </div>

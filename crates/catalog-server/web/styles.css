@@ -2540,7 +2540,7 @@ th {
   z-index: 10;
 }
 
-.map-hud-top:has(#hud-layers-popover:not(.hidden), #hud-sp-menu-popover:not(.hidden), .hud-select-popover:not(.hidden)) {
+.map-hud-top:has(#hud-layers-popover:not(.hidden), #hud-ds-menu-popover:not(.hidden), #hud-sp-menu-popover:not(.hidden), #hud-inf-menu-popover:not(.hidden), .hud-select-popover:not(.hidden)) {
   z-index: 36;
 }
 
@@ -18991,11 +18991,145 @@ input[type="number"].tr-topo-compact-input {
   left: 12px;
   right: auto;
   top: 12px;
-  bottom: 58px;
+  bottom: auto;
   width: 398px;
   height: auto;
   min-height: 0;
-  max-height: none;
+  max-height: calc(100% - 70px);
+}
+
+.inf-job-card-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  gap: 10px;
+  padding: 12px;
+  overflow: visible;
+}
+
+.inf-job-card-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: auto;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.inf-job-card-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.inf-job-card-progress-track {
+  width: 100%;
+  height: 5px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  overflow: hidden;
+}
+
+.inf-job-card-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.inf-job-card-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.inf-job-card-section.is-first {
+  padding-top: 0;
+  border-top: none;
+}
+
+.inf-job-card-section-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+}
+
+.inf-job-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+}
+
+.inf-job-kv-item {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+}
+
+.inf-job-kv-item.is-full {
+  grid-column: 1 / -1;
+}
+
+.inf-job-kv-k {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.inf-job-kv-v {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.inf-job-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--line);
+}
+
+.inf-job-card-actions .btn,
+.inf-job-card-actions a.btn {
+  height: 28px;
+  min-height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  text-decoration: none;
+}
+
+.inf-job-card-actions .insp-icon-btn.danger {
+  margin-left: auto;
+  height: 28px;
+  width: 28px;
+}
+
+.inf-picker-list .ds-infer-row {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.inf-picker-list .ds-infer-row:hover {
+  background: var(--bg-2);
+}
+
+.inf-picker-list .ds-infer-row.is-selected {
+  background: var(--bg-active);
 }
 
 .inf-edit-dock {
@@ -19718,6 +19852,13 @@ input[type="number"].tr-topo-compact-input {
 
 .inf-pipeline-modeless-win.hidden {
   display: none;
+}
+
+.inf-pipeline-modeless-win .inf-anat-stage {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 
 .inf-anat-win-head {

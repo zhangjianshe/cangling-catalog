@@ -124,6 +124,86 @@ const GB_SYMBOL_GALLERY = [
     spec: "橘红/黑细线 0.15mm + 铁塔节点方框",
     svg: `<svg viewBox="0 0 88 36" width="88" height="36"><path d="M6 18h76" stroke="#ea580c" stroke-width="1.3"/><rect x="18" y="14" width="8" height="8" fill="#ffffff" stroke="#ea580c" stroke-width="1.3"/><path d="M18 14l8 8M26 14l-8 8" stroke="#ea580c" stroke-width="1"/><rect x="60" y="14" width="8" height="8" fill="#ffffff" stroke="#ea580c" stroke-width="1.3"/><path d="M60 14l8 8M68 14l-8 8" stroke="#ea580c" stroke-width="1"/></svg>`,
   },
+  {
+    name: "果园 / 经济园地 (0201 / 810201)",
+    spec: "浅黄绿底 #E7F7C6 · 行列整齐果树圆点阵",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#e7f7c6" stroke="#65a30d" stroke-width="1"/><g fill="none" stroke="#4d7c0f" stroke-width="1.15"><circle cx="15" cy="11" r="2.6"/><circle cx="34" cy="11" r="2.6"/><circle cx="54" cy="11" r="2.6"/><circle cx="73" cy="11" r="2.6"/><circle cx="15" cy="25" r="2.6"/><circle cx="34" cy="25" r="2.6"/><circle cx="54" cy="25" r="2.6"/><circle cx="73" cy="25" r="2.6"/></g></svg>`,
+  },
+  {
+    name: "温室大棚 / 设施农业 (1202 / 340500)",
+    spec: "浅蓝白底 #E0F2FE · 平行拱棚排线网格",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#f0f9ff" stroke="#0284c7" stroke-width="1"/><g fill="#e0f2fe" stroke="#0369a1" stroke-width="1"><rect x="7" y="6" width="74" height="6" rx="2"/><rect x="7" y="15" width="74" height="6" rx="2"/><rect x="7" y="24" width="74" height="6" rx="2"/></g><path d="M25 6v6M44 6v6M63 6v6M25 15v6M44 15v6M63 15v6M25 24v6M44 24v6M63 24v6" stroke="#0284c7" stroke-width="0.7"/></svg>`,
+  },
+  {
+    name: "灌木林地 (0305 / 810302)",
+    spec: "浅绿底 #DCFCE7 · 成对点状灌丛短枝符号",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#dcfce7" stroke="#16a34a" stroke-width="1"/><g fill="#15803d"><circle cx="16" cy="14" r="2.1"/><circle cx="23" cy="16" r="1.8"/><circle cx="44" cy="22" r="2.1"/><circle cx="51" cy="24" r="1.8"/><circle cx="67" cy="12" r="2.1"/><circle cx="74" cy="14" r="1.8"/></g><path d="M13 18h13M41 26h13M64 16h13" stroke="#15803d" stroke-width="0.9"/></svg>`,
+  },
+  {
+    name: "天然草地 / 牧草地 (0401 / 810401)",
+    spec: "嫩绿底 #ECFCCB · 三叉草芒短线符号",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#ecfccb" stroke="#65a30d" stroke-width="1"/><g stroke="#4d7c0f" stroke-width="1.15" stroke-linecap="round"><path d="M14 16l-2-5M17 16v-6M20 16l2-5"/><path d="M41 25l-2-5M44 25v-6M47 25l2-5"/><path d="M68 15l-2-5M71 15v-6M74 15l2-5"/></g></svg>`,
+  },
+  {
+    name: "湖泊与水库 (1102 / 230100)",
+    spec: "浅蓝水体 #7DD3FC · 岸线蓝色 0.2mm + 坝体粗边",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><path d="M10 18 C10 8, 28 5, 48 7 C66 9, 76 11, 78 18 C76 26, 62 30, 42 29 C22 28, 10 26, 10 18 Z" fill="#97DBF2" stroke="#0284c7" stroke-width="1.3"/><path d="M24 16c6-2 12 2 18 0M44 22c6-2 12 2 18 0" fill="none" stroke="#0369a1" stroke-width="0.9"/><path d="M76 11v14" stroke="#1f2937" stroke-width="2.4"/></svg>`,
+  },
+  {
+    name: "沼泽湿地 / 滩涂 (1105 / 240100)",
+    spec: "浅青底 #CCFBF1 · 蓝色平行水纹 + 水草丛符号",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#ccfbf1" stroke="#0d9488" stroke-width="1"/><path d="M6 12h24M38 12h22M66 12h16M12 20h26M46 20h30M8 28h28M44 28h34" stroke="#0284c7" stroke-width="1"/><path d="M20 12l-2-5M22 12v-6M24 12l2-5M60 20l-2-5M62 20v-6M64 20l2-5M30 28l-2-5M32 28v-6M34 28l2-5" stroke="#0f766e" stroke-width="1"/></svg>`,
+  },
+  {
+    name: "运河与人工沟渠 (1107 / 220100)",
+    spec: "蓝色双平行岸线 #0284C7 + 流向箭头",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="2" y="13" width="84" height="10" fill="#bae6fd"/><path d="M2 13h84M2 23h84" stroke="#0284c7" stroke-width="1.4"/><path d="M26 18h18M40 15.5l4 2.5-4 2.5M54 18h16M66 15.5l4 2.5-4 2.5" fill="none" stroke="#0369a1" stroke-width="1.15" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+  },
+  {
+    name: "大坝 / 堤防 (1109 / 260100)",
+    spec: "主堤黑实线 0.3mm + 垂直斜坡示坡短齿",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><path d="M4 15h80" stroke="#1f2937" stroke-width="2"/><path d="M10 15v8M18 15v5M26 15v8M34 15v5M42 15v8M50 15v5M58 15v8M66 15v5M74 15v8" stroke="#374151" stroke-width="1.2"/></svg>`,
+  },
+  {
+    name: "国道 / 省道干线 (1003 / 420200)",
+    spec: "橘红/大红填充 #EF4444 · 双黑外边 0.2mm",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="2" y="13" width="84" height="10" fill="#ef4444"/><path d="M2 13h84M2 23h84" stroke="#1f2937" stroke-width="1.3"/></svg>`,
+  },
+  {
+    name: "桥梁 / 跨河通道 (1003 / 450100)",
+    spec: "双侧八字桥台翼墙 + 跨河通道双实线",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><path d="M32 2h24v32H32z" fill="#bae6fd"/><path d="M32 2v32M56 2v32" stroke="#0284c7" stroke-width="1.1"/><rect x="22" y="13" width="44" height="10" fill="#ffffff"/><path d="M18 10l6 3h40l6-3M18 26l6-3h40l6 3" fill="none" stroke="#111827" stroke-width="1.5" stroke-linejoin="round"/></svg>`,
+  },
+  {
+    name: "机场跑道 (1005 / 440100)",
+    spec: "深灰跑道带 #4B5563 · 白色端标与中线虚线",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="4" y="10" width="80" height="16" fill="#4b5563" stroke="#1f2937" stroke-width="1"/><path d="M9 13h6M9 18h6M9 23h6M73 13h6M73 18h6M73 23h6" stroke="#ffffff" stroke-width="1.4"/><path d="M21 18h46" stroke="#ffffff" stroke-width="1.2" stroke-dasharray="6 4"/></svg>`,
+  },
+  {
+    name: "港口码头 (1006 / 460100)",
+    spec: "蓝灰水域 + 突堤矩形泊位与岸线粗边",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#bae6fd" stroke="#0284c7" stroke-width="1"/><path d="M1 24h86v11H1z" fill="#e5e7eb"/><path d="M1 24h16V10h12v14h16V10h12v14h30" fill="#d1d5db" stroke="#374151" stroke-width="1.4"/></svg>`,
+  },
+  {
+    name: "工业厂房 / 仓储 (0601 / 320100)",
+    spec: "浅紫灰底 #DDD6FE · 45° 斜线阴影 + 粗轮廓",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="8" y="7" width="72" height="22" fill="#ddd6fe" stroke="#4c1d95" stroke-width="1.3"/><path d="M16 29L32 7M30 29L46 7M44 29L60 7M58 29L74 7" stroke="#6d28d9" stroke-width="0.9" opacity="0.65"/></svg>`,
+  },
+  {
+    name: "光伏发电站 (0809 / 520100)",
+    spec: "深蓝组件阵列 #1D4ED8 · 等距倾角方阵网格",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#eff6ff" stroke="#1d4ed8" stroke-width="1"/><g fill="#2563eb" stroke="#1e3a8a" stroke-width="0.8"><rect x="8" y="6" width="21" height="9"/><rect x="33" y="6" width="21" height="9"/><rect x="58" y="6" width="21" height="9"/><rect x="8" y="20" width="21" height="9"/><rect x="33" y="20" width="21" height="9"/><rect x="58" y="20" width="21" height="9"/></g><path d="M18.5 6v9M43.5 6v9M68.5 6v9M18.5 20v9M43.5 20v9M68.5 20v9" stroke="#bfdbfe" stroke-width="0.7"/></svg>`,
+  },
+  {
+    name: "裸土地 / 沙地 (1206 / 720100)",
+    spec: "浅棕黄底 #FEF3C7 · 细密沙粒点阵符号",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#fef3c7" stroke="#b45309" stroke-width="1"/><g fill="#92400e"><circle cx="12" cy="10" r="1"/><circle cx="24" cy="15" r="1"/><circle cx="36" cy="9" r="1"/><circle cx="50" cy="14" r="1"/><circle cx="64" cy="10" r="1"/><circle cx="76" cy="16" r="1"/><circle cx="18" cy="24" r="1"/><circle cx="32" cy="27" r="1"/><circle cx="46" cy="23" r="1"/><circle cx="60" cy="27" r="1"/><circle cx="73" cy="24" r="1"/></g></svg>`,
+  },
+  {
+    name: "等高线与三角控制点 (710100 / 110000)",
+    spec: "棕色计曲线 0.25mm + 首曲线 0.12mm + 三角点",
+    svg: `<svg viewBox="0 0 88 36" width="88" height="36"><rect x="1" y="1" width="86" height="34" fill="#fffbeb" stroke="#d97706" stroke-width="0.8"/><path d="M4 28 C22 22, 54 30, 84 20" fill="none" stroke="#92400e" stroke-width="1.6"/><path d="M4 19 C24 13, 56 21, 84 11" fill="none" stroke="#b45309" stroke-width="0.9"/><path d="M4 10 C26 5, 58 12, 84 5" fill="none" stroke="#b45309" stroke-width="0.9"/><polygon points="44,11 39,20 49,20" fill="#ffffff" stroke="#111827" stroke-width="1.2"/><circle cx="44" cy="17" r="1.2" fill="#111827"/></svg>`,
+  },
 ];
 
 export function initGbStandardsModule(ctx) {
@@ -446,7 +526,7 @@ export function initGbStandardsModule(ctx) {
             </tbody>
           </table>
         </div>
-        <h4 class="gb-std-sec-title">2. 典型国标地物符号样式速查（矢量渲染参考）</h4>
+        <h4 class="gb-std-sec-title">2. 典型国标地物符号样式速查（共 ${symList.length} 类 · 矢量渲染参考）</h4>
         <div class="gb-std-sym-grid">
           ${symList
             .map(

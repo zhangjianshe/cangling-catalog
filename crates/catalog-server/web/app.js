@@ -2734,9 +2734,23 @@ const HUD_CUSTOM_SELECT_SPECS = [
   },
 ];
 
+function closeHudDsMenuPopover() {
+  const pop = $("hud-ds-menu-popover");
+  const btn = $("btn-hud-ds-menu-toggle");
+  if (pop) pop.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
 function closeHudSpMenuPopover() {
   const pop = $("hud-sp-menu-popover");
   const btn = $("btn-hud-sp-menu-toggle");
+  if (pop) pop.classList.add("hidden");
+  if (btn) btn.setAttribute("aria-expanded", "false");
+}
+
+function closeHudInfMenuPopover() {
+  const pop = $("hud-inf-menu-popover");
+  const btn = $("btn-hud-inf-menu-toggle");
   if (pop) pop.classList.add("hidden");
   if (btn) btn.setAttribute("aria-expanded", "false");
 }
@@ -2746,7 +2760,9 @@ function closeHudLayersPopover() {
   const btn = $("btn-hud-layers-toggle");
   if (pop) pop.classList.add("hidden");
   if (btn) btn.setAttribute("aria-expanded", "false");
+  closeHudDsMenuPopover();
   closeHudSpMenuPopover();
+  closeHudInfMenuPopover();
 }
 
 function closeHudCustomSelectPopovers(exceptSelectId = null) {
@@ -2761,7 +2777,9 @@ function closeHudCustomSelectPopovers(exceptSelectId = null) {
 
 function hasOpenHudDropdownPopover() {
   if (!$("hud-layers-popover")?.classList.contains("hidden")) return true;
+  if (!$("hud-ds-menu-popover")?.classList.contains("hidden")) return true;
   if (!$("hud-sp-menu-popover")?.classList.contains("hidden")) return true;
+  if (!$("hud-inf-menu-popover")?.classList.contains("hidden")) return true;
   return HUD_CUSTOM_SELECT_SPECS.some((spec) => !$(spec.popoverId)?.classList.contains("hidden"));
 }
 
@@ -16697,8 +16715,12 @@ function switchTab(tabName) {
     } else if (tabName === "sample-projects" && !state.activeSampleProject) {
       openSampleProjectPickerModal();
     } else if (tabName === "inference") {
-      $("inference-project-card")?.classList.remove("hidden");
-      loadInferenceWorkbenchJobs();
+      if (state.infSelectedJobId) {
+        $("inference-project-card")?.classList.remove("hidden");
+        loadInferenceWorkbenchJobs();
+      } else {
+        openInfJobPickerModal();
+      }
     }
     return;
   }
@@ -16745,8 +16767,13 @@ function switchTab(tabName) {
     state.workspaceCardMode = "inference-project";
     $("dataset-inspector-card")?.classList.add("hidden");
     $("sample-project-inspector-card")?.classList.add("hidden");
-    $("inference-project-card")?.classList.remove("hidden");
-    loadInferenceWorkbenchJobs();
+    if (state.infSelectedJobId) {
+      $("inference-project-card")?.classList.remove("hidden");
+      loadInferenceWorkbenchJobs();
+    } else {
+      $("inference-project-card")?.classList.add("hidden");
+      openInfJobPickerModal();
+    }
   } else {
     $("inference-project-card")?.classList.add("hidden");
     $("modal-inf-pipeline")?.classList.add("hidden");
@@ -17738,6 +17765,23 @@ function bindEvents() {
     }
   });
 
+  $("btn-hud-ds-menu-toggle")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("hud-ds-menu-popover");
+    const btn = $("btn-hud-ds-menu-toggle");
+    if (!pop || !btn) return;
+    const willShow = pop.classList.contains("hidden");
+    closeHudLayersPopover();
+    closeHudCustomSelectPopovers();
+    $("basemap-popover")?.classList.add("hidden");
+    pop.classList.toggle("hidden", !willShow);
+    btn.setAttribute("aria-expanded", String(willShow));
+  });
+  $("hud-ds-menu-popover")?.addEventListener("click", (e) => {
+    if (e.target.closest("button, a")) {
+      closeHudDsMenuPopover();
+    }
+  });
   $("btn-hud-sp-menu-toggle")?.addEventListener("click", (e) => {
     e.stopPropagation();
     const pop = $("hud-sp-menu-popover");
@@ -17753,6 +17797,23 @@ function bindEvents() {
   $("hud-sp-menu-popover")?.addEventListener("click", (e) => {
     if (e.target.closest("button, a")) {
       closeHudSpMenuPopover();
+    }
+  });
+  $("btn-hud-inf-menu-toggle")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = $("hud-inf-menu-popover");
+    const btn = $("btn-hud-inf-menu-toggle");
+    if (!pop || !btn) return;
+    const willShow = pop.classList.contains("hidden");
+    closeHudLayersPopover();
+    closeHudCustomSelectPopovers();
+    $("basemap-popover")?.classList.add("hidden");
+    pop.classList.toggle("hidden", !willShow);
+    btn.setAttribute("aria-expanded", String(willShow));
+  });
+  $("hud-inf-menu-popover")?.addEventListener("click", (e) => {
+    if (e.target.closest("button, a")) {
+      closeHudInfMenuPopover();
     }
   });
   $("btn-hud-layers-toggle")?.addEventListener("click", (e) => {
@@ -22061,9 +22122,21 @@ function computeInferViewportQueryParams(clipBox, cam, fallbackBbox = null) {
   return { bboxArr, simplifyDeg, limit, key };
 }
 
+function resolveDatasetCodeForAsset(assetId) {
+  const asset =
+    (state.dsAssets || []).find((a) => a.asset_id === assetId) ||
+    (state.activeInferenceProjectAssets || []).find((a) => a.asset_id === assetId);
+  const jobMatch = (state.activeInferenceProjectJobs || []).find(
+    (j) => j.result_asset_id === assetId
+  );
+  return asset?.dataset_code || jobMatch?.dataset_code || state.activeMosaicDatasetCode || "";
+}
+
 async function fetchViewportInferenceAssetFeatures(assetId, { clipBox = null, cam = null, silent = false, force = false } = {}) {
-  const code = state.activeMosaicDatasetCode;
-  const asset = (state.dsAssets || []).find((a) => a.asset_id === assetId);
+  const asset =
+    (state.dsAssets || []).find((a) => a.asset_id === assetId) ||
+    (state.activeInferenceProjectAssets || []).find((a) => a.asset_id === assetId);
+  const code = resolveDatasetCodeForAsset(assetId);
   if (!code || !asset || asset.data_format !== "VECTOR") return null;
 
   const earth = getEarth();
@@ -22152,8 +22225,11 @@ async function toggleDatasetAssetOverlay(
   assetId,
   { forceOn = false, silent = false } = {}
 ) {
-  const asset = (state.dsAssets || []).find((a) => a.asset_id === assetId);
-  if (!asset || !state.activeMosaicDatasetCode) return;
+  const asset =
+    (state.dsAssets || []).find((a) => a.asset_id === assetId) ||
+    (state.activeInferenceProjectAssets || []).find((a) => a.asset_id === assetId);
+  const code = resolveDatasetCodeForAsset(assetId);
+  if (!asset || !code) return;
 
   const willTurnOn = forceOn || !state.dsVisibleAssetIds.has(assetId);
   if (!willTurnOn) {
@@ -29931,7 +30007,7 @@ function bindDatasetSamplesAndInferencesEvents() {
   $("btn-infer-pick-close")?.addEventListener("click", hideInferPickBanner);
   $("btn-infer-pick-delete")?.addEventListener("click", async () => {
     const pick = state.dsPickedInferFeature;
-    const code = state.activeMosaicDatasetCode;
+    const code = resolveDatasetCodeForAsset(pick?.assetId);
     if (!pick || !pick.featureId || !code) return;
     const btn = $("btn-infer-pick-delete");
     if (btn) btn.disabled = true;
@@ -29968,7 +30044,7 @@ function bindDatasetSamplesAndInferencesEvents() {
   });
   $("btn-infer-pick-reclass")?.addEventListener("click", async () => {
     const pick = state.dsPickedInferFeature;
-    const code = state.activeMosaicDatasetCode;
+    const code = resolveDatasetCodeForAsset(pick?.assetId);
     const newClass = String($("sel-infer-pick-class")?.value || "").trim();
     if (!pick || !pick.featureId || !code || !newClass) return;
     const btn = $("btn-infer-pick-reclass");
@@ -29996,7 +30072,7 @@ function bindDatasetSamplesAndInferencesEvents() {
   });
   $("btn-infer-pick-promote")?.addEventListener("click", async () => {
     const pick = state.dsPickedInferFeature;
-    const code = state.activeMosaicDatasetCode;
+    const code = resolveDatasetCodeForAsset(pick?.assetId);
     if (!pick || !code) return;
     const btn = $("btn-infer-pick-promote");
     if (btn) btn.disabled = true;
@@ -34594,6 +34670,7 @@ function handleSampleWorkspaceKeyDown(e) {
 const {
   apiJson,
   loadInferenceWorkbenchJobs,
+  openInfJobPickerModal,
   loadLinkedInferenceProjectsForDataset,
   bindDatasetLinkedInfProjClicks,
   renderInferenceProjectCard,
