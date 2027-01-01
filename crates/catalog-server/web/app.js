@@ -11792,11 +11792,21 @@ function renderLiveIngestPipelineTopology(data) {
     )
   );
 
-  // 入口 1：自动盯盘
+  // 入口 1：自动盯盘（运行中背景呈从左到右再从右到左往复扫描光带）
+  const watchScanW = 46;
+  const watchScanSvg =
+    watchConfigured && watchEnabled
+      ? `<g clip-path="url(#clip-watch-scan)" pointer-events="none">
+           <rect x="${(ingX - watchScanW).toFixed(1)}" y="${ingY1.toFixed(1)}" width="${watchScanW}" height="${ingH.toFixed(1)}" fill="url(#grad-watch-scan)">
+             <animate attributeName="x" values="${(ingX - watchScanW).toFixed(1)};${(ingX + ingW).toFixed(1)};${(ingX - watchScanW).toFixed(1)}" keyTimes="0;0.5;1" dur="${watchSweeping ? "1.6s" : "3.6s"}" repeatCount="indefinite" />
+           </rect>
+         </g>`
+      : "";
   nodes.push(`
     <g class="pipe-node ${watchNodeCls}" data-pipe-action="watch-config">
       <title>自动盯盘入口（点击打开监听目录与周期配置）</title>
       ${renderAnatSlabRect(ingX, ingY1, ingW, ingH)}
+      ${watchScanSvg}
       <g transform="translate(${ingX + 10}, ${(ingY1 + 10.5).toFixed(1)})">
         <circle class="pipe-icon" cx="7" cy="7" r="5.8" />
         <path class="pipe-icon" d="M7 7 L10.8 4.2" />
@@ -12050,6 +12060,18 @@ function renderLiveIngestPipelineTopology(data) {
 
   container.innerHTML = `
     <svg class="pipe-topo-svg" viewBox="0 0 ${svgW} ${svgH}" preserveAspectRatio="xMidYMid meet" aria-label="接收服务、任务中心、工作终端、专属流水线至影像数据库动态拓扑图">
+      <defs>
+        <clipPath id="clip-watch-scan">
+          <rect x="${(ingX + 0.8).toFixed(1)}" y="${(ingY1 + 0.8).toFixed(1)}" width="${(ingW - 1.6).toFixed(1)}" height="${(ingH - 1.6).toFixed(1)}" />
+        </clipPath>
+        <linearGradient id="grad-watch-scan" x1="0%" y1="0%" x2="100%" y2="0%">
+          <stop offset="0%" stop-color="#1a7f37" stop-opacity="0" />
+          <stop offset="38%" stop-color="#1a7f37" stop-opacity="0.14" />
+          <stop offset="50%" stop-color="#22c55e" stop-opacity="0.30" />
+          <stop offset="62%" stop-color="#1a7f37" stop-opacity="0.14" />
+          <stop offset="100%" stop-color="#1a7f37" stop-opacity="0" />
+        </linearGradient>
+      </defs>
       <g class="pipe-lane-headers">
         <text class="pipe-lane-label" x="${stationCenters[0]}" y="11" text-anchor="middle">01 · 接收服务</text>
         <text class="pipe-lane-label" x="${stationCenters[1]}" y="11" text-anchor="middle">02 · 任务中心</text>
@@ -12079,7 +12101,6 @@ function formatLocalHms(iso) {
 function renderAutoWatchControlBar(aw) {
   const dirEl = $("watch-dir-label");
   const subEl = $("watch-last-run-label");
-  const toggleBtn = $("btn-watch-toggle");
   const runBtn = $("btn-watch-run-now");
   if (!dirEl || !subEl) return;
 
@@ -12091,28 +12112,11 @@ function renderAutoWatchControlBar(aw) {
   dirEl.title = aw.watch_dir ? `后台自动盯盘目录: ${aw.watch_dir}` : "未配置盯盘目录";
 
   if (!configured) {
-    if (toggleBtn) {
-      toggleBtn.disabled = true;
-      toggleBtn.classList.remove("is-watching", "is-sweeping");
-      toggleBtn.classList.add("is-paused");
-      toggleBtn.title = "未配置后台盯盘目录（点击右侧“配置”按钮设置监听目录）";
-    }
     if (runBtn) runBtn.disabled = true;
     subEl.textContent = "未配置后台自动盯盘目录 · 点击右上角“配置”按钮可设置监听目录与处理间隔";
     return;
   }
 
-  if (toggleBtn) {
-    toggleBtn.disabled = false;
-    toggleBtn.classList.toggle("is-sweeping", sweeping);
-    toggleBtn.classList.toggle("is-watching", !sweeping && enabled);
-    toggleBtn.classList.toggle("is-paused", !sweeping && !enabled);
-    toggleBtn.title = sweeping
-      ? `正在巡检目录: ${aw.watch_dir}`
-      : enabled
-        ? `自动盯盘监控运行中（点击暂停） · 目录: ${aw.watch_dir}`
-        : `自动盯盘监控已暂停（点击开启） · 目录: ${aw.watch_dir}`;
-  }
   if (runBtn) {
     runBtn.disabled = sweeping;
     runBtn.textContent = sweeping ? "巡检中..." : "立即巡检";
@@ -17599,7 +17603,6 @@ function bindEvents() {
   initIngestUploadControls();
   $("btn-trigger-stac-sync")?.addEventListener("click", triggerStacSync);
   $("btn-refresh-jobs").addEventListener("click", () => refreshIngestDashboard());
-  $("btn-watch-toggle")?.addEventListener("click", handleToggleAutoWatch);
   $("btn-watch-config")?.addEventListener("click", () => openPipelineConfigModal("watch"));
   $("btn-watch-run-now")?.addEventListener("click", handleRunAutoWatchNow);
   $("form-pipeline-config")?.addEventListener("submit", handleSavePipelineConfig);
