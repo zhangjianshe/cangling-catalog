@@ -1,5 +1,5 @@
 // =============================================================================
-// ImageBot 独立一级模块：「算力资源」GPU 集群监控、显存负载与容器接入中心
+// ImageBot 独立一级模块：「算力资源」任务队列、GPU 算力资源中心与节点拓扑流
 // (js/modules/compute.js)
 // =============================================================================
 
@@ -22,6 +22,22 @@ function vramLevelClass(pct) {
   return "";
 }
 
+const GPU_CARD_SVG = `<svg viewBox="0 0 28 28" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="2.5" y="6" width="23" height="14" rx="1.2" />
+  <circle cx="9.5" cy="13" r="3.4" />
+  <path d="M9.5 9.6v6.8M6.1 13h6.8" stroke-width="1.15" />
+  <circle cx="19" cy="13" r="3.4" />
+  <path d="M19 9.6v6.8M15.6 13h6.8" stroke-width="1.15" />
+  <path d="M6.5 20v3M10.5 20v3M14.5 20v3M18.5 20v3" />
+  <path d="M2.5 9.5H1M2.5 16.5H1" />
+</svg>`;
+
+const CPU_CHIP_SVG = `<svg viewBox="0 0 28 28" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  <rect x="6" y="6" width="16" height="16" rx="1.2" />
+  <rect x="10.5" y="10.5" width="7" height="7" />
+  <path d="M10 2.5V6M14 2.5V6M18 2.5V6M10 22v3.5M14 22v3.5M18 22v3.5M2.5 10H6M2.5 14H6M2.5 18H6M22 10h3.5M22 14h3.5M22 18h3.5" />
+</svg>`;
+
 export function initComputeModule(ctx) {
   const { state, showToast, switchTab } = ctx;
 
@@ -33,9 +49,7 @@ export function initComputeModule(ctx) {
     activeJobs: [],
     sharedAiDir: "",
     pluginDir: "",
-    selectedWorkerId: null,
     guideTab: "cli", // "cli" | "docker" | "plugin"
-    archFilter: "",
     pollTimer: null,
   };
 
@@ -60,6 +74,47 @@ export function initComputeModule(ctx) {
     }
   }
 
+  function buildUnifiedQueueItems() {
+    const items = [];
+    for (const j of cmState.activeJobs) {
+      items.push({
+        id: j.job_id,
+        kind: "inference",
+        kindLabel: "AI 解译",
+        status: j.status,
+        title: j.model_name || "AI 解译任务",
+        sub: j.dataset_code || "",
+        workerId: j.worker_id || "",
+        progressPct: Math.max(0, Math.min(100, Math.round(Number(j.progress_pct || 0)))),
+        detail:
+          j.status === "RUNNING"
+            ? `${j.processed_tiles || 0}/${j.total_tiles || "?"} 切片`
+            : "排队等待算力认领",
+        createdAt: j.created_at || "",
+      });
+    }
+    for (const w of cmState.workers) {
+      if (w.is_online && w.active_run_id) {
+        items.push({
+          id: w.active_run_id,
+          kind: "training",
+          kindLabel: "模型训练",
+          status: "RUNNING",
+          title: `训练运行 ${w.active_run_id}`,
+          sub: w.gpu_name || w.device_kind || "GPU",
+          workerId: w.worker_id,
+          progressPct: null,
+          detail: "GPU 训练执行中",
+          createdAt: w.last_heartbeat_at || "",
+        });
+      }
+    }
+    // 运行中优先，其次排队等待
+    const rank = { RUNNING: 0, STOPPING: 1, QUEUED: 2 };
+    items.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
+    return items;
+  }
+
   async function refreshComputeWorkspace({ silent = true } = {}) {
     try {
       const [workersRes, archRes, jobsRes] = await Promise.all([
@@ -78,17 +133,9 @@ export function initComputeModule(ctx) {
         (j) => j.status === "RUNNING" || j.status === "QUEUED" || j.status === "STOPPING"
       );
 
-      if (
-        !cmState.selectedWorkerId ||
-        !cmState.workers.some((w) => w.worker_id === cmState.selectedWorkerId)
-      ) {
-        const firstOnline = cmState.workers.find((w) => w.is_online);
-        cmState.selectedWorkerId = (firstOnline || cmState.workers[0])?.worker_id || null;
-      }
-
       updateNavBadge();
       if (cmState.active) {
-        renderWorkersSidebar();
+        renderTaskQueueSidebar();
         renderComputeStage();
       }
       if (!silent) {
@@ -100,101 +147,237 @@ export function initComputeModule(ctx) {
     }
   }
 
-  function renderWorkersSidebar() {
-    const listEl = $("compute-workers-list");
+  function renderTaskQueueSidebar() {
+    const listEl = $("compute-queue-list");
     if (!listEl) return;
 
-    const q = ($("inp-compute-worker-search")?.value || "").trim().toLowerCase();
-    const sf = $("sel-compute-worker-status")?.value || "";
-
-    const filtered = cmState.workers.filter((w) => {
-      const isBusy = Boolean(w.is_online && w.active_run_id);
-      if (sf === "idle" && !(w.is_online && !isBusy)) return false;
-      if (sf === "busy" && !isBusy) return false;
-      if (sf === "offline" && w.is_online) return false;
+    const q = ($("inp-compute-queue-search")?.value || "").trim().toLowerCase();
+    const sf = $("sel-compute-queue-status")?.value || "";
+    const allItems = buildUnifiedQueueItems();
+    const filtered = allItems.filter((it) => {
+      if (sf && it.status !== sf) return false;
       if (
         q &&
-        !`${w.worker_id} ${w.hostname || ""} ${w.gpu_name || ""} ${w.device_kind || ""}`
-          .toLowerCase()
-          .includes(q)
+        !`${it.title} ${it.sub} ${it.workerId} ${it.kindLabel}`.toLowerCase().includes(q)
       ) {
         return false;
       }
       return true;
     });
 
-    if (cmState.workers.length === 0) {
+    if (allItems.length === 0) {
       listEl.innerHTML = `
-        <div class="tr-side-item active">
-          <div class="tr-side-item-head">
-            <span class="tr-badge is-warn">待接入</span>
-            <span class="tr-side-item-title">尚无注册的算力节点</span>
-          </div>
-          <div class="tr-side-item-meta">
-            <span>在右侧查看 ib-modules GPU 容器启动命令即可一键接入集群</span>
+        <div class="cm-queue-empty">
+          <div class="cm-queue-empty-title">当前无等待或运行中的任务</div>
+          <div class="cm-queue-empty-desc">所有 GPU 算力节点均处于空闲待命状态，提交模型训练或 AI 解译任务后将实时进入此队列。</div>
+          <div class="cm-queue-empty-actions">
+            <button type="button" class="btn btn-xs" data-cm-jump="inference">前往 AI 解译</button>
+            <button type="button" class="btn btn-xs" data-cm-jump="training">前往模型训练</button>
           </div>
         </div>
       `;
+      listEl.querySelectorAll("[data-cm-jump]").forEach((btn) => {
+        btn.addEventListener("click", () => switchTab(btn.dataset.cmJump));
+      });
       return;
     }
 
     if (filtered.length === 0) {
-      listEl.innerHTML = `<div class="empty-hint" style="padding:18px 14px">没有符合筛选条件的算力节点。</div>`;
+      listEl.innerHTML = `<div class="empty-hint" style="padding:18px 14px">没有符合筛选条件的排队或运行任务。</div>`;
       return;
     }
 
     listEl.innerHTML = filtered
-      .map((w) => {
-        const isAct = w.worker_id === cmState.selectedWorkerId;
-        const isBusy = Boolean(w.is_online && w.active_run_id);
-        const stBadge = w.is_online
-          ? isBusy
-            ? `<span class="tr-badge is-running">繁忙</span>`
-            : `<span class="tr-badge is-ok">在线空闲</span>`
-          : `<span class="tr-badge">离线</span>`;
-        const totalMb = Number(w.vram_total_mb) || 0;
-        const freeMb = w.vram_free_mb != null ? Number(w.vram_free_mb) : totalMb;
-        const usedMb = Math.max(0, totalMb - freeMb);
-        const pct = totalMb > 0 ? Math.min(100, (usedMb / totalMb) * 100) : 0;
-        const vramBarHtml =
-          totalMb > 0
+      .map((it) => {
+        const isRun = it.status === "RUNNING";
+        const stBadge = isRun
+          ? `<span class="tr-badge is-running">${
+              it.progressPct != null ? `运行中 ${it.progressPct}%` : "运行中"
+            }</span>`
+          : `<span class="tr-badge is-warn">等待中</span>`;
+        const progHtml =
+          isRun && it.progressPct != null
             ? `<div class="compute-mini-vram">
-                <div class="tr-vram-bar"><div class="tr-vram-fill ${vramLevelClass(pct)}" style="width:${pct.toFixed(
-                  1
-                )}%"></div></div>
-                <span class="mono-text" style="font-size:10.5px;color:var(--text-2)">${(
-                  usedMb / 1024
-                ).toFixed(1)}/${(totalMb / 1024).toFixed(1)}G</span>
-              </div>`
+                 <div class="tr-vram-bar"><div class="tr-vram-fill" style="width:${it.progressPct}%"></div></div>
+                 <span class="mono-text" style="font-size:10.5px;color:var(--text-2)">${it.progressPct}%</span>
+               </div>`
             : "";
         return `
-          <div class="tr-side-item ${isAct ? "active" : ""}" data-compute-worker="${escapeHtml(
-            w.worker_id
-          )}">
+          <div class="tr-side-item cm-queue-item" data-cm-jump="${escapeHtml(it.kind)}">
             <div class="tr-side-item-head">
               ${stBadge}
-              <span class="tr-side-item-title mono-text" title="${escapeHtml(
-                w.worker_id
-              )}">${escapeHtml(w.worker_id)}</span>
+              <span class="tr-side-item-title" title="${escapeHtml(it.title)}">${escapeHtml(
+                it.title
+              )}</span>
             </div>
             <div class="tr-side-item-meta">
-              <span>${escapeHtml(w.gpu_name || w.device_kind || "GPU Node")}</span>
+              <span>${escapeHtml(it.kindLabel)}</span>
+              ${it.sub ? `<span>·</span><span class="mono-text">${escapeHtml(it.sub)}</span>` : ""}
               <span>·</span>
-              <span>${escapeHtml(formatRelativeAge(w.last_heartbeat_at))}</span>
+              <span class="mono-text">${escapeHtml(it.workerId || "等待认领")}</span>
             </div>
-            ${vramBarHtml}
+            ${progHtml}
           </div>
         `;
       })
       .join("");
 
-    listEl.querySelectorAll("[data-compute-worker]").forEach((row) => {
-      row.addEventListener("click", () => {
-        cmState.selectedWorkerId = row.dataset.computeWorker;
-        renderWorkersSidebar();
-        renderComputeStage();
-      });
+    listEl.querySelectorAll("[data-cm-jump]").forEach((row) => {
+      row.addEventListener("click", () => switchTab(row.dataset.cmJump));
     });
+  }
+
+  function renderWorkerTopologyRow(w) {
+    const runningInf = cmState.activeJobs.find(
+      (j) => j.worker_id === w.worker_id && (j.status === "RUNNING" || j.status === "STOPPING")
+    );
+    const hasTrain = Boolean(w.is_online && w.active_run_id);
+    const isBusy = Boolean(w.is_online && (runningInf || hasTrain));
+    const isCpu = String(w.device_kind || "").toLowerCase() === "cpu";
+    const totalMb = Number(w.vram_total_mb) || 0;
+    const freeMb = w.vram_free_mb != null ? Number(w.vram_free_mb) : totalMb;
+    const usedMb = Math.max(0, totalMb - freeMb);
+    const usedPct = totalMb > 0 ? Math.min(100, (usedMb / totalMb) * 100) : 0;
+
+    const caps =
+      Array.isArray(w.capabilities) && w.capabilities.length > 0
+        ? w.capabilities
+        : ["train", "infer"];
+    const archs = Array.isArray(w.supported_archs) ? w.supported_archs : [];
+    const shownArchs = archs.slice(0, 6);
+    const extraArchCnt = Math.max(0, archs.length - shownArchs.length);
+
+    const statusCls = !w.is_online ? "is-offline" : isBusy ? "is-busy" : "is-idle";
+    const statusLabel = !w.is_online ? "已离线" : isBusy ? "执行任务中" : "在线空闲";
+
+    // 右侧任务区块
+    let taskBlockHtml = "";
+    if (!w.is_online) {
+      taskBlockHtml = `
+        <div class="cm-task-card is-offline">
+          <div class="cm-task-head">
+            <span class="tr-badge">节点离线</span>
+            <span class="muted-text mono-text" style="font-size:11px">${escapeHtml(
+              formatRelativeAge(w.last_heartbeat_at)
+            )}</span>
+          </div>
+          <div class="cm-task-idle-text">暂不可调度任务，请检查算力容器心跳</div>
+        </div>
+      `;
+    } else if (runningInf) {
+      const pct = Math.max(0, Math.min(100, Math.round(Number(runningInf.progress_pct || 0))));
+      taskBlockHtml = `
+        <div class="cm-task-card is-busy" data-cm-jump="inference" title="点击前往 AI 解译查看实时进度">
+          <div class="cm-task-head">
+            <span class="tr-badge is-running">AI 解译 · ${pct}%</span>
+            <span class="muted-text mono-text" style="font-size:11px">${runningInf.processed_tiles || 0}/${
+              runningInf.total_tiles || "?"
+            } 切片</span>
+          </div>
+          <div class="cm-task-title" title="${escapeHtml(runningInf.model_name || "")}">${escapeHtml(
+            runningInf.model_name || "AI 解译任务"
+          )}</div>
+          <div class="cm-task-sub mono-text">${escapeHtml(runningInf.dataset_code || "")}</div>
+          <div class="tr-vram-bar" style="margin-top:4px"><div class="tr-vram-fill" style="width:${pct}%"></div></div>
+        </div>
+      `;
+    } else if (hasTrain) {
+      taskBlockHtml = `
+        <div class="cm-task-card is-busy" data-cm-jump="training" title="点击前往模型训练查看详情">
+          <div class="cm-task-head">
+            <span class="tr-badge is-running">模型训练中</span>
+            <span class="muted-text mono-text" style="font-size:11px">GPU 占用</span>
+          </div>
+          <div class="cm-task-title mono-text" title="${escapeHtml(w.active_run_id)}">${escapeHtml(
+            w.active_run_id
+          )}</div>
+          <div class="cm-task-sub">正在执行深度学习训练迭代</div>
+        </div>
+      `;
+    } else {
+      taskBlockHtml = `
+        <div class="cm-task-card is-idle">
+          <div class="cm-task-head">
+            <span class="tr-badge is-ok">等待接受任务</span>
+          </div>
+          <div class="cm-task-idle-text">算力就绪，可即时认领队列中的模型训练或 AI 解译任务</div>
+        </div>
+      `;
+    }
+
+    return `
+      <div class="cm-topo-row ${statusCls}">
+        <!-- 01 · GPU 节点图标与身份 -->
+        <div class="cm-node-card">
+          <div class="cm-node-icon ${statusCls}">${isCpu ? CPU_CHIP_SVG : GPU_CARD_SVG}</div>
+          <div class="cm-node-meta">
+            <div class="cm-node-id-line">
+              <span class="cm-status-dot ${statusCls}"></span>
+              <strong class="mono-text" title="${escapeHtml(w.worker_id)}">${escapeHtml(
+                w.worker_id
+              )}</strong>
+            </div>
+            <div class="cm-node-sub mono-text">${escapeHtml(w.hostname || "--")} · v${escapeHtml(
+              w.version || "0.2"
+            )}</div>
+            <div class="cm-node-sub">${escapeHtml(statusLabel)} · ${escapeHtml(
+              formatRelativeAge(w.last_heartbeat_at)
+            )}</div>
+          </div>
+        </div>
+
+        <div class="cm-flow-wire ${w.is_online ? "is-ready" : ""}${isBusy ? " is-active" : ""}" aria-hidden="true">
+          <i class="cm-wire-pin"></i><span class="cm-wire-line"></span><i class="cm-wire-pin"></i>
+        </div>
+
+        <!-- 02 · GPU 性能与能力 -->
+        <div class="cm-perf-card">
+          <div class="cm-perf-head">
+            <strong class="cm-perf-gpu" title="${escapeHtml(w.gpu_name || "")}">${escapeHtml(
+              w.gpu_name || w.device_kind || "CUDA / CPU Worker"
+            )}</strong>
+            <div class="cm-cap-chips">
+              ${caps
+                .map((c) => `<span class="ds-badge-mini">${escapeHtml(String(c))}</span>`)
+                .join("")}
+            </div>
+          </div>
+          ${
+            totalMb > 0
+              ? `<div class="cm-perf-vram">
+                   <div class="cm-perf-vram-row mono-text">
+                     <span>显存 ${(usedMb / 1024).toFixed(1)} / ${(totalMb / 1024).toFixed(1)} GB</span>
+                     <span>${usedPct.toFixed(0)}% · 空闲 ${(freeMb / 1024).toFixed(1)} GB</span>
+                   </div>
+                   <div class="tr-vram-bar"><div class="tr-vram-fill ${vramLevelClass(
+                     usedPct
+                   )}" style="width:${usedPct.toFixed(1)}%"></div></div>
+                 </div>`
+              : `<div class="muted-text" style="font-size:11.5px">未上报独立显存容量</div>`
+          }
+          <div class="cm-perf-archs">
+            ${
+              shownArchs.length > 0
+                ? `${shownArchs
+                    .map((a) => `<code class="tr-hp-chip" translate="no">${escapeHtml(a)}</code>`)
+                    .join("")}${
+                    extraArchCnt > 0
+                      ? `<span class="muted-text mono-text" style="font-size:10.5px">+${extraArchCnt}</span>`
+                      : ""
+                  }`
+                : `<span class="muted-text" style="font-size:11px">支持平台全部内置遥感训练与推理架构</span>`
+            }
+          </div>
+        </div>
+
+        <div class="cm-flow-wire ${w.is_online ? "is-ready" : ""}${isBusy ? " is-active" : ""}" aria-hidden="true">
+          <i class="cm-wire-pin"></i><span class="cm-wire-line"></span><i class="cm-wire-pin"></i>
+        </div>
+
+        <!-- 03 · 正在执行的任务 / 等待接受任务 -->
+        ${taskBlockHtml}
+      </div>
+    `;
   }
 
   function renderComputeStage() {
@@ -224,131 +407,8 @@ export function initComputeModule(ctx) {
     const cliCmd = `ib-modules all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
     const dockerCmd = `docker run -d --name ib-modules-worker --gpus all --network host \\\n  -v "${sharedDir}:${sharedDir}" \\\n  -e CATALOG_AUTH_TOKEN="<CATALOG_AUTH_TOKEN>" \\\n  imagebot/ib-modules:latest all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
 
-    const sel =
-      cmState.workers.find((w) => w.worker_id === cmState.selectedWorkerId) ||
-      cmState.workers[0] ||
-      null;
-
-    let nodeDetailHtml = "";
-    if (sel) {
-      const totalMb = Number(sel.vram_total_mb) || 0;
-      const freeMb = sel.vram_free_mb != null ? Number(sel.vram_free_mb) : totalMb;
-      const usedMb = Math.max(0, totalMb - freeMb);
-      const usedPct = totalMb > 0 ? Math.min(100, (usedMb / totalMb) * 100) : 0;
-      const hbStr = sel.last_heartbeat_at
-        ? `${new Date(sel.last_heartbeat_at).toLocaleString("zh-CN", { hour12: false })}（${formatRelativeAge(
-            sel.last_heartbeat_at
-          )}）`
-        : "--";
-      const caps =
-        Array.isArray(sel.capabilities) && sel.capabilities.length > 0
-          ? sel.capabilities.join(" / ")
-          : "train / infer";
-      const allArchs = Array.isArray(sel.supported_archs) ? sel.supported_archs : [];
-      const archKw = cmState.archFilter.trim().toLowerCase();
-      const filteredArchs = archKw
-        ? allArchs.filter((a) => String(a).toLowerCase().includes(archKw))
-        : allArchs;
-      const archsHtml =
-        allArchs.length > 0
-          ? filteredArchs.length > 0
-            ? filteredArchs
-                .map((a) => `<code class="tr-hp-chip" translate="no">${escapeHtml(a)}</code>`)
-                .join(" ")
-            : `<span class="muted-text">未匹配到包含「${escapeHtml(cmState.archFilter)}」的架构</span>`
-          : `<span class="muted-text">支持平台全部内置遥感训练与推理架构</span>`;
-
-      nodeDetailHtml = `
-        <div class="tr-card">
-          <div class="tr-card-head">
-            <strong>算力节点详情 · <code class="mono-text" translate="no">${escapeHtml(
-              sel.worker_id
-            )}</code></strong>
-            <span class="tr-badge ${
-              sel.is_online ? (sel.active_run_id ? "is-running" : "is-ok") : ""
-            }">${sel.is_online ? (sel.active_run_id ? "任务执行中" : "在线空闲") : "已离线"}</span>
-          </div>
-          <div class="tr-spec-kv">
-            <span class="tr-spec-k">计算设备 / GPU</span>
-            <span class="tr-spec-v">${escapeHtml(
-              sel.gpu_name || sel.device_kind || "CUDA / CPU Worker"
-            )}</span>
-            <span class="tr-spec-k">主机与版本</span>
-            <span class="tr-spec-v">${escapeHtml(sel.hostname || "--")} · v${escapeHtml(
-              sel.version || "0.2"
-            )}</span>
-            <span class="tr-spec-k">显存实时占用</span>
-            <span class="tr-spec-v">
-              ${
-                totalMb > 0
-                  ? `<div style="display:flex;flex-direction:column;gap:5px;max-width:420px">
-                       <span>已用 ${(usedMb / 1024).toFixed(2)} GB / 总计 ${(
-                         totalMb / 1024
-                       ).toFixed(2)} GB（${usedPct.toFixed(1)}% · 空闲 ${(freeMb / 1024).toFixed(
-                         2
-                       )} GB）</span>
-                       <div class="tr-vram-bar"><div class="tr-vram-fill ${vramLevelClass(
-                         usedPct
-                       )}" style="width:${usedPct.toFixed(1)}%"></div></div>
-                     </div>`
-                  : "未上报独立显存容量"
-              }
-            </span>
-            <span class="tr-spec-k">服务职责</span>
-            <span class="tr-spec-v">${escapeHtml(caps)}</span>
-            <span class="tr-spec-k">当前训练任务</span>
-            <span class="tr-spec-v">${
-              sel.active_run_id
-                ? `<code translate="no">${escapeHtml(sel.active_run_id)}</code>`
-                : "空闲待命（可随时认领训练或 AI 解译任务）"
-            }</span>
-            <span class="tr-spec-k">最近心跳</span>
-            <span class="tr-spec-v">${escapeHtml(hbStr)}</span>
-            <span class="tr-spec-k">支持模型架构 (${allArchs.length})</span>
-            <span class="tr-spec-v" style="display:flex;flex-direction:column;gap:7px">
-              ${
-                allArchs.length > 6
-                  ? `<input id="inp-compute-arch-filter" type="search" class="compute-arch-filter" value="${escapeHtml(
-                      cmState.archFilter
-                    )}" placeholder="过滤架构名称…" autocomplete="off" spellcheck="false" />`
-                  : ""
-              }
-              <div style="display:flex;flex-wrap:wrap;gap:5px">${archsHtml}</div>
-            </span>
-          </div>
-        </div>
-      `;
-    }
-
-    const activeJobsHtml =
-      cmState.activeJobs.length > 0
-        ? `<div class="tr-card">
-            <div class="tr-card-head">
-              <strong>当前运行 / 排队中的 AI 解译任务 (${cmState.activeJobs.length})</strong>
-              <button type="button" id="btn-compute-goto-inf" class="btn btn-xs">前往 AI 解译</button>
-            </div>
-            <div>
-              ${cmState.activeJobs
-                .slice(0, 8)
-                .map((j) => {
-                  const pct = Math.max(0, Math.min(100, Math.round(Number(j.progress_pct || 0))));
-                  return `<div class="compute-active-job-row">
-                    <div style="display:flex;align-items:center;gap:8px;min-width:0">
-                      <span class="tr-badge ${j.status === "RUNNING" ? "is-running" : "is-warn"}">${
-                        j.status === "RUNNING" ? `解译中 ${pct}%` : "排队中"
-                      }</span>
-                      <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(
-                        j.model_name || "AI 解译"
-                      )}</strong>
-                      <span class="muted-text mono-text">${escapeHtml(j.dataset_code || "")}</span>
-                    </div>
-                    <span class="muted-text mono-text">${escapeHtml(j.worker_id || "等待认领")}</span>
-                  </div>`;
-                })
-                .join("")}
-            </div>
-          </div>`
-        : "";
+    // 在线节点排前，离线节点排后
+    const sortedWorkers = [...cmState.workers].sort((a, b) => Number(Boolean(b.is_online)) - Number(Boolean(a.is_online)));
 
     let guideBodyHtml = "";
     if (cmState.guideTab === "docker") {
@@ -383,63 +443,93 @@ export function initComputeModule(ctx) {
     }
 
     ws.innerHTML = `
-      <div class="tr-proj-header">
-        <div class="tr-proj-header-main">
-          <div class="tr-proj-title-line">
-            <span class="tr-badge ${online.length > 0 ? "is-ok" : "is-warn"}">${
-              online.length > 0 ? `算力集群在线 (${online.length})` : "暂无在线算力节点"
-            }</span>
-            <h2>GPU 算力资源中心 (ib-modules)</h2>
+      <div class="tr-model-body cm-stage-body">
+        <!-- 1. GPU 算力资源中心制图板卡片（参考解译流水线，含 4 个 KPI Blocks） -->
+        <div class="anatomy-plate-panel cm-center-plate">
+          <div class="anat-plate-bar anat-plate-top">
+            <div class="anat-corner anat-corner-fig">
+              <h3 class="anat-fig-name">GPU 算力资源中心</h3>
+              <span class="tr-badge ${online.length > 0 ? "is-ok" : "is-warn"}">${
+                online.length > 0 ? `集群在线 (${online.length})` : "等待节点接入"
+              }</span>
+            </div>
+            <div class="anat-corner anat-corner-ctrl">
+              <code class="anat-watch-code">ib-modules · 训练 / 解译统一调度</code>
+              <div class="anat-btn-group">
+                <button type="button" id="btn-compute-stage-refresh" class="anat-btn">刷新状态</button>
+              </div>
+            </div>
           </div>
-          <div class="tr-proj-desc">统一管理训练与 AI 解译 GPU 算力节点，实时监测显存负载、任务认领状态，支持本地与远程 Docker 容器弹性扩容及动态模型插件热注册。</div>
-        </div>
-        <div class="tr-proj-header-actions">
-          <button type="button" id="btn-compute-stage-refresh" class="btn">刷新节点状态</button>
-        </div>
-      </div>
 
-      <div class="tr-model-body">
-        <div class="tr-kpi-strip" style="grid-template-columns: repeat(4, minmax(0, 1fr))">
-          <div class="tr-kpi-cell">
-            <span class="tr-kpi-label">在线节点 / 已注册</span>
-            <strong class="tr-kpi-highlight">${online.length} / ${cmState.workers.length}</strong>
-            <small>${online.length > 0 ? "心跳正常 (≤ 45s)" : "等待算力容器接入"}</small>
+          <div class="cm-anat-ruler is-4col" aria-hidden="true">
+            <div class="cm-anat-station"><span>01 · 在线节点 / 已注册</span><i></i></div>
+            <div class="cm-anat-station"><span>02 · 集群显存占用</span><i></i></div>
+            <div class="cm-anat-station"><span>03 · 实时任务负载</span><i></i></div>
+            <div class="cm-anat-station"><span>04 · 模型架构生态</span><i></i></div>
           </div>
-          <div class="tr-kpi-cell">
-            <span class="tr-kpi-label">集群显存占用</span>
-            <strong class="mono-text">${
-              totalVramMb > 0
-                ? `${(usedVramMb / 1024).toFixed(1)} / ${(totalVramMb / 1024).toFixed(1)} GB`
-                : "--"
-            }</strong>
-            <small>${
-              totalVramMb > 0
-                ? `利用率 ${clusterVramPct.toFixed(1)}% · 可用 ${(freeVramMb / 1024).toFixed(1)} GB`
-                : "暂无在线 GPU 节点"
-            }</small>
-          </div>
-          <div class="tr-kpi-cell">
-            <span class="tr-kpi-label">实时任务负载</span>
-            <strong class="mono-text">训练 ${busyTrain.length} · 解译 ${runningInf.length}</strong>
-            <small>${
-              queuedInf.length > 0
-                ? `${queuedInf.length} 个解译任务排队中`
-                : `${Math.max(0, online.length - busyTrain.length)} 个节点空闲可用`
-            }</small>
-          </div>
-          <div class="tr-kpi-cell">
-            <span class="tr-kpi-label">模型架构生态</span>
-            <strong class="mono-text">${cmState.architectures.length} 款架构</strong>
-            <small>内置 ${builtinArchCnt} 款 · 插件热扩展 ${pluginArchCnt} 款</small>
+
+          <div class="cm-kpi-grid">
+            <div class="cm-kpi-block">
+              <strong class="cm-kpi-val is-ok">${online.length} / ${cmState.workers.length}</strong>
+              <small>${online.length > 0 ? "心跳正常 (≤ 45s)" : "等待算力容器接入"}</small>
+            </div>
+            <div class="cm-kpi-block">
+              <strong class="cm-kpi-val mono-text">${
+                totalVramMb > 0
+                  ? `${(usedVramMb / 1024).toFixed(1)} / ${(totalVramMb / 1024).toFixed(1)} GB`
+                  : "--"
+              }</strong>
+              <small>${
+                totalVramMb > 0
+                  ? `利用率 ${clusterVramPct.toFixed(1)}% · 可用 ${(freeVramMb / 1024).toFixed(1)} GB`
+                  : "暂无在线 GPU 节点"
+              }</small>
+            </div>
+            <div class="cm-kpi-block">
+              <strong class="cm-kpi-val mono-text">训练 ${busyTrain.length} · 解译 ${runningInf.length}</strong>
+              <small>${
+                queuedInf.length > 0
+                  ? `${queuedInf.length} 个任务排队等待中`
+                  : `${Math.max(0, online.length - busyTrain.length - runningInf.length)} 个节点空闲可用`
+              }</small>
+            </div>
+            <div class="cm-kpi-block">
+              <strong class="cm-kpi-val mono-text">${cmState.architectures.length} 款架构</strong>
+              <small>内置 ${builtinArchCnt} 款 · 插件热扩展 ${pluginArchCnt} 款</small>
+            </div>
           </div>
         </div>
 
-        ${nodeDetailHtml}
-        ${activeJobsHtml}
+        <!-- 2. 参与的 GPU 计算节点拓扑流水线（节点图标 -> 性能与能力 -> 当前执行任务 / 等待接受任务） -->
+        <div class="anatomy-plate-panel cm-nodes-plate">
+          <div class="anat-plate-bar anat-plate-top">
+            <div class="anat-corner anat-corner-fig">
+              <h3 class="anat-fig-name">参与的 GPU 计算节点</h3>
+              <span class="muted-text mono-text" style="font-size:11.5px">${sortedWorkers.length} 个已注册节点</span>
+            </div>
+          </div>
 
-        <div class="tr-card">
+          <div class="cm-anat-ruler is-topo" aria-hidden="true">
+            <div class="cm-anat-station"><span>01 · 计算节点</span><i></i></div>
+            <div></div>
+            <div class="cm-anat-station"><span>02 · GPU 性能与能力</span><i></i></div>
+            <div></div>
+            <div class="cm-anat-station"><span>03 · 当前执行任务</span><i></i></div>
+          </div>
+
+          <div class="cm-topo-list">
+            ${
+              sortedWorkers.length > 0
+                ? sortedWorkers.map(renderWorkerTopologyRow).join("")
+                : `<div class="empty-hint" style="padding:28px 14px">尚无注册的 GPU 计算节点，请参考下方接入方法启动 ib-modules Worker。</div>`
+            }
+          </div>
+        </div>
+
+        <!-- 3. 新的计算节点接入方法 -->
+        <div class="tr-card cm-onboard-card">
           <div class="tr-card-head">
-            <strong>算力节点接入与热扩展指南</strong>
+            <strong>新的计算节点接入方法</strong>
             <div class="compute-guide-tabs" role="tablist">
               <button type="button" class="compute-guide-tab${
                 cmState.guideTab === "cli" ? " active" : ""
@@ -460,15 +550,8 @@ export function initComputeModule(ctx) {
     $("btn-compute-stage-refresh")?.addEventListener("click", () =>
       refreshComputeWorkspace({ silent: false })
     );
-    $("btn-compute-goto-inf")?.addEventListener("click", () => switchTab("inference"));
-    $("inp-compute-arch-filter")?.addEventListener("input", (e) => {
-      cmState.archFilter = e.target.value || "";
-      renderComputeStage();
-      const inp = $("inp-compute-arch-filter");
-      if (inp) {
-        inp.focus();
-        inp.setSelectionRange(inp.value.length, inp.value.length);
-      }
+    ws.querySelectorAll("[data-cm-jump]").forEach((el) => {
+      el.addEventListener("click", () => switchTab(el.dataset.cmJump));
     });
     ws.querySelectorAll("[data-compute-guide]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -498,8 +581,8 @@ export function initComputeModule(ctx) {
   function bindEventsOnce() {
     if (cmState.initialized) return;
     cmState.initialized = true;
-    $("inp-compute-worker-search")?.addEventListener("input", renderWorkersSidebar);
-    $("sel-compute-worker-status")?.addEventListener("change", renderWorkersSidebar);
+    $("inp-compute-queue-search")?.addEventListener("input", renderTaskQueueSidebar);
+    $("sel-compute-queue-status")?.addEventListener("change", renderTaskQueueSidebar);
     $("btn-compute-refresh")?.addEventListener("click", () =>
       refreshComputeWorkspace({ silent: false })
     );
@@ -543,7 +626,6 @@ export function initComputeModule(ctx) {
     }
   }
 
-  // 启动后轻量拉取一次在线算力数用于顶栏徽标展示
   setTimeout(() => {
     refreshComputeWorkspace({ silent: true });
   }, 900);

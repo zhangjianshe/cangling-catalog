@@ -640,20 +640,19 @@
           </div>
         </section>
 
-        <!-- Tab 3d: 独立一级模块「算力资源」左侧 GPU 节点列表导航栏 -->
+        <!-- Tab 3d: 独立一级模块「算力资源」左侧等待与运行中的任务队列 -->
         <section id="tab-compute" class="tab-pane tr-sidebar-pane">
           <div class="tr-side-toolbar">
-            <input id="inp-compute-worker-search" type="search" placeholder="搜索节点 / GPU / 主机…" autocomplete="off" spellcheck="false" />
-            <select id="sel-compute-worker-status" aria-label="按节点状态筛选">
+            <input id="inp-compute-queue-search" type="search" placeholder="搜索任务 / 模型 / 数据集…" autocomplete="off" spellcheck="false" />
+            <select id="sel-compute-queue-status" aria-label="按任务状态筛选">
               <option value="">全部</option>
-              <option value="idle">空闲</option>
-              <option value="busy">繁忙</option>
-              <option value="offline">离线</option>
+              <option value="QUEUED">等待中</option>
+              <option value="RUNNING">运行中</option>
             </select>
-            <button type="button" id="btn-compute-refresh" class="btn btn-xs" title="立即探测算力节点最新心跳状态">探测</button>
+            <button type="button" id="btn-compute-refresh" class="btn btn-xs" title="立即刷新任务队列与算力节点状态">刷新</button>
           </div>
-          <div id="compute-workers-list" class="tr-side-list">
-            <div class="empty-hint">探测算力节点中…</div>
+          <div id="compute-queue-list" class="tr-side-list">
+            <div class="empty-hint">加载任务队列中…</div>
           </div>
         </section>
 
