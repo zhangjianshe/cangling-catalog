@@ -16,6 +16,7 @@ import {
 import { initInferenceModule } from "./js/modules/inference.js";
 import { initComputeModule } from "./js/modules/compute.js";
 import { initGbStandardsModule } from "./js/modules/gb_standards.js";
+import { initOrbit2dModule } from "./js/modules/orbit_2d.js";
 import { initSampleSetImportModule } from "./js/modules/sample_set_import.js";
 import { initMlAssistModule } from "./js/modules/ml_assist.js";
 import { openOidcPopup, shouldUseOidcPopup, OIDC_LOGIN_URL } from "./js/core/oidc_popup.js";
@@ -28,6 +29,7 @@ const EARTH_SOURCE_STORAGE_KEY = "cangling_catalog_earth_source_v1";
 let trainingModule = null;
 let computeModule = null;
 let mlAssistModule = null;
+let orbit2dModule = null;
 let spTaskParadigmDropdown = null;
 const EARTH_CUSTOM_BASEMAP_STORAGE_KEY = "cangling_catalog_earth_custom_basemap_v1";
 const EARTH_TIANDITU_TK_STORAGE_KEY = "cangling_catalog_tianditu_tk_v1";
@@ -15632,33 +15634,38 @@ function renderSatelliteList() {
   const wrap = $("sat-list");
   if (!wrap) return;
   const q = (state.satQuery || "").trim().toLowerCase();
+  const filter = state.satFilter || "all";
   const all = state.satellites || [];
-  const list = q
-    ? all.filter((s) => {
-        const hay = [
-          s.satellite_id,
-          s.constellation,
-          labelConstellation(s.constellation),
-          s.norad_id != null ? String(s.norad_id) : "",
-          labelSensor(s.sensor_type),
-        ]
-          .join(" ")
-          .toLowerCase();
-        return hay.includes(q);
-      })
-    : all;
+  const list = all.filter((s) => {
+    if (filter === "optical" && String(s.sensor_type || "").toUpperCase() === "SAR") return false;
+    if (filter === "sar" && String(s.sensor_type || "").toUpperCase() !== "SAR") return false;
+    const meta = state.constellationMeta?.get(s.constellation);
+    if (filter === "public" && meta?.is_commercial) return false;
+    if (filter === "commercial" && !meta?.is_commercial) return false;
+    if (!q) return true;
+    const hay = [
+      s.satellite_id,
+      s.constellation,
+      labelConstellation(s.constellation),
+      s.norad_id != null ? String(s.norad_id) : "",
+      labelSensor(s.sensor_type),
+    ]
+      .join(" ")
+      .toLowerCase();
+    return hay.includes(q);
+  });
 
   const countEl = $("sat-list-count");
   if (countEl) {
     const withOrbit = all.filter((s) => s.norad_id != null).length;
-    countEl.textContent = q
+    countEl.textContent = q || filter !== "all"
       ? `匹配 ${list.length} / ${all.length} 颗`
       : `共 ${all.length} 颗 · 可预报 ${withOrbit} 颗`;
   }
 
   if (!list.length) {
     wrap.innerHTML = `<div class="empty-hint">${
-      q ? `未找到匹配“${escapeHtml(state.satQuery)}”的卫星` : "暂无卫星名录"
+      q ? `未找到匹配“${escapeHtml(state.satQuery)}”的卫星` : "当前筛选条件下暂无卫星"
     }</div>`;
     return;
   }
@@ -15678,7 +15685,7 @@ function renderSatelliteList() {
         labelConstellation(code)
       )}</span><span class="sat-group-meta">${escapeHtml(tagText)}${
         tagText ? " · " : ""
-      }${sats.length} 颗</span></div>`
+      }${sats.length} 颗</span></div><div class="sat-group-grid">`
     );
     for (const s of sats) {
       const hasNorad = s.norad_id != null;
@@ -15707,6 +15714,7 @@ function renderSatelliteList() {
           <span class="sat-row-sub">${escapeHtml(subParts.join(" · "))}</span>
         </button>`);
     }
+    html.push(`</div>`);
   }
   wrap.innerHTML = html.join("");
   wrap.querySelectorAll(".sat-row").forEach((row) => {
@@ -15717,9 +15725,20 @@ function renderSatelliteList() {
         showToast(`${sat.satellite_id} 未登记 NORAD 编号，无法预报轨道`);
         return;
       }
+      closeModal("modal-sat-picker");
       selectSatelliteOrbit(sat.satellite_id);
     });
   });
+}
+
+function openSatPickerModal() {
+  openModal("modal-sat-picker");
+  if (!state.satellites || state.satellites.length === 0) {
+    loadDictionary();
+  } else {
+    renderSatelliteList();
+  }
+  setTimeout(() => $("sat-query")?.focus(), 40);
 }
 
 function normalizeLon(lon) {
@@ -15914,26 +15933,32 @@ function formatLonLat(lon, lat) {
   return `${Math.abs(lon).toFixed(3)}°${ew}, ${Math.abs(lat).toFixed(3)}°${ns}`;
 }
 
-// 轨道视角：适度倾斜，使空间轨道与贴地星下点轨迹之间的高度差清晰可见
-const ORBIT_VIEW_HEIGHT_M = 7_500_000;
-const ORBIT_VIEW_TILT_DEG = 38;
+// 轨道定位视角：正下视（tilt: 0）+ 11,000 km 视高，保证卫星星下点、轨道弧段与下方大洲居中完整呈现
+const ORBIT_VIEW_HEIGHT_M = 11_000_000;
+const ORBIT_VIEW_TILT_DEG = 0;
 
 const ORBIT_FOLLOW_ICON =
   '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v2.4M8 11.8v2.4M1.8 8h2.4M11.8 8h2.4"/></svg>';
 const ORBIT_IMPORT_ICON =
   '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.4v7.6M5.2 7.5 8 10.3l2.8-2.8M2.8 13.2h10.4"/></svg>';
+const ORBIT_2D_ICON =
+  '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="2.8" width="13" height="10.4"/><path d="M2.2 9.5C4.2 5 6.4 5 8 8s3.8 3 5.8-1.5"/></svg>';
 
 function renderOrbitToolbar() {
   const bar = $("orbit-toolbar");
   if (!bar) return;
   const hasOrbit = Boolean(state.orbit);
+  const is2dOpen = Boolean(orbit2dModule?.isOpen?.());
   bar.innerHTML = `
     ${
       hasOrbit
         ? `<button type="button" class="insp-tool-btn${state.orbitFollow ? " is-on" : ""}" id="btn-orbit-follow" aria-pressed="${
             state.orbitFollow ? "true" : "false"
           }" title="镜头跟随卫星星下点">${ORBIT_FOLLOW_ICON}<span>${state.orbitFollow ? "跟随中" : "跟随"}</span></button>
-           <button type="button" class="insp-tool-btn" id="btn-orbit-locate" title="定位到卫星当前位置">${INSP_CROSSHAIR_ICON}<span>定位</span></button>`
+           <button type="button" class="insp-tool-btn" id="btn-orbit-locate" title="定位到卫星当前位置">${INSP_CROSSHAIR_ICON}<span>定位</span></button>
+           <button type="button" class="insp-tool-btn${is2dOpen ? " is-on" : ""}" id="btn-orbit-2d-toggle" aria-pressed="${
+             is2dOpen ? "true" : "false"
+           }" title="打开/关闭可拖动平面正弦波轨道与实时日照区窗口">${ORBIT_2D_ICON}<span>平面轨道</span></button>`
         : ""
     }
     ${
@@ -15950,6 +15975,10 @@ function renderOrbitToolbar() {
   $("btn-orbit-locate")?.addEventListener("click", () => {
     const live = state.orbitLive;
     if (live) getEarth()?.setView({ longitude: live.lon, latitude: live.lat, height: ORBIT_VIEW_HEIGHT_M, tilt: ORBIT_VIEW_TILT_DEG });
+  });
+  $("btn-orbit-2d-toggle")?.addEventListener("click", () => {
+    orbit2dModule?.toggle?.();
+    renderOrbitToolbar();
   });
   $("btn-orbit-import")?.addEventListener("click", openTleImportModal);
 }
@@ -15989,20 +16018,47 @@ function renderOrbitLiveProps(nowMs) {
   const srcLabel =
     { CELESTRAK: "CelesTrak", TLE_API: "TLE API", MANUAL: "手工导入" }[o.tle?.source] || o.tle?.source || "-";
   const speed = Number(o.now?.speed_km_s);
+  const swathText = o.swath_width_km != null ? `${Math.round(o.swath_width_km)} km` : "—";
+  const periodText = `${Number(ob.period_min).toFixed(1)} 分 · ${Number(ob.mean_motion_rev_day).toFixed(2)} 圈/天`;
+  const epochFull = `${formatDsDate(o.tle?.epoch)} · ${formatOrbitAge(o.tle?.epoch_age_hours)} · ${srcLabel}`;
+  dl.classList.add("orbit-kv-grid");
   dl.innerHTML = `
-    <dt>星下点</dt><dd class="insp-mono-num" translate="no">${escapeHtml(formatLonLat(live.lon, live.lat))}</dd>
-    <dt>轨道高度</dt><dd class="insp-mono-num">${escapeHtml(live.alt.toFixed(1))} km</dd>
-    <dt>运行速度</dt><dd class="insp-mono-num">${Number.isFinite(speed) ? `${speed.toFixed(2)} km/s` : "-"}</dd>
-    <dt>轨道周期</dt><dd class="insp-mono-num">${escapeHtml(Number(ob.period_min).toFixed(1))} 分钟 <span class="insp-dim">· 每天 ${escapeHtml(
-      Number(ob.mean_motion_rev_day).toFixed(2)
-    )} 圈</span></dd>
-    <dt>轨道倾角</dt><dd class="insp-mono-num">${escapeHtml(Number(ob.inclination_deg).toFixed(2))}°</dd>
-    <dt>近/远地点</dt><dd class="insp-mono-num">${escapeHtml(String(ob.perigee_km))} / ${escapeHtml(String(ob.apogee_km))} km</dd>
-    ${o.swath_width_km != null ? `<dt>成像幅宽</dt><dd class="insp-mono-num">${escapeHtml(String(Math.round(o.swath_width_km)))} km</dd>` : ""}
-    <dt>根数历元</dt><dd><span class="insp-mono-num">${escapeHtml(formatDsDate(o.tle?.epoch))}</span> <span class="insp-dim">· ${escapeHtml(
-      formatOrbitAge(o.tle?.epoch_age_hours)
-    )} · ${escapeHtml(srcLabel)}</span></dd>
-    <dt>预报时刻</dt><dd class="insp-mono-num">${escapeHtml(formatUtcClock(nowMs))}</dd>
+    <div class="orbit-kv-cell">
+      <dt>星下点</dt>
+      <dd class="insp-mono-num" translate="no" title="${escapeHtml(formatLonLat(live.lon, live.lat))}">${escapeHtml(formatLonLat(live.lon, live.lat))}</dd>
+    </div>
+    <div class="orbit-kv-cell">
+      <dt>预报时刻</dt>
+      <dd class="insp-mono-num" translate="no">${escapeHtml(formatUtcClock(nowMs))}</dd>
+    </div>
+    <div class="orbit-kv-cell">
+      <dt>轨道高度</dt>
+      <dd class="insp-mono-num">${escapeHtml(live.alt.toFixed(1))} km</dd>
+    </div>
+    <div class="orbit-kv-cell">
+      <dt>运行速度</dt>
+      <dd class="insp-mono-num">${Number.isFinite(speed) ? `${speed.toFixed(2)} km/s` : "—"}</dd>
+    </div>
+    <div class="orbit-kv-cell">
+      <dt>轨道倾角</dt>
+      <dd class="insp-mono-num">${escapeHtml(Number(ob.inclination_deg).toFixed(2))}°</dd>
+    </div>
+    <div class="orbit-kv-cell">
+      <dt>成像幅宽</dt>
+      <dd class="insp-mono-num">${escapeHtml(swathText)}</dd>
+    </div>
+    <div class="orbit-kv-cell">
+      <dt>轨道周期</dt>
+      <dd class="insp-mono-num" title="${escapeHtml(periodText)}">${escapeHtml(periodText)}</dd>
+    </div>
+    <div class="orbit-kv-cell">
+      <dt>近 / 远地点</dt>
+      <dd class="insp-mono-num">${escapeHtml(String(ob.perigee_km))} / ${escapeHtml(String(ob.apogee_km))} km</dd>
+    </div>
+    <div class="orbit-kv-cell is-full">
+      <dt>根数历元</dt>
+      <dd class="insp-mono-num" title="${escapeHtml(epochFull)}">${escapeHtml(epochFull)}</dd>
+    </div>
   `;
 }
 
@@ -16013,11 +16069,17 @@ function orbitTick() {
   if (!live) return;
   state.orbitLive = live;
   renderOrbitLiveProps(now);
+  orbit2dModule?.render?.();
   syncEarthVectorScene();
   if (state.orbitFollow) {
     const earth = getEarth();
     const cam = earth?.getView();
-    earth?.setView({ longitude: live.lon, latitude: live.lat, height: cam?.height || 9_000_000 });
+    earth?.setView({
+      longitude: live.lon,
+      latitude: live.lat,
+      height: cam?.height || ORBIT_VIEW_HEIGHT_M,
+      tilt: 0,
+    });
   }
   const sm = state.orbit.samples || [];
   const lastT = sm.length ? sm[sm.length - 1][0] : 0;
@@ -16115,6 +16177,7 @@ function stopOrbitTracking({ keepCard = false } = {}) {
   if (!keepCard) {
     state.orbitSatId = null;
     $("orbit-card")?.classList.add("hidden");
+    orbit2dModule?.close?.();
     document.querySelectorAll(".sat-row.selected").forEach((el) => {
       el.classList.remove("selected");
       el.setAttribute("aria-selected", "false");
@@ -16679,12 +16742,14 @@ function syncDatasetsSidebarVisibility({ skipResize = false } = {}) {
   const inDatasetsTab = activeTab === "datasets";
   const inSampleProjectsTab = activeTab === "sample-projects";
   const inInferenceTab = activeTab === "inference";
-  const inFullEarthWorkspace = inDatasetsTab || inSampleProjectsTab || inInferenceTab;
+  const inDictTab = activeTab === "dict";
+  const inFullEarthWorkspace = inDatasetsTab || inSampleProjectsTab || inInferenceTab || inDictTab;
   $("hud-datasets-actions")?.classList.toggle("hidden", !inDatasetsTab);
   $("hud-sample-projects-actions")?.classList.toggle("hidden", !inSampleProjectsTab);
   $("hud-inference-actions")?.classList.toggle("hidden", !inInferenceTab);
+  $("hud-dict-actions")?.classList.toggle("hidden", !inDictTab);
   $("hud-datasets-div")?.classList.toggle("hidden", !inFullEarthWorkspace);
-  // 数据集、样本工程与 AI 解译标签页全程保持全幅地球画布，浮卡与标绘/修编工具浮动在地图上方，切换不触发地球 iframe 重排闪烁
+  // 数据集、样本工程、AI 解译与卫星轨道标签页全程保持全幅地球画布，浮卡浮动在地图上方
   const hideSidebar = inFullEarthWorkspace;
   const changed = state.datasetsSidebarCollapsed !== hideSidebar;
   state.datasetsSidebarCollapsed = hideSidebar;
@@ -16721,12 +16786,14 @@ function switchTab(tabName) {
       } else {
         openInfJobPickerModal();
       }
+    } else if (tabName === "dict" && !state.orbitSatId) {
+      openSatPickerModal();
     }
     return;
   }
   const prevCollapsed = state.datasetsSidebarCollapsed;
   const nextCollapsed =
-    tabName === "datasets" || tabName === "sample-projects" || tabName === "inference";
+    tabName === "datasets" || tabName === "sample-projects" || tabName === "inference" || tabName === "dict";
   const isIngest = tabName === "ingest";
   const prevWasIngest = prevTab === "ingest";
   const willResizeEarth = prevCollapsed !== nextCollapsed || prevWasIngest !== isIngest;
@@ -16778,6 +16845,17 @@ function switchTab(tabName) {
     $("inference-project-card")?.classList.add("hidden");
     $("modal-inf-pipeline")?.classList.add("hidden");
     exitInfEditMode({ silent: true });
+  }
+  if (tabName === "dict") {
+    getEarth()?.flyHome?.();
+    if (!state.orbitSatId) {
+      openSatPickerModal();
+    } else {
+      $("orbit-card")?.classList.remove("hidden");
+      orbitTick();
+    }
+  } else {
+    orbit2dModule?.close?.();
   }
 }
 
@@ -17723,7 +17801,18 @@ function bindEvents() {
     renderDatasetsListAndPagination();
     dsQueryInp?.focus();
   });
-  $("btn-refresh-dict").addEventListener("click", loadDictionary);
+  $("btn-refresh-dict")?.addEventListener("click", loadDictionary);
+  $("btn-open-sat-picker")?.addEventListener("click", openSatPickerModal);
+  document.querySelectorAll(".sat-filter-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const next = btn.dataset.satFilter || "all";
+      state.satFilter = next;
+      document.querySelectorAll(".sat-filter-btn").forEach((b) => {
+        b.classList.toggle("active", (b.dataset.satFilter || "all") === next);
+      });
+      renderSatelliteList();
+    });
+  });
   document.querySelectorAll(".dict-subtab").forEach((btn) => {
     btn.addEventListener("click", () => switchDictSubtab(btn.dataset.dictSubtab));
   });
@@ -36086,6 +36175,15 @@ const gbStandardsModule = initGbStandardsModule({
   setUserMenuOpen,
 });
 gbStandardsModule.bindGbStandardsEvents();
+orbit2dModule = initOrbit2dModule({
+  $,
+  state,
+  getEarth,
+  formatLonLat,
+  formatUtcClock,
+  onToggleChanged: () => renderOrbitToolbar(),
+});
+orbit2dModule.bindEvents();
 mlAssistModule = initMlAssistModule({
   state,
   $,

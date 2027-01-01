@@ -682,20 +682,7 @@
           </div>
 
           <div id="dict-subpane-sats" class="dict-subpane active" role="tabpanel">
-            <div class="ds-index-bar">
-              <div class="ds-search-wrap">
-                <svg class="ds-search-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="m10.4 10.4 3.2 3.2"/></svg>
-                <input id="sat-query" type="search" placeholder="搜索卫星编号 / 系列 / NORAD…" autocomplete="off" spellcheck="false" aria-label="搜索卫星" />
-              </div>
-              <button id="btn-refresh-dict" type="button" class="btn btn-xs" title="重新加载卫星名录">刷新</button>
-            </div>
-            <div id="sat-list" class="sat-list" role="listbox" aria-label="支持的卫星">
-              <div class="empty-hint">加载中...</div>
-            </div>
-            <div class="sat-list-foot">
-              <span id="sat-list-count"></span>
-              <span>点击卫星查看实时轨道</span>
-            </div>
+            <div class="empty-hint">请点击顶部「打开卫星」选择卫星并查看实时轨道</div>
           </div>
         </section>
       </aside>
@@ -862,6 +849,16 @@
                 </button>
               </div>
             </div>
+          </div>
+          <div id="hud-dict-actions" class="hud-datasets-actions hidden" role="group" aria-label="卫星轨道操作">
+            <button id="btn-open-sat-picker" type="button" class="btn btn-xs primary hud-ds-action-btn" title="打开卫星名录检索并选择追踪实时轨道">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="8" cy="8" r="2.2" />
+                <ellipse cx="8" cy="8" rx="6.5" ry="2.6" transform="rotate(-28 8 8)" />
+                <circle cx="12.6" cy="5.5" r="1.1" fill="currentColor" stroke="none" />
+              </svg>
+              <span>打开卫星</span>
+            </button>
           </div>
           <span id="hud-datasets-div" class="hud-divider hidden" aria-hidden="true"></span>
           <div id="hud-layers-dropdown" class="hud-layers-dropdown">
@@ -2365,6 +2362,43 @@
       <div id="inf-jobs-pagination" class="ds-pagination hidden" aria-label="AI 解译任务分页导航">
         <span id="inf-jobs-page-info" class="ds-page-info"></span>
         <div id="inf-jobs-page-controls" class="ds-page-controls"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 模态框 0d：选择卫星与实时轨道 -->
+  <div id="modal-sat-picker" class="overlay hidden" style="z-index: 48" role="dialog" aria-modal="true" aria-labelledby="modal-sat-picker-title">
+    <div class="modal modal-md ds-picker-modal sat-picker-modal">
+      <div class="modal-head">
+        <h3 id="modal-sat-picker-title">选择卫星与实时轨道</h3>
+        <div class="inf-card-head-actions">
+          <button id="btn-refresh-dict" type="button" class="insp-icon-btn" title="重新加载卫星名录" aria-label="重新加载卫星名录">
+            <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>
+          </button>
+          <button type="button" class="close-btn" data-close-modal="modal-sat-picker" aria-label="关闭" title="关闭">
+            <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="ds-index-bar">
+        <div class="ds-search-wrap">
+          <svg class="ds-search-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="7" cy="7" r="4.8"/><path d="m10.6 10.6 3.2 3.2"/></svg>
+          <input id="sat-query" type="search" placeholder="搜索卫星编号 / 星座系列 / NORAD…" autocomplete="off" spellcheck="false" aria-label="搜索卫星" />
+        </div>
+        <div class="days-range-tabs" role="tablist" aria-label="按传感器或来源筛选">
+          <button type="button" class="day-range-btn sat-filter-btn active" data-sat-filter="all">全部</button>
+          <button type="button" class="day-range-btn sat-filter-btn" data-sat-filter="optical">光学</button>
+          <button type="button" class="day-range-btn sat-filter-btn" data-sat-filter="sar">雷达</button>
+          <button type="button" class="day-range-btn sat-filter-btn" data-sat-filter="public">公开</button>
+          <button type="button" class="day-range-btn sat-filter-btn" data-sat-filter="commercial">商业</button>
+        </div>
+      </div>
+      <div id="sat-list" class="sat-list sat-picker-list" role="listbox" aria-label="支持的卫星">
+        <div class="empty-hint">加载中...</div>
+      </div>
+      <div class="sat-list-foot">
+        <span id="sat-list-count"></span>
+        <span>点击卫星即可追踪实时轨道</span>
       </div>
     </div>
   </div>
@@ -5424,6 +5458,44 @@
     <div class="anat-plate-bar anat-plate-bottom">
       <div id="inf-pipe-win-hint" class="anat-corner anat-corner-hint">点击节点配置数据集、空间范围、模型与推理参数</div>
       <div id="inf-pipe-win-readout" class="anat-corner anat-corner-readout">01 GPU 引擎 · 待命</div>
+    </div>
+  </div>
+
+  <!-- 独立可拖动非模式「平面星下点轨道与日照区」浮窗（正弦波地面轨迹 + 实时晨昏线日照区） -->
+  <div id="modal-orbit-2d" class="orbit-2d-modeless-win hidden" role="dialog" aria-modal="false" aria-labelledby="orbit-2d-title">
+    <div id="orbit-2d-drag-handle" class="orbit-2d-head" title="按住顶栏可自由拖动窗口位置">
+      <div class="orbit-2d-head-left">
+        <svg class="inf-anat-win-grip" viewBox="0 0 10 14" width="10" height="14" fill="currentColor" aria-hidden="true">
+          <circle cx="2.5" cy="2.5" r="1.15" />
+          <circle cx="7.5" cy="2.5" r="1.15" />
+          <circle cx="2.5" cy="7" r="1.15" />
+          <circle cx="7.5" cy="7" r="1.15" />
+          <circle cx="2.5" cy="11.5" r="1.15" />
+          <circle cx="7.5" cy="11.5" r="1.15" />
+        </svg>
+        <h3 id="orbit-2d-title" class="orbit-2d-title">平面星下点轨道</h3>
+      </div>
+      <div class="orbit-2d-head-right">
+        <code id="orbit-2d-utc" class="orbit-2d-utc" translate="no">--:--:-- UTC</code>
+        <button type="button" id="btn-orbit-2d-center" class="btn btn-xs" title="切换中心经度（105°E 中国居中 / 0° 全球标准）">中心: 105°E</button>
+        <button type="button" id="btn-orbit-2d-close" class="close-btn" aria-label="关闭平面轨道窗口" title="关闭">
+          <svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path fill="currentColor" d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.75.75 0 1 1 1.06 1.06L9.06 8l3.22 3.22a.75.75 0 1 1-1.06 1.06L8 9.06l-3.22 3.22a.75.75 0 0 1-1.06-1.06L6.94 8 3.72 4.78a.75.75 0 0 1 0-1.06Z"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="orbit-2d-canvas-wrap">
+      <canvas id="orbit-2d-canvas" class="orbit-2d-canvas" title="点击地图任意位置可将三维地球定位至对应经纬度"></canvas>
+    </div>
+    <div class="orbit-2d-foot">
+      <div class="orbit-2d-legend">
+        <span><i class="o2d-sw day"></i>日照区</span>
+        <span><i class="o2d-sw night"></i>黑夜区</span>
+        <span><i class="o2d-sw term"></i>晨昏线</span>
+        <span><i class="o2d-sw past"></i>已过</span>
+        <span><i class="o2d-sw future"></i>未来</span>
+        <span><i class="o2d-sw footp"></i>覆盖圆</span>
+      </div>
+      <div id="orbit-2d-meta" class="orbit-2d-meta" translate="no"></div>
     </div>
   </div>
 
