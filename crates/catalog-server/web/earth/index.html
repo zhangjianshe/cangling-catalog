@@ -4,8 +4,8 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>ImageBot 三维地球 · ImageBot Earth</title>
-    <link rel="preload" href="./pkg/cangling_desktop_bg.wasm?v=14" as="fetch" crossorigin />
-    <link rel="modulepreload" href="./pkg/cangling_desktop.js?v=14" />
+    <link rel="preload" href="./pkg/cangling_desktop_bg.wasm?v=19" as="fetch" crossorigin />
+    <link rel="modulepreload" href="./pkg/cangling_desktop.js?v=19" />
     <script>
       (function () {
         try {
@@ -204,7 +204,7 @@
         </div>
       </div>
     </div>
-    <script type="module" src="./catalog-bridge.js?v=17"></script>
+    <script type="module" src="./catalog-bridge.js?v=22"></script>
     <script type="module">
       const swallowedEarthKeyCodes = new Set();
       window.addEventListener(
@@ -308,7 +308,7 @@
       }
 
       try {
-        const WASM_URL = "./pkg/cangling_desktop_bg.wasm?v=14";
+        const WASM_URL = "./pkg/cangling_desktop_bg.wasm?v=19";
         const tBoot = performance.now();
         setLoaderUi(12, "正在并行加载三维地球核心引擎…", "流式下载与编译");
 
@@ -324,7 +324,7 @@
 
         const [{ startDataWorker }, { default: init, start }, wasmResponse] = await Promise.all([
           import("./data-worker-client.js?v=3"),
-          import("./pkg/cangling_desktop.js?v=14"),
+          import("./pkg/cangling_desktop.js?v=19"),
           wasmFetchPromise,
         ]);
         startDataWorker();

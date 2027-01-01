@@ -6033,7 +6033,8 @@ impl CatalogRepository {
     ) -> Result<Vec<GlobalSampleLabelCatalogItem>, CatalogError> {
         let rows = sqlx::query(
             "SELECT class_id, class_key, name, category_group, color, icon,
-                    recommended_tasks, description, is_builtin, sort_order
+                    recommended_tasks, description, is_builtin, sort_order,
+                    gb_dlbm, gb_cc
              FROM cc_sample_label_catalog
              ORDER BY class_id ASC",
         )
@@ -6054,6 +6055,8 @@ impl CatalogRepository {
                 description: r.get("description"),
                 is_builtin: r.get("is_builtin"),
                 sort_order: r.get("sort_order"),
+                gb_dlbm: r.try_get("gb_dlbm").unwrap_or(None),
+                gb_cc: r.try_get("gb_cc").unwrap_or(None),
             })
             .collect())
     }
@@ -6065,7 +6068,8 @@ impl CatalogRepository {
     ) -> Result<Option<GlobalSampleLabelCatalogItem>, CatalogError> {
         let row = sqlx::query(
             "SELECT class_id, class_key, name, category_group, color, icon,
-                    recommended_tasks, description, is_builtin, sort_order
+                    recommended_tasks, description, is_builtin, sort_order,
+                    gb_dlbm, gb_cc
              FROM cc_sample_label_catalog
              WHERE class_id = $1",
         )
@@ -6085,6 +6089,8 @@ impl CatalogRepository {
             description: r.get("description"),
             is_builtin: r.get("is_builtin"),
             sort_order: r.get("sort_order"),
+            gb_dlbm: r.try_get("gb_dlbm").unwrap_or(None),
+            gb_cc: r.try_get("gb_cc").unwrap_or(None),
         }))
     }
 
@@ -6192,12 +6198,24 @@ impl CatalogRepository {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(200).collect::<String>());
         let sort_order = input.sort_order.unwrap_or(input.class_id);
+        let gb_dlbm = input
+            .gb_dlbm
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(16).collect::<String>());
+        let gb_cc = input
+            .gb_cc
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(16).collect::<String>());
 
         let row = sqlx::query(
             "INSERT INTO cc_sample_label_catalog (
                 class_id, class_key, name, category_group, color, icon,
-                recommended_tasks, description, is_builtin, sort_order, updated_at
-             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, NOW())
+                recommended_tasks, description, is_builtin, sort_order, gb_dlbm, gb_cc, updated_at
+             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $11, NOW())
              ON CONFLICT (class_id) DO UPDATE SET
                 class_key = EXCLUDED.class_key,
                 name = EXCLUDED.name,
@@ -6207,9 +6225,11 @@ impl CatalogRepository {
                 recommended_tasks = EXCLUDED.recommended_tasks,
                 description = COALESCE(EXCLUDED.description, cc_sample_label_catalog.description),
                 sort_order = EXCLUDED.sort_order,
+                gb_dlbm = COALESCE(EXCLUDED.gb_dlbm, cc_sample_label_catalog.gb_dlbm),
+                gb_cc = COALESCE(EXCLUDED.gb_cc, cc_sample_label_catalog.gb_cc),
                 updated_at = NOW()
              RETURNING class_id, class_key, name, category_group, color, icon,
-                       recommended_tasks, description, is_builtin, sort_order",
+                       recommended_tasks, description, is_builtin, sort_order, gb_dlbm, gb_cc",
         )
         .bind(input.class_id)
         .bind(&raw_key)
@@ -6220,6 +6240,8 @@ impl CatalogRepository {
         .bind(&tasks)
         .bind(desc)
         .bind(sort_order)
+        .bind(gb_dlbm)
+        .bind(gb_cc)
         .fetch_one(&self.pool)
         .await
         .map_err(|e| {
@@ -6243,6 +6265,8 @@ impl CatalogRepository {
             description: row.get("description"),
             is_builtin: row.get("is_builtin"),
             sort_order: row.get("sort_order"),
+            gb_dlbm: row.try_get("gb_dlbm").unwrap_or(None),
+            gb_cc: row.try_get("gb_cc").unwrap_or(None),
         })
     }
 
@@ -10066,7 +10090,7 @@ impl CatalogRepository {
                AND (gc.assignee IS NULL OR BTRIM(gc.assignee) = '')
              ORDER BY COALESCE(src.sort_order, 999999) ASC,
                       gc.quad_level ASC, gc.grid_row ASC, gc.grid_col ASC, gc.cell_code ASC
-             FOR UPDATE",
+             FOR UPDATE OF gc",
         )
         .bind(dataset_id)
         .bind(project_id)
@@ -10267,24 +10291,15 @@ impl CatalogRepository {
                AND ($2::text IS NULL OR p.task_type = $2)
                AND (
                    $3::bool = TRUE
-                   OR p.is_public = TRUE
-                   OR ($4::text IS NOT NULL AND p.created_by = $4)
-                   OR ($4::text IS NOT NULL AND EXISTS (
-                       SELECT 1 FROM cc_sample_project_members pm
-                       WHERE pm.project_id = p.project_id AND pm.username = $4
-                   ))
-                   OR EXISTS (
-                       SELECT 1 FROM cc_sample_project_sources s
-                       JOIN cc_model_datasets d ON d.dataset_id = s.dataset_id
-                       WHERE s.project_id = p.project_id
-                         AND (
-                             d.is_public = TRUE
-                             OR ($4::text IS NOT NULL AND d.created_by = $4)
-                             OR ($4::text IS NOT NULL AND EXISTS (
-                                 SELECT 1 FROM cc_dataset_collaborators col
-                                 WHERE col.dataset_id = d.dataset_id AND col.username = $4
-                             ))
-                         )
+                   OR (
+                       $4::text IS NOT NULL
+                       AND (
+                           p.created_by = $4
+                           OR EXISTS (
+                               SELECT 1 FROM cc_sample_project_members pm
+                               WHERE pm.project_id = p.project_id AND pm.username = $4
+                           )
+                       )
                    )
                )
              ORDER BY p.updated_at DESC, p.created_at DESC",

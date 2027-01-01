@@ -447,6 +447,30 @@ impl AdminRegionService {
         })
     }
 
+    /// 按 WGS84 经纬度点 `(lon, lat)` 反查覆盖该点的行政区划（默认优先匹配县级 `admin_level = 6`，并附带完整边界几何）。
+    pub async fn locate_by_point(
+        &self,
+        lon: f64,
+        lat: f64,
+        prefer_level: i64,
+    ) -> Result<Option<AdminRegionBoundaryResponse>, CatalogError> {
+        if !lon.is_finite() || !lat.is_finite() || !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+            return Err(CatalogError::InvalidInput("经纬度坐标超出 WGS84 合法范围".into()));
+        }
+        let target_lv = prefer_level.clamp(2, 12);
+        if let Some(ref pg) = self.postgis {
+            if pg.row_count.load(Ordering::Relaxed) == 0 {
+                let _ = pg.refresh_stats().await;
+            }
+            if pg.row_count.load(Ordering::Relaxed) > 0 {
+                return pg.locate_by_point(lon, lat, target_lv).await;
+            }
+        }
+        Err(CatalogError::InvalidInput(
+            "当前未启用同库 PostGIS 行政区划库 (cc_admin_regions)，无法按坐标反查行政区划".into(),
+        ))
+    }
+
     /// 按区划 `id`（以及可选 `revision`）读取完整 `EPSG:4326` 矢量边界多边形。
     pub async fn get_boundary(
         &self,
@@ -1156,6 +1180,62 @@ impl PostgisAdmin {
             });
         }
         Ok(out)
+    }
+
+    async fn locate_by_point(
+        &self,
+        lon: f64,
+        lat: f64,
+        prefer_level: i64,
+    ) -> Result<Option<AdminRegionBoundaryResponse>, CatalogError> {
+        // 优先走 ST_Subdivide GiST 索引表精准匹配指定层级（默认 6 = 县级）
+        let mut try_levels = vec![prefer_level];
+        for fallback in [6_i64, 5, 4] {
+            if !try_levels.contains(&fallback) {
+                try_levels.push(fallback);
+            }
+        }
+
+        for lv in try_levels {
+            let hit_sub: Option<(i64,)> = sqlx::query_as(
+                "SELECT s.region_id
+                 FROM cc_admin_region_subdivided s
+                 WHERE s.admin_level = $3
+                   AND ST_Covers(s.geom, ST_SetSRID(ST_MakePoint($1, $2), 4326))
+                 LIMIT 1",
+            )
+            .bind(lon)
+            .bind(lat)
+            .bind(lv as i16)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("空间反查 cc_admin_region_subdivided 失败: {e}")))?;
+
+            if let Some((rid,)) = hit_sub {
+                return self.fetch_boundary(rid).await.map(Some);
+            }
+
+            let hit_direct: Option<(i64,)> = sqlx::query_as(
+                "SELECT id
+                 FROM cc_admin_regions
+                 WHERE admin_level = $3
+                   AND geom IS NOT NULL
+                   AND ST_Covers(geom, ST_SetSRID(ST_MakePoint($1, $2), 4326))
+                 LIMIT 1",
+            )
+            .bind(lon)
+            .bind(lat)
+            .bind(lv as i16)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| CatalogError::Internal(format!("空间反查 cc_admin_regions 失败: {e}")))?;
+
+            if let Some((rid,)) = hit_direct {
+                return self.fetch_boundary(rid).await.map(Some);
+            }
+        }
+
+        Ok(None)
     }
 
     async fn fetch_boundary(&self, id: i64) -> Result<AdminRegionBoundaryResponse, CatalogError> {

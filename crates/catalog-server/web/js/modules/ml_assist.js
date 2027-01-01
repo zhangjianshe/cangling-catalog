@@ -469,7 +469,7 @@ export function initMlAssistModule(ctx) {
         const meta = overrideClassMeta || getClassMetaById(cid);
         return {
           geometry: f.geometry,
-          feature_kind: f?.properties?.feature_kind || "POLYGON",
+          feature_kind: "ANNOTATION",
           class_id: meta.id,
           class_name: meta.name,
           class_color: meta.color,

@@ -1722,6 +1722,10 @@ pub fn build_router(state: AppState) -> Router {
             get(api_search_admin_regions),
         )
         .route(
+            "/api/v1/admin/regions/locate",
+            get(api_locate_admin_region),
+        )
+        .route(
             "/api/v1/admin/regions/stats",
             get(api_get_admin_region_stats),
         )
@@ -4207,6 +4211,32 @@ async fn api_search_admin_regions(
         .search(&query.q, query.level, limit)
         .await?;
     Ok(Json(resp))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminRegionLocateQuery {
+    lon: f64,
+    lat: f64,
+    #[serde(default)]
+    level: Option<i64>,
+}
+
+async fn api_locate_admin_region(
+    State(state): State<AppState>,
+    Query(query): Query<AdminRegionLocateQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let prefer_level = query.level.unwrap_or(6);
+    let region = state
+        .admin_regions
+        .locate_by_point(query.lon, query.lat, prefer_level)
+        .await?;
+    Ok(Json(json!({
+        "available": true,
+        "lon": query.lon,
+        "lat": query.lat,
+        "prefer_level": prefer_level,
+        "region": region,
+    })))
 }
 
 async fn api_get_admin_region_boundary(
@@ -9699,9 +9729,16 @@ async fn api_update_dataset_classes(
         true,
     )
     .await?;
-    if !grant.can_edit_samples() {
+    if req.project_id.or(q.project_id).is_some() {
+        if !grant.can_manage_security {
+            return Err(CatalogError::Forbidden(
+                "仅样本工程负责人、创建人或管理员可修改样本类别体系".into(),
+            )
+            .into());
+        }
+    } else if !grant.can_edit_samples() {
         return Err(CatalogError::Forbidden(
-            "仅样本工程/数据集创建人、管理员或具备「样本编辑 / 样本审核」权限的成员可修改样本类别体系".into(),
+            "仅数据集创建人、管理员或具备「样本编辑 / 样本审核」权限的成员可修改样本类别体系".into(),
         )
         .into());
     }
@@ -12449,9 +12486,9 @@ async fn api_update_dataset_grid_config(
     let grant =
         authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, true)
             .await?;
-    if !grant.can_review_samples() {
+    if !grant.can_manage_security {
         return Err(CatalogError::Forbidden(
-            "仅数据集创建人、管理员或具备「样本审核 (sample_review)」权限的成员可配置作业责任格策略".into(),
+            "仅样本工程负责人、创建人或管理员可配置作业责任格策略".into(),
         )
         .into());
     }
@@ -12714,16 +12751,9 @@ async fn api_activate_dataset_grid(
     )
     .await?;
     let mode_norm = req.mode.trim().to_ascii_lowercase();
-    if mode_norm == "point" {
-        if !grant.can_edit_samples() {
-            return Err(CatalogError::Forbidden(
-                "仅具备「样本编辑」或「样本审核」权限的成员可点选激活标注责任格".into(),
-            )
-            .into());
-        }
-    } else if !grant.can_review_samples() {
+    if !grant.can_manage_security {
         return Err(CatalogError::Forbidden(
-            "仅数据集创建人、管理员或具备「样本审核 (sample_review)」权限的成员可执行批量网格抽样派单".into(),
+            "仅样本工程负责人、创建人或管理员可创建或添加作业责任格".into(),
         )
         .into());
     }
@@ -12751,7 +12781,7 @@ async fn api_activate_dataset_grid(
         repo.get_dataset_work_grid_config(anchor_ds.dataset_id)
             .await?
     };
-    if mode_norm == "point" || grant.can_review_samples() {
+    if grant.can_manage_security {
         let mut cfg_changed = false;
         if let Some(ref gm) = req.grid_mode
             && !gm.trim().eq_ignore_ascii_case(&cfg.grid_mode)
@@ -13159,6 +13189,12 @@ async fn api_update_dataset_grid_cells(
     if !grant.can_edit_samples() {
         return Err(CatalogError::Forbidden(
             "仅数据集创建人、管理员或具备「样本编辑 / 样本审核」权限的成员可更新网格任务状态".into(),
+        )
+        .into());
+    }
+    if (req.sample_split.is_some() || req.assignee.is_some()) && !grant.can_manage_security {
+        return Err(CatalogError::Forbidden(
+            "仅样本工程负责人、创建人或管理员可修改责任格类型或指派人员".into(),
         )
         .into());
     }
@@ -13928,9 +13964,9 @@ async fn api_assign_unassigned_dataset_grid(
         true,
     )
     .await?;
-    if !grant.can_review_samples() {
+    if !grant.can_manage_security {
         return Err(CatalogError::Forbidden(
-            "仅样本工程创建人、管理员或具备「审核」权限的人员可分配责任格".into(),
+            "仅样本工程负责人、创建人或管理员可分配责任格".into(),
         )
         .into());
     }
@@ -14590,9 +14626,9 @@ async fn api_delete_dataset_grid_cells(
     let grant =
         authorize_sample_or_dataset_access(&state, repo, &ds, q.project_id, &headers, q_tok, true)
             .await?;
-    if !grant.can_review_samples() {
+    if !grant.can_manage_security {
         return Err(CatalogError::Forbidden(
-            "仅数据集创建人、管理员或具备「样本审核 (sample_review)」权限的成员可移除或重置网格任务计划".into(),
+            "仅样本工程负责人、创建人或管理员可移除或重置网格任务计划".into(),
         )
         .into());
     }
@@ -15029,18 +15065,20 @@ async fn authorize_sample_project_access(
             if !pat_can_write {
                 sp_perm.edit = false;
                 sp_perm.review = false;
+                sp_perm.manage = false;
             }
+            let can_manage = pat_can_write && sp_perm.manage;
             let pset = sp_perm.to_dataset_permission_set();
-            if need_write && !pset.has_any_write() {
+            if need_write && !pset.has_any_write() && !can_manage {
                 return Err(CatalogError::Forbidden(
-                    "您在该样本工程中未获授「编辑」或「审核」权限，无权执行修改操作".into(),
+                    "您在该样本工程中未获授「编辑」、「审核」或「负责人」权限，无权执行修改操作".into(),
                 ));
             }
             return Ok(DatasetAccessGrant {
                 actor_username: principal.username,
                 effective_permission: sp_perm.to_canonical_string(),
                 perms: pset,
-                can_manage_security: false,
+                can_manage_security: can_manage,
             });
         }
     }
@@ -15098,9 +15136,12 @@ async fn api_upsert_sample_project_members(
         .get_sample_project(&project_code_or_id)
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
-    if !principal.is_admin() && proj.created_by != principal.username {
+    let grant =
+        authorize_sample_project_access(&state, repo, &proj, &headers, None, true).await?;
+    if !grant.can_manage_security {
         return Err(
-            CatalogError::Forbidden("仅样本工程创建人或管理员可管理作业人员与权限".into()).into(),
+            CatalogError::Forbidden("仅样本工程负责人、创建人或管理员可管理作业人员与权限".into())
+                .into(),
         );
     }
     let mut targets = req.usernames;
@@ -15131,15 +15172,22 @@ async fn api_remove_sample_project_member(
     Path((project_code_or_id, username)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    let _principal = verify_authenticated_write_user(&headers, &state).await?;
     let repo = require_repo(&state)?;
     let proj = repo
         .get_sample_project(&project_code_or_id)
         .await?
         .ok_or_else(|| CatalogError::NotFound(format!("未找到样本工程: {project_code_or_id}")))?;
-    if !principal.is_admin() && proj.created_by != principal.username {
+    let grant =
+        authorize_sample_project_access(&state, repo, &proj, &headers, None, true).await?;
+    if !grant.can_manage_security {
         return Err(
-            CatalogError::Forbidden("仅样本工程创建人或管理员可移除作业人员".into()).into(),
+            CatalogError::Forbidden("仅样本工程负责人、创建人或管理员可移除作业人员".into()).into(),
+        );
+    }
+    if username.trim() == proj.created_by {
+        return Err(
+            CatalogError::Forbidden("不能移除样本工程创建人".into()).into(),
         );
     }
     repo.remove_sample_project_member(proj.project_id, &username)
@@ -15260,9 +15308,9 @@ async fn api_update_sample_project(
     let q_tok = q.access_token.as_deref().or(q.token.as_deref());
     let grant =
         authorize_sample_project_access(&state, repo, &proj, &headers, q_tok, true).await?;
-    if !grant.can_manage_security && !grant.can_review_samples() {
+    if !grant.can_manage_security {
         return Err(CatalogError::Forbidden(
-            "仅样本工程创建人、管理员或具备「样本审核」权限的成员可修改工程配置".into(),
+            "仅样本工程负责人、创建人或管理员可修改工程配置".into(),
         )
         .into());
     }

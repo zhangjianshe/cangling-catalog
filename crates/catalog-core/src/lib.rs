@@ -488,6 +488,10 @@ pub struct GlobalSampleLabelCatalogItem {
     pub is_builtin: bool,
     #[serde(default)]
     pub sort_order: i32,
+    #[serde(default)]
+    pub gb_dlbm: Option<String>,
+    #[serde(default)]
+    pub gb_cc: Option<String>,
 }
 
 /// 新增或更新全局样本分类字典项输入载荷
@@ -509,6 +513,10 @@ pub struct UpsertGlobalSampleLabelInput {
     pub description: Option<String>,
     #[serde(default)]
     pub sort_order: Option<i32>,
+    #[serde(default)]
+    pub gb_dlbm: Option<String>,
+    #[serde(default)]
+    pub gb_cc: Option<String>,
 }
 
 /// 将用户输入或旧版任务标识归一化为四大标准标注范式之一：
@@ -1373,11 +1381,13 @@ pub struct DatasetCollaborator {
 /// - `bit[0]`：编辑（`edit`）—— 绘制/修改/删除样本、点选加格、打卡完成责任格
 /// - `bit[1]`：审核（`review`）—— 批量添加责任格、分配责任格、质检审核通过/退回、维护类别
 /// - `bit[2]`：导出（`export`）—— 导出样本矢量 GeoJSON 与原生深度学习训练包 ZIP
+/// - `bit[3]`：负责人（`manage`）—— 管理作业人员与权限、编辑样本工程配置与采区、创建/分配/删除责任格、维护样本类别、锁定版本
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SampleProjectPermissionSet {
     pub edit: bool,
     pub review: bool,
     pub export: bool,
+    pub manage: bool,
 }
 
 impl Default for SampleProjectPermissionSet {
@@ -1386,6 +1396,7 @@ impl Default for SampleProjectPermissionSet {
             edit: true,
             review: false,
             export: false,
+            manage: false,
         }
     }
 }
@@ -1396,6 +1407,7 @@ impl SampleProjectPermissionSet {
             edit: true,
             review: true,
             export: true,
+            manage: true,
         }
     }
 
@@ -1404,6 +1416,7 @@ impl SampleProjectPermissionSet {
             edit: false,
             review: false,
             export: false,
+            manage: false,
         }
     }
 
@@ -1418,12 +1431,22 @@ impl SampleProjectPermissionSet {
         {
             return Ok(Self::full());
         }
+        if trimmed.len() == 4 && trimmed.bytes().all(|b| b == b'0' || b == b'1') {
+            let b = trimmed.as_bytes();
+            return Ok(Self {
+                edit: b[0] == b'1',
+                review: b[1] == b'1',
+                export: b[2] == b'1',
+                manage: b[3] == b'1',
+            });
+        }
         if trimmed.len() == 3 && trimmed.bytes().all(|b| b == b'0' || b == b'1') {
             let b = trimmed.as_bytes();
             return Ok(Self {
                 edit: b[0] == b'1',
                 review: b[1] == b'1',
                 export: b[2] == b'1',
+                manage: false,
             });
         }
         if trimmed.len() == 5 && trimmed.bytes().all(|b| b == b'0' || b == b'1') {
@@ -1432,6 +1455,7 @@ impl SampleProjectPermissionSet {
                 edit: b[2] == b'1',
                 review: b[3] == b'1',
                 export: b[4] == b'1',
+                manage: false,
             });
         }
         let mut set = Self::read_only();
@@ -1444,11 +1468,12 @@ impl SampleProjectPermissionSet {
                 "edit" | "sample_edit" => set.edit = true,
                 "review" | "sample_review" => set.review = true,
                 "export" | "sample_export" => set.export = true,
+                "manage" | "manager" | "lead" | "admin" => set.manage = true,
                 "read" => {}
                 "all" | "write" => return Ok(Self::full()),
                 other => {
                     return Err(CatalogError::InvalidInput(format!(
-                        "不支持的样本工程权限点 '{other}'，请使用 3 位 0/1 字符串（如 100、110、111）"
+                        "不支持的样本工程权限点 '{other}'，请使用 4 位 0/1 字符串（如 1000、1100、1111）"
                     )));
                 }
             }
@@ -1471,22 +1496,23 @@ impl SampleProjectPermissionSet {
         let b0 = if self.edit { '1' } else { '0' };
         let b1 = if self.review { '1' } else { '0' };
         let b2 = if self.export { '1' } else { '0' };
-        [b0, b1, b2].into_iter().collect()
+        let b3 = if self.manage { '1' } else { '0' };
+        [b0, b1, b2, b3].into_iter().collect()
     }
 
     pub const fn to_dataset_permission_set(self) -> DatasetPermissionSet {
-        let any_on = self.edit || self.review || self.export;
+        let any_on = self.edit || self.review || self.export || self.manage;
         DatasetPermissionSet {
             read_bit: !any_on,
             imagery_edit: false,
-            sample_edit: self.edit,
-            sample_review: self.review,
-            sample_export: self.export,
+            sample_edit: self.edit || self.manage,
+            sample_review: self.review || self.manage,
+            sample_export: self.export || self.manage,
         }
     }
 
     pub const fn can_work_on_cells(self) -> bool {
-        self.edit || self.review
+        self.edit || self.review || self.manage
     }
 }
 
@@ -2150,13 +2176,23 @@ mod tests {
         assert!(DatasetPermissionSet::parse_for_storage("sample_edit").is_err());
 
         let sp = SampleProjectPermissionSet::parse_for_storage("101").unwrap();
-        assert_eq!(sp.to_canonical_string(), "101");
+        assert_eq!(sp.to_canonical_string(), "1010");
         assert!(sp.edit);
         assert!(!sp.review);
         assert!(sp.export);
+        assert!(!sp.manage);
         let mapped = sp.to_dataset_permission_set();
         assert!(mapped.can_edit_samples());
         assert!(!mapped.can_review_samples());
         assert!(mapped.can_export_samples());
+
+        let mgr = SampleProjectPermissionSet::parse_for_storage("0001").unwrap();
+        assert_eq!(mgr.to_canonical_string(), "0001");
+        assert!(mgr.manage);
+        assert!(mgr.can_work_on_cells());
+        let mgr_mapped = mgr.to_dataset_permission_set();
+        assert!(mgr_mapped.can_edit_samples());
+        assert!(mgr_mapped.can_review_samples());
+        assert!(mgr_mapped.can_export_samples());
     }
 }

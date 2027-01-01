@@ -7,7 +7,7 @@ import {
   is_nav_visible,
   set_atmosphere_visible,
   is_atmosphere_visible,
-} from "./pkg/cangling_desktop.js?v=14";
+} from "./pkg/cangling_desktop.js?v=19";
 
 let ready = false;
 let activeBackend = "webgl2";
@@ -169,6 +169,7 @@ function schedulePersistCameraView(view) {
 }
 
 let pendingVectorScene = null;
+let pendingWorldLabels = [];
 let pendingOverlayTileLayers = [];
 let pendingOverlaySplit = { enabled: false, axis: "x", ratio: 0.5, flipped: false };
 const DEFAULT_RASTER_DISPLAY_CHANNEL = {
@@ -603,6 +604,11 @@ const catalogEarth = {
     if (!ready) return null;
     return callNative("vector_scene", pendingVectorScene);
   },
+  setWorldLabels(labels = []) {
+    pendingWorldLabels = Array.isArray(labels) ? labels.slice(0, 512) : [];
+    if (!ready) return null;
+    return callNative("world_labels", pendingWorldLabels);
+  },
   setOverlayTileLayers(layers = []) {
     pendingOverlayTileLayers = Array.isArray(layers) ? layers.slice(0, 4) : [];
     if (!ready) return null;
@@ -737,6 +743,9 @@ window.imageBotEarth = catalogEarth;
       const view = callNative("set_view", pendingInitialCamera);
       if (pendingVectorScene) {
         callNative("vector_scene", pendingVectorScene);
+      }
+      if (pendingWorldLabels.length > 0) {
+        callNative("world_labels", pendingWorldLabels);
       }
       if (pendingOverlayTileLayers.length > 0) {
         callNative("overlay_tiles", pendingOverlayTileLayers);
