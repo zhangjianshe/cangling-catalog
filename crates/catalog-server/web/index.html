@@ -100,17 +100,6 @@
             </svg>
             算力资源<span id="nav-online-workers-badge" class="nav-job-badge hidden">0</span>
           </button>
-          <button type="button" class="btn tab" data-tab="dict" title="查看支持的卫星名录与实时三维轨道预报">
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M13 7 9 3 5 7l4 4" />
-              <path d="m17 11 4 4-4 4-4-4" />
-              <path d="m8 12 4 4 6-6-4-4Z" />
-              <path d="m16 8 3-3" />
-              <path d="M9 21a6 6 0 0 0-6-6" />
-              <path d="M5.5 21A2.5 2.5 0 0 0 3 18.5" />
-            </svg>
-            卫星轨道
-          </button>
         </nav>
       </div>
 
@@ -126,6 +115,17 @@
             </svg>
           </button>
           <div class="user-menu-panel" id="user-menu-panel" hidden>
+            <button type="button" class="btn" id="btn-menu-sat-orbit" title="查看支持的卫星名录与实时三维轨道预报">
+              <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M13 7 9 3 5 7l4 4" />
+                <path d="m17 11 4 4-4 4-4-4" />
+                <path d="m8 12 4 4 6-6-4-4Z" />
+                <path d="m16 8 3-3" />
+                <path d="M9 21a6 6 0 0 0-6-6" />
+                <path d="M5.5 21A2.5 2.5 0 0 0 3 18.5" />
+              </svg>
+              <span>卫星轨道</span>
+            </button>
             <button type="button" class="btn btn-meta" id="btn-meta" aria-expanded="false" title="系统运行信息">
               <svg class="menu-item-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="12" cy="12" r="9" />
@@ -651,19 +651,9 @@
             </select>
             <button type="button" id="btn-compute-refresh" class="btn btn-xs" title="立即刷新任务队列与算力节点状态">刷新</button>
           </div>
+          <div id="compute-queue-summary" class="cm-queue-summary mono-text">队列长度 0 · 运行 0 · 等待 0</div>
           <div id="compute-queue-list" class="tr-side-list">
             <div class="empty-hint">加载任务队列中…</div>
-          </div>
-        </section>
-
-        <!-- Tab 4: 卫星轨道（支持卫星名录与右侧三维地球实时轨道预报） -->
-        <section id="tab-dict" class="tab-pane">
-          <div class="pane-head">
-            <h2>支持卫星与实时轨道</h2>
-          </div>
-
-          <div id="dict-subpane-sats" class="dict-subpane active" role="tabpanel">
-            <div class="empty-hint">请点击顶部「打开卫星」选择卫星并查看实时轨道</div>
           </div>
         </section>
       </aside>

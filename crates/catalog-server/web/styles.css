@@ -106,7 +106,9 @@
   --log-bg: #0b0b0b;
   --log-text: #e6e6e6;
   --shadow: 0 0 0 1px #6a6a6a;
-  --shadow-float: 0 10px 28px rgba(0, 0, 0, 0.62);
+  --shadow-float: none;
+  --shadow-md: none;
+  --shadow-lg: none;
   --control-h: 26px;
   --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 12 12' fill='none' stroke='%23bdbdbd' stroke-width='1.55' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.75 4.5 6 7.75 9.25 4.5'/%3E%3C/svg%3E");
   --font-sans: "ImageBotIosevka", "Iosevka Term", "Iosevka", "IosevkaTerm Nerd Font", ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, "PingFang SC", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -160,7 +162,9 @@
   --log-bg: #f3f3f0;
   --log-text: #18181a;
   --shadow: 0 0 0 1px #8a8a8f;
-  --shadow-float: 0 8px 24px rgba(24, 24, 26, 0.14);
+  --shadow-float: none;
+  --shadow-md: none;
+  --shadow-lg: none;
 }
 
 * {
@@ -450,6 +454,8 @@ header .user-menu-wrap > .btn.btn-icon-settings svg {
   background: var(--bg-2);
   border: 1px solid var(--line);
   box-shadow: var(--shadow-float);
+  contain: layout style paint;
+  will-change: transform;
 }
 
 .user-menu-panel .btn,
@@ -2318,9 +2324,7 @@ th {
   top: calc(66.67% + 24px);
   padding: 2px 8px;
   border-radius: 3px;
-  background: rgba(13, 17, 23, 0.82);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgba(13, 17, 23, 0.90);
   border: 1px solid rgba(240, 246, 252, 0.22);
   color: #f0f6fc;
   font-size: 11.5px;
@@ -2354,9 +2358,7 @@ th {
   height: 24px;
   padding: 0;
   border-radius: 3px;
-  background: rgba(13, 17, 23, 0.88);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
+  background: rgba(13, 17, 23, 0.92);
   border: 1px solid rgba(240, 246, 252, 0.34);
   color: #f0f6fc;
   display: inline-flex;
@@ -2398,9 +2400,7 @@ th {
   height: 34px;
   padding: 0;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.88);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
+  background: rgba(255, 255, 255, 0.94);
   color: #1f2328;
   border: 1px solid rgba(9, 14, 20, 0.28);
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.24);
@@ -3346,11 +3346,11 @@ th {
 
 .ds-float-bar {
   pointer-events: auto;
-  background: color-mix(in srgb, var(--bg-2) 94%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--bg-2);
   border: 1px solid var(--line-hover);
   border-radius: 4px;
   box-shadow: var(--shadow-float);
+  contain: layout style;
 }
 
 .ds-float-toolbar {
@@ -3439,7 +3439,7 @@ th {
   max-width: min(436px, calc(100vw - 440px));
   background: var(--bg);
   border: 1px solid var(--line-hover, var(--line));
-  box-shadow: var(--shadow-lg, 0 12px 32px rgba(0, 0, 0, 0.24));
+  box-shadow: none;
   z-index: 60;
   opacity: 0;
   visibility: hidden;
@@ -3861,8 +3861,7 @@ th {
   gap: 8px;
   max-width: 100%;
   padding: 5px 10px 5px 12px;
-  background: color-mix(in srgb, var(--bg-2) 95%, transparent);
-  backdrop-filter: blur(8px);
+  background: var(--bg-2);
   border: 1px solid var(--line-hover);
   border-radius: 4px;
   box-shadow: var(--shadow-float);
@@ -15314,6 +15313,130 @@ th {
   overflow-y: auto;
 }
 
+.cm-queue-summary {
+  flex: 0 0 auto;
+  padding: 6px 12px;
+  font-size: 11px;
+  color: var(--text-2);
+  background: var(--bg-3);
+  border-bottom: 1px solid var(--line);
+}
+
+.cm-queue-item {
+  cursor: default;
+}
+
+.cm-queue-owner-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.cm-prio-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  border-radius: 0;
+}
+
+.cm-prio-badge.is-high {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--bg-active);
+}
+
+.cm-prio-badge.is-low {
+  color: var(--text-2);
+  background: var(--bg-3);
+}
+
+.cm-prio-ctrl {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
+
+.cm-prio-label {
+  font-size: 11px;
+  color: var(--text-2);
+}
+
+.cm-prio-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cm-prio-btn {
+  height: 22px;
+  min-width: 24px;
+  padding: 0 6px;
+  font-size: 11px;
+  line-height: 20px;
+  color: var(--text);
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.cm-prio-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--bg-active);
+}
+
+.cm-node-actions {
+  margin-top: 6px;
+}
+
+.cm-node-toggle-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 20px;
+  color: var(--text-2);
+  background: var(--bg-1);
+  border: 1px solid var(--line);
+  border-radius: 0;
+  cursor: pointer;
+}
+
+.cm-node-toggle-btn:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.cm-node-toggle-btn.is-resume {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: var(--bg-active);
+  font-weight: 600;
+}
+
+.cm-node-icon.is-paused {
+  color: var(--warn, #d97706);
+  border-color: var(--warn, #d97706);
+}
+
+.cm-status-dot.is-paused {
+  background: var(--warn, #d97706);
+}
+
 .cm-queue-empty {
   padding: 20px 14px;
   display: flex;
@@ -19084,13 +19207,13 @@ th {
 
 .tr-worker-cmd-pre {
   margin: 0;
-  padding: 10px 12px;
-  background: #0d1117;
-  color: #c9d1d9;
+  padding: 12px 14px;
+  background: var(--bg-3);
+  color: var(--text);
   border: 1px solid var(--line);
   font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.55;
+  font-size: 12px;
+  line-height: 1.6;
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
@@ -20514,7 +20637,7 @@ input[type="number"].tr-topo-compact-input {
   padding: 16px 20px 14px;
   border: 1px solid var(--line);
   background: var(--bg);
-  box-shadow: var(--shadow-lg, 0 14px 36px rgba(0, 0, 0, 0.22));
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   gap: 14px;
@@ -20544,7 +20667,7 @@ input[type="number"].tr-topo-compact-input {
   max-width: calc(100vw - 24px);
   border: 1px solid var(--line);
   background: var(--bg);
-  box-shadow: var(--shadow-lg, 0 14px 36px rgba(0, 0, 0, 0.22));
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   user-select: none;

@@ -16,6 +16,58 @@ function formatRelativeAge(isoStr) {
   return `${Math.floor(diffSec / 86400)} 天前`;
 }
 
+function formatShortDateTime(isoStr) {
+  if (!isoStr) return "--";
+  const d = new Date(isoStr);
+  if (!Number.isFinite(d.getTime())) return "--";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function formatDurationEstimate(sec) {
+  const s = Math.max(15, Math.round(Number(sec) || 0));
+  if (s < 90) return `约 ${s} 秒`;
+  const mins = Math.round(s / 60);
+  if (mins < 60) return `约 ${mins} 分钟`;
+  const hrs = s / 3600;
+  if (hrs < 10) return `约 ${hrs.toFixed(1)} 小时`;
+  return `约 ${Math.round(hrs)} 小时`;
+}
+
+function estimateTrainingRunSeconds(r) {
+  if (Number.isFinite(Number(r?.eta_seconds)) && Number(r.eta_seconds) > 0) {
+    return Number(r.eta_seconds);
+  }
+  const hp = r?.hyperparams && typeof r.hyperparams === "object" ? r.hyperparams : {};
+  const epochs = Math.max(1, Number(r?.total_epochs || hp.epochs || 40));
+  const patch = Number(hp.patch_size || hp.imgsz || 512);
+  const arch = String(r?.arch_id || "").toLowerCase();
+  // 按常见单卡 GPU（8~24GB）经验速度估算每 Epoch 耗时
+  let secPerEpoch = 18;
+  if (arch.includes("swin") || arch.includes("convnext") || arch.includes("dual")) {
+    secPerEpoch = 28;
+  } else if (arch.includes("yolo")) {
+    secPerEpoch = 14;
+  }
+  if (patch >= 1024) secPerEpoch *= 1.8;
+  else if (patch >= 768) secPerEpoch *= 1.35;
+  return epochs * secPerEpoch + 25;
+}
+
+function estimateInferenceJobSeconds(j) {
+  const tiles = Number(j?.total_tiles || 0);
+  if (tiles > 0) {
+    return tiles * 0.55 + 20;
+  }
+  const params = j?.params && typeof j.params === "object" ? j.params : {};
+  const areaKm2 = Number(params.aoi_area_km2 || params.area_km2 || 0);
+  if (areaKm2 > 0) {
+    // 粗估约 35 km²/分钟（含切图、推理与矢量入库）
+    return Math.max(30, (areaKm2 / 35) * 60 + 20);
+  }
+  return 120;
+}
+
 function vramLevelClass(pct) {
   if (pct >= 90) return "is-crit";
   if (pct >= 75) return "is-warn";
@@ -47,19 +99,61 @@ export function initComputeModule(ctx) {
     workers: [],
     architectures: [],
     activeJobs: [],
+    activeTrainingRuns: [],
+    canManagePriority: false,
     sharedAiDir: "",
     pluginDir: "",
     guideTab: "cli", // "cli" | "docker" | "plugin"
     pollTimer: null,
   };
 
-  async function apiJson(url) {
-    const resp = await fetch(url, { credentials: "same-origin" });
+  async function apiJson(url, opts = {}) {
+    const resp = await fetch(url, { credentials: "same-origin", ...opts });
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
       throw new Error(data.error || data.message || `HTTP ${resp.status}`);
     }
     return data;
+  }
+
+  async function toggleWorkerPaused(workerId, nextPaused) {
+    try {
+      await apiJson(
+        `/api/v1/training/workers/${encodeURIComponent(workerId)}/paused`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paused: Boolean(nextPaused) }),
+        }
+      );
+      showToast(
+        nextPaused
+          ? `已暂停节点 ${workerId} 接受新任务（当前运行中任务不受影响）`
+          : `已恢复节点 ${workerId} 接受新任务`
+      );
+      await refreshComputeWorkspace({ silent: true });
+    } catch (err) {
+      showToast(`切换节点调度状态失败: ${err.message}`);
+    }
+  }
+
+  async function adjustTaskPriority(kind, id, action) {
+    try {
+      const res = await apiJson(
+        `/api/v1/compute/queue/${encodeURIComponent(kind)}/${encodeURIComponent(id)}/priority`,
+        {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action }),
+        }
+      );
+      const p = Number(res.priority || 0);
+      const label = action === "top" ? "已置顶" : action === "up" ? "已提高优先级" : "已降低优先级";
+      showToast(`${label}（当前优先级 ${p >= 0 ? `+${p}` : p}）`);
+      await refreshComputeWorkspace({ silent: true });
+    } catch (err) {
+      showToast(`调整任务优先级失败: ${err.message}`);
+    }
   }
 
   function updateNavBadge() {
@@ -76,15 +170,20 @@ export function initComputeModule(ctx) {
 
   function buildUnifiedQueueItems() {
     const items = [];
+    const seenRunIds = new Set();
     for (const j of cmState.activeJobs) {
+      const estSec = estimateInferenceJobSeconds(j);
       items.push({
         id: j.job_id,
         kind: "inference",
         kindLabel: "AI 解译",
         status: j.status,
+        priority: Number(j.priority || 0),
         title: j.model_name || "AI 解译任务",
         sub: j.dataset_code || "",
         workerId: j.worker_id || "",
+        createdBy: j.created_by || "",
+        estimatedDuration: formatDurationEstimate(estSec),
         progressPct: Math.max(0, Math.min(100, Math.round(Number(j.progress_pct || 0)))),
         detail:
           j.status === "RUNNING"
@@ -93,44 +192,93 @@ export function initComputeModule(ctx) {
         createdAt: j.created_at || "",
       });
     }
+    for (const r of cmState.activeTrainingRuns) {
+      seenRunIds.add(String(r.run_id));
+      const estSec = estimateTrainingRunSeconds(r);
+      items.push({
+        id: r.run_id,
+        kind: "training",
+        kindLabel: "模型训练",
+        status: r.status,
+        priority: Number(r.priority || 0),
+        title: r.run_name || r.training_project_name || `训练 #${r.run_number || ""}`,
+        sub: r.arch_id || r.training_project_code || "",
+        workerId: r.worker_id || "",
+        createdBy: r.created_by || "",
+        estimatedDuration: formatDurationEstimate(estSec),
+        progressPct:
+          r.status === "RUNNING"
+            ? Math.max(0, Math.min(100, Math.round(Number(r.progress_pct || 0))))
+            : null,
+        detail: r.status === "RUNNING" ? `Epoch ${r.current_epoch || 0}/${r.total_epochs || "?"}` : "排队等待算力认领",
+        createdAt: r.created_at || "",
+      });
+    }
     for (const w of cmState.workers) {
-      if (w.is_online && w.active_run_id) {
+      if (w.is_online && w.active_run_id && !seenRunIds.has(String(w.active_run_id))) {
         items.push({
           id: w.active_run_id,
           kind: "training",
           kindLabel: "模型训练",
           status: "RUNNING",
+          priority: 0,
           title: `训练运行 ${w.active_run_id}`,
           sub: w.gpu_name || w.device_kind || "GPU",
           workerId: w.worker_id,
+          createdBy: "",
+          estimatedDuration: "",
           progressPct: null,
           detail: "GPU 训练执行中",
           createdAt: w.last_heartbeat_at || "",
         });
       }
     }
-    // 运行中优先，其次排队等待
+    // 运行中优先，其次按排队调度优先级（priority DESC, createdAt ASC）
     const rank = { RUNNING: 0, STOPPING: 1, QUEUED: 2 };
-    items.sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
+    items.sort((a, b) => {
+      const dr = (rank[a.status] ?? 9) - (rank[b.status] ?? 9);
+      if (dr !== 0) return dr;
+      if (a.status === "QUEUED" && b.status === "QUEUED") {
+        const dp = (b.priority || 0) - (a.priority || 0);
+        if (dp !== 0) return dp;
+        return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+      }
+      return String(b.createdAt || "").localeCompare(String(a.createdAt || ""));
+    });
     return items;
   }
 
   async function refreshComputeWorkspace({ silent = true } = {}) {
     try {
-      const [workersRes, archRes, jobsRes] = await Promise.all([
+      const [workersRes, archRes, queueRes] = await Promise.all([
         apiJson("/api/v1/training/workers").catch(() => ({ workers: [] })),
         apiJson("/api/v1/training/architectures").catch(() => ({ architectures: [] })),
         state.authenticated
-          ? apiJson("/api/v1/ai-inference/jobs").catch(() => ({ jobs: [] }))
-          : Promise.resolve({ jobs: [] }),
+          ? apiJson("/api/v1/compute/queue").catch(() => ({
+              can_manage_priority: false,
+              inference_jobs: [],
+              training_runs: [],
+            }))
+          : Promise.resolve({
+              can_manage_priority: false,
+              inference_jobs: [],
+              training_runs: [],
+            }),
       ]);
       cmState.workers = Array.isArray(workersRes.workers) ? workersRes.workers : [];
       cmState.architectures = Array.isArray(archRes.architectures) ? archRes.architectures : [];
       cmState.sharedAiDir = archRes.shared_ai_dir || cmState.sharedAiDir || "";
       cmState.pluginDir = archRes.plugin_dir || cmState.pluginDir || "";
-      const allJobs = Array.isArray(jobsRes.jobs) ? jobsRes.jobs : [];
-      cmState.activeJobs = allJobs.filter(
+      cmState.canManagePriority = Boolean(
+        queueRes.can_manage_priority || (state.authenticated && state.role === "admin")
+      );
+      const infJobs = Array.isArray(queueRes.inference_jobs) ? queueRes.inference_jobs : [];
+      cmState.activeJobs = infJobs.filter(
         (j) => j.status === "RUNNING" || j.status === "QUEUED" || j.status === "STOPPING"
+      );
+      const trRuns = Array.isArray(queueRes.training_runs) ? queueRes.training_runs : [];
+      cmState.activeTrainingRuns = trRuns.filter(
+        (r) => r.status === "RUNNING" || r.status === "QUEUED" || r.status === "STOPPING"
       );
 
       updateNavBadge();
@@ -154,6 +302,8 @@ export function initComputeModule(ctx) {
     const q = ($("inp-compute-queue-search")?.value || "").trim().toLowerCase();
     const sf = $("sel-compute-queue-status")?.value || "";
     const allItems = buildUnifiedQueueItems();
+    const runCnt = allItems.filter((it) => it.status === "RUNNING" || it.status === "STOPPING").length;
+    const queuedCnt = allItems.filter((it) => it.status === "QUEUED").length;
     const filtered = allItems.filter((it) => {
       if (sf && it.status !== sf) return false;
       if (
@@ -164,6 +314,12 @@ export function initComputeModule(ctx) {
       }
       return true;
     });
+    const sumEl = $("compute-queue-summary");
+    if (sumEl) {
+      const filterSuffix =
+        filtered.length !== allItems.length ? ` · 当前显示 ${filtered.length}` : "";
+      sumEl.textContent = `队列长度 ${allItems.length} · 运行 ${runCnt} · 等待 ${queuedCnt}${filterSuffix}`;
+    }
 
     if (allItems.length === 0) {
       listEl.innerHTML = `
@@ -190,11 +346,19 @@ export function initComputeModule(ctx) {
     listEl.innerHTML = filtered
       .map((it) => {
         const isRun = it.status === "RUNNING";
+        const isQueued = it.status === "QUEUED";
+        const prio = Number(it.priority || 0);
         const stBadge = isRun
           ? `<span class="tr-badge is-running">${
               it.progressPct != null ? `运行中 ${it.progressPct}%` : "运行中"
             }</span>`
           : `<span class="tr-badge is-warn">等待中</span>`;
+        const prioBadge =
+          isQueued && prio !== 0
+            ? `<span class="cm-prio-badge ${prio > 0 ? "is-high" : "is-low"}" title="调度优先级（数值越大越优先认领）">P${
+                prio > 0 ? `+${prio}` : prio
+              }</span>`
+            : "";
         const progHtml =
           isRun && it.progressPct != null
             ? `<div class="compute-mini-vram">
@@ -202,10 +366,48 @@ export function initComputeModule(ctx) {
                  <span class="mono-text" style="font-size:10.5px;color:var(--text-2)">${it.progressPct}%</span>
                </div>`
             : "";
+        const prioCtrlHtml =
+          isQueued && cmState.canManagePriority
+            ? `<div class="cm-prio-ctrl" data-cm-prio-wrap="1">
+                 <span class="cm-prio-label mono-text">优先级 ${prio > 0 ? `+${prio}` : prio}</span>
+                 <div class="cm-prio-btns">
+                   <button type="button" class="cm-prio-btn" data-cm-prio-kind="${escapeHtml(
+                     it.kind
+                   )}" data-cm-prio-id="${escapeHtml(it.id)}" data-cm-prio-act="top" title="置顶最优先调度">置顶</button>
+                   <button type="button" class="cm-prio-btn" data-cm-prio-kind="${escapeHtml(
+                     it.kind
+                   )}" data-cm-prio-id="${escapeHtml(it.id)}" data-cm-prio-act="up" title="提高优先级 (+10)">↑</button>
+                   <button type="button" class="cm-prio-btn" data-cm-prio-kind="${escapeHtml(
+                     it.kind
+                   )}" data-cm-prio-id="${escapeHtml(it.id)}" data-cm-prio-act="down" title="降低优先级 (-10)">↓</button>
+                 </div>
+               </div>`
+            : "";
+        const ownerMetaParts = [];
+        if (it.createdBy) ownerMetaParts.push(`<span>${escapeHtml(it.createdBy)}</span>`);
+        if (it.createdAt) {
+          ownerMetaParts.push(
+            `<span class="mono-text" title="创建于 ${escapeHtml(it.createdAt)}">${escapeHtml(
+              formatShortDateTime(it.createdAt)
+            )}</span>`
+          );
+        }
+        if (it.estimatedDuration) {
+          ownerMetaParts.push(
+            `<span title="按任务规模与单卡 GPU 经验速度粗略估算">预计 ${escapeHtml(
+              it.estimatedDuration
+            )}</span>`
+          );
+        }
+        const ownerMetaHtml =
+          ownerMetaParts.length > 0
+            ? `<div class="cm-queue-owner-meta">${ownerMetaParts.join("<span>·</span>")}</div>`
+            : "";
         return `
-          <div class="tr-side-item cm-queue-item" data-cm-jump="${escapeHtml(it.kind)}">
+          <div class="tr-side-item cm-queue-item">
             <div class="tr-side-item-head">
               ${stBadge}
+              ${prioBadge}
               <span class="tr-side-item-title" title="${escapeHtml(it.title)}">${escapeHtml(
                 it.title
               )}</span>
@@ -216,14 +418,19 @@ export function initComputeModule(ctx) {
               <span>·</span>
               <span class="mono-text">${escapeHtml(it.workerId || "等待认领")}</span>
             </div>
+            ${ownerMetaHtml}
             ${progHtml}
+            ${prioCtrlHtml}
           </div>
         `;
       })
       .join("");
 
-    listEl.querySelectorAll("[data-cm-jump]").forEach((row) => {
-      row.addEventListener("click", () => switchTab(row.dataset.cmJump));
+    listEl.querySelectorAll("[data-cm-prio-act]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        adjustTaskPriority(btn.dataset.cmPrioKind, btn.dataset.cmPrioId, btn.dataset.cmPrioAct);
+      });
     });
   }
 
@@ -247,8 +454,23 @@ export function initComputeModule(ctx) {
     const shownArchs = archs.slice(0, 6);
     const extraArchCnt = Math.max(0, archs.length - shownArchs.length);
 
-    const statusCls = !w.is_online ? "is-offline" : isBusy ? "is-busy" : "is-idle";
-    const statusLabel = !w.is_online ? "已离线" : isBusy ? "执行任务中" : "在线空闲";
+    const isPaused = Boolean(w.paused);
+    const statusCls = !w.is_online
+      ? "is-offline"
+      : isBusy
+      ? "is-busy"
+      : isPaused
+      ? "is-paused"
+      : "is-idle";
+    const statusLabel = !w.is_online
+      ? "已离线"
+      : isBusy
+      ? isPaused
+        ? "执行中 · 暂停接新单"
+        : "执行任务中"
+      : isPaused
+      ? "已暂停接单"
+      : "在线空闲";
 
     // 右侧任务区块
     let taskBlockHtml = "";
@@ -294,6 +516,15 @@ export function initComputeModule(ctx) {
           <div class="cm-task-sub">正在执行深度学习训练迭代</div>
         </div>
       `;
+    } else if (isPaused) {
+      taskBlockHtml = `
+        <div class="cm-task-card is-paused">
+          <div class="cm-task-head">
+            <span class="tr-badge is-warn">已暂停接受任务</span>
+          </div>
+          <div class="cm-task-idle-text">管理员已暂停该节点认领新任务，点击左侧「恢复接单」即可重新参与调度</div>
+        </div>
+      `;
     } else {
       taskBlockHtml = `
         <div class="cm-task-card is-idle">
@@ -304,6 +535,17 @@ export function initComputeModule(ctx) {
         </div>
       `;
     }
+
+    const pauseBtnHtml =
+      w.is_online && cmState.canManagePriority
+        ? `<div class="cm-node-actions">
+             <button type="button" class="cm-node-toggle-btn${
+               isPaused ? " is-resume" : ""
+             }" data-cm-worker-pause="${escapeHtml(w.worker_id)}" data-cm-next-paused="${
+               isPaused ? "0" : "1"
+             }">${isPaused ? "恢复接单" : "暂停接单"}</button>
+           </div>`
+        : "";
 
     return `
       <div class="cm-topo-row ${statusCls}">
@@ -323,10 +565,11 @@ export function initComputeModule(ctx) {
             <div class="cm-node-sub">${escapeHtml(statusLabel)} · ${escapeHtml(
               formatRelativeAge(w.last_heartbeat_at)
             )}</div>
+            ${pauseBtnHtml}
           </div>
         </div>
 
-        <div class="cm-flow-wire ${w.is_online ? "is-ready" : ""}${isBusy ? " is-active" : ""}" aria-hidden="true">
+        <div class="cm-flow-wire ${w.is_online && !isPaused ? "is-ready" : ""}${isBusy ? " is-active" : ""}" aria-hidden="true">
           <i class="cm-wire-pin"></i><span class="cm-wire-line"></span><i class="cm-wire-pin"></i>
         </div>
 
@@ -370,7 +613,7 @@ export function initComputeModule(ctx) {
           </div>
         </div>
 
-        <div class="cm-flow-wire ${w.is_online ? "is-ready" : ""}${isBusy ? " is-active" : ""}" aria-hidden="true">
+        <div class="cm-flow-wire ${w.is_online && !isPaused ? "is-ready" : ""}${isBusy ? " is-active" : ""}" aria-hidden="true">
           <i class="cm-wire-pin"></i><span class="cm-wire-line"></span><i class="cm-wire-pin"></i>
         </div>
 
@@ -385,6 +628,7 @@ export function initComputeModule(ctx) {
     if (!ws || !cmState.active) return;
 
     const online = cmState.workers.filter((w) => w.is_online);
+    const pausedOnline = online.filter((w) => w.paused);
     const busyTrain = online.filter((w) => w.active_run_id);
     const runningInf = cmState.activeJobs.filter((j) => j.status === "RUNNING");
     const queuedInf = cmState.activeJobs.filter((j) => j.status === "QUEUED");
@@ -404,43 +648,8 @@ export function initComputeModule(ctx) {
     ).length;
     const builtinArchCnt = Math.max(0, cmState.architectures.length - pluginArchCnt);
 
-    const cliCmd = `ib-modules all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
-    const dockerCmd = `docker run -d --name ib-modules-worker --gpus all --network host \\\n  -v "${sharedDir}:${sharedDir}" \\\n  -e CATALOG_AUTH_TOKEN="<CATALOG_AUTH_TOKEN>" \\\n  imagebot/ib-modules:latest all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
-
     // 在线节点排前，离线节点排后
     const sortedWorkers = [...cmState.workers].sort((a, b) => Number(Boolean(b.is_online)) - Number(Boolean(a.is_online)));
-
-    let guideBodyHtml = "";
-    if (cmState.guideTab === "docker") {
-      guideBodyHtml = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-          <span class="muted-text" style="font-size:12px">Docker GPU 容器化守护启动（挂载共享目录零拷贝读写样本与权重）</span>
-          <button type="button" id="btn-compute-copy-docker" class="btn btn-xs">复制 Docker 命令</button>
-        </div>
-        <pre class="tr-worker-cmd-pre" translate="no">${escapeHtml(dockerCmd)}</pre>
-      `;
-    } else if (cmState.guideTab === "plugin") {
-      guideBodyHtml = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
-          <span style="font-size:12.5px">插件挂载路径：<code class="mono-text" translate="no">${escapeHtml(
-            pluginDir
-          )}</code></span>
-          <button type="button" id="btn-compute-copy-plugin" class="btn btn-xs">复制插件目录</button>
-        </div>
-        <div class="muted-text" style="font-size:12.5px;line-height:1.65">
-          1. <strong>零代码声明扩展</strong>：在目录中新建 <code translate="no">models.yaml</code> 或 <code translate="no">*.arch.json</code>，即可直接扩展任意 Ultralytics（如 YOLO26-OBB）、SMP 分割或 timm 分类骨干。<br/>
-          2. <strong>自定义 PyTorch 网络</strong>：放入带 <code translate="no">@register_model(...)</code> 装饰器的 <code translate="no">*.py</code> 模块，算力节点心跳时自动上报注册并按 <code translate="no">supported_archs</code> 精准认领任务。
-        </div>
-      `;
-    } else {
-      guideBodyHtml = `
-        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-          <span class="muted-text" style="font-size:12px">本地 Python / Conda GPU 环境直接启动 Worker（同时承载模型训练与 AI 解译）</span>
-          <button type="button" id="btn-compute-copy-cli" class="btn btn-xs">复制启动命令</button>
-        </div>
-        <pre class="tr-worker-cmd-pre" translate="no">${escapeHtml(cliCmd)}</pre>
-      `;
-    }
 
     ws.innerHTML = `
       <div class="tr-model-body cm-stage-body">
@@ -490,7 +699,10 @@ export function initComputeModule(ctx) {
               <small>${
                 queuedInf.length > 0
                   ? `${queuedInf.length} 个任务排队等待中`
-                  : `${Math.max(0, online.length - busyTrain.length - runningInf.length)} 个节点空闲可用`
+                  : `${Math.max(
+                      0,
+                      online.length - busyTrain.length - runningInf.length - pausedOnline.length
+                    )} 个节点空闲可用${pausedOnline.length > 0 ? ` · ${pausedOnline.length} 个已暂停` : ""}`
               }</small>
             </div>
             <div class="cm-kpi-block">
@@ -507,6 +719,11 @@ export function initComputeModule(ctx) {
               <h3 class="anat-fig-name">参与的 GPU 计算节点</h3>
               <span class="muted-text mono-text" style="font-size:11.5px">${sortedWorkers.length} 个已注册节点</span>
             </div>
+            <div class="anat-corner anat-corner-ctrl">
+              <div class="anat-btn-group">
+                <button type="button" id="btn-compute-open-onboard" class="anat-btn">节点接入方法</button>
+              </div>
+            </div>
           </div>
 
           <div class="cm-anat-ruler is-topo" aria-hidden="true">
@@ -521,28 +738,9 @@ export function initComputeModule(ctx) {
             ${
               sortedWorkers.length > 0
                 ? sortedWorkers.map(renderWorkerTopologyRow).join("")
-                : `<div class="empty-hint" style="padding:28px 14px">尚无注册的 GPU 计算节点，请参考下方接入方法启动 ib-modules Worker。</div>`
+                : `<div class="empty-hint" style="padding:28px 14px">尚无注册的 GPU 计算节点，请点击右上角「节点接入方法」启动 ib-modules Worker。</div>`
             }
           </div>
-        </div>
-
-        <!-- 3. 新的计算节点接入方法 -->
-        <div class="tr-card cm-onboard-card">
-          <div class="tr-card-head">
-            <strong>新的计算节点接入方法</strong>
-            <div class="compute-guide-tabs" role="tablist">
-              <button type="button" class="compute-guide-tab${
-                cmState.guideTab === "cli" ? " active" : ""
-              }" data-compute-guide="cli">本地 Python 启动</button>
-              <button type="button" class="compute-guide-tab${
-                cmState.guideTab === "docker" ? " active" : ""
-              }" data-compute-guide="docker">Docker GPU 容器</button>
-              <button type="button" class="compute-guide-tab${
-                cmState.guideTab === "plugin" ? " active" : ""
-              }" data-compute-guide="plugin">动态模型插件 (${pluginArchCnt})</button>
-            </div>
-          </div>
-          <div style="padding:12px 14px">${guideBodyHtml}</div>
         </div>
       </div>
     `;
@@ -550,13 +748,134 @@ export function initComputeModule(ctx) {
     $("btn-compute-stage-refresh")?.addEventListener("click", () =>
       refreshComputeWorkspace({ silent: false })
     );
+    $("btn-compute-open-onboard")?.addEventListener("click", () => {
+      openComputeOnboardModal();
+    });
+    ws.querySelectorAll("[data-cm-worker-pause]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleWorkerPaused(btn.dataset.cmWorkerPause, btn.dataset.cmNextPaused === "1");
+      });
+    });
     ws.querySelectorAll("[data-cm-jump]").forEach((el) => {
       el.addEventListener("click", () => switchTab(el.dataset.cmJump));
     });
-    ws.querySelectorAll("[data-compute-guide]").forEach((btn) => {
+    if ($("modal-compute-onboard") && !$("modal-compute-onboard").classList.contains("hidden")) {
+      renderComputeOnboardModalBody();
+    }
+  }
+
+  function ensureComputeOnboardModal() {
+    let modal = $("modal-compute-onboard");
+    if (modal) return modal;
+    modal = document.createElement("div");
+    modal.id = "modal-compute-onboard";
+    modal.className = "modal-backdrop hidden";
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.setAttribute("aria-label", "新的计算节点接入方法");
+    modal.innerHTML = `
+      <div class="modal-card" style="width:min(760px, 92vw);max-width:760px;height:min(360px, 80vh)">
+        <div class="modal-head">
+          <h3>新的计算节点接入方法</h3>
+          <button type="button" id="btn-compute-onboard-close" class="close-btn" aria-label="关闭">✕</button>
+        </div>
+        <div id="compute-onboard-modal-body" class="modal-body" style="flex:1 1 auto;min-height:0;overflow-y:auto;padding:14px 16px"></div>
+        <div class="modal-foot" style="justify-content:space-between">
+          <span class="muted-text mono-text" style="font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Catalog: ${escapeHtml(
+            window.location.origin
+          )}</span>
+          <button type="button" id="btn-compute-onboard-foot-close" class="btn btn-sm">关闭</button>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(modal);
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeComputeOnboardModal();
+    });
+    $("btn-compute-onboard-close")?.addEventListener("click", closeComputeOnboardModal);
+    $("btn-compute-onboard-foot-close")?.addEventListener("click", closeComputeOnboardModal);
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !modal.classList.contains("hidden")) {
+        e.stopPropagation();
+        closeComputeOnboardModal();
+      }
+    });
+    return modal;
+  }
+
+  function closeComputeOnboardModal() {
+    $("modal-compute-onboard")?.classList.add("hidden");
+  }
+
+  function openComputeOnboardModal() {
+    const modal = ensureComputeOnboardModal();
+    renderComputeOnboardModalBody();
+    modal.classList.remove("hidden");
+  }
+
+  function renderComputeOnboardModalBody() {
+    const body = $("compute-onboard-modal-body");
+    if (!body) return;
+    const sharedDir = cmState.sharedAiDir || "<CATALOG_SHARED_AI_DIR>";
+    const pluginDir = cmState.pluginDir || `${sharedDir}/model-plugins`;
+    const pluginArchCnt = cmState.architectures.filter(
+      (a) => a.source_kind === "PLUGIN" || a.source_kind === "WORKER"
+    ).length;
+    const cliCmd = `ib-modules all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
+    const dockerCmd = `docker run -d --name ib-modules-worker --gpus all --network host \\\n  -v "${sharedDir}:${sharedDir}" \\\n  -e CATALOG_AUTH_TOKEN="<CATALOG_AUTH_TOKEN>" \\\n  imagebot/ib-modules:latest all --catalog-url ${window.location.origin} --shared-dir "${sharedDir}"`;
+
+    let guideBodyHtml = "";
+    if (cmState.guideTab === "docker") {
+      guideBodyHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <span class="muted-text" style="font-size:12px">Docker GPU 容器化守护启动（挂载共享目录零拷贝读写样本与权重）</span>
+          <button type="button" id="btn-compute-copy-docker" class="btn btn-xs">复制 Docker 命令</button>
+        </div>
+        <pre class="tr-worker-cmd-pre" translate="no">${escapeHtml(dockerCmd)}</pre>
+      `;
+    } else if (cmState.guideTab === "plugin") {
+      guideBodyHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <span style="font-size:12.5px">插件挂载路径：<code class="mono-text" translate="no">${escapeHtml(
+            pluginDir
+          )}</code></span>
+          <button type="button" id="btn-compute-copy-plugin" class="btn btn-xs">复制插件目录</button>
+        </div>
+        <div class="muted-text" style="font-size:12.5px;line-height:1.65">
+          1. <strong>零代码声明扩展</strong>：在目录中新建 <code translate="no">models.yaml</code> 或 <code translate="no">*.arch.json</code>，即可直接扩展任意 Ultralytics（如 YOLO26-OBB）、SMP 分割或 timm 分类骨干。<br/>
+          2. <strong>自定义 PyTorch 网络</strong>：放入带 <code translate="no">@register_model(...)</code> 装饰器的 <code translate="no">*.py</code> 模块，算力节点心跳时自动上报注册并按 <code translate="no">supported_archs</code> 精准认领任务。
+        </div>
+      `;
+    } else {
+      guideBodyHtml = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <span class="muted-text" style="font-size:12px">本地 Python / Conda GPU 环境直接启动 Worker（同时承载模型训练与 AI 解译）</span>
+          <button type="button" id="btn-compute-copy-cli" class="btn btn-xs">复制启动命令</button>
+        </div>
+        <pre class="tr-worker-cmd-pre" translate="no">${escapeHtml(cliCmd)}</pre>
+      `;
+    }
+
+    body.innerHTML = `
+      <div class="compute-guide-tabs" role="tablist" style="margin-bottom:12px">
+        <button type="button" class="compute-guide-tab${
+          cmState.guideTab === "cli" ? " active" : ""
+        }" data-compute-guide="cli">本地 Python 启动</button>
+        <button type="button" class="compute-guide-tab${
+          cmState.guideTab === "docker" ? " active" : ""
+        }" data-compute-guide="docker">Docker GPU 容器</button>
+        <button type="button" class="compute-guide-tab${
+          cmState.guideTab === "plugin" ? " active" : ""
+        }" data-compute-guide="plugin">动态模型插件 (${pluginArchCnt})</button>
+      </div>
+      <div>${guideBodyHtml}</div>
+    `;
+
+    body.querySelectorAll("[data-compute-guide]").forEach((btn) => {
       btn.addEventListener("click", () => {
         cmState.guideTab = btn.dataset.computeGuide || "cli";
-        renderComputeStage();
+        renderComputeOnboardModalBody();
       });
     });
     const copyText = async (txt, msg) => {

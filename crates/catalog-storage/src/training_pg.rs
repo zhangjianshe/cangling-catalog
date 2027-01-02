@@ -1086,6 +1086,7 @@ impl CatalogRepository {
             pretrained_backbone: row.get("pretrained_backbone"),
             hyperparams: row.get("hyperparams"),
             status: row.get("status"),
+            priority: row.try_get("priority").unwrap_or(0),
             worker_id: row.get("worker_id"),
             gpu_info: row.get("gpu_info"),
             vram_used_mb: row.get("vram_used_mb"),
@@ -1628,9 +1629,43 @@ impl CatalogRepository {
                     version: r.get("version"),
                     last_heartbeat_at: hb,
                     is_online,
+                    paused: r.try_get("paused").unwrap_or(false),
                 }
             })
             .collect())
+    }
+
+    pub async fn is_ai_worker_paused(&self, worker_id: &str) -> Result<bool, CatalogError> {
+        let paused: Option<bool> = sqlx::query_scalar(
+            "SELECT paused FROM cc_ai_workers WHERE worker_id = $1",
+        )
+        .bind(worker_id.trim())
+        .fetch_optional(self.pool())
+        .await
+        .map_err(|e| db_err("查询算力节点暂停状态失败", e))?;
+        Ok(paused.unwrap_or(false))
+    }
+
+    pub async fn set_ai_worker_paused(
+        &self,
+        worker_id: &str,
+        paused: bool,
+    ) -> Result<bool, CatalogError> {
+        let res = sqlx::query(
+            "UPDATE cc_ai_workers SET paused = $1, updated_at = NOW() WHERE worker_id = $2",
+        )
+        .bind(paused)
+        .bind(worker_id.trim())
+        .execute(self.pool())
+        .await
+        .map_err(|e| db_err("更新算力节点暂停状态失败", e))?;
+        if res.rows_affected() == 0 {
+            return Err(CatalogError::NotFound(format!(
+                "未找到算力节点: {}",
+                worker_id.trim()
+            )));
+        }
+        Ok(paused)
     }
 
     pub async fn list_dynamic_training_architectures(
@@ -1728,7 +1763,7 @@ impl CatalogRepository {
                 FROM cc_training_runs
                 WHERE status = 'QUEUED'
                   AND (cardinality($4::text[]) = 0 OR arch_id = ANY($4))
-                ORDER BY created_at ASC
+                ORDER BY priority DESC, created_at ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
@@ -2270,6 +2305,7 @@ impl CatalogRepository {
             model_name: r.get("model_name"),
             params: r.get("params"),
             status: r.get("status"),
+            priority: r.try_get("priority").unwrap_or(0),
             worker_id: r.get("worker_id"),
             progress_pct: r.get("progress_pct"),
             processed_tiles: r.get("processed_tiles"),
@@ -2399,7 +2435,7 @@ impl CatalogRepository {
                 SELECT job_id
                 FROM cc_ai_inference_jobs
                 WHERE status = 'QUEUED'
-                ORDER BY created_at ASC
+                ORDER BY priority DESC, created_at ASC
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
             )
@@ -3463,6 +3499,139 @@ impl CatalogRepository {
         .map_err(|e| db_err("查询解译项目任务历史失败", e))?;
 
         Ok(rows.iter().map(Self::map_ai_inference_job_row).collect())
+    }
+
+    pub async fn list_active_compute_training_runs(
+        &self,
+        username: Option<&str>,
+        is_admin: bool,
+        limit: i64,
+    ) -> Result<Vec<TrainingRun>, CatalogError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT r.*, tp.code AS training_project_code, tp.name AS training_project_name
+            FROM cc_training_runs r
+            JOIN cc_training_projects tp ON tp.training_project_id = r.training_project_id
+            WHERE r.status IN ('RUNNING', 'STOPPING', 'QUEUED')
+              AND ($1 = TRUE OR ($2::TEXT IS NOT NULL AND r.created_by = $2))
+            ORDER BY
+              CASE r.status
+                WHEN 'RUNNING' THEN 0
+                WHEN 'STOPPING' THEN 1
+                ELSE 2
+              END,
+              r.priority DESC,
+              r.created_at ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(is_admin)
+        .bind(username)
+        .bind(limit.clamp(1, 200))
+        .fetch_all(self.pool())
+        .await
+        .map_err(|e| db_err("查询活跃训练任务队列失败", e))?;
+
+        Ok(rows.iter().map(Self::map_training_run_row).collect())
+    }
+
+    pub async fn adjust_compute_task_priority(
+        &self,
+        kind: &str,
+        id: Uuid,
+        action: &str,
+        explicit_priority: Option<i32>,
+    ) -> Result<i32, CatalogError> {
+        let is_inference = match kind {
+            "inference" => true,
+            "training" => false,
+            _ => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "不支持的算力任务类型: {kind}"
+                )));
+            }
+        };
+
+        let row: Option<(String, i32)> = if is_inference {
+            sqlx::query_as("SELECT status, priority FROM cc_ai_inference_jobs WHERE job_id = $1")
+                .bind(id)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(|e| db_err("查询解译任务优先级失败", e))?
+        } else {
+            sqlx::query_as("SELECT status, priority FROM cc_training_runs WHERE run_id = $1")
+                .bind(id)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(|e| db_err("查询训练任务优先级失败", e))?
+        };
+
+        let Some((status, cur_prio)) = row else {
+            return Err(CatalogError::NotFound("未找到目标算力任务".into()));
+        };
+        if status != "QUEUED" {
+            return Err(CatalogError::InvalidInput(
+                "仅排队等待中 (QUEUED) 的任务支持调整调度优先级".into(),
+            ));
+        }
+
+        let new_prio = match action {
+            "top" => {
+                let max_prio: i32 = if is_inference {
+                    sqlx::query_scalar(
+                        "SELECT COALESCE(MAX(priority), 0) FROM cc_ai_inference_jobs WHERE status = 'QUEUED' AND job_id <> $1",
+                    )
+                    .bind(id)
+                    .fetch_one(self.pool())
+                    .await
+                    .map_err(|e| db_err("查询最高解译优先级失败", e))?
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT COALESCE(MAX(priority), 0) FROM cc_training_runs WHERE status = 'QUEUED' AND run_id <> $1",
+                    )
+                    .bind(id)
+                    .fetch_one(self.pool())
+                    .await
+                    .map_err(|e| db_err("查询最高训练优先级失败", e))?
+                };
+                if cur_prio > max_prio {
+                    cur_prio
+                } else {
+                    (max_prio + 10).clamp(-1000, 1000)
+                }
+            }
+            "up" => (cur_prio + 10).clamp(-1000, 1000),
+            "down" => (cur_prio - 10).clamp(-1000, 1000),
+            "reset" => 0,
+            "set" => explicit_priority.unwrap_or(0).clamp(-1000, 1000),
+            _ => {
+                return Err(CatalogError::InvalidInput(format!(
+                    "不支持的优先级调整动作: {action}"
+                )));
+            }
+        };
+
+        if is_inference {
+            sqlx::query(
+                "UPDATE cc_ai_inference_jobs SET priority = $1, updated_at = NOW() WHERE job_id = $2 AND status = 'QUEUED'",
+            )
+            .bind(new_prio)
+            .bind(id)
+            .execute(self.pool())
+            .await
+            .map_err(|e| db_err("更新解译任务优先级失败", e))?;
+        } else {
+            sqlx::query(
+                "UPDATE cc_training_runs SET priority = $1, updated_at = NOW() WHERE run_id = $2 AND status = 'QUEUED'",
+            )
+            .bind(new_prio)
+            .bind(id)
+            .execute(self.pool())
+            .await
+            .map_err(|e| db_err("更新训练任务优先级失败", e))?;
+        }
+
+        Ok(new_prio)
     }
 
     pub async fn set_asset_inference_project(

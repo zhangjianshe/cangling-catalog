@@ -30,6 +30,16 @@ let resizeCurtainTimer = null;
 let watchingFrames = false;
 let cameraWatchStopTimer = null;
 let fastPointerTracking = false;
+let externalPaused = false;
+
+function applyEffectivePauseState() {
+  if (!ready) return;
+  try {
+    callNative("pause", Boolean(externalPaused || document.hidden));
+  } catch {
+    // ignore
+  }
+}
 
 function syncNativeFrameWatch(wantWatch) {
   const next = Boolean(wantWatch);
@@ -716,6 +726,16 @@ const catalogEarth = {
       return false;
     }
   },
+  setPaused(paused) {
+    const next = Boolean(paused);
+    if (externalPaused === next) return next;
+    externalPaused = next;
+    applyEffectivePauseState();
+    return externalPaused;
+  },
+  isPaused() {
+    return Boolean(externalPaused || document.hidden);
+  },
 };
 
 window.catalogEarth = catalogEarth;
@@ -754,6 +774,7 @@ window.imageBotEarth = catalogEarth;
       callNative("raster_display_style", pendingRasterDisplayStyle);
       ready = true;
       lastViewJson = JSON.stringify(view);
+      applyEffectivePauseState();
       emit("ready", view);
       emit("camera", view);
     } catch (err) {
@@ -811,11 +832,7 @@ document.addEventListener("visibilitychange", () => {
       persistCameraViewNow();
     }
   }
-  try {
-    callNative("pause", document.hidden);
-  } catch {
-    // ignore
-  }
+  applyEffectivePauseState();
 });
 
 window.addEventListener("pagehide", () => {

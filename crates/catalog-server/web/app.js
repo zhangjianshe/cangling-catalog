@@ -556,8 +556,21 @@ function showToast(msg) {
   setTimeout(() => el.remove(), 2800);
 }
 
+function syncEarthRenderPauseState() {
+  const earth = getEarth();
+  if (!earth || typeof earth.setPaused !== "function") return;
+  const nonMapTab = state.activeTab === "compute" || state.activeTab === "training";
+  const userMenuOpen = Boolean($("user-menu-panel") && !$("user-menu-panel").hidden);
+  const metaPanelOpen = Boolean($("meta-panel") && !$("meta-panel").hidden);
+  const modalOpen = Boolean(
+    document.querySelector(".modal-backdrop:not(.hidden), .overlay:not(.hidden)")
+  );
+  earth.setPaused(nonMapTab || userMenuOpen || metaPanelOpen || modalOpen);
+}
+
 function openModal(id) {
   $(id).classList.remove("hidden");
+  syncEarthRenderPauseState();
 }
 
 function closeModal(id) {
@@ -566,6 +579,7 @@ function closeModal(id) {
   if (el) {
     el.classList.add("hidden");
   }
+  syncEarthRenderPauseState();
   if (id === "modal-inf-pipeline") {
     renderInferenceProjectPipelineList();
   }
@@ -933,6 +947,7 @@ function setUserMenuOpen(open) {
   if (!panel || !btn) return;
   panel.hidden = !open;
   btn.setAttribute("aria-expanded", open ? "true" : "false");
+  syncEarthRenderPauseState();
 }
 
 function setMetaPanelOpen(open) {
@@ -941,6 +956,7 @@ function setMetaPanelOpen(open) {
   if (!panel || !btn) return;
   panel.hidden = !open;
   btn.setAttribute("aria-expanded", open ? "true" : "false");
+  syncEarthRenderPauseState();
 }
 
 function renderMetaPanel() {
@@ -3367,6 +3383,7 @@ function attachEarthBridgeListeners(bridge, iframeWin) {
   }
 
   bridge.on("ready", (cam) => {
+    syncEarthRenderPauseState();
     syncEarthThemeBackground();
     syncEarthBaseLayers();
     updateEarthStatusBarFromCamera(cam);
@@ -4435,6 +4452,121 @@ async function handleLogout() {
     return;
   }
   window.location.assign("/welcome?oidc_logout=ok");
+}
+
+// ---------------- 会话到期 / 长时间无交互自动退出至首页 ----------------
+
+const SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 连续 30 分钟无交互自动退出至首页
+const SESSION_POLL_INTERVAL_MS = 60 * 1000; // 每 60 秒巡检服务端 Session 有效性
+let _sessionGuardInitialized = false;
+let _sessionExpiryRedirecting = false;
+let _lastUserActivityAt = Date.now();
+let _lastAuthCheckAt = 0;
+
+async function redirectToHomeOnSessionExpired(reason = "expired") {
+  if (_sessionExpiryRedirecting) return;
+  _sessionExpiryRedirecting = true;
+  state.authenticated = false;
+  if (reason === "idle") {
+    try {
+      await _rawWindowFetch("/api/v1/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch (_) {}
+  }
+  if (state.activeMosaicDatasetCode) {
+    try {
+      exitDatasetMosaic();
+    } catch (_) {}
+  }
+  const flag = reason === "idle" ? "idle" : "1";
+  window.location.replace(`/welcome?session_expired=${flag}`);
+}
+
+const _rawWindowFetch = window.fetch.bind(window);
+
+async function checkServerSessionStillValid({ force = false } = {}) {
+  if (!state.authenticated || _sessionExpiryRedirecting) return true;
+  const now = Date.now();
+  if (!force && now - _lastAuthCheckAt < 10_000) return true;
+  _lastAuthCheckAt = now;
+  try {
+    const resp = await _rawWindowFetch("/api/v1/auth/status", {
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (!resp.ok) return true;
+    const data = await resp.json().catch(() => null);
+    if (data && data.authenticated === false) {
+      redirectToHomeOnSessionExpired("expired");
+      return false;
+    }
+  } catch (_) {
+    // 网络瞬断不误踢出，待恢复后继续巡检
+  }
+  return true;
+}
+
+function initSessionExpiryGuard() {
+  if (_sessionGuardInitialized) return;
+  _sessionGuardInitialized = true;
+  _lastUserActivityAt = Date.now();
+
+  // 1. 监听用户交互刷新活跃时间（节流 5 秒）
+  const markActive = () => {
+    const now = Date.now();
+    if (now - _lastUserActivityAt > 5000) {
+      _lastUserActivityAt = now;
+    }
+  };
+  ["pointerdown", "keydown", "wheel", "touchstart", "scroll"].forEach((evt) => {
+    window.addEventListener(evt, markActive, { passive: true, capture: true });
+  });
+
+  // 2. 全局拦截同源 API 的 401 响应，确认 Session 到期后自动退回首页
+  window.fetch = async function guardedFetch(input, init) {
+    const resp = await _rawWindowFetch(input, init);
+    if (resp && resp.status === 401 && state.authenticated && !_sessionExpiryRedirecting) {
+      const urlStr = typeof input === "string" ? input : input?.url || "";
+      const isAuthEndpoint =
+        urlStr.includes("/api/v1/auth/login") ||
+        urlStr.includes("/api/v1/auth/logout") ||
+        urlStr.includes("/api/v1/auth/status");
+      if (!isAuthEndpoint && (urlStr.startsWith("/") || urlStr.startsWith(window.location.origin))) {
+        checkServerSessionStillValid({ force: true });
+      }
+    }
+    return resp;
+  };
+
+  // 3. 定时巡检：检查空闲超时与服务端 Session 是否过期
+  setInterval(() => {
+    if (!state.authenticated || _sessionExpiryRedirecting) return;
+    const idleMs = Date.now() - _lastUserActivityAt;
+    if (idleMs >= SESSION_IDLE_TIMEOUT_MS) {
+      redirectToHomeOnSessionExpired("idle");
+      return;
+    }
+    checkServerSessionStillValid({ force: false });
+  }, SESSION_POLL_INTERVAL_MS);
+
+  // 4. 浏览器标签切回前台或重新获得焦点时立即复核
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && state.authenticated && !_sessionExpiryRedirecting) {
+      if (Date.now() - _lastUserActivityAt >= SESSION_IDLE_TIMEOUT_MS) {
+        redirectToHomeOnSessionExpired("idle");
+        return;
+      }
+      checkServerSessionStillValid({ force: true });
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (state.authenticated && !_sessionExpiryRedirecting) {
+      if (Date.now() - _lastUserActivityAt >= SESSION_IDLE_TIMEOUT_MS) {
+        redirectToHomeOnSessionExpired("idle");
+        return;
+      }
+      checkServerSessionStillValid({ force: false });
+    }
+  });
 }
 
 // ---------------- 用户信息中心（个人资料 / 修改密码 / 我的 Token） ----------------
@@ -15872,7 +16004,7 @@ function bearingBetween(a, b) {
 function buildOrbitVectorLayers() {
   const orbit = state.orbit;
   const live = state.orbitLive;
-  if (!orbit || !live || !$("tab-dict")?.classList.contains("active")) return [];
+  if (!orbit || !live || state.activeTab !== "dict") return [];
   const sm = orbit.samples || [];
   const altM = (km) => Math.round(Number(km) * 1000);
   const cur = [live.lon, live.lat];
@@ -16788,7 +16920,7 @@ function renderSampleProjectsListAndPagination() {
 }
 
 function syncDatasetsSidebarVisibility({ skipResize = false } = {}) {
-  const activeTab = document.querySelector(".tab.active")?.dataset.tab;
+  const activeTab = state.activeTab || document.querySelector(".tab.active")?.dataset.tab;
   const inDatasetsTab = activeTab === "datasets";
   const inSampleProjectsTab = activeTab === "sample-projects";
   const inInferenceTab = activeTab === "inference";
@@ -16823,7 +16955,7 @@ function switchTab(tabName) {
     openModal("modal-login");
     return;
   }
-  const prevTab = document.querySelector(".tab.active")?.dataset.tab;
+  const prevTab = state.activeTab || document.querySelector(".tab.active")?.dataset.tab;
   if (prevTab === tabName) {
     if (tabName === "datasets" && !state.activeMosaicDatasetCode) {
       openDatasetPickerModal();
@@ -16833,11 +16965,7 @@ function switchTab(tabName) {
       if (state.infSelectedJobId) {
         $("inference-project-card")?.classList.remove("hidden");
         loadInferenceWorkbenchJobs();
-      } else {
-        openInfJobPickerModal();
       }
-    } else if (tabName === "dict" && !state.orbitSatId) {
-      openSatPickerModal();
     }
     return;
   }
@@ -16856,6 +16984,7 @@ function switchTab(tabName) {
     }
   }
 
+  state.activeTab = tabName;
   document.querySelectorAll(".tab").forEach((b) => {
     b.classList.toggle("active", b.dataset.tab === tabName);
   });
@@ -16889,7 +17018,6 @@ function switchTab(tabName) {
       loadInferenceWorkbenchJobs();
     } else {
       $("inference-project-card")?.classList.add("hidden");
-      openInfJobPickerModal();
     }
   } else {
     $("inference-project-card")?.classList.add("hidden");
@@ -16898,15 +17026,14 @@ function switchTab(tabName) {
   }
   if (tabName === "dict") {
     getEarth()?.flyHome?.();
-    if (!state.orbitSatId) {
-      openSatPickerModal();
-    } else {
+    if (state.orbitSatId) {
       $("orbit-card")?.classList.remove("hidden");
       orbitTick();
     }
   } else {
     orbit2dModule?.close?.();
   }
+  syncEarthRenderPauseState();
 }
 
 function bindEvents() {
@@ -17852,6 +17979,10 @@ function bindEvents() {
   });
   $("btn-refresh-dict")?.addEventListener("click", loadDictionary);
   $("btn-open-sat-picker")?.addEventListener("click", openSatPickerModal);
+  $("btn-menu-sat-orbit")?.addEventListener("click", () => {
+    setUserMenuOpen(false);
+    switchTab("dict");
+  });
   document.querySelectorAll(".sat-filter-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const next = btn.dataset.satFilter || "all";
@@ -37352,6 +37483,7 @@ document.addEventListener("keydown", (ev) => {
 // ============================================================================
 
 ensureGlobalLabelCatalogLoaded();
+initSessionExpiryGuard();
 consumeOidcCallbackQueryNotice();
 renderLiveIngestPipelineTopology(null);
 refreshHealthAndAuth().then(() => {

@@ -132,5 +132,5 @@ live.onchange=()=>{
   status.textContent=live.checked?'等待天气数据':'手动模拟';flush();
 };
 panel.querySelector('[data-refresh]').onclick=()=>{lastAttempt=0;pollWeather(true);};
-const weatherPoll=setInterval(()=>pollWeather(),3000);
+const weatherPoll=setInterval(()=>{if(document.hidden||window.catalogEarth?.isPaused?.())return;pollWeather();},3000);
 window.addEventListener('pagehide',()=>{cancelWeather();clearInterval(weatherPoll);});

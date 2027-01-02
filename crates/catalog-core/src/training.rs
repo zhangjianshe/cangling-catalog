@@ -542,6 +542,8 @@ pub struct TrainingRun {
     pub pretrained_backbone: Option<String>,
     pub hyperparams: Value,
     pub status: String,
+    #[serde(default)]
+    pub priority: i32,
     pub worker_id: Option<String>,
     pub gpu_info: Option<String>,
     pub vram_used_mb: Option<i32>,
@@ -635,6 +637,8 @@ pub struct AiWorkerNode {
     pub version: Option<String>,
     pub last_heartbeat_at: DateTime<Utc>,
     pub is_online: bool,
+    #[serde(default)]
+    pub paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -708,6 +712,8 @@ pub struct AiInferenceJob {
     pub model_name: Option<String>,
     pub params: Value,
     pub status: String,
+    #[serde(default)]
+    pub priority: i32,
     pub worker_id: Option<String>,
     pub progress_pct: f64,
     pub processed_tiles: i32,

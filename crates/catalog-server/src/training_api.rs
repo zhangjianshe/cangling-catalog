@@ -10,7 +10,7 @@ use axum::{
     extract::{DefaultBodyLimit, Multipart, Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use catalog_core::{
     AiWorkerHeartbeatInput, CatalogError, CompleteTrainingRunInput, CreateInferenceProjectInput,
@@ -62,6 +62,15 @@ pub(crate) fn build_training_routes() -> Router<AppState> {
             get(api_list_training_architectures),
         )
         .route("/api/v1/training/workers", get(api_list_ai_workers))
+        .route(
+            "/api/v1/training/workers/{worker_id}/paused",
+            patch(api_set_ai_worker_paused),
+        )
+        .route("/api/v1/compute/queue", get(api_get_compute_queue))
+        .route(
+            "/api/v1/compute/queue/{kind}/{id}/priority",
+            patch(api_update_compute_queue_priority),
+        )
         .route(
             "/api/v1/training/workers/heartbeat",
             post(api_ai_worker_heartbeat),
@@ -342,6 +351,105 @@ async fn api_list_training_architectures(
         "architectures": architectures,
         "shared_ai_dir": state.ai_shared_dir.display().to_string(),
         "plugin_dir": state.ai_shared_dir.join("model-plugins").display().to_string(),
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct AdjustComputePriorityRequest {
+    #[serde(default)]
+    action: Option<String>,
+    #[serde(default)]
+    priority: Option<i32>,
+}
+
+async fn api_get_compute_queue(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let repo = require_repo(&state)?;
+    let principal = try_resolve_request_principal(&headers, &state).await?;
+    let is_admin = principal.as_ref().is_some_and(|p| p.is_admin());
+    let viewer = principal.as_ref().map(|p| p.username.as_str());
+
+    let inference_jobs = if let Some(u) = viewer {
+        let all = repo
+            .list_user_ai_inference_jobs(u, is_admin, None, 120)
+            .await?;
+        all.into_iter()
+            .filter(|j| matches!(j.status.as_str(), "RUNNING" | "STOPPING" | "QUEUED"))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+
+    let training_runs = if viewer.is_some() {
+        repo.list_active_compute_training_runs(viewer, is_admin, 120)
+            .await?
+    } else {
+        Vec::new()
+    };
+
+    Ok(Json(json!({
+        "can_manage_priority": is_admin,
+        "inference_jobs": inference_jobs,
+        "training_runs": training_runs,
+    })))
+}
+
+async fn api_update_compute_queue_priority(
+    State(state): State<AppState>,
+    AxumPath((kind, id)): AxumPath<(String, Uuid)>,
+    headers: HeaderMap,
+    Json(req): Json<AdjustComputePriorityRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    if !principal.is_admin() {
+        return Err(
+            CatalogError::Forbidden("仅管理员可调整算力任务队列的调度优先级".into()).into(),
+        );
+    }
+    let repo = require_repo(&state)?;
+    let action = req
+        .action
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("set");
+    let new_prio = repo
+        .adjust_compute_task_priority(&kind, id, action, req.priority)
+        .await?;
+
+    Ok(Json(json!({
+        "ok": true,
+        "kind": kind,
+        "id": id,
+        "priority": new_prio,
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SetWorkerPausedRequest {
+    paused: bool,
+}
+
+async fn api_set_ai_worker_paused(
+    State(state): State<AppState>,
+    AxumPath(worker_id): AxumPath<String>,
+    headers: HeaderMap,
+    Json(req): Json<SetWorkerPausedRequest>,
+) -> Result<impl IntoResponse, ApiError> {
+    let principal = verify_authenticated_write_user(&headers, &state).await?;
+    if !principal.is_admin() {
+        return Err(
+            CatalogError::Forbidden("仅管理员可暂停或恢复算力节点接受任务".into()).into(),
+        );
+    }
+    let repo = require_repo(&state)?;
+    let paused = repo.set_ai_worker_paused(&worker_id, req.paused).await?;
+    Ok(Json(json!({
+        "ok": true,
+        "worker_id": worker_id,
+        "paused": paused,
     })))
 }
 
@@ -2689,6 +2797,13 @@ async fn api_claim_training_run(
         );
     }
 
+    if repo.is_ai_worker_paused(&req.worker_id).await? {
+        state
+            .realtime
+            .notify_ai_worker_heartbeat(&req, req.active_run_id);
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+
     let gpu_desc = match (&req.gpu_name, req.vram_total_mb) {
         (Some(name), Some(mb)) => Some(format!("{name} ({mb} MiB)")),
         (Some(name), None) => Some(name.clone()),
@@ -3579,6 +3694,9 @@ async fn api_claim_ai_inference_job(
 ) -> Result<Response, ApiError> {
     verify_machine_or_admin(&headers, &state).await?;
     let repo = require_repo(&state)?;
+    if repo.is_ai_worker_paused(&req.worker_id).await? {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let Some(job) = repo
         .claim_next_queued_ai_inference_job(&req.worker_id, TRAIN_HEARTBEAT_LEASE_SECS)
         .await?
