@@ -823,6 +823,90 @@ pub fn extract_cell_feature_stack(
     })
 }
 
+/// 从内存 8-bit RGB 缓冲（如高清底图 XYZ 瓦片拼接图）直接构建 `OpticalRgb` 特征栈（RGB + ExG + 饱和度 + 多尺度局部纹理）。
+pub fn extract_rgb_buffer_feature_stack(
+    rgb: &[u8],
+    out_w: usize,
+    out_h: usize,
+    bbox_4326: [f64; 4],
+    include_texture: bool,
+) -> Result<FeatureStack, CatalogError> {
+    let n = out_w.saturating_mul(out_h);
+    if out_w < 16 || out_h < 16 || rgb.len() < n * 3 {
+        return Err(CatalogError::InvalidInput(
+            "底图 RGB 缓冲尺寸无效，无法执行机器学习特征提取".into(),
+        ));
+    }
+
+    let mut rb = vec![0.0_f32; n];
+    let mut gb = vec![0.0_f32; n];
+    let mut bb = vec![0.0_f32; n];
+    let mut lum = vec![0.0_f32; n];
+    let mut exg = vec![0.0_f32; n];
+    let mut sat = vec![0.0_f32; n];
+    let mut valid = vec![true; n];
+    let mut preview_rgb = vec![[0_u8; 3]; n];
+
+    for i in 0..n {
+        let r8 = rgb[i * 3];
+        let g8 = rgb[i * 3 + 1];
+        let b8 = rgb[i * 3 + 2];
+        preview_rgb[i] = [r8, g8, b8];
+        let (r, g, b) = (r8 as f32, g8 as f32, b8 as f32);
+        rb[i] = r;
+        gb[i] = g;
+        bb[i] = b;
+        let sum = (r + g + b).max(1e-3);
+        lum[i] = 0.299 * r + 0.587 * g + 0.114 * b;
+        exg[i] = (2.0 * g - r - b) / sum;
+        let mx = r.max(g).max(b);
+        let mn = r.min(g).min(b);
+        sat[i] = if mx > 1e-3 { (mx - mn) / mx } else { 0.0 };
+        if r8 == 0 && g8 == 0 && b8 == 0 {
+            // 保留纯黑像元为有效或视全图情况决定；仅在整幅并非全黑时允许参与聚类
+            valid[i] = true;
+        }
+    }
+
+    let mut channels: Vec<(String, Vec<f32>)> = vec![
+        ("R".into(), rb),
+        ("G".into(), gb),
+        ("B".into(), bb),
+        ("ExG".into(), exg),
+        ("Sat".into(), sat),
+    ];
+    if include_texture {
+        let (m3, s3) = integral_local_mean_std(&lum, &valid, out_w, out_h, 1);
+        let (_, s5) = integral_local_mean_std(&lum, &valid, out_w, out_h, 2);
+        channels.push(("Lum_mean3".into(), m3));
+        channels.push(("Lum_std3".into(), s3));
+        channels.push(("Lum_std5".into(), s5));
+    }
+
+    let dim = channels.len();
+    let feature_names: Vec<String> = channels.iter().map(|(k, _)| k.clone()).collect();
+    let mut data = vec![0.0_f32; n * dim];
+    for (f_idx, (_, col_vec)) in channels.into_iter().enumerate() {
+        for i in 0..n {
+            data[i * dim + f_idx] = col_vec[i];
+        }
+    }
+
+    Ok(FeatureStack {
+        w: out_w,
+        h: out_h,
+        dim,
+        bbox: bbox_4326,
+        modality: ImageryModality::OpticalRgb,
+        band_count: 3,
+        bitemporal: false,
+        feature_names,
+        data,
+        valid,
+        preview_rgb,
+    })
+}
+
 /// 将 `EPSG:4326` 样本多边形与临时笔刷折线/点栅格化至 `(w, h)` 标签图（`0` 表示未标注，`1..=254` 表示类别 ID）。
 pub fn rasterize_training_labels_on_grid(
     bbox_4326: [f64; 4],

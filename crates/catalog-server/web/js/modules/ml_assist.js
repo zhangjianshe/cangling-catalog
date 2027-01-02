@@ -23,6 +23,7 @@ export function initMlAssistModule(ctx) {
     open: false,
     tab: "kmeans", // "kmeans" | "rf"
     busy: false,
+    imagerySource: "dataset", // "dataset" | "basemap"
     // K-Means
     kmResult: null,
     kmSelectedClusters: new Set(),
@@ -33,6 +34,178 @@ export function initMlAssistModule(ctx) {
     rfSelectedClasses: new Set(),
     rfBatchResults: [],
   };
+
+  function resolveActiveBasemapUrl() {
+    if (state.earthBasemapSource === 2 && state.earthCustomBasemap?.url) {
+      let u = String(state.earthCustomBasemap.url).trim();
+      if (u.includes("{tk}")) {
+        u = u.replace(/\{tk\}/g, encodeURIComponent(state.tiandituTk || ""));
+      }
+      if (/^https?:\/\//i.test(u)) return u;
+    }
+    if (state.earthBasemapSource === 1) {
+      return "https://tile.openstreetmap.org/{z}/{x}/{y}.png";
+    }
+    return "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+  }
+
+  function bingQuadkey(x, y, z) {
+    let out = "";
+    for (let i = z; i > 0; i--) {
+      let digit = 0;
+      const mask = 1 << (i - 1);
+      if ((x & mask) !== 0) digit += 1;
+      if ((y & mask) !== 0) digit += 2;
+      out += String(digit);
+    }
+    return out;
+  }
+
+  function lonLatToMercatorTileF64(lon, lat, z) {
+    const n = Math.pow(2, z);
+    const x = ((lon + 180) / 360) * n;
+    const clampedLat = Math.max(-85.05112878, Math.min(85.05112878, lat));
+    const latRad = (clampedLat * Math.PI) / 180;
+    const y = ((1 - Math.log(Math.tan(latRad) + 1 / Math.cos(latRad)) / Math.PI) * 0.5) * n;
+    return [x, y];
+  }
+
+  function loadCorsImage(url, timeoutMs = 9000) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.crossOrigin = "anonymous";
+      let done = false;
+      const finish = (val) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        resolve(val);
+      };
+      const timer = setTimeout(() => finish(null), timeoutMs);
+      img.onload = () => finish(img);
+      img.onerror = () => finish(null);
+      img.src = url;
+    });
+  }
+
+  // 方案 A：前端优先通过离屏 Canvas 拼接当前高清底图瓦片并导出 PNG Base64；
+  // 若遇跨域 CORS 限制（Tainted Canvas）或拉取失败，返回 null 由服务端自动兜底拉取。
+  async function captureBasemapCellPngBase64(bbox4326, maxDim = 512, basemapUrl = null) {
+    if (!Array.isArray(bbox4326) || bbox4326.length !== 4) return null;
+    const [wLon, sLat, eLon, nLat] = bbox4326.map(Number);
+    if (
+      !Number.isFinite(wLon) ||
+      !Number.isFinite(sLat) ||
+      !Number.isFinite(eLon) ||
+      !Number.isFinite(nLat) ||
+      wLon >= eLon ||
+      sLat >= nLat
+    ) {
+      return null;
+    }
+
+    const tpl =
+      basemapUrl &&
+      /^https?:\/\//i.test(basemapUrl) &&
+      ((basemapUrl.includes("{z}") && basemapUrl.includes("{x}") && (basemapUrl.includes("{y}") || basemapUrl.includes("{-y}"))) ||
+        basemapUrl.includes("{q}"))
+        ? basemapUrl
+        : "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
+
+    const spanLon = Math.max(1e-7, Math.abs(eLon - wLon));
+    const spanLat = Math.max(1e-7, Math.abs(nLat - sLat));
+    const midLatCos = Math.max(0.15, Math.abs(Math.cos(((0.5 * (sLat + nLat)) * Math.PI) / 180)));
+    const aspect = (spanLon * midLatCos) / spanLat;
+    const clampedMax = Math.max(64, Math.min(1024, Math.round(maxDim || 512)));
+    const outW = aspect >= 1 ? clampedMax : Math.max(32, Math.min(clampedMax, Math.round(clampedMax * aspect)));
+    const outH = aspect >= 1 ? Math.max(32, Math.min(clampedMax, Math.round(clampedMax / aspect))) : clampedMax;
+
+    let bestZ = 12;
+    for (let z = 18; z >= 12; z--) {
+      const [fx0, fy0] = lonLatToMercatorTileF64(wLon, nLat, z);
+      const [fx1, fy1] = lonLatToMercatorTileF64(eLon, sLat, z);
+      const nx = Math.floor(Math.max(0, fx1)) - Math.floor(Math.max(0, fx0)) + 1;
+      const ny = Math.floor(Math.max(0, fy1)) - Math.floor(Math.max(0, fy0)) + 1;
+      if (nx <= 6 && ny <= 6) {
+        bestZ = z;
+        break;
+      }
+    }
+
+    const [fx0, fy0] = lonLatToMercatorTileF64(wLon, nLat, bestZ);
+    const [fx1, fy1] = lonLatToMercatorTileF64(eLon, sLat, bestZ);
+    const maxTile = Math.pow(2, bestZ) - 1;
+    const tx0 = Math.min(maxTile, Math.max(0, Math.floor(fx0)));
+    const ty0 = Math.min(maxTile, Math.max(0, Math.floor(fy0)));
+    const tx1 = Math.min(maxTile, Math.max(0, Math.floor(fx1)));
+    const ty1 = Math.min(maxTile, Math.max(0, Math.floor(fy1)));
+    const nx = tx1 - tx0 + 1;
+    const ny = ty1 - ty0 + 1;
+
+    const mosaicCanvas = document.createElement("canvas");
+    mosaicCanvas.width = nx * 256;
+    mosaicCanvas.height = ny * 256;
+    const mCtx = mosaicCanvas.getContext("2d");
+    if (!mCtx) return null;
+
+    const subs = ["a", "b", "c", "d"];
+    const jobs = [];
+    for (let ty = ty0; ty <= ty1; ty++) {
+      for (let tx = tx0; tx <= tx1; tx++) {
+        const sub = subs[(tx + ty) % subs.length];
+        const tmsY = maxTile - ty;
+        const url = tpl
+          .replace(/\{s\}/g, sub)
+          .replace(/\{z\}/g, String(bestZ))
+          .replace(/\{x\}/g, String(tx))
+          .replace(/\{-y\}/g, String(tmsY))
+          .replace(/\{y\}/g, String(ty))
+          .replace(/\{q\}/g, bingQuadkey(tx, ty, bestZ));
+        const dx = (tx - tx0) * 256;
+        const dy = (ty - ty0) * 256;
+        jobs.push(
+          loadCorsImage(url).then((img) => {
+            if (!img) return false;
+            mCtx.drawImage(img, dx, dy, 256, 256);
+            return true;
+          })
+        );
+      }
+    }
+
+    const loadedFlags = await Promise.all(jobs);
+    const loadedCount = loadedFlags.filter(Boolean).length;
+    if (loadedCount === 0) return null;
+
+    const cropX0 = Math.min(mosaicCanvas.width - 1, Math.max(0, Math.floor((fx0 - tx0) * 256)));
+    const cropY0 = Math.min(mosaicCanvas.height - 1, Math.max(0, Math.floor((fy0 - ty0) * 256)));
+    const cropX1 = Math.min(mosaicCanvas.width, Math.max(cropX0 + 1, Math.ceil((fx1 - tx0) * 256)));
+    const cropY1 = Math.min(mosaicCanvas.height, Math.max(cropY0 + 1, Math.ceil((fy1 - ty0) * 256)));
+
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = outW;
+    outCanvas.height = outH;
+    const oCtx = outCanvas.getContext("2d");
+    if (!oCtx) return null;
+    oCtx.drawImage(
+      mosaicCanvas,
+      cropX0,
+      cropY0,
+      cropX1 - cropX0,
+      cropY1 - cropY0,
+      0,
+      0,
+      outW,
+      outH
+    );
+
+    try {
+      return outCanvas.toDataURL("image/png");
+    } catch (_corsErr) {
+      // 底图未开启 CORS 导致 Canvas 被污染，自动回退至后端拉取
+      return null;
+    }
+  }
 
   function resolveSensorHint() {
     const scenes = Array.isArray(state.activeMosaicScenes) ? state.activeMosaicScenes : [];
@@ -138,12 +311,25 @@ export function initMlAssistModule(ctx) {
       cellTag.textContent = editSt.cell ? editSt.cell.cell_code : "未选责任格";
     }
 
+    const srcSel = $("sel-ml-imagery-source");
+    if (srcSel && srcSel.value !== mlState.imagerySource) {
+      srcSel.value = mlState.imagerySource;
+    }
     const activeRes = mlState.tab === "kmeans" ? mlState.kmResult : mlState.rfResult;
     const modEl = $("ml-assist-modality");
     if (modEl) {
       if (activeRes) {
+        const srcTag =
+          mlState.imagerySource === "basemap"
+            ? activeRes.basemapCaptureMode === "client_canvas"
+              ? "高清底图(前端画布) · "
+              : "高清底图(服务端兜底) · "
+            : "";
         const bt = activeRes.bitemporal ? " · 双时相差分" : "";
-        modEl.textContent = `${activeRes.modalityLabel || activeRes.modality} · ${activeRes.bandCount} 波段${bt} · ${Math.round(activeRes.elapsedMs || 0)}ms`;
+        modEl.textContent = `${srcTag}${activeRes.modalityLabel || activeRes.modality} · ${activeRes.bandCount} 波段${bt} · ${Math.round(activeRes.elapsedMs || 0)}ms`;
+        modEl.classList.remove("hidden");
+      } else if (mlState.imagerySource === "basemap") {
+        modEl.textContent = "优先前端画布拼接高清底图上传，跨域受限时自动回退服务端拉取";
         modEl.classList.remove("hidden");
       } else {
         modEl.textContent = "自动适配多光谱 / RGB / 全色 / SAR 雷达与双时相特征";
@@ -319,6 +505,11 @@ export function initMlAssistModule(ctx) {
       const k = Number($("sel-ml-kmeans-k")?.value || 6);
       const minArea = Number($("inp-ml-kmeans-min-area")?.value || 25);
       const includeTexture = Boolean($("chk-ml-kmeans-texture")?.checked ?? true);
+      const basemapUrl = mlState.imagerySource === "basemap" ? resolveActiveBasemapUrl() : null;
+      const basemapImageBase64 =
+        mlState.imagerySource === "basemap"
+          ? await captureBasemapCellPngBase64(editSt.cell.core_bbox, 512, basemapUrl)
+          : null;
       const resp = await fetch(
         withSampleProjectQuery(`/api/v1/model/datasets/${encodeURIComponent(code)}/ml-assist/kmeans`),
         {
@@ -331,6 +522,9 @@ export function initMlAssistModule(ctx) {
             min_area_m2: minArea,
             include_texture: includeTexture,
             sensor_hint: resolveSensorHint(),
+            imagery_source: mlState.imagerySource,
+            basemap_url: basemapUrl,
+            basemap_image_base64: basemapImageBase64,
           }),
         }
       );
@@ -367,6 +561,11 @@ export function initMlAssistModule(ctx) {
       const nTrees = Number($("sel-ml-rf-trees")?.value || 64);
       const minArea = Number($("inp-ml-rf-min-area")?.value || 25);
       const includeTexture = Boolean($("chk-ml-rf-texture")?.checked ?? true);
+      const basemapUrl = mlState.imagerySource === "basemap" ? resolveActiveBasemapUrl() : null;
+      const basemapImageBase64 =
+        mlState.imagerySource === "basemap"
+          ? await captureBasemapCellPngBase64(editSt.cell.core_bbox, 512, basemapUrl)
+          : null;
       const resp = await fetch(
         withSampleProjectQuery(
           `/api/v1/model/datasets/${encodeURIComponent(code)}/ml-assist/rf/train-predict`
@@ -382,6 +581,9 @@ export function initMlAssistModule(ctx) {
             min_area_m2: minArea,
             include_texture: includeTexture,
             sensor_hint: resolveSensorHint(),
+            imagery_source: mlState.imagerySource,
+            basemap_url: basemapUrl,
+            basemap_image_base64: basemapImageBase64,
           }),
         }
       );
@@ -410,10 +612,10 @@ export function initMlAssistModule(ctx) {
   async function runRfUncertaintyRank() {
     const code = state.activeMosaicDatasetCode;
     if (!code || !mlState.rfModelToken) return;
-    const pendingCells = (state.dsGridCells || [])
+    const pendingCellObjs = (state.dsGridCells || [])
       .filter((c) => c.status !== "COMPLETED" && c.status !== "APPROVED")
-      .slice(0, 12)
-      .map((c) => c.cell_id);
+      .slice(0, 12);
+    const pendingCells = pendingCellObjs.map((c) => c.cell_id);
     if (pendingCells.length === 0) {
       showToast("当前工程暂无待完成责任格");
       return;
@@ -421,6 +623,23 @@ export function initMlAssistModule(ctx) {
     mlState.busy = true;
     renderPanel();
     try {
+      const basemapUrl = mlState.imagerySource === "basemap" ? resolveActiveBasemapUrl() : null;
+      let basemapImagesBase64 = null;
+      if (mlState.imagerySource === "basemap") {
+        const captured = {};
+        for (const c of pendingCellObjs.slice(0, 8)) {
+          const b64 = await captureBasemapCellPngBase64(c.core_bbox, 512, basemapUrl);
+          if (!b64) {
+            // 若首个责任格即触发 CORS 限制，直接停止前端拼图，交由服务端统一兜底
+            if (Object.keys(captured).length === 0) break;
+            continue;
+          }
+          captured[String(c.cell_id)] = b64;
+        }
+        if (Object.keys(captured).length > 0) {
+          basemapImagesBase64 = captured;
+        }
+      }
       const resp = await fetch(
         withSampleProjectQuery(
           `/api/v1/model/datasets/${encodeURIComponent(code)}/ml-assist/rf/predict-cells`
@@ -434,6 +653,9 @@ export function initMlAssistModule(ctx) {
             cell_ids: pendingCells,
             mode: "uncertainty_only",
             sensor_hint: resolveSensorHint(),
+            imagery_source: mlState.imagerySource,
+            basemap_url: basemapUrl,
+            basemap_images_base64: basemapImagesBase64,
           }),
         }
       );
@@ -547,6 +769,16 @@ export function initMlAssistModule(ctx) {
       commitFeaturesToCell(getSelectedKMeansFeatures(), getActiveClassMeta());
     });
     $("btn-ml-run-rf")?.addEventListener("click", runRfTrainPredict);
+    $("sel-ml-imagery-source")?.addEventListener("change", (e) => {
+      mlState.imagerySource = e.target.value === "basemap" ? "basemap" : "dataset";
+      mlState.kmResult = null;
+      mlState.kmSelectedClusters.clear();
+      mlState.rfResult = null;
+      mlState.rfModelToken = null;
+      mlState.rfSelectedClasses.clear();
+      clearPreviewLayers();
+      renderPanel();
+    });
     $("btn-ml-clear-rf")?.addEventListener("click", () => {
       mlState.rfResult = null;
       mlState.rfSelectedClasses.clear();

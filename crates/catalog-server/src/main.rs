@@ -984,6 +984,8 @@ fn apply_system_params_runtime(params: &SystemParamsStored, tiles: &CatalogTileS
 
 struct CachedRfModelEntry {
     model: Arc<catalog_tile::TrainedRfModel>,
+    use_basemap: bool,
+    basemap_url: Option<String>,
     last_used: std::time::Instant,
 }
 
@@ -2018,15 +2020,15 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/ml-assist/kmeans",
-            post(api_ml_assist_kmeans),
+            post(api_ml_assist_kmeans).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/ml-assist/rf/train-predict",
-            post(api_ml_assist_rf_train_predict),
+            post(api_ml_assist_rf_train_predict).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/ml-assist/rf/predict-cells",
-            post(api_ml_assist_rf_predict_cells),
+            post(api_ml_assist_rf_predict_cells).layer(DefaultBodyLimit::max(32 * 1024 * 1024)),
         )
         .route(
             "/api/v1/model/datasets/{code_or_id}/samples/{sample_id}",
@@ -14043,6 +14045,12 @@ struct MlAssistKMeansRequest {
     max_dim: Option<usize>,
     #[serde(default)]
     sensor_hint: Option<String>,
+    #[serde(default)]
+    imagery_source: Option<String>,
+    #[serde(default)]
+    basemap_url: Option<String>,
+    #[serde(default)]
+    basemap_image_base64: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -14072,6 +14080,12 @@ struct MlAssistRfTrainPredictRequest {
     include_texture: Option<bool>,
     #[serde(default)]
     sensor_hint: Option<String>,
+    #[serde(default)]
+    imagery_source: Option<String>,
+    #[serde(default)]
+    basemap_url: Option<String>,
+    #[serde(default)]
+    basemap_image_base64: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -14094,6 +14108,12 @@ struct MlAssistRfPredictCellsRequest {
     include_texture: Option<bool>,
     #[serde(default)]
     sensor_hint: Option<String>,
+    #[serde(default)]
+    imagery_source: Option<String>,
+    #[serde(default)]
+    basemap_url: Option<String>,
+    #[serde(default)]
+    basemap_images_base64: Option<std::collections::HashMap<String, String>>,
 }
 
 fn build_ml_sensor_hint(explicit: Option<&str>, ds: &ModelDataset) -> String {
@@ -14195,6 +14215,233 @@ async fn resolve_ml_cell_raster_paths(
     Ok((paths_t1, paths_t2, task_type, gsd_m))
 }
 
+fn bing_quadkey(x: u32, y: u32, z: u32) -> String {
+    let mut out = String::with_capacity(z as usize);
+    for i in (1..=z).rev() {
+        let mask = 1_u32 << (i - 1);
+        let mut digit = b'0';
+        if (x & mask) != 0 {
+            digit += 1;
+        }
+        if (y & mask) != 0 {
+            digit += 2;
+        }
+        out.push(digit as char);
+    }
+    out
+}
+
+fn lon_lat_to_mercator_tile_f64(lon: f64, lat: f64, z: u32) -> (f64, f64) {
+    let n = (1_u64 << z) as f64;
+    let x = ((lon + 180.0) / 360.0) * n;
+    let lat_rad = lat.clamp(-85.05112878, 85.05112878).to_radians();
+    let y = (1.0 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / std::f64::consts::PI) * 0.5 * n;
+    (x, y)
+}
+
+fn decode_ml_basemap_image_base64(
+    b64: &str,
+    bbox_4326: [f64; 4],
+    max_dim: usize,
+) -> Result<(Vec<u8>, usize, usize, f64), CatalogError> {
+    let [w_lon, s_lat, e_lon, n_lat] = bbox_4326;
+    if !(w_lon.is_finite() && s_lat.is_finite() && e_lon.is_finite() && n_lat.is_finite())
+        || w_lon >= e_lon
+        || s_lat >= n_lat
+    {
+        return Err(CatalogError::InvalidInput("责任格空间范围 core_bbox 非法".into()));
+    }
+    let trimmed = b64.trim();
+    let payload = if let Some(idx) = trimmed.find("base64,") {
+        &trimmed[idx + 7..]
+    } else {
+        trimmed
+    };
+    if payload.is_empty() {
+        return Err(CatalogError::InvalidInput("前端上传的底图影像为空".into()));
+    }
+    let bytes = BASE64
+        .decode(payload)
+        .map_err(|e| CatalogError::InvalidInput(format!("前端底图 Base64 解码失败: {e}")))?;
+    let img = image::load_from_memory(&bytes)
+        .map_err(|e| CatalogError::InvalidInput(format!("前端底图图像格式解析失败: {e}")))?
+        .to_rgb8();
+
+    let span_lon = (e_lon - w_lon).abs().max(1e-7);
+    let span_lat = (n_lat - s_lat).abs().max(1e-7);
+    let mid_lat = 0.5 * (s_lat + n_lat);
+    let mid_lat_cos = mid_lat.to_radians().cos().abs().max(0.15);
+    let aspect = (span_lon * mid_lat_cos) / span_lat;
+    let clamped_max = max_dim.clamp(64, 1024);
+    let (out_w, out_h) = if aspect >= 1.0 {
+        (
+            clamped_max,
+            ((clamped_max as f64 / aspect).round() as usize).clamp(32, clamped_max),
+        )
+    } else {
+        (
+            ((clamped_max as f64 * aspect).round() as usize).clamp(32, clamped_max),
+            clamped_max,
+        )
+    };
+
+    let final_rgb = if img.width() as usize != out_w || img.height() as usize != out_h {
+        image::imageops::resize(
+            &img,
+            out_w as u32,
+            out_h as u32,
+            image::imageops::FilterType::Triangle,
+        )
+    } else {
+        img
+    };
+
+    let cell_width_m = span_lon * 111_320.0 * mid_lat_cos;
+    let approx_gsd_m = (cell_width_m / (out_w as f64)).clamp(0.15, 50.0);
+    Ok((final_rgb.into_raw(), out_w, out_h, approx_gsd_m))
+}
+
+async fn fetch_ml_basemap_cell_rgb(
+    state: &AppState,
+    bbox_4326: [f64; 4],
+    max_dim: usize,
+    basemap_url: Option<&str>,
+) -> Result<(Vec<u8>, usize, usize, f64), CatalogError> {
+    let [w_lon, s_lat, e_lon, n_lat] = bbox_4326;
+    if !(w_lon.is_finite() && s_lat.is_finite() && e_lon.is_finite() && n_lat.is_finite())
+        || w_lon >= e_lon
+        || s_lat >= n_lat
+    {
+        return Err(CatalogError::InvalidInput("责任格空间范围 core_bbox 非法".into()));
+    }
+
+    let tpl = basemap_url
+        .map(str::trim)
+        .filter(|u| {
+            (u.starts_with("http://") || u.starts_with("https://"))
+                && ((u.contains("{z}") && u.contains("{x}") && u.contains("{y}"))
+                    || u.contains("{q}"))
+        })
+        .unwrap_or("https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}");
+
+    let span_lon = (e_lon - w_lon).abs().max(1e-7);
+    let span_lat = (n_lat - s_lat).abs().max(1e-7);
+    let mid_lat = 0.5 * (s_lat + n_lat);
+    let mid_lat_cos = mid_lat.to_radians().cos().abs().max(0.15);
+    let aspect = (span_lon * mid_lat_cos) / span_lat;
+    let clamped_max = max_dim.clamp(64, 1024);
+    let (out_w, out_h) = if aspect >= 1.0 {
+        (
+            clamped_max,
+            ((clamped_max as f64 / aspect).round() as usize).clamp(32, clamped_max),
+        )
+    } else {
+        (
+            ((clamped_max as f64 * aspect).round() as usize).clamp(32, clamped_max),
+            clamped_max,
+        )
+    };
+
+    // 选择最优瓦片缩放级别（最高 18 级，确保瓦片数 <= 6x6 = 36 块以保证秒级响应）
+    let mut best_z = 12_u32;
+    for z in (12..=18_u32).rev() {
+        let (fx0, fy0) = lon_lat_to_mercator_tile_f64(w_lon, n_lat, z);
+        let (fx1, fy1) = lon_lat_to_mercator_tile_f64(e_lon, s_lat, z);
+        let tx0 = fx0.floor().max(0.0) as u32;
+        let ty0 = fy0.floor().max(0.0) as u32;
+        let tx1 = fx1.floor().max(0.0) as u32;
+        let ty1 = fy1.floor().max(0.0) as u32;
+        let nx = tx1.saturating_sub(tx0) + 1;
+        let ny = ty1.saturating_sub(ty0) + 1;
+        if nx <= 6 && ny <= 6 {
+            best_z = z;
+            break;
+        }
+    }
+
+    let (fx0, fy0) = lon_lat_to_mercator_tile_f64(w_lon, n_lat, best_z);
+    let (fx1, fy1) = lon_lat_to_mercator_tile_f64(e_lon, s_lat, best_z);
+    let max_tile = (1_u32 << best_z).saturating_sub(1);
+    let tx0 = (fx0.floor().max(0.0) as u32).min(max_tile);
+    let ty0 = (fy0.floor().max(0.0) as u32).min(max_tile);
+    let tx1 = (fx1.floor().max(0.0) as u32).min(max_tile);
+    let ty1 = (fy1.floor().max(0.0) as u32).min(max_tile);
+    let nx = (tx1.saturating_sub(tx0) + 1) as usize;
+    let ny = (ty1.saturating_sub(ty0) + 1) as usize;
+
+    let mut mosaic = image::RgbImage::new((nx * 256) as u32, (ny * 256) as u32);
+    let mut fetched_ok = 0usize;
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for ty in ty0..=ty1 {
+        for tx in tx0..=tx1 {
+            let url = tpl
+                .replace("{z}", &best_z.to_string())
+                .replace("{x}", &tx.to_string())
+                .replace("{y}", &ty.to_string())
+                .replace("{q}", &bing_quadkey(tx, ty, best_z));
+            let client = state.ai_http_client.clone();
+            let ix = (tx - tx0) as u32;
+            let iy = (ty - ty0) as u32;
+            join_set.spawn(async move {
+                let resp = client
+                    .get(&url)
+                    .header(
+                        reqwest::header::USER_AGENT,
+                        "Mozilla/5.0 (compatible; ImageBot/1.0)",
+                    )
+                    .timeout(Duration::from_secs(12))
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let bytes = resp.bytes().await.ok()?;
+                let img = image::load_from_memory(&bytes).ok()?.to_rgb8();
+                Some((ix, iy, img))
+            });
+        }
+    }
+
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(Some((ix, iy, tile_img))) = res {
+            let resized = if tile_img.width() != 256 || tile_img.height() != 256 {
+                image::imageops::resize(&tile_img, 256, 256, image::imageops::FilterType::Triangle)
+            } else {
+                tile_img
+            };
+            image::imageops::overlay(&mut mosaic, &resized, (ix * 256) as i64, (iy * 256) as i64);
+            fetched_ok += 1;
+        }
+    }
+
+    if fetched_ok == 0 {
+        return Err(CatalogError::Internal(
+            "拉取高清底图瓦片失败（请检查服务端网络是否可访问当前底图源）".into(),
+        ));
+    }
+
+    let crop_x0 = (((fx0 - tx0 as f64) * 256.0).floor().max(0.0) as u32).min(mosaic.width().saturating_sub(1));
+    let crop_y0 = (((fy0 - ty0 as f64) * 256.0).floor().max(0.0) as u32).min(mosaic.height().saturating_sub(1));
+    let crop_x1 = (((fx1 - tx0 as f64) * 256.0).ceil().max((crop_x0 + 1) as f64) as u32).min(mosaic.width());
+    let crop_y1 = (((fy1 - ty0 as f64) * 256.0).ceil().max((crop_y0 + 1) as f64) as u32).min(mosaic.height());
+    let crop_w = crop_x1.saturating_sub(crop_x0).max(1);
+    let crop_h = crop_y1.saturating_sub(crop_y0).max(1);
+
+    let sub = image::imageops::crop_imm(&mosaic, crop_x0, crop_y0, crop_w, crop_h).to_image();
+    let final_rgb = image::imageops::resize(
+        &sub,
+        out_w as u32,
+        out_h as u32,
+        image::imageops::FilterType::Triangle,
+    );
+
+    let cell_width_m = span_lon * 111_320.0 * mid_lat_cos;
+    let approx_gsd_m = (cell_width_m / (out_w as f64)).clamp(0.15, 50.0);
+    Ok((final_rgb.into_raw(), out_w, out_h, approx_gsd_m))
+}
+
 async fn api_ml_assist_kmeans(
     State(state): State<AppState>,
     Path(code_or_id): Path<String>,
@@ -14235,8 +14482,18 @@ async fn api_ml_assist_kmeans(
     .await?
     .ok_or_else(|| CatalogError::NotFound(format!("未找到目标责任格: {}", req.cell_id)))?;
 
-    let (paths_t1, paths_t2, task_type, gsd_m) =
-        resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await?;
+    let use_basemap = req
+        .imagery_source
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("basemap"))
+        .unwrap_or(false);
+    let task_type = ctx
+        .project
+        .as_ref()
+        .map(|p| p.task_type.as_str())
+        .unwrap_or(ctx.anchor_dataset.task_type.as_str())
+        .trim()
+        .to_ascii_lowercase();
     let sensor_hint = build_ml_sensor_hint(req.sensor_hint.as_deref(), &ds);
     let max_dim = req.max_dim.unwrap_or(512).clamp(128, 1024);
     let include_texture = req.include_texture.unwrap_or(true);
@@ -14245,6 +14502,30 @@ async fn api_ml_assist_kmeans(
     let bbox = cell.core_bbox;
     let as_obb = task_type == "detection";
 
+    let (basemap_rgb_opt, basemap_capture_mode) = if use_basemap {
+        if let Some(b64) = req.basemap_image_base64.as_deref()
+            && let Ok(decoded) = decode_ml_basemap_image_base64(b64, bbox, max_dim)
+        {
+            (Some(decoded), Some("client_canvas"))
+        } else {
+            (
+                Some(
+                    fetch_ml_basemap_cell_rgb(&state, bbox, max_dim, req.basemap_url.as_deref())
+                        .await?,
+                ),
+                Some("server_fetch"),
+            )
+        }
+    } else {
+        (None, None)
+    };
+    let (paths_t1, paths_t2, gsd_m) = if let Some((_, _, _, bm_gsd)) = &basemap_rgb_opt {
+        (Vec::new(), Vec::new(), *bm_gsd)
+    } else {
+        let (p1, p2, _, g) = resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await?;
+        (p1, p2, g)
+    };
+
     let _permit = state
         .ml_assist_sem
         .acquire()
@@ -14252,19 +14533,23 @@ async fn api_ml_assist_kmeans(
         .map_err(|e| CatalogError::Internal(format!("获取 ML 计算许可失败: {e}")))?;
 
     let km_res = tokio::task::spawn_blocking(move || {
-        let t2_opt = if paths_t2.is_empty() {
-            None
+        let stack = if let Some((rgb, w, h, _)) = basemap_rgb_opt {
+            catalog_tile::extract_rgb_buffer_feature_stack(&rgb, w, h, bbox, include_texture)?
         } else {
-            Some(paths_t2.as_slice())
+            let t2_opt = if paths_t2.is_empty() {
+                None
+            } else {
+                Some(paths_t2.as_slice())
+            };
+            catalog_tile::extract_cell_feature_stack(
+                &paths_t1,
+                t2_opt,
+                bbox,
+                &sensor_hint,
+                max_dim,
+                include_texture,
+            )?
         };
-        let stack = catalog_tile::extract_cell_feature_stack(
-            &paths_t1,
-            t2_opt,
-            bbox,
-            &sensor_hint,
-            max_dim,
-            include_texture,
-        )?;
         catalog_tile::run_kmeans_clustering(
             &stack,
             &catalog_tile::KMeansConfig {
@@ -14292,6 +14577,7 @@ async fn api_ml_assist_kmeans(
         "k": km_res.k,
         "iterations": km_res.iterations,
         "elapsedMs": km_res.elapsed_ms,
+        "basemapCaptureMode": basemap_capture_mode,
         "clusters": km_res.clusters,
         "featureCollection": {
             "type": "FeatureCollection",
@@ -14340,8 +14626,19 @@ async fn api_ml_assist_rf_train_predict(
     .await?
     .ok_or_else(|| CatalogError::NotFound(format!("未找到目标责任格: {}", req.cell_id)))?;
 
-    let (paths_t1, paths_t2, task_type, gsd_m) =
-        resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await?;
+    let use_basemap = req
+        .imagery_source
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("basemap"))
+        .unwrap_or(false);
+    let basemap_url_saved = req.basemap_url.clone();
+    let task_type = ctx
+        .project
+        .as_ref()
+        .map(|p| p.task_type.as_str())
+        .unwrap_or(ctx.anchor_dataset.task_type.as_str())
+        .trim()
+        .to_ascii_lowercase();
     let existing_samples = repo
         .list_dataset_samples_scoped(
             ctx.anchor_dataset.dataset_id,
@@ -14371,6 +14668,30 @@ async fn api_ml_assist_rf_train_predict(
     let bbox = cell.core_bbox;
     let as_obb = task_type == "detection";
 
+    let (basemap_rgb_opt, basemap_capture_mode) = if use_basemap {
+        if let Some(b64) = req.basemap_image_base64.as_deref()
+            && let Ok(decoded) = decode_ml_basemap_image_base64(b64, bbox, max_dim)
+        {
+            (Some(decoded), Some("client_canvas"))
+        } else {
+            (
+                Some(
+                    fetch_ml_basemap_cell_rgb(&state, bbox, max_dim, req.basemap_url.as_deref())
+                        .await?,
+                ),
+                Some("server_fetch"),
+            )
+        }
+    } else {
+        (None, None)
+    };
+    let (paths_t1, paths_t2, gsd_m) = if let Some((_, _, _, bm_gsd)) = &basemap_rgb_opt {
+        (Vec::new(), Vec::new(), *bm_gsd)
+    } else {
+        let (p1, p2, _, g) = resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await?;
+        (p1, p2, g)
+    };
+
     let _permit = state
         .ml_assist_sem
         .acquire()
@@ -14378,19 +14699,23 @@ async fn api_ml_assist_rf_train_predict(
         .map_err(|e| CatalogError::Internal(format!("获取 ML 计算许可失败: {e}")))?;
 
     let (trained_model, pred_res) = tokio::task::spawn_blocking(move || {
-        let t2_opt = if paths_t2.is_empty() {
-            None
+        let stack = if let Some((rgb, w, h, _)) = basemap_rgb_opt {
+            catalog_tile::extract_rgb_buffer_feature_stack(&rgb, w, h, bbox, include_texture)?
         } else {
-            Some(paths_t2.as_slice())
+            let t2_opt = if paths_t2.is_empty() {
+                None
+            } else {
+                Some(paths_t2.as_slice())
+            };
+            catalog_tile::extract_cell_feature_stack(
+                &paths_t1,
+                t2_opt,
+                bbox,
+                &sensor_hint,
+                max_dim,
+                include_texture,
+            )?
         };
-        let stack = catalog_tile::extract_cell_feature_stack(
-            &paths_t1,
-            t2_opt,
-            bbox,
-            &sensor_hint,
-            max_dim,
-            include_texture,
-        )?;
         let labels = catalog_tile::rasterize_training_labels_on_grid(
             bbox,
             stack.w,
@@ -14440,6 +14765,8 @@ async fn api_ml_assist_rf_train_predict(
             model_token,
             CachedRfModelEntry {
                 model: Arc::new(trained_model),
+                use_basemap,
+                basemap_url: basemap_url_saved,
                 last_used: now,
             },
         );
@@ -14462,6 +14789,7 @@ async fn api_ml_assist_rf_train_predict(
         "meanConfidence": pred_res.mean_confidence,
         "meanEntropy": pred_res.mean_entropy,
         "elapsedMs": pred_res.elapsed_ms,
+        "basemapCaptureMode": basemap_capture_mode,
         "classSummaries": pred_res.class_summaries,
         "featureCollection": {
             "type": "FeatureCollection",
@@ -14501,14 +14829,27 @@ async fn api_ml_assist_rf_predict_cells(
     )
     .await?;
 
-    let cached_model = {
+    let (cached_model, model_use_basemap, model_basemap_url) = {
         let mut cache = state.rf_model_cache.write().await;
         let entry = cache.get_mut(&req.model_token).ok_or_else(|| {
             CatalogError::NotFound("随机森林会话模型已过期或不存在，请重新训练".into())
         })?;
         entry.last_used = std::time::Instant::now();
-        entry.model.clone()
+        (entry.model.clone(), entry.use_basemap, entry.basemap_url.clone())
     };
+    let use_basemap = req
+        .imagery_source
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("basemap"))
+        .unwrap_or(model_use_basemap);
+    let eff_basemap_url = req.basemap_url.as_deref().or(model_basemap_url.as_deref());
+    let task_type_default = ctx
+        .project
+        .as_ref()
+        .map(|p| p.task_type.as_str())
+        .unwrap_or(ctx.anchor_dataset.task_type.as_str())
+        .trim()
+        .to_ascii_lowercase();
 
     if req.cell_ids.is_empty() {
         return Err(CatalogError::InvalidInput("请至少指定 1 个待预测责任格".into()).into());
@@ -14539,29 +14880,53 @@ async fn api_ml_assist_rf_predict_cells(
         else {
             continue;
         };
-        let Ok((paths_t1, paths_t2, task_type, gsd_m)) =
-            resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await
-        else {
-            continue;
+        let bbox = cell.core_bbox;
+        let basemap_rgb_opt = if use_basemap {
+            let client_img = req
+                .basemap_images_base64
+                .as_ref()
+                .and_then(|m| m.get(&cid.to_string()))
+                .and_then(|b64| decode_ml_basemap_image_base64(b64, bbox, max_dim).ok());
+            if let Some(v) = client_img {
+                Some(v)
+            } else {
+                match fetch_ml_basemap_cell_rgb(&state, bbox, max_dim, eff_basemap_url).await {
+                    Ok(v) => Some(v),
+                    Err(_) => continue,
+                }
+            }
+        } else {
+            None
+        };
+        let (paths_t1, paths_t2, task_type, gsd_m) = if let Some((_, _, _, bm_gsd)) = &basemap_rgb_opt {
+            (Vec::new(), Vec::new(), task_type_default.clone(), *bm_gsd)
+        } else {
+            let Ok(v) = resolve_ml_cell_raster_paths(&state, repo, &ds, &ctx, &cell).await else {
+                continue;
+            };
+            v
         };
         let model_clone = cached_model.clone();
         let hint_clone = sensor_hint.clone();
-        let bbox = cell.core_bbox;
         let as_obb = task_type == "detection";
         let pred = tokio::task::spawn_blocking(move || {
-            let t2_opt = if paths_t2.is_empty() {
-                None
+            let stack = if let Some((rgb, w, h, _)) = basemap_rgb_opt {
+                catalog_tile::extract_rgb_buffer_feature_stack(&rgb, w, h, bbox, include_texture)?
             } else {
-                Some(paths_t2.as_slice())
+                let t2_opt = if paths_t2.is_empty() {
+                    None
+                } else {
+                    Some(paths_t2.as_slice())
+                };
+                catalog_tile::extract_cell_feature_stack(
+                    &paths_t1,
+                    t2_opt,
+                    bbox,
+                    &hint_clone,
+                    max_dim,
+                    include_texture,
+                )?
             };
-            let stack = catalog_tile::extract_cell_feature_stack(
-                &paths_t1,
-                t2_opt,
-                bbox,
-                &hint_clone,
-                max_dim,
-                include_texture,
-            )?;
             catalog_tile::predict_with_random_forest(
                 &model_clone,
                 &stack,

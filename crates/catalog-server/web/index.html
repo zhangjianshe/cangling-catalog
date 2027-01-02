@@ -774,6 +774,13 @@
                   <span>样本分类库</span>
                 </button>
                 <div class="hud-layer-menu-sep" role="separator"></div>
+                <a href="/ui/sample_labeling_guide.html" target="_blank" rel="noopener" class="hud-action-menu-item" role="menuitem" title="在新标签页查看 ImageBot 四大遥感样本制作规范、负样本策略与 GF-7 标注范例" style="text-decoration:none">
+                  <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M2.5 3.2A1.2 1.2 0 0 1 3.7 2h8.6a1.2 1.2 0 0 1 1.2 1.2v9.6a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V3.2Z" />
+                    <path d="M5.2 5.8h5.6M5.2 8.4h5.6M5.2 11h3.4" />
+                  </svg>
+                  <span>样本制作规范</span>
+                </a>
                 <a href="/ui/sample_set_spec.html" target="_blank" rel="noopener" class="hud-action-menu-item" role="menuitem" title="在新标签页查看 ImageBot 样本集规格、四大任务格式规范与外部导入要求" style="text-decoration:none">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M3 2.5h7.2L13 5.3v8.2H3V2.5Z" />
@@ -1222,7 +1229,10 @@
             <div class="ds-sample-left-stack">
               <!-- 1. 样本工具栏（紧靠左侧样本工程卡片右边缘，采用紧凑几何矢量图标 + 即时悬停 Tip，按四类任务范式自适应切换） -->
               <div class="ds-float-bar ds-float-toolbar is-icon-toolbar" role="toolbar" aria-label="样本工具栏">
-                <span id="ds-float-task-tag" class="ds-float-bar-label">分割</span>
+                <div class="ds-float-task-guide-wrap">
+                  <span id="ds-float-task-tag" class="ds-float-bar-label is-guide-trigger" tabindex="0">分割</span>
+                  <div id="ds-float-task-guide-popover" class="ds-float-task-guide-popover" role="tooltip" aria-label="当前任务样本制作范例与规范"></div>
+                </div>
                 <button type="button" class="ds-tool-btn ds-float-icon-btn active" data-sample-tool="none" aria-label="浏览与点选 (1 / Esc)" data-tip="浏览与点选 · Shift+点击可多选对象 (1 / Esc)">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M3.6 2.2 12.6 8.2 8.4 9.2 6.6 13.5 3.6 2.2Z" />
@@ -1391,7 +1401,7 @@
                     <path d="M10.6 5.4V3.4a1 1 0 0 0-1-1H3.4a1 1 0 0 0-1 1v6.2a1 1 0 0 0 1 1h2" />
                   </svg>
                 </button>
-                <button type="button" id="btn-ds-sample-ortho" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,change_detection" aria-label="直边规整 / 直角化 (Q · Shift+Q 转矩形)" data-tip="直边规整 / 直角化：自动抽稀锯齿、抹平小凹凸直角台阶并沿主轴拉直边界（Q 规整 · Shift+Q 强制转标准矩形）">
+                <button type="button" id="btn-ds-sample-ortho" class="ds-tool-btn ds-float-icon-btn is-action-btn" data-task-modes="segmentation,change_detection" aria-label="主边拉直 / 直角化 (Q 自动主边拉直 · Shift+Q 直角化 · Alt+Q 转矩形 · Ctrl+Q 两点拉直)" data-tip="主边拉直 / 直角化（围绕 Q 键）：Q 自动拉直主要边（保斜角，连按加强）· Shift+Q 直角化 · Alt+Q 转标准矩形 · Ctrl+Q 选两点拉直其间曲线">
                   <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M3.2 2.6v10.2h10.2" />
                     <path d="M3.2 8.6h4.2v4.2" stroke-width="1.2" />
@@ -4806,6 +4816,10 @@
       <div class="modal-body-pad">
         <div id="confirm-dialog-target" class="pull-summary-box hidden"></div>
         <div id="confirm-dialog-body" class="subcard-desc" style="margin: 0; line-height: 1.65"></div>
+        <label id="confirm-dialog-phrase-wrap" class="field hidden" style="margin-top: 12px">
+          <span id="confirm-dialog-phrase-label" style="font-size: 12px; color: var(--ink-muted)"></span>
+          <input id="inp-confirm-dialog-phrase" type="text" autocomplete="off" spellcheck="false" style="height: 30px" />
+        </label>
       </div>
       <div class="modal-foot">
         <button type="button" id="btn-confirm-dialog-cancel" class="btn">取消</button>
@@ -5863,6 +5877,13 @@
             <div class="ml-assist-tabs">
               <button type="button" class="ml-tab-btn active" data-ml-tab="kmeans">K-Means 光谱聚类</button>
               <button type="button" class="ml-tab-btn" data-ml-tab="rf">随机森林 (RF)</button>
+            </div>
+            <div class="ml-source-bar">
+              <span class="ml-source-lbl">影像源</span>
+              <select id="sel-ml-imagery-source" aria-label="机器学习辅助标注影像源">
+                <option value="dataset" selected>数据集原图（多光谱/NDVI）</option>
+                <option value="basemap">当前高清底图（RGB 瓦片）</option>
+              </select>
             </div>
             <div id="ml-assist-modality" class="ml-modality-bar">自动适配多光谱 / RGB / 全色 / SAR 雷达与双时相特征</div>
 

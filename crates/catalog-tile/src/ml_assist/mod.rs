@@ -7,7 +7,8 @@ pub mod kmeans;
 pub mod random_forest;
 
 pub use features::{
-    FeatureStack, ImageryModality, extract_cell_feature_stack, rasterize_training_labels_on_grid,
+    FeatureStack, ImageryModality, extract_cell_feature_stack, extract_rgb_buffer_feature_stack,
+    rasterize_training_labels_on_grid,
 };
 pub use kmeans::{KMeansClusterSummary, KMeansConfig, KMeansResult, run_kmeans_clustering};
 pub use random_forest::{

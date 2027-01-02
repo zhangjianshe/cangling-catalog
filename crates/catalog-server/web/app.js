@@ -218,7 +218,9 @@ const state = {
   dsSamples: [],
   dsSelectedSampleId: null,
   dsSelectedSampleIds: [], // Shift+点击多选有序 ID 列表（最后一个为末选切割对象 cutter）
-  dsSampleTool: "none", // "none" | "box-select" | "move" | "polygon" | "rot-rect" | "obb-rect" | "rect" | "road-line" | "lasso" | "magic-wand" | "cls-paint" | "cls-box" | "cls-erase" | "modify" | "split" | "erase" | "clone" | "pick-grid"
+  dsSampleTool: "none", // "none" | "box-select" | "move" | "polygon" | "rot-rect" | "obb-rect" | "rect" | "road-line" | "lasso" | "magic-wand" | "cls-paint" | "cls-box" | "cls-erase" | "modify" | "straighten-pts" | "split" | "erase" | "clone" | "pick-grid"
+  dsStraightenAnchor: null, // Ctrl+Q 两点拉直模式已选第 1 个顶点 { sampleId, polyIdx, ringIdx, vertexIdx, lon, lat }
+  dsAutoStraightenStreak: null, // Alt+Q 自动主边拉直连按递进 { key, level, ts }
   dsSampleDraftCoords: [],
   dsSampleDraftHover: null,
   dsRoadWidthM: 6.0,
@@ -619,6 +621,10 @@ function ensureConfirmDialogDom() {
       <div class="modal-body-pad">
         <div id="confirm-dialog-target" class="pull-summary-box hidden"></div>
         <div id="confirm-dialog-body" class="subcard-desc" style="margin: 0; line-height: 1.65"></div>
+        <label id="confirm-dialog-phrase-wrap" class="field hidden" style="margin-top: 12px">
+          <span id="confirm-dialog-phrase-label" style="font-size: 12px; color: var(--ink-muted)"></span>
+          <input id="inp-confirm-dialog-phrase" type="text" autocomplete="off" spellcheck="false" style="height: 30px" />
+        </label>
       </div>
       <div class="modal-foot">
         <button type="button" id="btn-confirm-dialog-cancel" class="btn">取消</button>
@@ -638,6 +644,7 @@ function showConfirmDialog({
   confirmLabel = "确认",
   cancelLabel = "取消",
   danger = false,
+  confirmPhrase = "",
 } = {}) {
   const modal = ensureConfirmDialogDom();
   if (activeConfirmResolver) {
@@ -647,9 +654,13 @@ function showConfirmDialog({
   const titleEl = $("confirm-dialog-title");
   const targetEl = $("confirm-dialog-target");
   const bodyEl = $("confirm-dialog-body");
+  const phraseWrap = $("confirm-dialog-phrase-wrap");
+  const phraseLbl = $("confirm-dialog-phrase-label");
+  const phraseInp = $("inp-confirm-dialog-phrase");
   const okBtn = $("btn-confirm-dialog-ok");
   const cancelBtn = $("btn-confirm-dialog-cancel");
   const closeBtn = $("btn-confirm-dialog-close");
+  const requiredPhrase = String(confirmPhrase || "").trim();
 
   if (titleEl) titleEl.textContent = title;
   if (targetEl) {
@@ -672,13 +683,31 @@ function showConfirmDialog({
   if (okBtn) {
     okBtn.textContent = confirmLabel;
     okBtn.className = danger ? "btn danger-outline" : "btn primary";
+    okBtn.disabled = Boolean(requiredPhrase);
+  }
+  if (phraseWrap && phraseLbl && phraseInp) {
+    if (requiredPhrase) {
+      phraseLbl.innerHTML = `请输入 <strong style="color:var(--danger)">${escapeHtml(requiredPhrase)}</strong> 以继续操作：`;
+      phraseInp.value = "";
+      phraseInp.placeholder = `请输入「${requiredPhrase}」`;
+      phraseWrap.classList.remove("hidden");
+    } else {
+      phraseInp.value = "";
+      phraseWrap.classList.add("hidden");
+    }
   }
 
   return new Promise((resolve) => {
     activeConfirmResolver = resolve;
 
+    const syncPhraseMatch = () => {
+      if (!okBtn || !requiredPhrase) return;
+      okBtn.disabled = (phraseInp?.value || "").trim() !== requiredPhrase;
+    };
+
     const cleanupAndResolve = (val) => {
       document.removeEventListener("keydown", onKeyDown, true);
+      if (phraseInp) phraseInp.oninput = null;
       resolveConfirmDialog(val);
     };
     const onKeyDown = (ev) => {
@@ -686,10 +715,27 @@ function showConfirmDialog({
         ev.preventDefault();
         ev.stopPropagation();
         cleanupAndResolve(false);
+      } else if (ev.key === "Enter" && requiredPhrase && ev.target === phraseInp) {
+        if ((phraseInp?.value || "").trim() === requiredPhrase) {
+          ev.preventDefault();
+          cleanupAndResolve(true);
+        }
       }
     };
 
-    if (okBtn) okBtn.onclick = () => cleanupAndResolve(true);
+    if (phraseInp) {
+      phraseInp.oninput = syncPhraseMatch;
+      if (requiredPhrase) {
+        setTimeout(() => phraseInp.focus(), 40);
+      }
+    }
+
+    if (okBtn) {
+      okBtn.onclick = () => {
+        if (requiredPhrase && (phraseInp?.value || "").trim() !== requiredPhrase) return;
+        cleanupAndResolve(true);
+      };
+    }
     if (cancelBtn) cancelBtn.onclick = () => cleanupAndResolve(false);
     if (closeBtn) closeBtn.onclick = () => cleanupAndResolve(false);
     modal.onclick = (ev) => {
@@ -18655,6 +18701,7 @@ const TASK_ALLOWED_TOOLS = {
     "lasso",
     "magic-wand",
     "modify",
+    "straighten-pts",
     "split",
     "erase",
     "clone",
@@ -18681,6 +18728,7 @@ const TASK_ALLOWED_TOOLS = {
     "lasso",
     "magic-wand",
     "modify",
+    "straighten-pts",
     "split",
     "erase",
     "clone",
@@ -18695,6 +18743,181 @@ function setFloatIconTip(el, tip) {
   el.setAttribute("aria-label", tip);
 }
 
+const SAMPLE_TASK_GUIDE_SPECS = {
+  segmentation: {
+    title: "地物分割 · 样本制作范例 (GF-7 0.65m)",
+    fmt: "Mask PNG + 3-Class Boundary",
+    desc: "基于高分七号亚米级影像，沿地物真实轮廓紧贴勾绘闭合多边形，用于语义分割及防粘连地块/建筑边界提取模型训练。",
+    svg: `<svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+      <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+      <!-- 真实耕地地块 A（左中农田） -->
+      <polygon points="99,33 139,39 131,73 92,68" fill="#22c55e" fill-opacity="0.34" stroke="#4ade80" stroke-width="1.7"/>
+      <!-- 真实村庄建筑区（中部红蓝屋顶群） -->
+      <polygon points="187,37 248,45 239,88 180,80" fill="#ef4444" fill-opacity="0.30" stroke="#f87171" stroke-width="1.7"/>
+      <!-- 真实相邻耕地 B & C（右侧成片地块 + 共享边界防粘连） -->
+      <polygon points="274,47 327,54 323,90 270,84" fill="#84cc16" fill-opacity="0.32" stroke="#a3e635" stroke-width="1.7"/>
+      <polygon points="327,54 366,58 366,94 323,90" fill="#22c55e" fill-opacity="0.28" stroke="#4ade80" stroke-width="1.7"/>
+      <line x1="327" y1="54" x2="323" y2="90" stroke="#f97316" stroke-width="2.4" stroke-dasharray="4 2"/>
+      <!-- 顶点节点示意 -->
+      <g fill="#ffffff" stroke="#15803d" stroke-width="1.1">
+        <circle cx="99" cy="33" r="2.5"/><circle cx="139" cy="39" r="2.5"/><circle cx="131" cy="73" r="2.5"/><circle cx="92" cy="68" r="2.5"/>
+        <circle cx="274" cy="47" r="2.5"/><circle cx="327" cy="54" r="2.5"/><circle cx="323" cy="90" r="2.5"/><circle cx="270" cy="84" r="2.5"/>
+      </g>
+      <g fill="#ffffff" stroke="#b91c1c" stroke-width="1.1">
+        <circle cx="187" cy="37" r="2.5"/><circle cx="248" cy="45" r="2.5"/><circle cx="239" cy="88" r="2.5"/><circle cx="180" cy="80" r="2.5"/>
+      </g>
+      <!-- 类别标签 -->
+      <rect x="92" y="13" width="46" height="15" fill="rgba(15,23,42,0.84)" stroke="#4ade80" stroke-width="0.8"/>
+      <text x="115" y="23.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">耕地地块</text>
+      <rect x="190" y="17" width="46" height="15" fill="rgba(15,23,42,0.84)" stroke="#f87171" stroke-width="0.8"/>
+      <text x="213" y="27.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">居民建筑</text>
+      <rect x="282" y="27" width="54" height="15" fill="rgba(15,23,42,0.84)" stroke="#f97316" stroke-width="0.8"/>
+      <text x="309" y="37.5" text-anchor="middle" fill="#fed7aa" font-size="9.5">共边防粘连</text>
+      <!-- 底部图例条 -->
+      <rect x="0" y="102" width="368" height="20" fill="rgba(15,23,42,0.80)"/>
+      <circle cx="14" cy="112" r="3" fill="#4ade80"/><text x="22" y="115.5" fill="#e2e8f0" font-size="9.5">贴边闭合多边形</text>
+      <line x1="112" y1="112" x2="128" y2="112" stroke="#f97316" stroke-width="2" stroke-dasharray="3 2"/><text x="134" y="115.5" fill="#fdba74" font-size="9.5">相邻共享边界（自动防粘连）</text>
+      <text x="358" y="115.5" text-anchor="end" fill="#94a3b8" font-size="9">GF-7 · 0.65m</text>
+    </svg>`,
+    rules: [
+      "<strong>是否全覆盖</strong>：责任格内属于本工程目标类别的地物<strong>必须全量标齐</strong>（漏标会被当作背景负样本）；非目标地物留白即可自动归为背景（ID 0）。",
+      "<strong>耕地边界怎么画</strong>：紧贴田埂、沟渠、林带边缘闭合；<strong>相邻耕地务必沿田埂分别独立闭合</strong>（开启吸附共边），切勿将多块田合并成一个大块，便于生成防粘连边界。",
+      "<strong>道路 / 沟渠怎么画</strong>：按实际路面/水面宽度<strong>绘制双边闭合面</strong>（不画单线）；道路两侧的耕地与建筑须在路边断开，禁止跨路连通。",
+      "<strong>重叠与快捷提效</strong>：重叠多边形闭合时系统自动切分；按 <code>Enter</code> / <code>Space</code> 快速闭合，可先用 <strong>AI 辅助提取</strong> 再微调节点。",
+    ],
+    foot: "选中左侧责任格后即可勾绘 · 导出自动生成 images / masks / boundaries 三通道训练集",
+  },
+  detection: {
+    title: "目标检测 · 样本制作范例 (GF-7 0.65m)",
+    fmt: "YOLO-OBB / 旋转外接框",
+    desc: "使用旋转矩形框（OBB）紧贴独立单体目标（厂房、蓝顶大棚、建筑、车辆、舰船等）外接轮廓，并沿目标主轴方向对齐。",
+    svg: `<svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+      <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+      <rect width="368" height="122" fill="rgba(15,23,42,0.16)"/>
+      <!-- 贴合真实 GF-7 倾斜屋顶的旋转 OBB 框 -->
+      <g transform="translate(65,24) rotate(13)">
+        <rect x="-15" y="-8" width="30" height="16" fill="#3b82f6" fill-opacity="0.24" stroke="#60a5fa" stroke-width="1.8"/>
+        <circle cx="15" cy="0" r="2.3" fill="#facc15"/>
+      </g>
+      <g transform="translate(174,47) rotate(11)">
+        <rect x="-13" y="-9" width="26" height="18" fill="#3b82f6" fill-opacity="0.24" stroke="#60a5fa" stroke-width="1.8"/>
+        <circle cx="13" cy="0" r="2.3" fill="#facc15"/>
+      </g>
+      <g transform="translate(234,53) rotate(11)">
+        <rect x="-14" y="-11" width="28" height="22" fill="#10b981" fill-opacity="0.26" stroke="#34d399" stroke-width="1.8"/>
+        <circle cx="14" cy="0" r="2.3" fill="#facc15"/>
+      </g>
+      <g transform="translate(203,86) rotate(11)">
+        <rect x="-14" y="-11" width="28" height="22" fill="#10b981" fill-opacity="0.26" stroke="#34d399" stroke-width="1.8"/>
+        <circle cx="14" cy="0" r="2.3" fill="#facc15"/>
+      </g>
+      <rect x="40" y="38" width="52" height="15" fill="rgba(15,23,42,0.86)" stroke="#60a5fa" stroke-width="0.8"/>
+      <text x="66" y="48.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">单体建筑</text>
+      <rect x="218" y="16" width="60" height="15" fill="rgba(15,23,42,0.86)" stroke="#34d399" stroke-width="0.8"/>
+      <text x="248" y="26.5" text-anchor="middle" fill="#d1fae5" font-size="9.5">彩钢棚 · OBB</text>
+      <rect x="0" y="102" width="368" height="20" fill="rgba(15,23,42,0.82)"/>
+      <rect x="12" y="107" width="12" height="10" fill="none" stroke="#60a5fa" stroke-width="1.4"/><text x="30" y="115.5" fill="#e2e8f0" font-size="9.5">最小外接旋转框</text>
+      <circle cx="122" cy="112" r="2.6" fill="#facc15"/><text x="130" y="115.5" fill="#fde047" font-size="9.5">主轴朝向点</text>
+      <text x="358" y="115.5" text-anchor="end" fill="#94a3b8" font-size="9">GF-7 · 0.65m</text>
+    </svg>`,
+    rules: [
+      "<strong>是否全覆盖</strong>：责任格内<strong>所有可见目标必须全量拉框（零漏标）</strong>，漏标会被训练器作为负样本惩罚，显著拉低召回率。",
+      "<strong>旋转框与主轴对齐</strong>：四边紧贴目标最小外接轮廓，长边与目标主轴平行（如屋脊、机身、船体走向），避免斜向目标框入过多背景。",
+      "<strong>密集与遮挡目标</strong>：相邻停放目标须<strong>单目标单框</strong>，严禁一框合并多个；轻微遮挡但主体可辨的目标仍须标出可见外接框。",
+      "<strong>边缘截断目标</strong>：被责任格边界切分的目标，留在格内面积占比 ≥ 30% 时仍应标注。",
+    ],
+    foot: "选中左侧责任格后即可拉框 · 导出自动生成标准 YOLO-OBB (8点归一化坐标) 标注集",
+  },
+  change_detection: {
+    title: "变化检测 · 样本制作范例 (GF-7 0.65m)",
+    fmt: "T1 + T2 + Diff Mask",
+    desc: "对比前期（T1）与后期（T2）双时相影像，仅勾绘真正发生地物变化的区域（新增建筑、违建、毁林、耕地非农化等）。",
+    svg: `<svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <clipPath id="cd-left-clip"><rect x="0" y="0" width="184" height="102"/></clipPath>
+        <clipPath id="cd-right-clip"><rect x="184" y="0" width="184" height="102"/></clipPath>
+      </defs>
+      <!-- 左侧 T1 前期影像（略降饱和模拟早期时相） -->
+      <g clip-path="url(#cd-left-clip)">
+        <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+        <rect x="0" y="0" width="184" height="102" fill="rgba(30,41,59,0.28)"/>
+      </g>
+      <!-- 右侧 T2 后期影像 + 变化图斑高亮 -->
+      <g clip-path="url(#cd-right-clip)">
+        <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+        <polygon points="194,39 248,46 239,88 186,81" fill="#ef4444" fill-opacity="0.40" stroke="#f97316" stroke-width="2"/>
+      </g>
+      <line x1="184" y1="0" x2="184" y2="102" stroke="#f8fafc" stroke-width="2"/>
+      <rect x="8" y="8" width="66" height="16" fill="rgba(15,23,42,0.84)"/>
+      <text x="41" y="19.5" text-anchor="middle" fill="#cbd5e1" font-size="9.5">T1 前期影像</text>
+      <rect x="294" y="8" width="66" height="16" fill="rgba(15,23,42,0.84)"/>
+      <text x="327" y="19.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">T2 后期影像</text>
+      <rect x="192" y="16" width="56" height="15" fill="rgba(15,23,42,0.86)" stroke="#f97316" stroke-width="0.8"/>
+      <text x="220" y="26.5" text-anchor="middle" fill="#fed7aa" font-size="9.5">新增变化区</text>
+      <rect x="0" y="102" width="368" height="20" fill="rgba(15,23,42,0.82)"/>
+      <rect x="12" y="107" width="12" height="10" fill="#ef4444" fill-opacity="0.55" stroke="#f97316" stroke-width="1.4"/><text x="30" y="115.5" fill="#fed7aa" font-size="9.5">仅标注实质变化区域（色差/云影不标）</text>
+      <text x="358" y="115.5" text-anchor="end" fill="#94a3b8" font-size="9">GF-7 · 0.65m</text>
+    </svg>`,
+    rules: [
+      "<strong>是否全覆盖</strong>：责任格内<strong>所有 T1→T2 真实变化区必须标齐</strong>；未发生变化的原有建筑、道路、耕地<strong>一律不标</strong>（自动留作不变背景）。",
+      "<strong>变化边界怎么画</strong>：新增建筑/硬化道路/大棚按 <strong>T2 后期真实轮廓</strong> 紧贴勾绘；拆除建筑/毁林区域按 <strong>T1 前期轮廓</strong> 勾绘。",
+      "<strong>剔除伪变化</strong>：季节导致作物变色/收割翻耕、光照阴影偏移、微小配准错位与云影<strong>均不属于变化</strong>，切勿误标。",
+      "<strong>双时相核对</strong>：务必配合工具栏的「双时相卷帘」与「闪烁对比」来回核实后再落笔。",
+    ],
+    foot: "选中左侧责任格后即可勾绘 · 导出自动生成 T1 / T2 / label 三联变化检测样本集",
+  },
+  classification: {
+    title: "场景分类 · 样本制作范例 (GF-7 0.65m)",
+    fmt: "Tile Patch + Label JSON",
+    desc: "以整个责任格（切片）为单位赋予场景语义标签（如耕地、村镇建筑、林地等），无需逐像素绘制地物边界。",
+    svg: `<svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+      <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+      <!-- 3 个责任格瓦片分区覆盖在真实 GF-7 影像上 -->
+      <rect x="2" y="2" width="118" height="98" fill="#22c55e" fill-opacity="0.16" stroke="#4ade80" stroke-width="2"/>
+      <rect x="125" y="2" width="118" height="98" fill="#a855f7" fill-opacity="0.16" stroke="#c084fc" stroke-width="2"/>
+      <rect x="248" y="2" width="118" height="98" fill="#22c55e" fill-opacity="0.16" stroke="#4ade80" stroke-width="2"/>
+      <rect x="24" y="76" width="74" height="17" fill="rgba(15,23,42,0.88)" stroke="#4ade80" stroke-width="0.9"/>
+      <text x="61" y="88" text-anchor="middle" fill="#dcfce7" font-size="10">✓ 农田场景</text>
+      <rect x="147" y="76" width="74" height="17" fill="rgba(15,23,42,0.88)" stroke="#c084fc" stroke-width="0.9"/>
+      <text x="184" y="88" text-anchor="middle" fill="#f3e8ff" font-size="10">✓ 村镇建筑</text>
+      <rect x="270" y="76" width="74" height="17" fill="rgba(15,23,42,0.88)" stroke="#4ade80" stroke-width="0.9"/>
+      <text x="307" y="88" text-anchor="middle" fill="#dcfce7" font-size="10">✓ 耕地地块</text>
+      <rect x="0" y="102" width="368" height="20" fill="rgba(15,23,42,0.82)"/>
+      <text x="14" y="115.5" fill="#e2e8f0" font-size="9.5">整格刷标 / 框选批量打标 · 支持单/多标签</text>
+      <text x="358" y="115.5" text-anchor="end" fill="#94a3b8" font-size="9">GF-7 · 0.65m</text>
+    </svg>`,
+    rules: [
+      "<strong>是否全覆盖</strong>：需要进入训练集的每个责任格切片<strong>至少赋予 1 个有效场景标签</strong>（无标签格不会导出）；无需勾绘任何矢量边界。",
+      "<strong>混合地类怎么定级</strong>：单标签模式下按<strong>面积占主导（≥ 50%）</strong>或任务核心地类定级；若格内并存多种同等重要场景，请开启<strong>多标签模式</strong>叠加打标。",
+      "<strong>云雾与黑边无效格</strong>：被厚云或影像黑边大面积遮挡（> 40%）的责任格请跳过不标，避免噪声切片污染模型。",
+    ],
+    foot: "点击或框选责任格即可赋标签 · 导出自动生成标准图像分类切片目录与标签索引",
+  },
+};
+
+function renderSampleTaskGuidePopover(taskType) {
+  const pop = $("ds-float-task-guide-popover");
+  if (!pop) return;
+  const spec = SAMPLE_TASK_GUIDE_SPECS[taskType] || SAMPLE_TASK_GUIDE_SPECS.segmentation;
+  pop.innerHTML = `
+    <div class="ds-task-guide-head">
+      <strong>${escapeHtml(spec.title)}</strong>
+      <span class="ds-task-guide-fmt">${escapeHtml(spec.fmt)}</span>
+    </div>
+    <div class="ds-task-guide-body">
+      <div class="ds-task-guide-svg">${spec.svg}</div>
+      <p class="ds-task-guide-desc">${escapeHtml(spec.desc)}</p>
+      <div class="ds-task-guide-tips">
+        <div class="ds-task-guide-tips-title">重要标注提示</div>
+        <ul class="ds-task-guide-rules">
+          ${spec.rules.map((r) => `<li>${r}</li>`).join("")}
+        </ul>
+      </div>
+    </div>
+    <div class="ds-task-guide-foot">${escapeHtml(spec.foot)}</div>
+  `;
+}
+
 function syncSampleToolbarForActiveTask() {
   const taskType = getActiveSampleTaskType();
   const tagEl = $("ds-float-task-tag");
@@ -18707,6 +18930,7 @@ function syncSampleToolbarForActiveTask() {
     };
     tagEl.textContent = tagLabels[taskType] || "工具";
   }
+  renderSampleTaskGuidePopover(taskType);
 
   document.querySelectorAll("#ds-sample-floating-dock [data-task-modes]").forEach((el) => {
     const modes = String(el.dataset.taskModes || "")
@@ -21644,7 +21868,11 @@ async function deleteSelectedDatasetSample() {
       syncFocusedCellLocalSampleCounts(-deletedObjs.length);
       updateDatasetSampleAndInferenceTabCounts();
       renderDatasetInspectorSamplesPane();
-      syncEarthVectorScene();
+      if (state.dsSampleTool === "split") {
+        setDatasetSampleTool("none");
+      } else {
+        syncEarthVectorScene();
+      }
       refreshActiveDatasetLogsQuiet();
       if (deletedObjs.length > 1) {
         showToast(`已批量删除 ${deletedObjs.length} 个选中对象（可 Ctrl+Z 撤销）`);
@@ -23058,7 +23286,7 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
       selGeom = makeTinyHandlePolygon(plon, plat, handleHalfDeg * 1.8);
     }
 
-    if (state.dsSampleTool === "modify") {
+    if (state.dsSampleTool === "modify" || state.dsSampleTool === "straighten-pts") {
       const handleFeats = [];
       const handleIdSet = new Set(orderedSelIds);
       if (selectedSampleObj?.sample_id) {
@@ -23096,12 +23324,35 @@ function buildDatasetInferenceAndSampleVectorLayers(clipBox) {
           path: "ds-sample-handles",
           visible: true,
           style: {
-            strokeColor: "#0284c7",
+            strokeColor: state.dsSampleTool === "straighten-pts" ? "#d97706" : "#0284c7",
             strokeOpacity: 1.0,
             fillColor: "#ffffff",
             fillOpacity: 0.95,
           },
           data: { type: "FeatureCollection", features: handleFeats },
+        });
+      }
+      if (state.dsSampleTool === "straighten-pts" && state.dsStraightenAnchor) {
+        const a = state.dsStraightenAnchor;
+        out.push({
+          path: "ds-straighten-anchor",
+          visible: true,
+          style: {
+            strokeColor: "#b45309",
+            strokeOpacity: 1.0,
+            fillColor: "#f59e0b",
+            fillOpacity: 1.0,
+          },
+          data: {
+            type: "FeatureCollection",
+            features: [
+              {
+                type: "Feature",
+                properties: {},
+                geometry: makeTinyHandlePolygon(a.lon, a.lat, handleHalfDeg * 1.65),
+              },
+            ],
+          },
         });
       }
     }
@@ -24253,6 +24504,267 @@ function orthogonalizePolygonGeometry(geom, opts = {}) {
   return null;
 }
 
+// =============================================================================
+// 自动主边拉直（Alt+Q）：不强制 90° 正交，保留斜边/梯形自然夹角
+// 1. 凸包凹陷口袋桥接（消除树影/锯齿造成的局部窄凹槽）
+// 2. Visvalingam-Whyatt 有效面积简化（消除阶梯毛刺与小折弯）
+// 3. 共线主边段合并 + 边长加权最小二乘直线拟合求交
+// =============================================================================
+function computeConvexHullIndices(pts) {
+  const n = pts.length;
+  if (n <= 3) return Array.from({ length: n }, (_, i) => i);
+  const indexed = pts.map((p, idx) => ({ x: p[0], y: p[1], idx }));
+  indexed.sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
+  const cross = (o, a, b) => (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower = [];
+  for (const p of indexed) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper = [];
+  for (let i = indexed.length - 1; i >= 0; i--) {
+    const p = indexed[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  const hullSet = new Set([...lower, ...upper].map((p) => p.idx));
+  const ordered = [];
+  for (let i = 0; i < n; i++) {
+    if (hullSet.has(i)) ordered.push(i);
+  }
+  return ordered;
+}
+
+function bridgeShallowConcavePockets(pts, origArea, maxPocketRatio) {
+  if (pts.length < 5 || origArea <= 1e-3 || maxPocketRatio <= 0) return pts;
+  const hullIdx = computeConvexHullIndices(pts);
+  if (hullIdx.length < 3 || hullIdx.length === pts.length) return pts;
+
+  const n = pts.length;
+  const keep = [];
+  for (let h = 0; h < hullIdx.length; h++) {
+    const a = hullIdx[h];
+    const b = hullIdx[(h + 1) % hullIdx.length];
+    keep.push(pts[a]);
+    const arc = [];
+    let cur = (a + 1) % n;
+    while (cur !== b) {
+      arc.push(pts[cur]);
+      cur = (cur + 1) % n;
+    }
+    if (arc.length === 0) continue;
+    const pocketPoly = [pts[a], ...arc, pts[b]];
+    const pocketArea = Math.abs(signedAreaMeters2(pocketPoly)) * 0.5;
+    if (pocketArea / origArea > maxPocketRatio) {
+      for (const p of arc) keep.push(p);
+    }
+  }
+  return keep.length >= 3 ? keep : pts;
+}
+
+function simplifyVisvalingamWhyattClosed(pts, origArea, maxTriRatio) {
+  let arr = pts.map((p) => [p[0], p[1]]);
+  if (arr.length <= 3 || origArea <= 1e-3) return arr;
+  const areaLimit = origArea * maxTriRatio;
+  while (arr.length > 3) {
+    let minArea = Infinity;
+    let minIdx = -1;
+    const n = arr.length;
+    for (let i = 0; i < n; i++) {
+      const prev = arr[(i - 1 + n) % n];
+      const curr = arr[i];
+      const next = arr[(i + 1) % n];
+      const triArea =
+        Math.abs(
+          (curr[0] - prev[0]) * (next[1] - prev[1]) -
+            (curr[1] - prev[1]) * (next[0] - prev[0])
+        ) * 0.5;
+      if (triArea < minArea) {
+        minArea = triArea;
+        minIdx = i;
+      }
+    }
+    if (minIdx < 0 || minArea > areaLimit) break;
+    arr.splice(minIdx, 1);
+  }
+  return arr;
+}
+
+function fitWeightedLineFromEdges(edgeList) {
+  let sumW = 0;
+  let mx = 0;
+  let my = 0;
+  for (const e of edgeList) {
+    const w = e.len;
+    const cx = 0.5 * (e.a[0] + e.b[0]);
+    const cy = 0.5 * (e.a[1] + e.b[1]);
+    sumW += w;
+    mx += w * cx;
+    my += w * cy;
+  }
+  if (sumW <= 1e-6) return null;
+  mx /= sumW;
+  my /= sumW;
+
+  let sxx = 0;
+  let sxy = 0;
+  let syy = 0;
+  for (const e of edgeList) {
+    const w = e.len * 0.5;
+    for (const p of [e.a, e.b]) {
+      const dx = p[0] - mx;
+      const dy = p[1] - my;
+      sxx += w * dx * dx;
+      sxy += w * dx * dy;
+      syy += w * dy * dy;
+    }
+  }
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+  const ux = Math.cos(theta);
+  const uy = Math.sin(theta);
+  const a = -uy;
+  const b = ux;
+  const c = a * mx + b * my;
+  return { a, b, c, mx, my, ux, uy, totalLen: sumW };
+}
+
+function straightenMainEdgesRingMeters(ring, { level = 1 } = {}) {
+  if (!Array.isArray(ring) || ring.length < 4) return ring;
+  const rawOpen = ring.slice(0, -1);
+  if (rawOpen.length < 3) return ring;
+
+  let lon0 = 0;
+  let lat0 = 0;
+  for (const p of rawOpen) {
+    lon0 += p[0];
+    lat0 += p[1];
+  }
+  lon0 /= rawOpen.length;
+  lat0 /= rawOpen.length;
+
+  const rawPts = rawOpen.map((p) => lonLatToLocalMeters(p[0], p[1], lon0, lat0));
+  const origArea = Math.abs(signedAreaMeters2(rawPts)) * 0.5;
+  if (origArea < 0.05) return ring;
+
+  const lv = Math.max(1, Math.min(3, Number(level) || 1));
+  const maxPocketRatio = lv === 1 ? 0.035 : lv === 2 ? 0.085 : 0.15;
+  const maxTriRatio = lv === 1 ? 0.0045 : lv === 2 ? 0.014 : 0.03;
+  const mergeAngleDeg = lv === 1 ? 15 : lv === 2 ? 21 : 27;
+  const mergeAngleRad = (mergeAngleDeg * Math.PI) / 180;
+
+  // 1. 浅凹槽桥接（消除右侧树影/像素锯齿缺口）
+  let pts = bridgeShallowConcavePockets(rawPts, origArea, maxPocketRatio);
+  // 2. VW 有效面积简化（去阶梯毛刺）
+  pts = simplifyVisvalingamWhyattClosed(pts, origArea, maxTriRatio);
+  if (pts.length < 3) return ring;
+
+  // 3. 按方向角连续合并主边段 + 边长加权最小二乘直线拟合求交
+  const edges = [];
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i];
+    const b = pts[(i + 1) % pts.length];
+    const dx = b[0] - a[0];
+    const dy = b[1] - a[1];
+    const len = Math.hypot(dx, dy);
+    if (len > 1e-4) {
+      edges.push({ a, b, len, ang: Math.atan2(dy, dx), startIdx: i });
+    }
+  }
+  if (edges.length < 3) return ring;
+
+  const angleDiff = (a1, a2) => {
+    let d = Math.abs(a1 - a2) % (2 * Math.PI);
+    if (d > Math.PI) d = 2 * Math.PI - d;
+    return d;
+  };
+
+  const groups = [[edges[0]]];
+  for (let i = 1; i < edges.length; i++) {
+    const curG = groups[groups.length - 1];
+    const refEdge = curG[0];
+    if (angleDiff(edges[i].ang, refEdge.ang) <= mergeAngleRad) {
+      curG.push(edges[i]);
+    } else {
+      groups.push([edges[i]]);
+    }
+  }
+  if (
+    groups.length > 3 &&
+    angleDiff(groups[groups.length - 1][0].ang, groups[0][0].ang) <= mergeAngleRad
+  ) {
+    const lastG = groups.pop();
+    groups[0] = [...lastG, ...groups[0]];
+  }
+
+  let finalPts = pts;
+  if (groups.length >= 3) {
+    const lines = groups.map((g) => ({
+      line: fitWeightedLineFromEdges(g),
+      anchor: g[0].a,
+      len: g.reduce((s, e) => s + e.len, 0),
+    }));
+    const valid = lines.every((item) => item.line !== null);
+    if (valid) {
+      const m = lines.length;
+      const outPts = [];
+      for (let i = 0; i < m; i++) {
+        const prev = lines[(i - 1 + m) % m];
+        const curr = lines[i];
+        const l1 = prev.line;
+        const l2 = curr.line;
+        const det = l1.a * l2.b - l2.a * l1.b;
+        const fallback = curr.anchor;
+        if (Math.abs(det) < 1e-3) {
+          outPts.push(fallback);
+        } else {
+          const ix = (l1.c * l2.b - l2.c * l1.b) / det;
+          const iy = (l1.a * l2.c - l2.a * l1.c) / det;
+          const drift = Math.hypot(ix - fallback[0], iy - fallback[1]);
+          const maxDrift = Math.max(4.0, Math.min(prev.len, curr.len) * 1.45);
+          if (Number.isFinite(ix) && Number.isFinite(iy) && drift <= maxDrift) {
+            outPts.push([ix, iy]);
+          } else {
+            outPts.push(fallback);
+          }
+        }
+      }
+      const newArea = Math.abs(signedAreaMeters2(outPts)) * 0.5;
+      if (outPts.length >= 3 && newArea >= origArea * 0.55 && newArea <= origArea * 1.65) {
+        finalPts = outPts;
+      }
+    }
+  }
+
+  const outLonLat = finalPts.map(([x, y]) => localMetersToLonLat(x, y, lon0, lat0));
+  outLonLat.push([...outLonLat[0]]);
+  return outLonLat;
+}
+
+function straightenMainEdgesPolygonGeometry(geom, opts = {}) {
+  if (!geom) return null;
+  if (geom.type === "Polygon") {
+    return {
+      type: "Polygon",
+      coordinates: (geom.coordinates || []).map((r) => straightenMainEdgesRingMeters(r, opts)),
+    };
+  }
+  if (geom.type === "MultiPolygon") {
+    return {
+      type: "MultiPolygon",
+      coordinates: (geom.coordinates || []).map((poly) =>
+        (poly || []).map((r) => straightenMainEdgesRingMeters(r, opts))
+      ),
+    };
+  }
+  return null;
+}
+
 function snapSampleLonLat(rawLon, rawLat, { altKey = false, excludeSampleId = null } = {}) {
   if (!state.dsSnapEnabled || altKey) {
     state.dsSnapHit = null;
@@ -24989,6 +25501,308 @@ async function orthogonalizeSelectedDatasetSample({ forceRect = false } = {}) {
   }
 }
 
+async function straightenSelectedDatasetSamples() {
+  const code = state.activeMosaicDatasetCode;
+  if (!code || !canEditFocusedCellSamples()) return;
+  const selIds = getOrderedSelectedSampleIds();
+  const targets = selIds
+    .map((id) => (state.dsSamples || []).find((s) => s.sample_id === id))
+    .filter((s) => s?.geometry);
+  if (targets.length === 0) {
+    showToast("请先点选或框选一个或多个多边形样本后再按 Q 自动拉直主要边");
+    return;
+  }
+
+  // 4 秒内对同一目标连按 Q 自动递进拉直力度（1 轻度 → 2 中度 → 3 强力）
+  const streakKey = targets.map((t) => t.sample_id).join(",");
+  const now = Date.now();
+  let level = 1;
+  if (
+    state.dsAutoStraightenStreak &&
+    state.dsAutoStraightenStreak.key === streakKey &&
+    now - state.dsAutoStraightenStreak.ts <= 4000
+  ) {
+    level = Math.min(3, (state.dsAutoStraightenStreak.level || 1) + 1);
+  }
+  state.dsAutoStraightenStreak = { key: streakKey, level, ts: now };
+  const lvLabel = level === 1 ? "轻度" : level === 2 ? "中度" : "强力";
+
+  if (targets.length > 1) {
+    let okCount = 0;
+    const revertList = [];
+    for (const sel of targets) {
+      const nextGeom = straightenMainEdgesPolygonGeometry(sel.geometry, { level });
+      if (!nextGeom) continue;
+      const prevGeom = JSON.parse(JSON.stringify(sel.geometry));
+      try {
+        const resp = await fetch(
+          withSampleProjectCellQuery(
+            `/api/v1/model/datasets/${encodeURIComponent(code)}/samples/${encodeURIComponent(
+              sel.sample_id
+            )}`
+          ),
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              ...activeSampleProjectBodyFields(),
+              geometry: nextGeom,
+              avoid_overlap: shouldAvoidSampleOverlapClient(),
+              split_overlaps: false,
+            }),
+          }
+        );
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data.sample) {
+          const idx = state.dsSamples.findIndex((x) => x.sample_id === sel.sample_id);
+          if (idx >= 0) state.dsSamples[idx] = data.sample;
+          revertList.push({ sampleId: sel.sample_id, prevGeometry: prevGeom });
+          okCount += 1;
+        }
+      } catch {
+        // continue batch
+      }
+    }
+    if (okCount > 0) {
+      pushDatasetSampleUndoEntry({
+        type: "replace_batch",
+        createdIds: [],
+        reinsertList: [],
+        updatedRevertList: revertList,
+      });
+      touchFocusedGridCellTimestamp();
+      renderDatasetInspectorSamplesPane();
+      syncEarthVectorScene();
+      showToast(
+        `已批量自动拉直主要边 ${okCount} 个（${lvLabel} · 连按 Q 可加强 · Ctrl+Z 撤销）`
+      );
+    } else {
+      showToast("自动拉直主要边未更新任何多边形");
+    }
+    return;
+  }
+
+  const sel = targets[0];
+  const prevGeom = JSON.parse(JSON.stringify(sel.geometry));
+  const nextGeom = straightenMainEdgesPolygonGeometry(sel.geometry, { level });
+  if (!nextGeom) {
+    showToast("当前样本几何类型不支持自动拉直主要边");
+    return;
+  }
+  try {
+    const resp = await fetch(
+      withSampleProjectCellQuery(
+        `/api/v1/model/datasets/${encodeURIComponent(code)}/samples/${encodeURIComponent(
+          sel.sample_id
+        )}`
+      ),
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...activeSampleProjectBodyFields(),
+          geometry: nextGeom,
+          avoid_overlap: shouldAvoidSampleOverlapClient(),
+          split_overlaps: shouldAutoSplitSampleOverlapsClient(),
+        }),
+      }
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.sample) {
+      showToast(data.error || "自动拉直主要边失败");
+      return;
+    }
+    const replaced = Array.isArray(data.replacedSamples) ? data.replacedSamples : [];
+    const created = Array.isArray(data.createdSamples) ? data.createdSamples : [];
+    if (data.splitTriggered && replaced.length > 0 && created.length > 0) {
+      const restoredReplaced = replaced.map((s) =>
+        s.sample_id === sel.sample_id ? { ...s, geometry: prevGeom } : s
+      );
+      pushDatasetSampleUndoEntry({
+        type: "replace_batch",
+        createdIds: created.map((s) => s.sample_id),
+        reinsertList: restoredReplaced,
+        updatedRevertList: [],
+      });
+      const repSet = new Set(replaced.map((s) => s.sample_id));
+      state.dsSamples = [
+        ...created,
+        ...state.dsSamples.filter((s) => !repSet.has(s.sample_id)),
+      ];
+      setSelectedSampleIds([created[0].sample_id]);
+      renderDatasetInspectorSamplesPane();
+      syncEarthVectorScene();
+      showToast(`已自动拉直主要边并将重叠区域分割为 ${created.length} 个独立图斑（可 Ctrl+Z 撤销）`);
+      return;
+    }
+    pushDatasetSampleUndoEntry({
+      type: "modify",
+      sampleId: sel.sample_id,
+      prevGeometry: prevGeom,
+    });
+    const idx = state.dsSamples.findIndex((x) => x.sample_id === data.sample.sample_id);
+    if (idx >= 0) state.dsSamples[idx] = data.sample;
+    touchFocusedGridCellTimestamp();
+    renderDatasetInspectorSamplesPane();
+    syncEarthVectorScene();
+    showToast(
+      `已自动拉直主要边（${lvLabel} · ${level < 3 ? "连按 Q 可加强 · " : ""}Ctrl+Z 撤销）`
+    );
+  } catch (err) {
+    showToast(`自动拉直主要边异常: ${err}`);
+  }
+}
+
+function toggleStraightenTwoPointsTool() {
+  if (!canEditFocusedCellSamples()) {
+    showToast(getFocusedGridCellEditStatus().reason || "请先点选一个可编辑的责任格");
+    return;
+  }
+  if (state.dsSampleTool === "straighten-pts") {
+    setDatasetSampleTool("none");
+    return;
+  }
+  const selIds = getOrderedSelectedSampleIds();
+  if (selIds.length === 0) {
+    showToast("请先点选一个多边形样本，再按 Ctrl+Q 选择两个顶点拉直");
+    return;
+  }
+  setDatasetSampleTool("straighten-pts");
+}
+
+async function applyStraightenBetweenTwoVertices(sample, polyIdx, ringIdx, v1, v2) {
+  const code = state.activeMosaicDatasetCode;
+  if (!code || !sample?.geometry) return;
+  const prevGeom = JSON.parse(JSON.stringify(sample.geometry));
+  const clonedGeom = JSON.parse(JSON.stringify(sample.geometry));
+  const ring =
+    clonedGeom.type === "Polygon"
+      ? clonedGeom.coordinates[ringIdx]
+      : clonedGeom.coordinates[polyIdx][ringIdx];
+  if (!Array.isArray(ring) || ring.length < 5) {
+    showToast("多边形顶点数不足，无法删除中间顶点");
+    return;
+  }
+  const open = ring.slice(0, -1);
+  const n = open.length;
+  if (v1 < 0 || v1 >= n || v2 < 0 || v2 >= n || v1 === v2) return;
+
+  const collectArc = (from, to) => {
+    const pts = [];
+    let cur = from;
+    while (true) {
+      pts.push(open[cur]);
+      if (cur === to) break;
+      cur = (cur + 1) % n;
+    }
+    return pts;
+  };
+  const arcLen = (pts) => {
+    let s = 0;
+    for (let i = 0; i < pts.length - 1; i++) {
+      s += Math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]);
+    }
+    return s;
+  };
+
+  const arc12 = collectArc(v1, v2);
+  const arc21 = collectArc(v2, v1);
+  const removedIfDrop12 = arc12.length - 2;
+  const removedIfDrop21 = arc21.length - 2;
+  if (removedIfDrop12 <= 0 && removedIfDrop21 <= 0) {
+    showToast("两个顶点已直接相连，无需拉直");
+    return;
+  }
+
+  let keptOpen = null;
+  let removedCnt = 0;
+  const canDrop12 = removedIfDrop12 > 0 && arc21.length >= 3;
+  const canDrop21 = removedIfDrop21 > 0 && arc12.length >= 3;
+  if (canDrop12 && canDrop21) {
+    if (arcLen(arc12) <= arcLen(arc21)) {
+      keptOpen = arc21;
+      removedCnt = removedIfDrop12;
+    } else {
+      keptOpen = arc12;
+      removedCnt = removedIfDrop21;
+    }
+  } else if (canDrop12) {
+    keptOpen = arc21;
+    removedCnt = removedIfDrop12;
+  } else if (canDrop21) {
+    keptOpen = arc12;
+    removedCnt = removedIfDrop21;
+  } else {
+    showToast("删除后剩余顶点数不足 3 个，无法拉直");
+    return;
+  }
+
+  const nextRing = [...keptOpen, [...keptOpen[0]]];
+  if (clonedGeom.type === "Polygon") {
+    clonedGeom.coordinates[ringIdx] = nextRing;
+  } else {
+    clonedGeom.coordinates[polyIdx][ringIdx] = nextRing;
+  }
+
+  try {
+    const resp = await fetch(
+      withSampleProjectCellQuery(
+        `/api/v1/model/datasets/${encodeURIComponent(code)}/samples/${encodeURIComponent(
+          sample.sample_id
+        )}`
+      ),
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...activeSampleProjectBodyFields(),
+          geometry: clonedGeom,
+          avoid_overlap: shouldAvoidSampleOverlapClient(),
+          split_overlaps: shouldAutoSplitSampleOverlapsClient(),
+        }),
+      }
+    );
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok || !data.sample) {
+      showToast(data.error || "两点拉直保存失败");
+      return;
+    }
+    const replaced = Array.isArray(data.replacedSamples) ? data.replacedSamples : [];
+    const created = Array.isArray(data.createdSamples) ? data.createdSamples : [];
+    if (data.splitTriggered && replaced.length > 0 && created.length > 0) {
+      const restoredReplaced = replaced.map((s) =>
+        s.sample_id === sample.sample_id ? { ...s, geometry: prevGeom } : s
+      );
+      pushDatasetSampleUndoEntry({
+        type: "replace_batch",
+        createdIds: created.map((s) => s.sample_id),
+        reinsertList: restoredReplaced,
+        updatedRevertList: [],
+      });
+      const repSet = new Set(replaced.map((s) => s.sample_id));
+      state.dsSamples = [
+        ...created,
+        ...state.dsSamples.filter((s) => !repSet.has(s.sample_id)),
+      ];
+      setSelectedSampleIds([created[0].sample_id]);
+    } else {
+      pushDatasetSampleUndoEntry({
+        type: "modify",
+        sampleId: sample.sample_id,
+        prevGeometry: prevGeom,
+      });
+      const idx = state.dsSamples.findIndex((x) => x.sample_id === data.sample.sample_id);
+      if (idx >= 0) state.dsSamples[idx] = data.sample;
+    }
+    touchFocusedGridCellTimestamp();
+    renderDatasetInspectorSamplesPane();
+    syncEarthVectorScene();
+    showToast(`已拉直两点间边界（移除 ${removedCnt} 个中间顶点 · 可 Ctrl+Z 撤销）`);
+  } catch (err) {
+    showToast(`两点拉直异常: ${err}`);
+  }
+}
+
 const VALID_SAMPLE_TOOLS = [
   "box-select",
   "move",
@@ -25004,6 +25818,7 @@ const VALID_SAMPLE_TOOLS = [
   "cls-box",
   "cls-erase",
   "modify",
+  "straighten-pts",
   "split",
   "erase",
   "clone",
@@ -25046,6 +25861,9 @@ function setDatasetSampleTool(nextTool) {
     setSelectedSampleIds([]);
   }
   state.dsSampleTool = finalTool;
+  if (finalTool !== "straighten-pts") {
+    state.dsStraightenAnchor = null;
+  }
   if (finalTool !== "rotate") {
     state.dsRotateCustomPivot = null;
     state.dsRotateActivePivot = null;
@@ -25072,7 +25890,7 @@ function setDatasetSampleTool(nextTool) {
 
   if (glass) {
     glass.classList.toggle("hidden", finalTool === "none");
-    glass.classList.toggle("is-modify-mode", finalTool === "modify");
+    glass.classList.toggle("is-modify-mode", finalTool === "modify" || finalTool === "straighten-pts");
     glass.classList.toggle("is-move-mode", finalTool === "move");
     glass.classList.toggle("is-rotate-mode", finalTool === "rotate");
     glass.classList.remove("is-modify-dragging", "is-move-dragging", "is-rotate-dragging", "is-right-panning");
@@ -25115,6 +25933,10 @@ function setDatasetSampleTool(nextTool) {
     } else if (finalTool === "magic-wand") {
       hudText.textContent =
         "魔术棒：单击提取相邻同色像素 · 按住左键左右拖拽实时预览容差 · Alt+滚轮微调容差 · 右键平移";
+    } else if (finalTool === "straighten-pts") {
+      hudText.textContent = state.dsStraightenAnchor
+        ? "两点拉直 (Ctrl+Q)：已选起点，请点击同一多边形的第 2 个顶点拉直其间曲线（右键平移 · Esc 退出）"
+        : "两点拉直 (Ctrl+Q)：请依次点击多边形上的第 1、第 2 个顶点，删除两点间多余顶点拉直边界（Esc 退出）";
     } else if (finalTool === "split") {
       hudText.textContent = "画切分折线贯穿目标图斑（右键拖动平移）· 双击或按 Enter / 空格 一刀切分";
     } else if (finalTool === "erase") {
@@ -26011,7 +26833,11 @@ async function submitSplitSamplesByLine(lineCoords) {
       showToast(`已将 ${replaced.length} 个图斑切分为 ${created.length} 个零缝隙共边图斑`);
       updateDatasetSampleAndInferenceTabCounts();
       renderDatasetInspectorSamplesPane();
-      syncEarthVectorScene();
+      if (state.dsSampleTool === "split") {
+        setDatasetSampleTool("none");
+      } else {
+        syncEarthVectorScene();
+      }
       refreshActiveDatasetLogsQuiet();
     }
   } catch (err) {
@@ -27334,6 +28160,80 @@ function initDatasetSampleDrawGlass() {
     const nx = (e.clientX - bounds.left) / bounds.width;
     const ny = (e.clientY - bounds.top) / bounds.height;
     const tool = state.dsSampleTool;
+
+    if (tool === "straighten-pts") {
+      const hit = earth.pickNormalized(nx, ny);
+      if (!hit || !Number.isFinite(hit.longitude) || !Number.isFinite(hit.latitude)) return;
+      const target = findEditableVertexOrEdgeTarget(hit.longitude, hit.latitude);
+      if (!target) {
+        showToast("请点击多边形上的顶点（橙色描边圆点）");
+        return;
+      }
+      if (target.selectOnly) {
+        setSelectedSampleIds([target.sample.sample_id]);
+        state.dsStraightenAnchor = null;
+        renderDatasetInspectorSamplesPane();
+        syncEarthVectorScene();
+        return;
+      }
+      if (target.insertEdge) {
+        showToast("请直接点击已有顶点，不要点在边线空白处");
+        return;
+      }
+      const ring =
+        target.sample.geometry.type === "Polygon"
+          ? target.sample.geometry.coordinates[target.ringIdx]
+          : target.sample.geometry.coordinates[target.polyIdx][target.ringIdx];
+      const pt = ring?.[target.vertexIdx];
+      if (!Array.isArray(pt) || pt.length < 2) return;
+
+      const anchor = state.dsStraightenAnchor;
+      if (
+        !anchor ||
+        anchor.sampleId !== target.sample.sample_id ||
+        anchor.polyIdx !== target.polyIdx ||
+        anchor.ringIdx !== target.ringIdx
+      ) {
+        state.dsStraightenAnchor = {
+          sampleId: target.sample.sample_id,
+          polyIdx: target.polyIdx,
+          ringIdx: target.ringIdx,
+          vertexIdx: target.vertexIdx,
+          lon: pt[0],
+          lat: pt[1],
+        };
+        if ($("sample-draw-hud-text")) {
+          $("sample-draw-hud-text").textContent =
+            "两点拉直 (Ctrl+Q)：已选起点，请点击同一多边形的第 2 个顶点拉直其间曲线（右键平移 · Esc 退出）";
+        }
+        syncEarthVectorScene();
+        return;
+      }
+      if (anchor.vertexIdx === target.vertexIdx) {
+        state.dsStraightenAnchor = null;
+        if ($("sample-draw-hud-text")) {
+          $("sample-draw-hud-text").textContent =
+            "两点拉直 (Ctrl+Q)：请依次点击多边形上的第 1、第 2 个顶点，删除两点间多余顶点拉直边界（Esc 退出）";
+        }
+        syncEarthVectorScene();
+        return;
+      }
+      const v1 = anchor.vertexIdx;
+      const v2 = target.vertexIdx;
+      state.dsStraightenAnchor = null;
+      if ($("sample-draw-hud-text")) {
+        $("sample-draw-hud-text").textContent =
+          "两点拉直 (Ctrl+Q)：请依次点击多边形上的第 1、第 2 个顶点，删除两点间多余顶点拉直边界（Esc 退出）";
+      }
+      await applyStraightenBetweenTwoVertices(
+        target.sample,
+        target.polyIdx,
+        target.ringIdx,
+        v1,
+        v2
+      );
+      return;
+    }
 
     if (tool === "pick-grid") {
       const hit = earth.pickNormalized(nx, ny);
@@ -29639,7 +30539,15 @@ function bindDatasetSamplesAndInferencesEvents() {
   });
 
   $("btn-ds-sample-ortho")?.addEventListener("click", (e) => {
-    orthogonalizeSelectedDatasetSample({ forceRect: Boolean(e.shiftKey) });
+    if (e.ctrlKey || e.metaKey) {
+      toggleStraightenTwoPointsTool();
+    } else if (e.altKey) {
+      orthogonalizeSelectedDatasetSample({ forceRect: true });
+    } else if (e.shiftKey) {
+      orthogonalizeSelectedDatasetSample({ forceRect: false });
+    } else {
+      straightenSelectedDatasetSamples();
+    }
   });
   $("btn-ds-sample-smooth")?.addEventListener("click", () => {
     smoothSelectedDatasetSamples();
@@ -34596,6 +35504,26 @@ function handleSampleWorkspaceKeyDown(e) {
     return true;
   }
 
+  // Q 键家族统一收口（无需额外工具栏按钮）：
+  // Q 自动拉直主要边（保斜角，连按递进）· Shift+Q 直角化 · Alt+Q 强制矩形 · Ctrl+Q 两点拉直
+  if (
+    k === "q" &&
+    (taskType === "segmentation" || taskType === "change_detection") &&
+    canEditFocusedCellSamples()
+  ) {
+    stopSampleWorkspaceKeyEvent(e);
+    if (e.ctrlKey || e.metaKey) {
+      toggleStraightenTwoPointsTool();
+    } else if (e.altKey) {
+      orthogonalizeSelectedDatasetSample({ forceRect: true });
+    } else if (e.shiftKey) {
+      orthogonalizeSelectedDatasetSample({ forceRect: false });
+    } else {
+      straightenSelectedDatasetSamples();
+    }
+    return true;
+  }
+
   if (!noMod) return false;
 
   // 即使当前尚未解锁可编辑责任格，在样本标注作业面板内按 m / e / x 也一律拦截，严禁透传给三维地球导致镜头倾斜或模式跳变
@@ -34730,11 +35658,6 @@ function handleSampleWorkspaceKeyDown(e) {
     } else {
       runAiExtractOnFocusedCell();
     }
-    return true;
-  }
-  if (k === "q" && (taskType === "segmentation" || taskType === "change_detection")) {
-    stopSampleWorkspaceKeyEvent(e);
-    orthogonalizeSelectedDatasetSample({ forceRect: Boolean(e.shiftKey) });
     return true;
   }
   if (k === "f" && (taskType === "segmentation" || taskType === "change_detection")) {

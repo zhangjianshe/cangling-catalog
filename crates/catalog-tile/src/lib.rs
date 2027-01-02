@@ -46,8 +46,8 @@ pub use builtin_extract::{
 pub use ml_assist::{
     FeatureStack, ImageryModality, KMeansClusterSummary, KMeansConfig, KMeansResult,
     RfClassSummary, RfPredictResult, RfTrainConfig, TrainedRfModel, extract_cell_feature_stack,
-    predict_with_random_forest, rasterize_training_labels_on_grid, run_kmeans_clustering,
-    train_random_forest,
+    extract_rgb_buffer_feature_stack, predict_with_random_forest,
+    rasterize_training_labels_on_grid, run_kmeans_clustering, train_random_forest,
 };
 
 type PercentileMap = HashMap<(PathBuf, usize), [f32; 2]>;

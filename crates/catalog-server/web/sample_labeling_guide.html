@@ -1,0 +1,513 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ImageBot 遥感智能解译样本生产技术规范</title>
+  <link rel="icon" type="image/svg+xml" href="/ui/image-bot.svg" />
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bg-soft: #f6f8fa;
+      --text: #1f2328;
+      --text-2: #59636e;
+      --line: #d0d7de;
+      --accent: #0969da;
+      --ok: #1a7f37;
+      --danger: #cf222e;
+      --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    }
+    [data-theme="dark"] {
+      --bg: #0d1117;
+      --bg-soft: #161b22;
+      --text: #e6edf3;
+      --text-2: #8b949e;
+      --line: #30363d;
+      --accent: #58a6ff;
+      --ok: #3fb950;
+      --danger: #f85149;
+    }
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--font-sans);
+      font-size: 14.5px;
+      line-height: 1.75;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      background: var(--bg);
+      border-bottom: 1px solid var(--line);
+    }
+    .head-inner {
+      max-width: 880px;
+      margin: 0 auto;
+      height: 48px;
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      font-size: 14px;
+    }
+    .brand img { width: 20px; height: 20px; }
+    .brand span.sep { color: var(--text-2); font-weight: 400; }
+    .head-links {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 12.5px;
+    }
+    .head-links a,
+    .head-links button {
+      background: none;
+      border: 0;
+      padding: 0;
+      color: var(--text-2);
+      font: inherit;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .head-links a:hover,
+    .head-links button:hover {
+      color: var(--accent);
+      text-decoration: underline;
+    }
+    article {
+      max-width: 880px;
+      margin: 0 auto;
+      padding: 28px 20px 72px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      font-weight: 700;
+      line-height: 1.3;
+    }
+    .doc-meta {
+      margin: 0 0 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    .lead {
+      margin: 0 0 20px;
+      color: var(--text-2);
+    }
+    .toc-inline {
+      margin: 0 0 28px;
+      padding: 10px 14px;
+      background: var(--bg-soft);
+      border: 1px solid var(--line);
+      font-size: 13px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px 16px;
+    }
+    .toc-inline a {
+      color: var(--accent);
+      text-decoration: none;
+    }
+    .toc-inline a:hover { text-decoration: underline; }
+    h2 {
+      margin: 34px 0 12px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--line);
+      font-size: 18px;
+      font-weight: 700;
+      scroll-margin-top: 64px;
+    }
+    h3 {
+      margin: 20px 0 8px;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    p { margin: 0 0 12px; }
+    ul, ol {
+      margin: 0 0 14px;
+      padding-left: 22px;
+    }
+    li { margin-bottom: 6px; }
+    blockquote {
+      margin: 0 0 16px;
+      padding: 8px 14px;
+      background: var(--bg-soft);
+      border-left: 3px solid var(--line);
+      color: var(--text-2);
+      font-size: 13.5px;
+    }
+    blockquote strong { color: var(--text); }
+    figure {
+      margin: 12px 0 16px;
+      max-width: 520px;
+      border: 1px solid var(--line);
+      background: var(--bg-soft);
+    }
+    figure svg {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    figcaption {
+      padding: 6px 10px;
+      border-top: 1px solid var(--line);
+      font-size: 12px;
+      color: var(--text-2);
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0 18px;
+      font-size: 13.5px;
+    }
+    th, td {
+      border: 1px solid var(--line);
+      padding: 7px 10px;
+      text-align: left;
+      vertical-align: top;
+    }
+    th {
+      background: var(--bg-soft);
+      font-weight: 600;
+      white-space: nowrap;
+    }
+    code, kbd {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      padding: 1px 5px;
+      border: 1px solid var(--line);
+      background: var(--bg-soft);
+      color: var(--text);
+    }
+    kbd { font-weight: 600; }
+    .ok { color: var(--ok); font-weight: 600; }
+    .bad { color: var(--danger); font-weight: 600; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="head-inner">
+      <div class="brand">
+        <img src="/ui/image-bot.svg" alt="ImageBot" />
+        <span>ImageBot</span>
+        <span class="sep">/</span>
+        <span>样本生产技术规范</span>
+      </div>
+      <div class="head-links">
+        <a href="/ui/sample_set_spec.html" target="_blank" rel="noopener">样本集格式说明</a>
+        <button type="button" id="btn-theme">深/浅色</button>
+        <a href="/">返回工作台</a>
+      </div>
+    </div>
+  </header>
+
+  <article>
+    <h1>遥感智能解译样本生产技术规范</h1>
+    <p class="doc-meta">文档编号: IB-SPEC-LABEL-01 · 参考标准: GB/T 21010 / GB/T 13923 · 坐标系: WGS84 (EPSG:4326)</p>
+    <p class="lead">本规范规定了 ImageBot 平台开展遥感人工智能训练样本生产时的几何采集精度、拓扑一致性约束、四大任务范式标注准则、负样本配比策略、几何规整操作及质检验收要求。文中示例影像均取自高分七号（GF-7）0.65 m 正射影像。</p>
+
+    <nav class="toc-inline" aria-label="章节导航">
+      <a href="#s1">1. 总体原则</a>
+      <a href="#s2">2. 地物分割</a>
+      <a href="#s3">3. 目标检测</a>
+      <a href="#s4">4. 变化检测</a>
+      <a href="#s5">5. 场景分类</a>
+      <a href="#s6">6. 负样本策略</a>
+      <a href="#s7">7. 矢量化编辑与快捷键</a>
+      <a href="#s8">8. 质检验收标准</a>
+    </nav>
+
+    <h2 id="s1">1. 总体原则与拓扑约束</h2>
+    <ul>
+      <li><strong>完备性原则（零漏标）</strong>：已激活的责任格内，凡归属当前工程目标体系的地物要素必须 100% 全量标注。局部漏标在训练阶段会被视作背景负样本惩罚，直接引发模型漏检。</li>
+      <li><strong>几何与拓扑合法性</strong>：面要素须严格闭合且符合 OGC Simple Features 合法性规范，严禁自相交环、悬挂碎斑及跨要素重叠覆盖；边界定位误差应控制在 <code>≤ 1.5 px</code>。</li>
+      <li><strong>类别编码标准化</strong>：类别 ID <code>0</code> 固定保留为背景类，<code>255</code> 保留为忽略掩膜（Ignore Index）；业务类别（<code>1 ~ 254</code>）优先映射国家标准 <code>DLBM</code>（GB/T 21010）与 <code>GB/T 13923</code> 分类码。</li>
+      <li><strong>分幅责任格作业</strong>：全部标注作业均在左侧选定并激活当前责任格后执行，导出样本集时按责任格空间范围精准切片与掩膜栅格化。</li>
+    </ul>
+
+    <h2 id="s2">2. 地物语义与实例分割规范</h2>
+    <p>适用于耕地地块、建筑物、道路、水体、林草地等面状地物精细提取，导出产物包含 <code>images / masks / boundaries</code> 三通道防粘连训练集。</p>
+    <figure>
+      <svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+        <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+        <polygon points="99,33 139,39 131,73 92,68" fill="#22c55e" fill-opacity="0.34" stroke="#4ade80" stroke-width="1.7"/>
+        <polygon points="187,37 248,45 239,88 180,80" fill="#ef4444" fill-opacity="0.30" stroke="#f87171" stroke-width="1.7"/>
+        <polygon points="274,47 327,54 323,90 270,84" fill="#84cc16" fill-opacity="0.32" stroke="#a3e635" stroke-width="1.7"/>
+        <polygon points="327,54 366,58 366,94 323,90" fill="#22c55e" fill-opacity="0.28" stroke="#4ade80" stroke-width="1.7"/>
+        <line x1="327" y1="54" x2="323" y2="90" stroke="#f97316" stroke-width="2.4" stroke-dasharray="4 2"/>
+        <g fill="#ffffff" stroke="#15803d" stroke-width="1.1">
+          <circle cx="99" cy="33" r="2.4"/><circle cx="139" cy="39" r="2.4"/><circle cx="131" cy="73" r="2.4"/><circle cx="92" cy="68" r="2.4"/>
+          <circle cx="274" cy="47" r="2.4"/><circle cx="327" cy="54" r="2.4"/><circle cx="323" cy="90" r="2.4"/><circle cx="270" cy="84" r="2.4"/>
+        </g>
+        <rect x="92" y="13" width="46" height="15" fill="rgba(15,23,42,0.84)" stroke="#4ade80" stroke-width="0.8"/>
+        <text x="115" y="23.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">耕地地块</text>
+        <rect x="190" y="17" width="46" height="15" fill="rgba(15,23,42,0.84)" stroke="#f87171" stroke-width="0.8"/>
+        <text x="213" y="27.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">居民建筑</text>
+        <rect x="282" y="27" width="54" height="15" fill="rgba(15,23,42,0.84)" stroke="#f97316" stroke-width="0.8"/>
+        <text x="309" y="37.5" text-anchor="middle" fill="#fed7aa" font-size="9.5">共边防粘连</text>
+      </svg>
+      <figcaption>图 1：GF-7 0.65 m 地物分割示例——耕地沿田埂逐块独立闭合共边，建筑沿屋顶正射边缘勾绘。</figcaption>
+    </figure>
+    <ul>
+      <li><strong>覆盖范围</strong>：责任格内目标类别要素全量标注；非目标地类留白自动归为背景类（<code>ID = 0</code>）。</li>
+      <li><strong>耕地边界</strong>：紧贴田埂、机耕路、沟渠及林带边缘闭合。相邻地块必须<strong>逐块独立闭合</strong>，严禁合并为大面；推荐开启自动磁吸（<kbd>N</kbd>）与防重叠避让（<kbd>V</kbd>），或先勾绘外框再以一刀切分（<kbd>7</kbd> / <kbd>S</kbd>）沿田埂零缝隙切分，确保导出高质量防粘连边界。</li>
+      <li><strong>道路与沟渠</strong>：按真实路面或水面宽度绘制<strong>双边闭合面状多边形</strong>，严禁以单折线替代；两侧耕地与建筑须在路缘严格断开。推荐使用道路定宽缓冲工具（<kbd>4</kbd>）配合 <kbd>Alt+滚轮</kbd> 调节路宽。</li>
+      <li><strong>几何规整</strong>：斜边耕地、梯形地块勾绘或辅助提取后按 <kbd>Q</kbd> 执行<strong>自动拉直主要边</strong>（保留自然斜角，连按递进加强），局部曲线可按 <kbd>Ctrl+Q</kbd> 选两点拉直；建筑物、厂房、规则大棚等正交人造地物执行<strong>直角化规整</strong>（<kbd>Shift+Q</kbd> / <kbd>Alt+Q</kbd> 强制矩形），剔除墙体侧立面与地面阴影；水体、林地等自然有机轮廓执行<strong>边缘圆滑去锯齿</strong>（<kbd>F</kbd>）。</li>
+    </ul>
+
+    <h2 id="s3">3. 有向目标检测（OBB / HBB）规范</h2>
+    <p>适用于飞机、舰船、车辆、储罐、单体建筑、大棚等独立离散目标的定位与方向识别，导出标准 YOLO-OBB（8 点归一化坐标）或 HBB 标注集。</p>
+    <figure>
+      <svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+        <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+        <rect width="368" height="122" fill="rgba(15,23,42,0.16)"/>
+        <g transform="translate(65,24) rotate(13)">
+          <rect x="-15" y="-8" width="30" height="16" fill="#3b82f6" fill-opacity="0.24" stroke="#60a5fa" stroke-width="1.8"/>
+          <circle cx="15" cy="0" r="2.3" fill="#facc15"/>
+        </g>
+        <g transform="translate(174,47) rotate(11)">
+          <rect x="-13" y="-9" width="26" height="18" fill="#3b82f6" fill-opacity="0.24" stroke="#60a5fa" stroke-width="1.8"/>
+          <circle cx="13" cy="0" r="2.3" fill="#facc15"/>
+        </g>
+        <g transform="translate(234,53) rotate(11)">
+          <rect x="-14" y="-11" width="28" height="22" fill="#10b981" fill-opacity="0.26" stroke="#34d399" stroke-width="1.8"/>
+          <circle cx="14" cy="0" r="2.3" fill="#facc15"/>
+        </g>
+        <g transform="translate(203,86) rotate(11)">
+          <rect x="-14" y="-11" width="28" height="22" fill="#10b981" fill-opacity="0.26" stroke="#34d399" stroke-width="1.8"/>
+          <circle cx="14" cy="0" r="2.3" fill="#facc15"/>
+        </g>
+        <rect x="40" y="38" width="52" height="15" fill="rgba(15,23,42,0.86)" stroke="#60a5fa" stroke-width="0.8"/>
+        <text x="66" y="48.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">单体建筑</text>
+        <rect x="218" y="16" width="60" height="15" fill="rgba(15,23,42,0.86)" stroke="#34d399" stroke-width="0.8"/>
+        <text x="248" y="26.5" text-anchor="middle" fill="#d1fae5" font-size="9.5">彩钢棚 · OBB</text>
+      </svg>
+      <figcaption>图 2：GF-7 0.65 m 目标检测示例——最小外接旋转框（OBB）紧贴目标轮廓，长边平行于主轴走向。</figcaption>
+    </figure>
+    <ul>
+      <li><strong>零漏标全覆盖</strong>：责任格内所有可辨识实例均须完整拉框，严禁抽样漏标。</li>
+      <li><strong>旋转框与主轴对齐</strong>：优先使用有向旋转框（<kbd>2</kbd>），前两点沿目标主轴（屋脊、机身、舰艏）定向，第三点推出包络宽度，四边紧贴目标轮廓。</li>
+      <li><strong>单目标单框</strong>：密集排布目标须逐一独立拉框，严禁单框合并多个同类实例。</li>
+      <li><strong>遮挡与边界截断</strong>：局部遮挡/模糊但可辨识的目标按 <kbd>D</kbd> 标记 <code>difficult = 1</code>；被责任格边界裁切的目标，格内主体占比 <strong>≥ 30%</strong> 即须标注。</li>
+    </ul>
+
+    <h2 id="s4">4. 双时相变化检测规范</h2>
+    <p>基于配准对齐的前期（T1）与后期（T2）双时相影像提取实质地物演变区域，导出 <code>A (T1) / B (T2) / label</code> 三联变化掩膜。</p>
+    <figure>
+      <svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <clipPath id="g-cd-l"><rect x="0" y="0" width="184" height="122"/></clipPath>
+          <clipPath id="g-cd-r"><rect x="184" y="0" width="184" height="122"/></clipPath>
+        </defs>
+        <g clip-path="url(#g-cd-l)">
+          <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+          <rect x="0" y="0" width="184" height="122" fill="rgba(30,41,59,0.28)"/>
+        </g>
+        <g clip-path="url(#g-cd-r)">
+          <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+          <polygon points="194,39 248,46 239,88 186,81" fill="#ef4444" fill-opacity="0.40" stroke="#f97316" stroke-width="2"/>
+        </g>
+        <line x1="184" y1="0" x2="184" y2="122" stroke="#f8fafc" stroke-width="2"/>
+        <rect x="8" y="8" width="66" height="16" fill="rgba(15,23,42,0.84)"/>
+        <text x="41" y="19.5" text-anchor="middle" fill="#cbd5e1" font-size="9.5">T1 前期影像</text>
+        <rect x="294" y="8" width="66" height="16" fill="rgba(15,23,42,0.84)"/>
+        <text x="327" y="19.5" text-anchor="middle" fill="#f8fafc" font-size="9.5">T2 后期影像</text>
+        <rect x="192" y="16" width="56" height="15" fill="rgba(15,23,42,0.86)" stroke="#f97316" stroke-width="0.8"/>
+        <text x="220" y="26.5" text-anchor="middle" fill="#fed7aa" font-size="9.5">新增变化区</text>
+      </svg>
+      <figcaption>图 3：GF-7 0.65 m 变化检测示例——结合卷帘与闪现切换（Space），仅勾绘实质变化图斑。</figcaption>
+    </figure>
+    <ul>
+      <li><strong>仅标实质变化</strong>：只勾绘新增建构筑物、拆迁裸地、道路拓宽、毁林、耕地非农化等真实地类变化；稳定不变地物一律不标。</li>
+      <li><strong>时相轮廓基准</strong>：新增地物按 <strong>T2 后期轮廓</strong>勾绘，拆除/消亡地物按 <strong>T1 前期轮廓</strong>勾绘。</li>
+      <li><strong>剔除伪变化</strong>：季节物候色差、农田收割翻耕、光照阴影偏移、云影遮挡及微小配准残差均属伪变化，严禁标注。</li>
+    </ul>
+
+    <h2 id="s5">5. 整格场景分类规范</h2>
+    <p>以完整责任格瓦片为单位进行场景定级，无需绘制任何矢量轮廓，导出标准图像分类切片目录与标签索引。</p>
+    <figure>
+      <svg viewBox="0 0 368 122" width="368" height="122" xmlns="http://www.w3.org/2000/svg">
+        <image href="/ui/img/gf7_guide_sample.jpg" x="0" y="0" width="368" height="122" preserveAspectRatio="xMidYMid slice"/>
+        <rect x="2" y="2" width="118" height="118" fill="#22c55e" fill-opacity="0.16" stroke="#4ade80" stroke-width="2"/>
+        <rect x="125" y="2" width="118" height="118" fill="#a855f7" fill-opacity="0.16" stroke="#c084fc" stroke-width="2"/>
+        <rect x="248" y="2" width="118" height="118" fill="#22c55e" fill-opacity="0.16" stroke="#4ade80" stroke-width="2"/>
+        <rect x="24" y="92" width="74" height="17" fill="rgba(15,23,42,0.88)" stroke="#4ade80" stroke-width="0.9"/>
+        <text x="61" y="104" text-anchor="middle" fill="#dcfce7" font-size="10">✓ 农田场景</text>
+        <rect x="147" y="92" width="74" height="17" fill="rgba(15,23,42,0.88)" stroke="#c084fc" stroke-width="0.9"/>
+        <text x="184" y="104" text-anchor="middle" fill="#f3e8ff" font-size="10">✓ 村镇建筑</text>
+        <rect x="270" y="92" width="74" height="17" fill="rgba(15,23,42,0.88)" stroke="#4ade80" stroke-width="0.9"/>
+        <text x="307" y="104" text-anchor="middle" fill="#dcfce7" font-size="10">✓ 耕地地块</text>
+      </svg>
+      <figcaption>图 4：GF-7 0.65 m 场景分类示例——按完整责任格直接赋类，支持点选（2）与框选批量刷类（3）。</figcaption>
+    </figure>
+    <ul>
+      <li><strong>主导地类定级</strong>：单标签互斥模式下按格内面积占比 <strong>≥ 50%</strong> 的主导地类赋标；若存在多种同等重要地类，按 <kbd>M</kbd> 切换至多标签叠加模式。</li>
+      <li><strong>无效格剔除</strong>：厚云、浓雾或影像黑边覆盖面积 <strong>&gt; 40%</strong> 的责任格应跳过不标，避免噪声切片污染训练集。</li>
+    </ul>
+
+    <h2 id="s6">6. 负样本机制与难负样本配比策略</h2>
+    <blockquote>
+      <strong>核心结论</strong>：无需手工勾绘“背景类轮廓”，但须有意识保留 <strong>10% ~ 20% 的纯背景难负样本责任格</strong>。格内空白像元在导出时自动编码为背景类（<code>ID = 0</code>），主动纳入易混淆干扰场景的空标注格可显著抑制模型虚警误报。
+    </blockquote>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:95px">任务范式</th>
+          <th style="width:170px">负样本来源</th>
+          <th>典型难负样本（优先纳入纯背景格）</th>
+          <th style="width:190px">实操配置</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>地物分割</strong></td>
+          <td>格内空白像元自动归背景 <code>0</code></td>
+          <td>耕地任务中的公园绿地、荒草、林带、大棚；建筑任务中的硬化广场、集装箱、裸岩</td>
+          <td>配置 10%~20% 纯干扰责任格，<strong>0 标注直接完成</strong></td>
+        </tr>
+        <tr>
+          <td><strong>目标检测</strong></td>
+          <td>框外背景 + 无框切片</td>
+          <td>停机坪标线、空置泊位、屋顶大型空调机组、规则几何阴影</td>
+          <td>配置 10%~15% 纯背景责任格，0 标注直接完成</td>
+        </tr>
+        <tr>
+          <td><strong>变化检测</strong></td>
+          <td>未变化像元自动归不变类 <code>0</code></td>
+          <td>农田物候变色/收割翻耕、高层建筑阴影位移、薄云与水面反光</td>
+          <td>配置 15%~20% 存在明显辐射/季节差异但无实质变化格，0 标注完成</td>
+        </tr>
+        <tr>
+          <td><strong>场景分类</strong></td>
+          <td>其余类别互为负样本</td>
+          <td>二分类任务中的蓝色彩钢屋顶、连栋大棚、反光水面</td>
+          <td>二分类须显式建立「非目标/其他」类别并赋标</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h2 id="s7">7. 矢量化编辑、几何规整与快捷键速查</h2>
+
+    <h3>7.1 几何采集与选择</h3>
+    <table>
+      <thead>
+        <tr><th style="width:140px">快捷键 / 工具</th><th>功能与操作说明</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><kbd>1</kbd> / <kbd>Esc</kbd></td><td><strong>浏览与点选</strong>：退出当前绘制工具；<kbd>Shift+点击</kbd> 连续多选对象</td></tr>
+        <tr><td><kbd>R</kbd></td><td><strong>拉框选择</strong>：拖拽框选多目标（<kbd>Shift</kbd> 追加选区 · <kbd>Alt</kbd> 仅选完全包含对象）</td></tr>
+        <tr><td><kbd>2</kbd></td><td><strong>主绘制工具</strong>：多边形勾绘（分割/变化）· 有向旋转框 OBB（检测）· 点选赋类（分类）</td></tr>
+        <tr><td><kbd>3</kbd></td><td><strong>规则框/刷类</strong>：三点斜矩形（分割/变化）· 水平正框 HBB（检测）· 框选批量刷类（分类）</td></tr>
+        <tr><td><kbd>4</kbd></td><td><strong>道路定宽缓冲</strong>：沿道路中心线绘制折线，<kbd>Alt+滚轮</kbd> 实时调节宽度，双击生成等宽闭合路面（分类模式下为擦除标签）</td></tr>
+        <tr><td><kbd>5</kbd></td><td><strong>流式套索</strong>：按住左键沿边界连续拖动，松手自动抽稀闭合</td></tr>
+        <tr><td><kbd>W</kbd></td><td><strong>魔术棒同色提取</strong>：点击提取同光谱区域，按住左右拖拽或 <kbd>Alt+滚轮</kbd> 实时调节容差</td></tr>
+        <tr><td><kbd>Enter</kbd> / <kbd>Space</kbd></td><td><strong>快速闭合多边形</strong>（变化检测非绘制态下 <kbd>Space</kbd> 为 T1/T2 闪现比对）</td></tr>
+      </tbody>
+    </table>
+
+    <h3>7.2 几何规整（直角化 / 边缘圆滑）与精细编辑</h3>
+    <table>
+      <thead>
+        <tr><th style="width:140px">快捷键 / 工具</th><th>功能与操作说明</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><kbd>Q</kbd></td><td><strong>自动拉直主要边</strong>：不强制 90°，通过凹槽桥接 + 有效面积简化 + 加权直线拟合自动拉直梯形/斜边地块主要边（4 秒内连按可递进加强）</td></tr>
+        <tr><td><kbd>Shift+Q</kbd></td><td><strong>直边规整 / 直角化</strong>：自动抽稀锯齿、抹平微小台阶并沿主轴拉直正交 90° 边界（建筑、厂房、规则田块推荐）</td></tr>
+        <tr><td><kbd>Alt+Q</kbd></td><td><strong>强制标准矩形化</strong>：将近似矩形的人工建筑/大棚强制规整为严格 90° 标准矩形</td></tr>
+        <tr><td><kbd>Ctrl+Q</kbd></td><td><strong>两点拉直边界</strong>：依次点选同一多边形上的两个顶点，删除两顶点间较短弧段的全部中间顶点并拉成直线（<kbd>Esc</kbd> 退出）</td></tr>
+        <tr><td><kbd>F</kbd></td><td><strong>边缘圆滑 / 曲线平滑</strong>：无收缩平滑水体、池塘、林地等自然曲线锯齿边（支持单选与多选，可连按加强平滑度）</td></tr>
+        <tr><td><kbd>E</kbd></td><td><strong>编辑顶点</strong>：拖拽节点精修边界、拖拽边线中点插点、右键节点删点</td></tr>
+        <tr><td><kbd>M</kbd></td><td><strong>平移移动</strong>：拖拽平移单个或多个选中对象（场景分类模式下为多标签叠加开关）</td></tr>
+        <tr><td><kbd>T</kbd></td><td><strong>旋转目标</strong>：拖拽手柄旋转已选图斑，支持自定义旋转圆心与角点磁吸（<kbd>Shift</kbd> 按 15° 步进吸附）</td></tr>
+        <tr><td><kbd>C</kbd></td><td><strong>复制平移阵列</strong>：选中模板对象后连续左键点击快速阵列布设（规则厂房、大棚、光伏阵列）</td></tr>
+        <tr><td><kbd>D</kbd></td><td><strong>困难样本标记</strong>：检测模式下标记遮挡/模糊目标 <code>difficult = 1</code></td></tr>
+      </tbody>
+    </table>
+
+    <h3>7.3 拓扑切分、布尔运算与质量保障</h3>
+    <table>
+      <thead>
+        <tr><th style="width:140px">快捷键 / 工具</th><th>功能与操作说明</th></tr>
+      </thead>
+      <tbody>
+        <tr><td><kbd>7</kbd> / <kbd>S</kbd></td><td><strong>一刀切分</strong>：画折线贯穿图斑，双击或按 <kbd>Enter</kbd> / <kbd>Space</kbd> 零缝隙切分为严格共边的相邻多边形，切分完成后自动返回选择状态（耕地分块常用）</td></tr>
+        <tr><td><kbd>8</kbd></td><td><strong>挖洞擦除</strong>：画多边形或拉框对已有图斑执行内部镂空（林中空地、湖心岛）或裁除局部边角</td></tr>
+        <tr><td><kbd>G</kbd></td><td><strong>合并多选对象</strong>：将 <kbd>Shift+点击</kbd> 选中的多个相邻图斑执行拓扑并集（Union）合并</td></tr>
+        <tr><td><kbd>B</kbd> / <kbd>Shift+B</kbd></td><td><strong>Break 布尔切割</strong>：多选后以末选橙色对象裁剪其余对象（<kbd>B</kbd> 移除切割体 · <kbd>Shift+B</kbd> 保留切割体）</td></tr>
+        <tr><td><kbd>N</kbd></td><td><strong>自动磁吸开关</strong>：吸附邻近顶点、公共边及责任格边界；绘制时按住 <kbd>Alt</kbd> 临时跳过磁吸</td></tr>
+        <tr><td><kbd>V</kbd></td><td><strong>防重叠自动避让</strong>：开启后新绘多边形越界自动裁齐共边；配合「一键去重叠修齐」可批量消重</td></tr>
+        <tr><td><kbd>X</kbd> / <kbd>Delete</kbd></td><td><strong>删除选中对象</strong>：支持多选批量删除（亦支持 <kbd>Backspace</kbd>）</td></tr>
+        <tr><td><kbd>Ctrl+Z</kbd></td><td><strong>撤销操作</strong>：回退上一步绘制、编辑、规整或消重操作</td></tr>
+        <tr><td><strong>AI / ML 辅助提取</strong></td><td>调用内置纯 Rust K-Means / 随机森林（支持<strong>数据集原图</strong>与<strong>当前高清底图 RGB 瓦片</strong>双源）或 GPU 模型生成当前格初稿，人工结合 <kbd>Q</kbd> / <kbd>Shift+Q</kbd> / <kbd>F</kbd> 微调即可显著提效</td></tr>
+      </tbody>
+    </table>
+
+    <h2 id="s8">8. 质检验收标准与常见缺陷对照</h2>
+    <table>
+      <thead>
+        <tr>
+          <th style="width:120px">质检指标</th>
+          <th><span class="bad">✗ 不合格缺陷（退回返工）</span></th>
+          <th><span class="ok">✓ 合格验收标准</span></th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr>
+          <td><strong>要素完备率</strong></td>
+          <td>责任格内存在明显漏标或仅标注局部区域</td>
+          <td>目标类别全量标齐（漏标率 &lt; 1%）；纯背景格确认为零目标</td>
+        </tr>
+        <tr>
+          <td><strong>耕地边界拓扑</strong></td>
+          <td>相邻耕地连同田埂合并为一个大面，或图斑间存在明显缝隙/重叠</td>
+          <td>沿田埂逐块独立闭合，共边严密无重叠（善用 <kbd>7</kbd>/<kbd>S</kbd> 与 <kbd>N</kbd>）</td>
+        </tr>
+        <tr>
+          <td><strong>线状道路水系</strong></td>
+          <td>以细折线代替路面，或两侧地物跨路连通未断开</td>
+          <td>按实际宽度绘制双边闭合面（推荐 <kbd>4</kbd> 定宽缓冲），路缘严格截断</td>
+        </tr>
+        <tr>
+          <td><strong>几何规整度</strong></td>
+          <td>规则建筑边缘锯齿歪斜、包含地面阴影；自然水体折线生硬</td>
+          <td>斜边地块经 <kbd>Q</kbd> 主边拉直；建筑沿屋顶边缘并经 <kbd>Shift+Q</kbd> 直角化；自然水体/林地经 <kbd>F</kbd> 边缘圆滑</td>
+        </tr>
+        <tr>
+          <td><strong>变化检测纯净度</strong></td>
+          <td>将季节作物变色、阴影偏移或薄云误标为变化区</td>
+          <td>仅保留经卷帘/闪现（<kbd>Space</kbd>）核实的实质性地物演变区域</td>
+        </tr>
+      </tbody>
+    </table>
+  </article>
+
+  <script>
+    (function () {
+      const KEY = "cangling-catalog-theme";
+      const applyTheme = (t) => {
+        document.documentElement.dataset.theme = t === "dark" ? "dark" : "light";
+      };
+      const saved = localStorage.getItem(KEY);
+      if (saved) applyTheme(saved);
+      else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) applyTheme("dark");
+      document.getElementById("btn-theme")?.addEventListener("click", () => {
+        const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+        localStorage.setItem(KEY, next);
+        applyTheme(next);
+      });
+    })();
+  </script>
+</body>
+</html>

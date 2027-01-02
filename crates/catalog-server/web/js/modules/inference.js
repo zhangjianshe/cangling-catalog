@@ -444,18 +444,12 @@ function renderInferenceProjectPipelineList() {
       const pct = isDone ? 100 : Math.max(0, Math.min(100, Math.round(Number(j.progress_pct || 0))));
       const featCount =
         asset && asset.feature_count != null ? Number(asset.feature_count) : Number(j.detected_count || 0);
-      const isOn = Boolean(asset && state.dsVisibleAssetIds.has(asset.asset_id));
-      const isEditing = Boolean(asset && state.infEditMode && state.infEditAssetId === asset.asset_id);
-      const pipeWinOpen = !$("modal-inf-pipeline")?.classList.contains("hidden");
-      const isPipeActive = Boolean(pipeWinOpen && state.infPipelineModalJobId === j.job_id);
       const d1Code = j.dataset_code || "";
       const d2Code = j.compare_dataset_code || j.params?.compare_dataset_code || "";
       const dsMeta = resolveInfDatasetMeta(d1Code);
       const dsLabel = dsMeta?.name || d1Code || "";
       const d2Meta = d2Code ? resolveInfDatasetMeta(d2Code) : null;
       const d2Label = d2Meta?.name || d2Code || "";
-      const isD1Active = Boolean(d1Code && state.activeMosaicDatasetCode === d1Code);
-      const isD2Active = Boolean(d2Code && state.activeMosaicDatasetCode === d2Code);
       const statusBadge = isDone
         ? `<span class="ds-badge-mini" style="color:var(--ok,#1a7f37)">完成 100%</span>`
         : isRun
@@ -466,86 +460,24 @@ function renderInferenceProjectPipelineList() {
         asset?.area_km2 ? formatCompactAreaKm2(asset.area_km2) : null,
         formatSceneAcqDateTitle(j.finished_at || j.created_at),
       ].filter(Boolean);
-      const exportCode = j.dataset_code || state.activeMosaicDatasetCode || "";
       const jobDisplayTitle = formatInfJobDisplayTitle(j);
       const isSelected = Boolean(state.infSelectedJobId && state.infSelectedJobId === j.job_id);
 
-      return `<div class="ds-infer-row${isOn ? " is-visible-layer" : ""}${
+      return `<div class="ds-infer-row${
         isSelected ? " is-selected" : ""
       }" data-inf-job-focus="${escapeHtml(
         j.job_id
-      )}" style="cursor:pointer" title="点击切换到该任务的影像数据集并定位至对应行政区划位置">
-        ${
-          asset
-            ? `<button type="button" class="ds-eye-btn${isOn ? " is-on" : ""}" data-inf-asset-toggle="${escapeHtml(
-                asset.asset_id
-              )}" data-inf-job-ds="${escapeHtml(j.dataset_code || "")}" title="${
-                isOn ? "隐藏叠加图层" : "在三维地球上叠加预览"
-              }">${isOn ? DS_EYE_ON_ICON : DS_EYE_OFF_ICON}</button>`
-            : ""
-        }
+      )}" style="cursor:pointer" title="点击打开该解译任务">
         <div class="ds-infer-main">
           <div class="ds-infer-head">
             <span class="ds-infer-title" title="${escapeHtml(jobDisplayTitle)}">${escapeHtml(
               jobDisplayTitle
             )}</span>
-            <div class="ds-row-actions">
-              <button type="button" class="ds-sort-pill${
-                isPipeActive ? " is-accent-pill" : ""
-              }" data-toggle-inf-pipe-job="${escapeHtml(
-                j.job_id
-              )}" title="${isPipeActive ? "再次点击隐藏解译流水线窗口" : "显示该任务的解译流水线窗口"}">流水线</button>
-              ${
-                asset && asset.data_format === "VECTOR"
-                  ? `<button type="button" class="ds-sort-pill${
-                      isEditing ? " is-accent-pill" : ""
-                    }" data-inf-asset-edit="${escapeHtml(asset.asset_id)}" data-inf-job-ds="${escapeHtml(
-                      j.dataset_code || ""
-                    )}">${isEditing ? "修编中" : "修编"}</button>`
-                  : ""
-              }
-              ${
-                asset && asset.data_format === "VECTOR" && exportCode
-                  ? `<a class="ds-sort-pill" href="/api/v1/model/datasets/${encodeURIComponent(
-                      exportCode
-                    )}/assets/${encodeURIComponent(asset.asset_id)}/export?format=gpkg" download title="导出矢量成果 (GPKG)">导出</a>`
-                  : ""
-              }
-              <button type="button" class="insp-icon-btn danger" data-inf-del-job="${escapeHtml(
-                j.job_id
-              )}" data-inf-del-asset="${escapeHtml(asset?.asset_id || "")}" data-inf-del-ds="${escapeHtml(
-                exportCode
-              )}" title="删除任务" aria-label="删除任务"><svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.2h11"/><path d="M6 4.2V2.8a.8.8 0 0 1 .8-.8h2.4a.8.8 0 0 1 .8.8v1.4"/><path d="M4.2 4.2l.7 9a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.7-9"/><path d="M6.6 7v4.2M9.4 7v4.2"/></svg></button>
-            </div>
+            ${statusBadge}
           </div>
           <div class="ds-infer-tags">
-            ${statusBadge}
-            ${
-              d1Code
-                ? `<button type="button" class="ds-sort-pill${
-                    isD1Active ? " is-accent-pill" : ""
-                  }" data-inf-switch-ds="${escapeHtml(d1Code)}" data-inf-job-id="${escapeHtml(
-                    j.job_id
-                  )}" title="${
-                    isD1Active
-                      ? `地图当前正在显示 D1：${escapeHtml(dsLabel)}`
-                      : `切换地图底图显示 D1：${escapeHtml(dsLabel)}`
-                  }">D1 · ${escapeHtml(dsLabel)}</button>`
-                : ""
-            }
-            ${
-              d2Code
-                ? `<button type="button" class="ds-sort-pill${
-                    isD2Active ? " is-accent-pill" : ""
-                  }" data-inf-switch-ds="${escapeHtml(d2Code)}" data-inf-job-id="${escapeHtml(
-                    j.job_id
-                  )}" title="${
-                    isD2Active
-                      ? `地图当前正在显示 D2：${escapeHtml(d2Label)}`
-                      : `切换地图底图显示 D2：${escapeHtml(d2Label)}`
-                  }">D2 · ${escapeHtml(d2Label)}</button>`
-                : ""
-            }
+            ${d1Code ? `<span class="ds-badge-mini">D1 · ${escapeHtml(dsLabel)}</span>` : ""}
+            ${d2Code ? `<span class="ds-badge-mini">D2 · ${escapeHtml(d2Label)}</span>` : ""}
             ${j.model_name ? `<span class="ds-badge-mini is-model">${escapeHtml(j.model_name)}</span>` : ""}
           </div>
           <div class="ds-infer-sub-line">${escapeHtml(detailParts.join(" · "))}</div>
@@ -1027,6 +959,7 @@ function renderActiveInferenceJobCard() {
       confirmLabel: "确认删除",
       cancelLabel: "取消",
       danger: true,
+      confirmPhrase: "确认删除",
     });
     if (!ok) return;
     try {
@@ -1413,10 +1346,10 @@ function renderInfPipelineWindow() {
           </span>
         </div>
         <div class="inf-anat-step-chips">
-          <span class="inf-anat-step-chip ${stepState(0)}">影像切片</span>
-          <span class="inf-anat-step-chip ${stepState(1)}">模型推理</span>
-          <span class="inf-anat-step-chip ${stepState(2)}">边缘融合</span>
-          <span class="inf-anat-step-chip ${stepState(3)}">矢量入库</span>
+          <span class="inf-anat-step-chip ${stepState(0)}" title="影像切片">影像切片</span>
+          <span class="inf-anat-step-chip ${stepState(1)}" title="模型推理">模型推理</span>
+          <span class="inf-anat-step-chip ${stepState(2)}" title="边缘融合">边缘融合</span>
+          <span class="inf-anat-step-chip ${stepState(3)}" title="矢量入库">矢量入库</span>
         </div>
         <div class="inf-anat-prog-row">
           <div class="inf-anat-prog-bar">
